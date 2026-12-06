@@ -15,3 +15,14 @@ The command emits `net-transport.component.wasm` after checking its
 WIT mirrors, validating the component and checking the standalone world.
 The Browser Zig guest keeps its endpoint and CDP policy and consumes the
 artifact through its private transport interface.
+
+To build the Agent-side MCP protocol auxiliary (`microcrab:mcp@0.1.0`,
+supporting Streamable HTTP and stdio with header-token and OAuth 2.1
+client-credentials authentication):
+
+```sh
+cargo xtask build-auxiliary mcp /absolute/path/to/output
+```
+
+The command emits `mcp.component.wasm` after checking its WIT mirrors,
+validating the component, and verifying `world mcp`.

@@ -27,7 +27,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             check_session::help();
             println!();
             build_wasm::help();
-            println!("cargo xtask build-auxiliary <net-transport|process|fs-lister> OUTPUT_DIR");
+            println!("cargo xtask build-auxiliary <net-transport|process|fs-lister|mcp> OUTPUT_DIR");
             Ok(())
         }
         Some(other) => Err(format!("unknown task {other:?}; use cargo xtask --help").into()),
