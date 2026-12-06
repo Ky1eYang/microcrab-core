@@ -64,6 +64,7 @@ fn model() -> Arc<Model> {
 }
 fn definition() -> ToolDefinition {
     ToolDefinition {
+        attachment_types: Vec::new(),
         name: "observe_catalog".into(),
         description: "Nonprocess producer fixture".into(),
         parameters: json!({"type":"object","additionalProperties":false}),

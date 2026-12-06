@@ -1,4 +1,4 @@
-//! Whole-response reservation rejects before effects and retains exact retry input.
+//! Complete valid content delivery and exact retries before batch effects.
 use microcrab_protocol::{Response, ToolCall, ToolDefinition, Usage};
 use microcrab_session::context::Content;
 use microcrab_session::runtime::execution::ToolOutput;
@@ -16,6 +16,7 @@ struct Counted(Arc<AtomicUsize>);
 impl Tool for Counted {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
+            attachment_types: Vec::new(),
             name: "counted".into(),
             description: "Count effects".into(),
             parameters: json!({"type":"object"}),
@@ -29,7 +30,7 @@ impl Tool for Counted {
 struct Model {
     count: usize,
     duplicate: bool,
-    fill_to_boundary: bool,
+    reject_first_request: bool,
     seen: Arc<Mutex<Vec<Value>>>,
 }
 #[async_trait::async_trait]
@@ -43,9 +44,20 @@ impl Client for Model {
     ) -> Result<Response, microcrab_transport::Error> {
         let mut seen = self.seen.lock().unwrap();
         seen.push(serde_json::to_value(content).unwrap());
-        let mut response = Response {
+        if self.reject_first_request && seen.len() == 1 {
+            return Err(microcrab_transport::Error::RequestTooLarge {
+                required: 1001,
+                budget: 1000,
+                sent: false,
+            });
+        }
+        let response = Response {
             provider_metadata: None,
-            content: "answer".into(),
+            content: if self.duplicate && seen.len() == 1 {
+                "invalid oversized response".repeat(10_000)
+            } else {
+                "answer".into()
+            },
             tool_calls: if seen.len() == 1 {
                 (0..self.count)
                     .map(|n| ToolCall {
@@ -64,22 +76,6 @@ impl Client for Model {
             },
             usage: Usage::default(),
         };
-        if self.fill_to_boundary && seen.len() == 1 {
-            let mut items = content.items.clone();
-            items.push(microcrab_session::context::ContentItem::Assistant {
-                content: response.content.clone(),
-                provider_metadata: None,
-                tool_calls: response.tool_calls.clone(),
-            });
-            let bytes = json!({"system":content.system,"items":items,"tools":content.tools})
-                .to_string()
-                .len();
-            // The previous six-byte success reservation plus Tool framing fit,
-            // while even the ordinary safe failure diagnostic cannot fit.
-            response
-                .content
-                .push_str(&"x".repeat(content.max_bytes - bytes - 128));
-        }
         Ok(response)
     }
 }
@@ -91,7 +87,7 @@ fn runtime(effects: Arc<AtomicUsize>) -> Runtime {
     .unwrap()
 }
 #[tokio::test]
-async fn six_eight_and_sixteen_calls_fit_declared_default_with_server_output_limit() {
+async fn batch_sizes_do_not_use_the_legacy_call_count_cap() {
     for count in [6, 8, 16] {
         let effects = Arc::new(AtomicUsize::new(0));
         let seen = Arc::new(Mutex::new(vec![]));
@@ -99,13 +95,13 @@ async fn six_eight_and_sixteen_calls_fit_declared_default_with_server_output_lim
             Model {
                 count,
                 duplicate: false,
-                fill_to_boundary: false,
+                reject_first_request: false,
                 seen: seen.clone(),
             },
             runtime(effects.clone()),
         )
         .limits(Limits {
-            max_tool_output_bytes: 64 * 1024,
+            max_tool_calls_per_round: 1,
             ..Limits::default()
         })
         .build()
@@ -117,7 +113,7 @@ async fn six_eight_and_sixteen_calls_fit_declared_default_with_server_output_lim
     }
 }
 #[tokio::test]
-async fn rejected_batch_has_no_effects_and_manual_retry_reuses_exact_prepared_request() {
+async fn provider_request_refusal_has_no_effects_and_manual_retry_reuses_prepared_request() {
     for count in [6, 8, 16] {
         let effects = Arc::new(AtomicUsize::new(0));
         let seen = Arc::new(Mutex::new(vec![]));
@@ -126,7 +122,7 @@ async fn rejected_batch_has_no_effects_and_manual_retry_reuses_exact_prepared_re
             Model {
                 count,
                 duplicate: false,
-                fill_to_boundary: false,
+                reject_first_request: true,
                 seen: seen.clone(),
             },
             runtime(effects.clone()),
@@ -140,13 +136,13 @@ async fn rejected_batch_has_no_effects_and_manual_retry_reuses_exact_prepared_re
         .build()
         .unwrap();
         let Error::Limit(limit) = session.submit("reject before effects").await.unwrap_err() else {
-            panic!("expected typed reservation rejection")
+            panic!("expected typed Provider request rejection")
         };
-        assert_eq!(limit.kind, LimitKind::ToolResultReservation);
+        assert_eq!(limit.kind, LimitKind::ProviderRequest);
         assert!(limit.is_pre_effect());
-        assert_eq!(limit.calls, Some(count));
-        assert!(limit.required_bytes.unwrap() >= count * 64 * 1024 * 6);
-        assert_eq!(limit.budget_bytes, Some(1024 * 1024));
+        assert_eq!(limit.calls, None);
+        assert_eq!(limit.required_bytes, Some(1001));
+        assert_eq!(limit.budget_bytes, Some(1000));
         assert_eq!(effects.load(Ordering::SeqCst), 0);
         assert_eq!(seen.lock().unwrap().len(), 1);
         assert!(session.execution_snapshots().is_empty());
@@ -182,7 +178,7 @@ async fn invalid_oversized_response_remains_protocol_failure_before_admission_an
         Model {
             count: 17,
             duplicate: true,
-            fill_to_boundary: false,
+            reject_first_request: false,
             seen: seen.clone(),
         },
         runtime(effects.clone()),
@@ -224,59 +220,82 @@ impl Tool for FailingCounted {
     }
     async fn execute(&self, _: Value, _: ToolContext) -> Result<ToolOutput, Error> {
         self.0.fetch_add(1, Ordering::SeqCst);
-        Err(Error::Tool("synthetic failing invocation".into()))
+        Ok(ToolOutput::failed(
+            "content with \"escaped bytes\"\n".repeat(100_000),
+            microcrab_session::runtime::execution::ToolFailure::failed(
+                "fixture",
+                "complete failure",
+            ),
+        ))
     }
 }
 #[tokio::test]
-async fn tiny_success_output_cap_still_reserves_failed_tool_results_before_effects() {
-    for fill_to_boundary in [false, true] {
-        let effects = Arc::new(AtomicUsize::new(0));
-        let seen = Arc::new(Mutex::new(vec![]));
-        let runtime = Runtime::new(
-            vec![ToolRegistration::External(Arc::new(FailingCounted(
-                effects.clone(),
-            )))],
-            Arc::new(AllowTools::new(["counted"])),
-        )
-        .unwrap();
-        let session = Session::builder(
-            Model {
-                count: 1,
-                duplicate: false,
-                fill_to_boundary,
-                seen: seen.clone(),
-            },
-            runtime,
-        )
-        .limits(Limits {
-            max_context_bytes: 1024 * 1024,
-            max_tool_output_bytes: 1,
-            ..Limits::default()
+async fn large_final_failure_is_retained_and_reopens_under_legacy_caps() {
+    let effects = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let runtime = Runtime::new(
+        vec![ToolRegistration::External(Arc::new(FailingCounted(
+            effects.clone(),
+        )))],
+        Arc::new(AllowTools::new(["counted"])),
+    )
+    .unwrap();
+    let journal = Arc::new(MemoryJournal::new());
+    let session = Session::builder(
+        Model {
+            count: 1,
+            duplicate: false,
+            reject_first_request: false,
+            seen: seen.clone(),
+        },
+        runtime,
+    )
+    .limits(Limits {
+        max_context_bytes: 64 * 1024,
+        max_tool_output_bytes: 1,
+        ..Limits::default()
+    })
+    .journal_arc(journal.clone())
+    .build()
+    .unwrap();
+    assert_eq!(
+        session.submit("run failing tool").await.unwrap().content,
+        "answer"
+    );
+    assert_eq!(effects.load(Ordering::SeqCst), 1);
+    assert!(!session.is_faulted());
+    assert!(!session.retry_ready());
+    let recover = journal.latest().unwrap();
+    recover.validate().unwrap();
+    let reopened = microcrab_session::context::Context::from_snapshot(recover.context).unwrap();
+    let result = reopened
+        .items()
+        .iter()
+        .find_map(|item| match item {
+            microcrab_session::context::ContentItem::Tool {
+                call_id, content, ..
+            } if call_id == "call-0" => Some(content),
+            _ => None,
         })
-        .build()
         .unwrap();
-        let result = session.submit("diagnostic boundary").await;
-        if fill_to_boundary {
-            let Err(Error::Limit(limit)) = result else {
-                panic!("expected pre-effect diagnostic reservation rejection")
-            };
-            assert_eq!(limit.kind, LimitKind::ToolResultReservation);
-            assert!(limit.is_pre_effect());
-            assert_eq!(effects.load(Ordering::SeqCst), 0);
-            assert_eq!(seen.lock().unwrap().len(), 1);
-            assert!(session.execution_snapshots().is_empty());
-            assert!(session.retry_ready());
-        } else {
-            assert_eq!(result.unwrap().content, "answer");
-            assert_eq!(effects.load(Ordering::SeqCst), 1);
-            assert_eq!(seen.lock().unwrap().len(), 2);
-            assert!(!session.retry_ready());
-            assert!(
-                serde_json::to_string(&session.context_snapshot().unwrap())
-                    .unwrap()
-                    .contains("tool_failed")
-            );
-        }
-        session.close().await.unwrap();
+    {
+        let requests = seen.lock().unwrap();
+        let sent = requests[1]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["Tool"]["call_id"] == "call-0")
+            .unwrap();
+        assert_eq!(sent["Tool"]["content"], *result);
     }
+    let body: Value = serde_json::from_str(result).unwrap();
+    assert_eq!(body["failure"]["code"], "fixture");
+    assert_eq!(
+        body["content"],
+        "content with \"escaped bytes\"\n".repeat(100_000)
+    );
+    assert_eq!(recover.state.executions[0].result.as_deref(), body["content"].as_str());
+    assert!(recover.state.executions[0].invocation_result.as_deref() == Some(result.as_str()));
+    assert_eq!(session.execution_snapshots()[0].result_available, Some(true));
+    session.close().await.unwrap();
 }

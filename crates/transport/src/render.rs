@@ -25,7 +25,7 @@ pub fn render_ast(content: &Content) -> Result<Request, Error> {
                     run.push(items.next().expect("peeked user-role item"));
                 }
                 messages.push(Message::User {
-                    parts: render_user_run(&run, &mut state, content.max_bytes)?,
+                    parts: render_user_run(&run, &mut state)?,
                 });
             }
             ContentItem::Assistant {
@@ -50,16 +50,12 @@ pub fn render_ast(content: &Content) -> Result<Request, Error> {
             }),
         }
     }
-    let request = Request {
+    Ok(Request {
         epoch: content.epoch,
         messages,
         tools: content.tools.clone(),
         max_output_tokens: content.max_output_tokens,
-    };
-    if serde_json::to_vec(&request)?.len() > content.max_bytes {
-        return Err(Error::Limit("rendered context byte budget".into()));
-    }
-    Ok(request)
+    })
 }
 
 fn append_text(parts: &mut Vec<InputPart>, text: &str) {
@@ -72,33 +68,28 @@ fn append_text(parts: &mut Vec<InputPart>, text: &str) {
     }
 }
 
-fn append_rendered(
-    parts: &mut Vec<InputPart>,
-    text: &str,
-    remaining: &mut usize,
-    escaped: bool,
-) -> Result<(), Error> {
-    let mut append = |text: &str| -> Result<(), Error> {
-        *remaining = remaining
-            .checked_sub(text.len())
-            .ok_or_else(|| Error::Limit("rendered carrier byte budget".into()))?;
+fn append_rendered(parts: &mut Vec<InputPart>, text: &str, escaped: bool) {
+    if !escaped {
         append_text(parts, text);
-        Ok(())
-    };
-    if escaped {
-        for character in text.chars() {
-            let mut buffer = [0; 4];
-            append(match character {
-                '&' => "&amp;",
-                '<' => "&lt;",
-                '>' => "&gt;",
-                _ => character.encode_utf8(&mut buffer),
-            })?;
-        }
-    } else {
-        append(text)?;
+        return;
     }
-    Ok(())
+    let mut start = 0;
+    for (index, special) in text.match_indices(['&', '<', '>']) {
+        append_text(parts, &text[start..index]);
+        append_text(
+            parts,
+            match special {
+                "&" => "&amp;",
+                "<" => "&lt;",
+                ">" => "&gt;",
+                _ => unreachable!("matcher only yields carrier escape characters"),
+            },
+        );
+        start = index + special.len();
+    }
+    if start < text.len() {
+        append_text(parts, &text[start..]);
+    }
 }
 
 fn token(value: &str) -> bool {
@@ -162,7 +153,6 @@ fn carrier_tag(source: &Option<UserSource>, state: &serde_json::Value) -> Result
 fn render_user_run(
     run: &[&ContentItem],
     state: &mut serde_json::Value,
-    max_bytes: usize,
 ) -> Result<Vec<InputPart>, Error> {
     // Missing witnesses preserve historical and functional helper framing exactly.
     let framed = run.iter().any(|item| {
@@ -221,7 +211,6 @@ fn render_user_run(
         batches.push((pending, None));
     }
     let mut parts = Vec::new();
-    let mut remaining = max_bytes;
     let mut leading_state = false;
     let mut last_versioned = false;
     for (frames, user) in batches {
@@ -244,15 +233,15 @@ fn render_user_run(
         for frame in frames {
             crate::apply_state_patch(state, frame).map_err(Error::protocol)?;
             leading_state = true;
-            append_rendered(&mut parts, "<state>\n", &mut remaining, false)?;
+            append_rendered(&mut parts, "<state>\n", false);
             let frame = serde_json::to_string(frame)?;
             let frame = if safe_frames {
                 frame.replace('<', "\\u003c").replace('>', "\\u003e")
             } else {
                 frame
             };
-            append_rendered(&mut parts, &frame, &mut remaining, false)?;
-            append_rendered(&mut parts, "\n</state>\n", &mut remaining, false)?;
+            append_rendered(&mut parts, &frame, false);
+            append_rendered(&mut parts, "\n</state>\n", false);
         }
         if let Some(ContentItem::User {
             parts: input,
@@ -285,9 +274,9 @@ fn render_user_run(
                             "important input requires a fresh State frame and a direct user carrier",
                         ));
                     }
-                    append_rendered(&mut parts, "<important>\n", &mut remaining, false)?;
-                    append_rendered(&mut parts, notice.as_str(), &mut remaining, true)?;
-                    append_rendered(&mut parts, "\n</important>\n", &mut remaining, false)?;
+                    append_rendered(&mut parts, "<important>\n", false);
+                    append_rendered(&mut parts, notice.as_str(), true);
+                    append_rendered(&mut parts, "\n</important>\n", false);
                     format!("<{tag}>\n")
                 }
                 Some(CarrierEnvelopeVersion::ExternalDialogue { alias }) => {
@@ -303,7 +292,7 @@ fn render_user_run(
                 }
                 _ => format!("<{tag}>\n"),
             };
-            append_rendered(&mut parts, &opening, &mut remaining, false)?;
+            append_rendered(&mut parts, &opening, false);
             if let Some(UserSource::Agent {
                 exchange: Some(exchange),
                 ..
@@ -312,20 +301,18 @@ fn render_user_run(
                 if exchange.exchange_id.is_empty() || exchange.exchange_id.len() > 128 {
                     return Err(Error::protocol("exchange id must contain 1..128 bytes"));
                 }
-                append_rendered(&mut parts, "<exchange>\n", &mut remaining, false)?;
+                append_rendered(&mut parts, "<exchange>\n", false);
                 let metadata = serde_json::to_string(exchange)?;
-                append_rendered(&mut parts, &metadata, &mut remaining, true)?;
-                append_rendered(&mut parts, "\n</exchange>\n", &mut remaining, false)?;
+                append_rendered(&mut parts, &metadata, true);
+                append_rendered(&mut parts, "\n</exchange>\n", false);
             }
             for part in input {
                 match part {
-                    InputPart::Text { text } => {
-                        append_rendered(&mut parts, text, &mut remaining, versioned)?
-                    }
+                    InputPart::Text { text } => append_rendered(&mut parts, text, versioned),
                     _ => parts.push(part.clone()),
                 }
             }
-            append_rendered(&mut parts, &format!("\n</{tag}>\n"), &mut remaining, false)?;
+            append_rendered(&mut parts, &format!("\n</{tag}>\n"), false);
         }
     }
     Ok(parts)
@@ -416,13 +403,17 @@ mod tests {
     }
 
     #[test]
-    fn important_constructor_and_restore_share_the_utf8_limit() {
-        let max = crate::ImportantInput::MAX_BYTES;
-        let at_limit = "é".repeat(max / 2);
-        assert!(crate::ImportantInput::new(at_limit.as_str()).is_ok());
-        for bad in [format!("{at_limit}x"), " \n ".to_owned(), "no\0".to_owned()] {
-            assert!(crate::ImportantInput::new(bad.as_str()).is_err());
-            let json = serde_json::to_string(&bad).unwrap();
+    fn important_constructor_and_restore_validate_text_without_a_byte_cap() {
+        let large = "é".repeat(8 * 1024);
+        let notice = crate::ImportantInput::new(large.as_str()).unwrap();
+        let json = serde_json::to_string(&notice).unwrap();
+        assert_eq!(
+            serde_json::from_str::<crate::ImportantInput>(&json).unwrap(),
+            notice
+        );
+        for bad in [" \n ", "no\0"] {
+            assert!(crate::ImportantInput::new(bad).is_err());
+            let json = serde_json::to_string(bad).unwrap();
             assert!(serde_json::from_str::<crate::ImportantInput>(&json).is_err());
         }
     }

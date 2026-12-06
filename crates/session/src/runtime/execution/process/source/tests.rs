@@ -158,6 +158,24 @@ impl ShellApi for ControlledHost {
             truncated: false,
         })
     }
+    async fn read(
+        &self,
+        _: &OpContext,
+        _: ProcessHandle,
+        _: Option<ShellPosition>,
+    ) -> Result<ShellOutput, HostError> {
+        if let Some(output) = self.captures.lock().unwrap().pop_front() {
+            return Ok(output);
+        }
+        Ok(ShellOutput {
+            stdout: String::new(),
+            stderr: String::new(),
+            next: ShellPosition::default(),
+            cursor: ShellPosition::default(),
+            expired: None,
+            truncated: false,
+        })
+    }
     async fn drain(
         &self,
         _: &OpContext,

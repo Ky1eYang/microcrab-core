@@ -1,4 +1,5 @@
 //! Typed tool outcomes and execution observations, never recovery authority.
+use microcrab_protocol::{AttachmentType, ImageSource, InputPart};
 use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -28,31 +29,6 @@ impl ToolFailure {
     const MAX_CODE_BYTES: usize = 128;
     const MAX_MESSAGE_BYTES: usize = 4096;
 
-    /// Largest valid producer failure envelope. NUL bytes realize JSON's maximum
-    /// six-byte escaping per source byte; false and cancelled are the widest
-    /// boolean and closed failure-kind representations in this envelope.
-    pub(crate) fn max_result_bytes() -> usize {
-        Self::result_byte_bounds().0
-    }
-    pub(crate) fn max_context_result_bytes() -> usize {
-        Self::result_byte_bounds().1
-    }
-    fn result_byte_bounds() -> (usize, usize) {
-        static MAX: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
-        *MAX.get_or_init(|| {
-            let envelope = serde_json::json!({"content":"", "failure":Self {
-                kind: ToolFailureKind::Cancelled,
-                code: "\0".repeat(Self::MAX_CODE_BYTES),
-                message: "\0".repeat(Self::MAX_MESSAGE_BYTES),
-                retryable: false,
-            }})
-            .to_string();
-            // Each NUL becomes \\u0000 in the inner JSON and \\\\u0000
-            // in the outer string: seven bytes, rather than six times six.
-            let context_bytes = serde_json::json!(&envelope).to_string().len() - 2;
-            (envelope.len(), context_bytes)
-        })
-    }
     pub fn failed(code: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
             kind: ToolFailureKind::Failed,
@@ -96,12 +72,34 @@ impl ToolFailure {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MediaAttachment {
+    pub attachment_type: AttachmentType,
     pub media_type: String,
     pub data: Vec<u8>,
+}
+impl MediaAttachment {
+    pub(crate) fn inspect(&self) -> Result<Option<crate::admission::image::ImageMetadata>, crate::Error> {
+        use crate::admission::image::{inspect_tool_image, validate_attachment_mime};
+        validate_attachment_mime(self.attachment_type, &self.media_type)?;
+        match self.attachment_type {
+            AttachmentType::Image => inspect_tool_image(&self.media_type, &self.data).map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    pub(crate) fn into_part(self) -> InputPart {
+        let Self { attachment_type, media_type, data } = self;
+        match attachment_type {
+            AttachmentType::Image => InputPart::Image {
+                source: ImageSource::Data { media_type, data },
+            },
+            _ => InputPart::Attachment { attachment_type, media_type, data },
+        }
+    }
 }
 impl std::fmt::Debug for MediaAttachment {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MediaAttachment")
+            .field("attachment_type", &self.attachment_type)
             .field("media_type", &self.media_type)
             .field("byte_len", &self.data.len())
             .finish()
@@ -128,7 +126,7 @@ impl ResolvedOutput {
             attachments: Vec::new(),
         }
     }
-    /// Display/audit projection carries only encoded-image metadata, never bytes.
+    /// Display and audit projection carries attachment metadata without payloads.
     pub(crate) fn observation_text(
         content: &str,
         attachments: &[MediaAttachment],
@@ -136,17 +134,35 @@ impl ResolvedOutput {
         if attachments.is_empty() {
             return Ok(content.to_owned());
         }
-        let images = attachments.iter().map(|attachment| {
-            let metadata = crate::admission::image::validate_image(&attachment.media_type, &attachment.data)?;
-            Ok(serde_json::json!({"media_type": attachment.media_type, "width": metadata.width, "height": metadata.height, "byte_len": attachment.data.len()}))
-        }).collect::<Result<Vec<_>, crate::Error>>()?;
-        Ok(serde_json::json!({"content":content,"images":images}).to_string())
+        let mut images = Vec::new();
+        let mut other = Vec::new();
+        for attachment in attachments {
+            if let Some(metadata) = attachment.inspect()? {
+                images.push(serde_json::json!({
+                    "media_type": attachment.media_type,
+                    "width": metadata.width,
+                    "height": metadata.height,
+                    "byte_len": attachment.data.len(),
+                }));
+            } else {
+                other.push(serde_json::json!({
+                    "attachment_type": attachment.attachment_type,
+                    "media_type": attachment.media_type,
+                    "byte_len": attachment.data.len(),
+                }));
+            }
+        }
+        let mut observation = serde_json::json!({"content": content, "images": images});
+        if !other.is_empty() {
+            observation["attachments"] = other.into();
+        }
+        Ok(observation.to_string())
     }
 
     pub(crate) fn into_text(self) -> Result<String, crate::Error> {
         if !self.attachments.is_empty() {
             return Err(crate::Error::tool(
-                "image output requires typed Session admission",
+                "attachment output requires typed Session admission",
             ));
         }
         Ok(self.content)
@@ -473,36 +489,5 @@ impl ExecutionSnapshot {
             arguments_available: None,
             result_available: None,
         }
-    }
-}
-
-#[cfg(test)]
-mod result_budget_tests {
-    use super::*;
-    #[test]
-    fn producer_failure_bounds_include_nested_escaping_without_multiplying_json_twice() {
-        for kind in [
-            ToolFailureKind::Failed,
-            ToolFailureKind::Timeout,
-            ToolFailureKind::Cancelled,
-        ] {
-            for character in ['\0', '"', '\\', 'x'] {
-                let failure = ToolFailure {
-                    kind,
-                    code: character.to_string().repeat(ToolFailure::MAX_CODE_BYTES),
-                    message: character.to_string().repeat(ToolFailure::MAX_MESSAGE_BYTES),
-                    retryable: false,
-                };
-                failure.validate().unwrap();
-                let payload = serde_json::json!({"content":"","failure":failure}).to_string();
-                assert!(payload.len() <= ToolFailure::max_result_bytes());
-                assert!(
-                    serde_json::json!(&payload).to_string().len() - 2
-                        <= ToolFailure::max_context_result_bytes()
-                );
-            }
-        }
-        assert!(ToolFailure::max_context_result_bytes() < 32 * 1024);
-        assert!(ToolFailure::max_context_result_bytes() < ToolFailure::max_result_bytes() * 6);
     }
 }

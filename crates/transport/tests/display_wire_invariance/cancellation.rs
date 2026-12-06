@@ -81,7 +81,8 @@ async fn all_real_adapters_preserve_cancelled_terminal_when_accepted_body_ack_is
             model: "synthetic".into(),
             api_key: None,
             timeout_ms: 10_000,
-            max_response_bytes: 1024 * 1024,
+            max_request_bytes: None,
+            headers: Default::default(),
         })
         .unwrap()
         .with_recording(recorder.clone());
@@ -154,7 +155,8 @@ async fn outer_biased_cancellation_preserves_cancelled_terminal_for_every_adapte
             model: "synthetic".into(),
             api_key: None,
             timeout_ms: 10_000,
-            max_response_bytes: 1024 * 1024,
+            max_request_bytes: None,
+            headers: Default::default(),
         })
         .unwrap()
         .with_recording(recorder.clone())
@@ -240,7 +242,8 @@ async fn all_real_adapters_retain_success_when_terminal_ack_receiver_stalls() {
             model: "synthetic".into(),
             api_key: None,
             timeout_ms: 10_000,
-            max_response_bytes: 1024 * 1024,
+            max_request_bytes: None,
+            headers: Default::default(),
         })
         .unwrap()
         .with_recording(recorder.clone());

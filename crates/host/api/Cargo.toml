@@ -6,15 +6,22 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-microcrab-agent-types.workspace = true
 microcrab-protocol.workspace = true
 async-trait.workspace = true
+tracing.workspace = true
 serde.workspace = true
+serde_json.workspace = true
+pulldown-cmark.workspace = true
+serde_yaml_ng.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 tokio-util.workspace = true
 tokio = { workspace = true, features = ["sync"] }
-bytes = "1"
+bytes.workspace = true
 futures-util.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
+
+[lints]
+workspace = true

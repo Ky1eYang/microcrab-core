@@ -1,0 +1,62 @@
+package microcrab:process@0.1.0;
+
+interface runner {
+  use microcrab:host/types@0.2.0.{host-error};
+  use microcrab:host/process@0.2.0.{process-spec, process-handle};
+
+  enum stage {
+    spawn,
+    wait-for-state,
+    read-stdout,
+    read-stderr,
+    release,
+  }
+
+  record process-error {
+    stage: stage,
+    host: host-error,
+  }
+
+  record short-result {
+    exit-code: option<s32>,
+    failed-message: option<string>,
+    stdout: list<u8>,
+    stderr: list<u8>,
+  }
+
+  record job-handoff {
+    process: process-handle,
+    initial-stdout: list<u8>,
+    initial-stderr: list<u8>,
+    truncated: bool,
+    include-initial: bool,
+  }
+
+  variant run-outcome {
+    final(short-result),
+    job(job-handoff),
+  }
+
+  record observe-options {
+    yield-ms: u64,
+    final-bytes: u32,
+    prefix-limit: u32,
+    allow-short-release: bool,
+  }
+
+  variant probe-result {
+    exited(option<s32>),
+    timed-out,
+    failed(string),
+    spawn-error(host-error),
+  }
+
+  ping: func(input: string) -> string;
+  run: async func(spec: process-spec, options: observe-options) -> result<run-outcome, process-error>;
+  probe: async func(spec: process-spec, timeout-ms: u64) -> probe-result;
+}
+
+world process {
+  import microcrab:host/process@0.2.0;
+  export runner;
+}

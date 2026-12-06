@@ -3,8 +3,10 @@
 //! have one serde schema travel as that JSON, unchanged between carriers.
 use crate::{
     BindingScope, BridgeDiagnostic, ErrorCode, HostCause, HostDescriptor, HostRequest,
-    MAX_CHUNK_BYTES, MAX_FRAME_BYTES, OperationReceipt, WebTransportFeatures, WireError, WireFrame,
+    MAX_CHUNK_BYTES, MAX_FRAME_BYTES, NativeControlFeatures, OperationReceipt, WebTransportFeatures,
+    WireError, HostFrame,
 };
+mod file_read;
 use microcrab_host_api::{HandleId, process::ProcessHandle};
 use prost::Message;
 
@@ -99,13 +101,13 @@ fn chunk(
     sequence: u32,
     data: Vec<u8>,
     eof: bool,
-) -> Result<WireFrame, WireError> {
+) -> Result<HostFrame, WireError> {
     if transfer_id.is_empty() || transfer_id.len() > 256 || data.len() > MAX_CHUNK_BYTES {
         return Err(invalid(
             "Host transfer chunk identity or payload is outside the protocol bound",
         ));
     }
-    Ok(WireFrame::TransferChunk {
+    Ok(HostFrame::TransferChunk {
         transfer_id,
         sequence,
         data,
@@ -113,24 +115,31 @@ fn chunk(
     })
 }
 
-pub fn frame_to_proto(frame: &WireFrame) -> Result<pb::HostFrame, WireError> {
+pub fn frame_to_proto(frame: &HostFrame) -> Result<pb::HostFrame, WireError> {
     frame_to_proto_with_web_transport_version(frame, None)
 }
 
-pub fn frame_from_proto(frame: pb::HostFrame) -> Result<WireFrame, WireError> {
+pub fn frame_from_proto(frame: pb::HostFrame) -> Result<HostFrame, WireError> {
     frame_from_proto_with_web_transport_version(frame).map(|(frame, _)| frame)
 }
 
 pub fn frame_from_proto_with_web_transport_version(
     frame: pb::HostFrame,
-) -> Result<(WireFrame, Option<u32>), WireError> {
+) -> Result<(HostFrame, Option<u32>), WireError> {
     frame_from_proto_with_web_transport_features(frame)
         .map(|(frame, features)| (frame, features.version))
 }
 
 pub fn frame_from_proto_with_web_transport_features(
     frame: pb::HostFrame,
-) -> Result<(WireFrame, WebTransportFeatures), WireError> {
+) -> Result<(HostFrame, WebTransportFeatures), WireError> {
+    frame_from_proto_with_native_control_features(frame)
+        .map(|(frame, features)| (frame, features.web_transport))
+}
+
+pub fn frame_from_proto_with_native_control_features(
+    frame: pb::HostFrame,
+) -> Result<(HostFrame, NativeControlFeatures), WireError> {
     if frame.encoded_len() > MAX_FRAME_BYTES {
         return Err(invalid("Host frame exceeds the protocol byte limit"));
     }
@@ -139,7 +148,7 @@ pub fn frame_from_proto_with_web_transport_features(
 
 /// Encode one native frame. Callers send these bytes as one WebSocket binary
 /// message or as one gRPC `HostFrame`.
-pub fn encode_frame(frame: &WireFrame) -> Result<Vec<u8>, WireError> {
+pub fn encode_frame(frame: &HostFrame) -> Result<Vec<u8>, WireError> {
     encode_frame_with_web_transport_version(frame, None)
 }
 
@@ -147,39 +156,60 @@ pub fn encode_frame(frame: &WireFrame) -> Result<Vec<u8>, WireError> {
 /// (Hello). A Hello acknowledgment is emitted only after authentication by
 /// the carrier; this codec neither validates a route nor grants capability.
 pub fn encode_frame_with_web_transport_version(
-    frame: &WireFrame,
+    frame: &HostFrame,
     version: Option<u32>,
 ) -> Result<Vec<u8>, WireError> {
     encode_frame_with_web_transport_features(frame, WebTransportFeatures { version, ws_pull: false })
 }
 
 pub fn encode_frame_with_web_transport_features(
-    frame: &WireFrame,
+    frame: &HostFrame,
     features: WebTransportFeatures,
 ) -> Result<Vec<u8>, WireError> {
     encode_message(frame_to_proto_with_web_transport_features(frame, features)?)
 }
 
+pub fn encode_frame_with_native_control_features(
+    frame: &HostFrame,
+    features: NativeControlFeatures,
+) -> Result<Vec<u8>, WireError> {
+    encode_message(frame_to_proto_with_native_control_features(frame, features)?)
+}
+
 pub fn frame_to_proto_with_web_transport_version(
-    frame: &WireFrame,
+    frame: &HostFrame,
     version: Option<u32>,
 ) -> Result<pb::HostFrame, WireError> {
     frame_to_proto_with_web_transport_features(frame, WebTransportFeatures { version, ws_pull: false })
 }
 
 pub fn frame_to_proto_with_web_transport_features(
-    frame: &WireFrame,
+    frame: &HostFrame,
     features: WebTransportFeatures,
 ) -> Result<pb::HostFrame, WireError> {
+    frame_to_proto_with_native_control_features(
+        frame,
+        NativeControlFeatures {
+            web_transport: features,
+            ..Default::default()
+        },
+    )
+}
+
+pub fn frame_to_proto_with_native_control_features(
+    frame: &HostFrame,
+    features: NativeControlFeatures,
+) -> Result<pb::HostFrame, WireError> {
     use pb::host_frame::Body;
-    let WebTransportFeatures { version, ws_pull } = features;
-    if (version.is_some() || ws_pull)
-        && !matches!(frame, WireFrame::Pair { .. } | WireFrame::Resume { .. } | WireFrame::Hello { .. })
+    if features != NativeControlFeatures::default()
+        && !matches!(frame, HostFrame::Pair { .. } | HostFrame::Resume { .. } | HostFrame::Hello { .. })
     {
-        return Err(invalid("web transport features require a Control handshake frame"));
+        return Err(invalid("native features require a Control handshake frame"));
     }
+    let WebTransportFeatures { version, ws_pull } = features.web_transport;
+    let file_read_version = features.file_read_version;
     let body = match frame {
-        WireFrame::Inspect { request } => {
+        HostFrame::Inspect { request } => {
             request.validate()?;
             let authentication = match frame_to_proto(&request.handshake())?.body {
                 Some(Body::Pair(pair)) => pb::inspect::Authentication::Pair(pair),
@@ -191,17 +221,17 @@ pub fn frame_to_proto_with_web_transport_features(
                 authentication: Some(authentication),
             })
         }
-        WireFrame::Inspected { request_id, result } => Body::Inspected(pb::Inspected {
+        HostFrame::Inspected { request_id, result } => Body::Inspected(pb::Inspected {
             request_id: request_id.clone(),
             result: Some(match result {
                 Ok(descriptor) => pb::inspected::Result::DescriptorJson(json_bytes(descriptor)?),
                 Err(error) => pb::inspected::Result::Error(proto_error(error)?),
             }),
         }),
-        WireFrame::HandshakeRejected { error } => Body::HandshakeRejected(pb::HandshakeRejected {
+        HostFrame::HandshakeRejected { error } => Body::HandshakeRejected(pb::HandshakeRejected {
             error: Some(proto_error(error)?),
         }),
-        WireFrame::Pair {
+        HostFrame::Pair {
             token,
             scope,
             directory,
@@ -219,8 +249,9 @@ pub fn frame_to_proto_with_web_transport_features(
             expected_workspace_root: expected_workspace_root.clone(),
             web_transport_version: version,
             web_transport_ws_pull: ws_pull.then_some(true),
+            file_read_version,
         }),
-        WireFrame::Resume {
+        HostFrame::Resume {
             credential,
             scope,
             directory,
@@ -238,8 +269,9 @@ pub fn frame_to_proto_with_web_transport_features(
             expected_workspace_root: expected_workspace_root.clone(),
             web_transport_version: version,
             web_transport_ws_pull: ws_pull.then_some(true),
+            file_read_version,
         }),
-        WireFrame::WorkspaceBound {
+        HostFrame::WorkspaceBound {
             descriptor,
             project_id,
             backend_id,
@@ -248,7 +280,7 @@ pub fn frame_to_proto_with_web_transport_features(
             project_id: project_id.clone(),
             backend_id: backend_id.clone(),
         }),
-        WireFrame::Hello {
+        HostFrame::Hello {
             descriptor,
             credential,
             lease_generation,
@@ -258,8 +290,9 @@ pub fn frame_to_proto_with_web_transport_features(
             lease_generation: lease_generation.clone(),
             web_transport_version: version,
             web_transport_ws_pull: ws_pull.then_some(true),
+            file_read_version,
         }),
-        WireFrame::Request {
+        HostFrame::Request {
             request_id,
             operation_id,
             lease_generation,
@@ -273,7 +306,17 @@ pub fn frame_to_proto_with_web_transport_features(
             method_name: method.method_name().into(),
             method_json: json_bytes(method)?,
         }),
-        WireFrame::Response {
+        HostFrame::FileReadRequest {
+            read_id,
+            lease_generation,
+            request,
+        } => Body::FileReadRequest(file_read::encode_request(read_id, lease_generation, request)?),
+        HostFrame::FileReadReply {
+            read_id,
+            lease_generation,
+            reply,
+        } => Body::FileReadReply(file_read::encode_reply(read_id, lease_generation, reply)?),
+        HostFrame::Response {
             request_id,
             operation_id,
             result,
@@ -285,14 +328,14 @@ pub fn frame_to_proto_with_web_transport_features(
                 Err(error) => pb::response::Result::Error(proto_error(error)?),
             }),
         }),
-        WireFrame::Cancel {
+        HostFrame::Cancel {
             request_id,
             lease_generation,
         } => Body::Cancel(pb::Cancel {
             request_id: request_id.clone(),
             lease_generation: lease_generation.clone(),
         }),
-        WireFrame::Status {
+        HostFrame::Status {
             request_id,
             operation_id,
             lease_generation,
@@ -301,17 +344,17 @@ pub fn frame_to_proto_with_web_transport_features(
             operation_id: operation_id.clone(),
             lease_generation: lease_generation.clone(),
         }),
-        WireFrame::Receipt {
+        HostFrame::Receipt {
             request_id,
             receipt,
         } => Body::Receipt(pb::Receipt {
             request_id: request_id.clone(),
             receipt_json: receipt.as_ref().map(json_bytes).transpose()?,
         }),
-        WireFrame::Diagnostic { event } => Body::Diagnostic(pb::Diagnostic {
+        HostFrame::Diagnostic { event } => Body::Diagnostic(pb::Diagnostic {
             event_json: json_bytes(event)?,
         }),
-        WireFrame::ProcessChanged {
+        HostFrame::ProcessChanged {
             lease_generation,
             handle,
             revision,
@@ -320,13 +363,13 @@ pub fn frame_to_proto_with_web_transport_features(
             handle: handle.0.0,
             revision: *revision,
         }),
-        WireFrame::Ping { lease_generation } => Body::Ping(pb::Ping {
+        HostFrame::Ping { lease_generation } => Body::Ping(pb::Ping {
             lease_generation: lease_generation.clone(),
         }),
-        WireFrame::Pong { lease_generation } => Body::Pong(pb::Pong {
+        HostFrame::Pong { lease_generation } => Body::Pong(pb::Pong {
             lease_generation: lease_generation.clone(),
         }),
-        WireFrame::TransferChunk {
+        HostFrame::TransferChunk {
             transfer_id,
             sequence,
             data,
@@ -340,7 +383,7 @@ pub fn frame_to_proto_with_web_transport_features(
                 eof: *eof,
             })
         }
-        WireFrame::Detach { lease_generation } => Body::Detach(pb::Detach {
+        HostFrame::Detach { lease_generation } => Body::Detach(pb::Detach {
             lease_generation: lease_generation.clone(),
         }),
     };
@@ -352,22 +395,29 @@ pub fn frame_to_proto_with_web_transport_features(
 }
 
 /// Decode one native frame produced by [`encode_frame`].
-pub fn decode_frame(bytes: &[u8]) -> Result<WireFrame, WireError> {
+pub fn decode_frame(bytes: &[u8]) -> Result<HostFrame, WireError> {
     decode_frame_with_web_transport_version(bytes).map(|(frame, _)| frame)
 }
 
 /// Return the optional raw version for authenticated Control callers only.
-/// Legacy callers can keep decoding just the original `WireFrame`.
+/// Legacy callers can keep decoding just the original `HostFrame`.
 pub fn decode_frame_with_web_transport_version(
     bytes: &[u8],
-) -> Result<(WireFrame, Option<u32>), WireError> {
+) -> Result<(HostFrame, Option<u32>), WireError> {
     decode_frame_with_web_transport_features(bytes)
         .map(|(frame, features)| (frame, features.version))
 }
 
 pub fn decode_frame_with_web_transport_features(
     bytes: &[u8],
-) -> Result<(WireFrame, WebTransportFeatures), WireError> {
+) -> Result<(HostFrame, WebTransportFeatures), WireError> {
+    decode_frame_with_native_control_features(bytes)
+        .map(|(frame, features)| (frame, features.web_transport))
+}
+
+pub fn decode_frame_with_native_control_features(
+    bytes: &[u8],
+) -> Result<(HostFrame, NativeControlFeatures), WireError> {
     if bytes.len() > MAX_FRAME_BYTES {
         return Err(invalid("Host frame exceeds the protocol byte limit"));
     }
@@ -376,18 +426,36 @@ pub fn decode_frame_with_web_transport_features(
     decode_proto(frame)
 }
 
-fn decode_proto(frame: pb::HostFrame) -> Result<(WireFrame, WebTransportFeatures), WireError> {
+fn decode_proto(frame: pb::HostFrame) -> Result<(HostFrame, NativeControlFeatures), WireError> {
     let Some(body) = frame.body else {
         return Err(invalid("Host frame has no body"));
     };
     use pb::host_frame::Body;
-    let (version, ws_pull) = match &body {
-        Body::Pair(frame) => (frame.web_transport_version, frame.web_transport_ws_pull),
-        Body::Resume(frame) => (frame.web_transport_version, frame.web_transport_ws_pull),
-        Body::Hello(frame) => (frame.web_transport_version, frame.web_transport_ws_pull),
-        _ => (None, None),
+    let (version, ws_pull, file_read_version) = match &body {
+        Body::Pair(frame) => (
+            frame.web_transport_version,
+            frame.web_transport_ws_pull,
+            frame.file_read_version,
+        ),
+        Body::Resume(frame) => (
+            frame.web_transport_version,
+            frame.web_transport_ws_pull,
+            frame.file_read_version,
+        ),
+        Body::Hello(frame) => (
+            frame.web_transport_version,
+            frame.web_transport_ws_pull,
+            frame.file_read_version,
+        ),
+        _ => (None, None, None),
     };
-    let features = WebTransportFeatures { version, ws_pull: ws_pull == Some(true) };
+    let features = NativeControlFeatures {
+        web_transport: WebTransportFeatures {
+            version,
+            ws_pull: ws_pull == Some(true),
+        },
+        file_read_version,
+    };
     let frame = match body {
         Body::Inspect(frame) => {
             let body = match frame.authentication {
@@ -396,11 +464,11 @@ fn decode_proto(frame: pb::HostFrame) -> Result<(WireFrame, WebTransportFeatures
                 None => return Err(invalid("inspection has no authentication")),
             };
             let handshake = frame_from_proto(pb::HostFrame { body: Some(body) })?;
-            WireFrame::Inspect {
+            HostFrame::Inspect {
                 request: crate::InspectRequest::new(frame.request_id, &handshake)?,
             }
         }
-        Body::Inspected(frame) => WireFrame::Inspected {
+        Body::Inspected(frame) => HostFrame::Inspected {
             request_id: frame.request_id,
             result: match frame.result {
                 Some(pb::inspected::Result::DescriptorJson(bytes)) => {
@@ -410,14 +478,14 @@ fn decode_proto(frame: pb::HostFrame) -> Result<(WireFrame, WebTransportFeatures
                 None => return Err(invalid("inspection reply has no result")),
             },
         },
-        Body::HandshakeRejected(frame) => WireFrame::HandshakeRejected {
+        Body::HandshakeRejected(frame) => HostFrame::HandshakeRejected {
             error: rust_error(
                 frame
                     .error
                     .ok_or_else(|| invalid("handshake rejection has no error"))?,
             )?,
         },
-        Body::Pair(frame) => WireFrame::Pair {
+        Body::Pair(frame) => HostFrame::Pair {
             token: frame.token,
             scope: json_from_slice::<BindingScope>(&frame.scope_json)?,
             directory: frame.directory,
@@ -426,7 +494,7 @@ fn decode_proto(frame: pb::HostFrame) -> Result<(WireFrame, WebTransportFeatures
             expected_descriptor_digest: frame.expected_descriptor_digest,
             expected_workspace_root: frame.expected_workspace_root,
         },
-        Body::Resume(frame) => WireFrame::Resume {
+        Body::Resume(frame) => HostFrame::Resume {
             credential: frame.credential,
             scope: json_from_slice::<BindingScope>(&frame.scope_json)?,
             directory: frame.directory,
@@ -435,12 +503,12 @@ fn decode_proto(frame: pb::HostFrame) -> Result<(WireFrame, WebTransportFeatures
             expected_descriptor_digest: frame.expected_descriptor_digest,
             expected_workspace_root: frame.expected_workspace_root,
         },
-        Body::WorkspaceBound(frame) => WireFrame::WorkspaceBound {
+        Body::WorkspaceBound(frame) => HostFrame::WorkspaceBound {
             descriptor: json_from_slice::<HostDescriptor>(&frame.descriptor_json)?,
             project_id: frame.project_id,
             backend_id: frame.backend_id,
         },
-        Body::Hello(frame) => WireFrame::Hello {
+        Body::Hello(frame) => HostFrame::Hello {
             descriptor: json_from_slice::<HostDescriptor>(&frame.descriptor_json)?,
             credential: frame.credential,
             lease_generation: frame.lease_generation,
@@ -452,7 +520,7 @@ fn decode_proto(frame: pb::HostFrame) -> Result<(WireFrame, WebTransportFeatures
                     "Host request method name does not match its payload",
                 ));
             }
-            WireFrame::Request {
+            HostFrame::Request {
                 request_id: frame.request_id,
                 operation_id: frame.operation_id,
                 lease_generation: frame.lease_generation,
@@ -460,7 +528,9 @@ fn decode_proto(frame: pb::HostFrame) -> Result<(WireFrame, WebTransportFeatures
                 method,
             }
         }
-        Body::Response(frame) => WireFrame::Response {
+        Body::FileReadRequest(frame) => file_read::decode_request(frame)?,
+        Body::FileReadReply(frame) => file_read::decode_reply(frame)?,
+        Body::Response(frame) => HostFrame::Response {
             request_id: frame.request_id,
             operation_id: frame.operation_id,
             result: match frame.result {
@@ -471,16 +541,16 @@ fn decode_proto(frame: pb::HostFrame) -> Result<(WireFrame, WebTransportFeatures
                 None => return Err(invalid("Host response has no result")),
             },
         },
-        Body::Cancel(frame) => WireFrame::Cancel {
+        Body::Cancel(frame) => HostFrame::Cancel {
             request_id: frame.request_id,
             lease_generation: frame.lease_generation,
         },
-        Body::Status(frame) => WireFrame::Status {
+        Body::Status(frame) => HostFrame::Status {
             request_id: frame.request_id,
             operation_id: frame.operation_id,
             lease_generation: frame.lease_generation,
         },
-        Body::Receipt(frame) => WireFrame::Receipt {
+        Body::Receipt(frame) => HostFrame::Receipt {
             request_id: frame.request_id,
             receipt: frame
                 .receipt_json
@@ -488,24 +558,24 @@ fn decode_proto(frame: pb::HostFrame) -> Result<(WireFrame, WebTransportFeatures
                 .map(json_from_slice::<OperationReceipt>)
                 .transpose()?,
         },
-        Body::Diagnostic(frame) => WireFrame::Diagnostic {
+        Body::Diagnostic(frame) => HostFrame::Diagnostic {
             event: json_from_slice::<BridgeDiagnostic>(&frame.event_json)?,
         },
-        Body::ProcessChanged(frame) => WireFrame::ProcessChanged {
+        Body::ProcessChanged(frame) => HostFrame::ProcessChanged {
             lease_generation: frame.lease_generation,
             handle: ProcessHandle(HandleId(frame.handle)),
             revision: frame.revision,
         },
-        Body::Ping(frame) => WireFrame::Ping {
+        Body::Ping(frame) => HostFrame::Ping {
             lease_generation: frame.lease_generation,
         },
-        Body::Pong(frame) => WireFrame::Pong {
+        Body::Pong(frame) => HostFrame::Pong {
             lease_generation: frame.lease_generation,
         },
         Body::TransferChunk(frame) => {
             chunk(frame.transfer_id, frame.sequence, frame.data, frame.eof)?
         }
-        Body::Detach(frame) => WireFrame::Detach {
+        Body::Detach(frame) => HostFrame::Detach {
             lease_generation: frame.lease_generation,
         },
     };
@@ -521,10 +591,10 @@ mod tests {
     fn ping_request_and_chunk_round_trip() {
         let scope = BindingScope::project("backend".into(), "binding".into(), "project".into());
         let frames = [
-            WireFrame::Ping {
+            HostFrame::Ping {
                 lease_generation: "7".into(),
             },
-            WireFrame::Request {
+            HostFrame::Request {
                 request_id: "request".into(),
                 operation_id: "operation".into(),
                 lease_generation: "7".into(),
@@ -534,19 +604,19 @@ mod tests {
                     max_bytes: MAX_CHUNK_BYTES as u32,
                 },
             },
-            WireFrame::TransferChunk {
+            HostFrame::TransferChunk {
                 transfer_id: "transfer".into(),
                 sequence: 0,
                 data: vec![0, 255, 42],
                 eof: true,
             },
-            WireFrame::Response {
+            HostFrame::Response {
                 request_id: "request".into(),
                 operation_id: "operation".into(),
                 result: Err(WireError::new(ErrorCode::Cancelled, "stopped")
                     .with_cause(Some(HostCause::HostOperationContextDeadlineExceeded))),
             },
-            WireFrame::Pair {
+            HostFrame::Pair {
                 token: String::new(),
                 scope,
                 directory: Some(".".into()),
@@ -589,7 +659,7 @@ mod tests {
         );
         for method in [preflight, commit] {
             let name = method.method_name();
-            let frame = WireFrame::Request {
+            let frame = HostFrame::Request {
                 request_id: "r".into(),
                 operation_id: "o".into(),
                 lease_generation: "1".into(),
@@ -599,7 +669,7 @@ mod tests {
             let bytes = encode_frame(&frame).unwrap();
             let decoded = decode_frame(&bytes).unwrap();
             assert!(
-                matches!(&decoded, WireFrame::Request { method, .. } if method.method_name() == name)
+                matches!(&decoded, HostFrame::Request { method, .. } if method.method_name() == name)
             );
             assert_eq!(encode_frame(&decoded).unwrap(), bytes);
             let mut proto = frame_to_proto(&frame).unwrap();
@@ -627,7 +697,7 @@ mod tests {
             max_results: 10,
         });
         assert!(!request.is_mutation());
-        let frame = WireFrame::Request {
+        let frame = HostFrame::Request {
             request_id: "r".into(),
             operation_id: "o".into(),
             lease_generation: "1".into(),
@@ -637,7 +707,7 @@ mod tests {
         let bytes = encode_frame(&frame).unwrap();
         let decoded = decode_frame(&bytes).unwrap();
         assert!(
-            matches!(&decoded, WireFrame::Request { method: HostRequest::Glob(r), .. } if r.include_directories)
+            matches!(&decoded, HostFrame::Request { method: HostRequest::Glob(r), .. } if r.include_directories)
         );
         assert_eq!(encode_frame(&decoded).unwrap(), bytes);
         let output = GlobOutput {
@@ -657,13 +727,13 @@ mod tests {
             ],
             truncated: true,
         };
-        let response = WireFrame::Response {
+        let response = HostFrame::Response {
             request_id: "r".into(),
             operation_id: "o".into(),
             result: Ok(serde_json::to_value(&output).unwrap()),
         };
         let decoded = decode_frame(&encode_frame(&response).unwrap()).unwrap();
-        let WireFrame::Response {
+        let HostFrame::Response {
             result: Ok(value), ..
         } = decoded
         else {
@@ -682,7 +752,7 @@ mod tests {
     fn inspection_negotiates_separately_and_legacy_pair_fields_stay_optional() {
         // Build the historical protobuf payload directly: new optional fields
         // must decode as absent, while an unknown inspection body cannot be Pair.
-        let pair = WireFrame::Pair {
+        let pair = HostFrame::Pair {
             token: "secret".into(),
             scope: BindingScope::project("backend".into(), "binding".into(), "project".into()),
             directory: None,
@@ -697,12 +767,12 @@ mod tests {
         let request = crate::InspectRequest::new("inspect-1".into(), &pair).unwrap();
         assert!(!format!("{:?}", request.authentication).contains("secret"));
         let frames = [
-            WireFrame::Inspect { request },
-            WireFrame::Inspected {
+            HostFrame::Inspect { request },
+            HostFrame::Inspected {
                 request_id: "inspect-1".into(),
                 result: Err(WireError::new(ErrorCode::PairingDenied, "pairing denied")),
             },
-            WireFrame::HandshakeRejected {
+            HostFrame::HandshakeRejected {
                 error: WireError::new(ErrorCode::BindingMismatch, "descriptor changed"),
             },
         ];
@@ -711,7 +781,7 @@ mod tests {
             assert_eq!(bytes, encode_frame(&decode_frame(&bytes).unwrap()).unwrap());
         }
         let mut guarded = pair.clone();
-        if let WireFrame::Pair {
+        if let HostFrame::Pair {
             expected_descriptor_digest,
             expected_workspace_root,
             ..
@@ -726,7 +796,7 @@ mod tests {
         assert!(
             crate::InspectRequest::new(
                 "inspect-2".into(),
-                &WireFrame::Ping {
+                &HostFrame::Ping {
                     lease_generation: "1".into()
                 }
             )
@@ -737,7 +807,7 @@ mod tests {
     #[test]
     fn web_transport_offer_is_protobuf_only_and_cannot_negotiate_inspection() {
         use crate::{WEB_TRANSPORT_V1, web_transport_v1_negotiated};
-        let pair = WireFrame::Pair {
+        let pair = HostFrame::Pair {
             token: "secret".into(),
             scope: BindingScope::project("backend".into(), "binding".into(), "project".into()),
             directory: None,
@@ -759,7 +829,7 @@ mod tests {
         assert_eq!(decode_frame_with_web_transport_features(&pull_offer).unwrap().1, WebTransportFeatures::V1);
         assert_eq!(decode_frame_with_web_transport_version(&pull_offer).unwrap().1, Some(WEB_TRANSPORT_V1));
         assert_eq!(encode_frame(&decode_frame(&pull_offer).unwrap()).unwrap(), legacy);
-        let inspect = WireFrame::Inspect { request: crate::InspectRequest::new("inspect-1".into(), &pair).unwrap() };
+        let inspect = HostFrame::Inspect { request: crate::InspectRequest::new("inspect-1".into(), &pair).unwrap() };
         assert!(frame_to_proto_with_web_transport_version(&inspect, Some(WEB_TRANSPORT_V1)).is_err());
         assert!(frame_to_proto_with_web_transport_features(&inspect, WebTransportFeatures::V1).is_err());
         let mut proto = frame_to_proto(&inspect).unwrap();
@@ -776,7 +846,7 @@ mod tests {
 
     #[test]
     fn oversized_chunk_is_rejected() {
-        let frame = WireFrame::TransferChunk {
+        let frame = HostFrame::TransferChunk {
             transfer_id: "transfer".into(),
             sequence: 1,
             data: vec![0; MAX_CHUNK_BYTES + 1],

@@ -63,7 +63,7 @@ impl Row {
                 .map(|failure| CompactFailure { kind: failure.kind }),
             diagnostic: row
                 .diagnostic
-                .map(|diagnostic| Diagnostic::new(diagnostic, false)),
+                .map(|diagnostic| Diagnostic::new(diagnostic, row.tool == "delegate")),
         })
     }
 }

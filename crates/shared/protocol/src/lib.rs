@@ -1,13 +1,25 @@
 //! Provider-neutral conversation AST and tool contracts.
+#![forbid(unsafe_code)]
 pub mod admission;
 pub mod application;
 pub use admission::{AdmissionBatch, TransportImpact};
 pub mod diagnostic;
+mod error_reason;
 mod hooks;
+mod host;
 mod provider;
+pub mod reference;
 pub use provider::{AssistantPart, AssistantProviderMetadata, AssistantReplayHint};
 mod types;
+pub use error_reason::ErrorReason;
 pub use hooks::{HookPayload, Moment};
+pub use host::{HostFeatures, HostInfo, HostResources, OsFamily, PythonInfo, VirtualShellInfo};
+pub use reference::{
+    ReferenceCapabilities, ReferenceContent, ReferenceEntry, ReferenceError, ReferenceErrorKind,
+    ReferenceInfo, ReferenceLimitDetails, ReferenceNodeKind, ReferencePatch, ReferencePayload,
+    ReferenceProjection, ReferenceQuota, ReferenceWrite, canonical_mime, detect_mime_from_bytes,
+    is_system_reserved_state_key, valid_library_id, validate_reference_kind,
+};
 pub use types::{
     ImageSource, InputPart, ScopedVariableSet, SessionInput, VariableMetadata, VariablePersistence,
     VariableRole, VariableVisibility, VariablesChange, secret_placeholder, valid_secret_key,
@@ -16,11 +28,23 @@ pub use types::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachmentType {
+    Image,
+    Audio,
+    Video,
+    Binary,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolDefinition {
     pub name: String,
     pub description: String,
     pub parameters: Value,
+    /// Advertised result types. This metadata grants no invocation authority.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachment_types: Vec<AttachmentType>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

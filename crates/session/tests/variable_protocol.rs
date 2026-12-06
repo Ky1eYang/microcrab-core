@@ -341,17 +341,21 @@ async fn rejected_compaction_variable_candidate_does_not_fault_or_modify_session
         .await
         .unwrap();
     let context = serde_json::to_value(session.context_snapshot().unwrap()).unwrap();
-    assert!(
-        session
-            .compact("summary", json!({"oversized":"x".repeat(2 * 1024 * 1024)}))
-            .await
-            .is_err()
-    );
+    assert!(matches!(
+        session.compact("summary", json!({"session": {}})).await,
+        Err(Error::Config(_))
+    ));
     assert_eq!(session.state_handle().variables(), json!({"retained":7}));
     assert_eq!(
         serde_json::to_value(session.context_snapshot().unwrap()).unwrap(),
         context
     );
+    let large = "x".repeat(2 * 1024 * 1024 + 1);
+    session
+        .compact("summary", json!({"large": large}))
+        .await
+        .unwrap();
+    assert_eq!(session.state_handle().extract("large"), Some(json!(large)));
     client.release.notify_one();
     session
         .submit("still usable after rejected candidate")
@@ -828,6 +832,7 @@ async fn live_ephemeral_survives_turn_round_compaction_and_environment_boundarie
     impl microcrab_session::runtime::tool::Tool for LifecycleTool {
         fn definition(&self) -> microcrab_protocol::ToolDefinition {
             microcrab_protocol::ToolDefinition {
+                attachment_types: Vec::new(),
                 name: "lifecycle_probe".into(),
                 description: self.0.into(),
                 parameters: json!({"type":"object"}),

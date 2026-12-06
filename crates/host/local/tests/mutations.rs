@@ -3,14 +3,14 @@
 use microcrab_host_api::{
     DeleteRequest, FileMutation, Host, MoveRequest, ToolError, WritePrecondition, WriteRequest,
 };
-use microcrab_host_local::{LocalHost, ShellLimits};
+use microcrab_host_local::{LocalHost, ResourceLimits};
 use sha2::{Digest, Sha256};
 use std::fs;
 use tokio_util::sync::CancellationToken;
 
 fn host() -> (tempfile::TempDir, LocalHost) {
     let root = tempfile::tempdir().unwrap();
-    let host = LocalHost::new_filesystem(root.path(), ShellLimits::default()).unwrap();
+    let host = LocalHost::new_filesystem(root.path(), ResourceLimits::default()).unwrap();
     (root, host)
 }
 fn digest(content: &str) -> String {
@@ -48,29 +48,15 @@ fn no_staging(root: &std::path::Path) {
 }
 
 #[tokio::test]
-async fn operation_and_complete_source_bounds_fail_before_effects() {
+async fn large_mutation_batches_succeed_without_artificial_count_quota() {
     let (root, host) = host();
-    let requests = (0..=microcrab_host_api::MAX_FILE_MUTATIONS)
+    let requests: Vec<_> = (0..=microcrab_host_api::MAX_FILE_MUTATIONS)
         .map(|index| add(&format!("new-{index}"), ""))
         .collect();
-    assert!(matches!(
-        Host::preflight_mutations(&host, requests, CancellationToken::new()).await,
-        Err(ToolError::InvalidRequest(_))
-    ));
-    let file = fs::File::create(root.path().join("large")).unwrap();
-    file.set_len(microcrab_host_api::MAX_MUTATION_BYTES as u64 + 1)
+    let plan = Host::preflight_mutations(&host, requests, CancellationToken::new())
+        .await
         .unwrap();
-    drop(file);
-    assert!(matches!(
-        Host::preflight_mutations(
-            &host,
-            vec![add("first", "x"), delete("large", "wrong")],
-            CancellationToken::new()
-        )
-        .await,
-        Err(ToolError::FileLimit)
-    ));
-    assert!(!root.path().join("first").exists());
+    assert_eq!(plan.len(), microcrab_host_api::MAX_FILE_MUTATIONS + 1);
     no_staging(root.path());
 }
 
@@ -205,25 +191,22 @@ async fn commit_revalidates_source_and_destination_and_preserves_earlier_prefix(
 }
 
 #[tokio::test]
-async fn private_paths_escape_binary_and_cancellation_fail_before_effect() {
-    let (root, host) = host();
-    fs::create_dir(root.path().join("private")).unwrap();
-    fs::write(root.path().join("private/secret"), "secret").unwrap();
-    host.protect_workspace_path("private".into()).unwrap();
-    fs::write(root.path().join("source"), "before").unwrap();
-    fs::write(root.path().join("binary"), [0xff, 0xfe]).unwrap();
-    for request in [
-        add("../outside", "x"),
-        add("private/new", "x"),
-        delete("private/secret", "secret"),
-        moving("source", "private/new", "before", "x"),
-    ] {
-        assert!(
-            Host::mutate(&host, request, CancellationToken::new())
-                .await
-                .is_err()
-        );
-    }
+async fn external_write_binary_and_cancellation_behave_without_protected_dir_blocks() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("ws");
+    fs::create_dir(&root).unwrap();
+    let host = LocalHost::new_filesystem(&root, ResourceLimits::default()).unwrap();
+    fs::create_dir(root.join(".microcrab")).unwrap();
+    fs::write(root.join("source"), "before").unwrap();
+    fs::write(root.join("binary"), [0xff, 0xfe]).unwrap();
+    Host::mutate(&host, add("../outside", "x"), CancellationToken::new())
+        .await
+        .unwrap();
+    Host::mutate(&host, add(".microcrab/new", "x"), CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(fs::read_to_string(fixture.path().join("outside")).unwrap(), "x");
+    assert_eq!(fs::read_to_string(root.join(".microcrab/new")).unwrap(), "x");
     let binary_digest = format!("{:x}", Sha256::digest([0xff, 0xfe]));
     assert!(matches!(
         Host::preflight_mutations(
@@ -248,12 +231,12 @@ async fn private_paths_escape_binary_and_cancellation_fail_before_effect() {
         .await,
         Err(ToolError::Cancelled)
     ));
-    assert!(!root.path().join("destination").exists());
+    assert!(!root.join("destination").exists());
     assert_eq!(
-        fs::read_to_string(root.path().join("source")).unwrap(),
+        fs::read_to_string(root.join("source")).unwrap(),
         "before"
     );
-    no_staging(root.path());
+    no_staging(&root);
 }
 
 #[tokio::test]

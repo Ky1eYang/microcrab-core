@@ -1,6 +1,11 @@
 //! Deterministic shared-registry admission and acknowledged-refund regressions.
 use super::*;
-use microcrab_host_api::{FsApi, HandleId, HostAPI, NetApi};
+use async_trait::async_trait;
+use microcrab_host_api::{
+    ErrorCategory, FsApi, HandleId, HostAPI, HostError, NetApi, ShellApi, ShellCaptureStatus,
+    ShellPosition, ShellRequest, process::ProcessState,
+};
+use std::time::Duration;
 use tokio::sync::{Semaphore, watch};
 
 struct QuotaHost {

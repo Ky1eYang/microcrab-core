@@ -113,6 +113,7 @@ struct Evidence;
 impl Tool for Evidence {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
+            attachment_types: Vec::new(),
             name: "evidence".into(),
             description: "Settled tool evidence".into(),
             parameters: json!({"type":"object"}),

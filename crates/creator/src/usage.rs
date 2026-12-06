@@ -4,36 +4,45 @@ use microcrab_auditor::{
 };
 use microcrab_session::{Error, protocol::Usage};
 use std::{
-    fs::{File, OpenOptions},
-    io::{BufRead, BufReader, Write},
     path::Path,
     sync::{Arc, Mutex, mpsc},
 };
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 enum Persistence {
-    File(File),
+    #[cfg(feature = "storage-file")]
+    File(microcrab_storage::usage::FileUsageStore),
     #[cfg(feature = "storage-sqlite")]
     Sqlite(microcrab_storage::usage::SqliteUsageStore),
 }
 impl Persistence {
-    fn append(&mut self, usage: &Usage) -> Result<(), Error> {
-        let mut bytes = serde_json::to_vec(usage)?;
-        bytes.push(b'\n');
+    fn save_checkpoint(&self, consumption: &Consumption, cursor: u64) {
+        let Ok(payload) = serde_json::to_vec(consumption) else {
+            return;
+        };
         match self {
-            Self::File(file) => {
-                file.write_all(&bytes)?;
-                file.sync_all()?;
-                Ok(())
+            #[cfg(feature = "storage-file")]
+            Self::File(store) => {
+                let _ = store.write_summary(&microcrab_storage::usage::UsageCheckpoint {
+                    offset: cursor,
+                    payload,
+                });
             }
             #[cfg(feature = "storage-sqlite")]
-            Self::Sqlite(store) => store.append(&bytes),
+            Self::Sqlite(store) => {
+                if let Ok(last_id) = i64::try_from(cursor) {
+                    let _ = store.save_checkpoint(last_id, &payload);
+                }
+            }
+            #[cfg(not(any(feature = "storage-file", feature = "storage-sqlite")))]
+            _ => {
+                let _ = (payload, cursor);
+            }
         }
     }
 }
 enum Command {
     Add(Usage),
     Flush(oneshot::Sender<Result<(), String>>),
-    Stop,
 }
 /// Cache measurements cover only attempts with a known, valid input/cache pair.
 /// These are reported samples, not an estimate of unreported consumption.
@@ -54,7 +63,7 @@ pub struct UsageSnapshot {
     pub cache: ReportedCacheUsage,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 struct CacheAccumulator {
     attempted_samples: u64,
     paired_samples: u64,
@@ -110,7 +119,7 @@ impl CacheAccumulator {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 struct Consumption {
     total: Usage,
     cache: CacheAccumulator,
@@ -129,20 +138,35 @@ impl Consumption {
     }
 }
 
+#[cfg(any(feature = "storage-file", feature = "storage-sqlite"))]
+fn decode_consumption(bytes: &[u8]) -> Option<Consumption> {
+    serde_json::from_slice(bytes).ok()
+}
+
+#[cfg(any(feature = "storage-file", feature = "storage-sqlite"))]
+fn accumulate_row(consumption: &mut Consumption, bytes: &[u8]) -> Result<(), Error> {
+    consumption.add(&serde_json::from_slice::<Usage>(bytes)?);
+    Ok(())
+}
+
+struct LedgerState {
+    sender: Option<mpsc::Sender<Command>>,
+    consumption: Consumption,
+}
+
 struct Inner {
-    sender: mpsc::Sender<Command>,
-    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
-    consumption: Arc<Mutex<Consumption>>,
+    state: Mutex<LedgerState>,
+    worker: Option<std::thread::JoinHandle<()>>,
+    closed: watch::Receiver<Option<Result<(), String>>>,
 }
 impl Drop for Inner {
     fn drop(&mut self) {
-        let _ = self.sender.send(Command::Stop);
-        if let Some(worker) = self
-            .worker
+        self.state
             .get_mut()
             .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
+            .sender
+            .take();
+        if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
     }
@@ -162,29 +186,51 @@ impl UsageLedger {
         Ok(Self::read_consumption_named(directory, filename)?.snapshot())
     }
     fn read_consumption_named(directory: &Path, filename: &str) -> Result<Consumption, Error> {
-        let mut consumption = Consumption::default();
-        let path = directory.join(filename);
-        let file = match File::open(path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(consumption),
-            Err(error) => return Err(error.into()),
-        };
-        for line in BufReader::new(file).lines() {
-            consumption.add(&serde_json::from_str::<Usage>(&line?)?);
+        #[cfg(feature = "storage-file")]
+        {
+            microcrab_storage::usage::FileUsageStore::inspect(
+                directory,
+                filename,
+                decode_consumption,
+                accumulate_row,
+            )
         }
-        Ok(consumption)
+        #[cfg(not(feature = "storage-file"))]
+        {
+            let _ = (directory, filename);
+            Err(Error::config("file usage storage is unavailable"))
+        }
     }
     pub fn open_named(directory: Option<&Path>, filename: &str) -> Result<Self, Error> {
-        let mut consumption = Consumption::default();
-        let mut file = None;
-        if let Some(directory) = directory {
-            let path = directory.join(filename);
-            consumption = Self::read_consumption_named(directory, filename)?;
-            file = Some(Persistence::File(
-                OpenOptions::new().create(true).append(true).open(path)?,
-            ));
+        Self::open_named_with_frame_bytes(
+            directory,
+            filename,
+            microcrab_protocol::application::MAX_FRAME_BYTES,
+        )
+    }
+    pub fn open_named_with_frame_bytes(
+        directory: Option<&Path>,
+        filename: &str,
+        max_frame_bytes: usize,
+    ) -> Result<Self, Error> {
+        let Some(directory) = directory else {
+            return Self::start(Consumption::default(), None);
+        };
+        #[cfg(feature = "storage-file")]
+        {
+            let mut store = microcrab_storage::usage::FileUsageStore::open_with_frame_bytes(
+                directory,
+                filename,
+                max_frame_bytes,
+            )?;
+            let consumption = store.recover(decode_consumption, accumulate_row)?;
+            Self::start(consumption, Some(Persistence::File(store)))
         }
-        Self::start(consumption, file)
+        #[cfg(not(feature = "storage-file"))]
+        {
+            let _ = (directory, filename, max_frame_bytes);
+            Err(Error::config("file usage storage is unavailable"))
+        }
     }
     #[cfg(feature = "storage-sqlite")]
     pub fn open_sqlite(
@@ -192,11 +238,27 @@ impl UsageLedger {
         scope: microcrab_storage::audit::AuditScope,
         name: &str,
     ) -> Result<Self, Error> {
-        let store = microcrab_storage::usage::SqliteUsageStore::open(path, scope, name)?;
-        let mut consumption = Consumption::default();
-        for row in store.read()? {
-            consumption.add(&serde_json::from_slice::<Usage>(&row)?);
-        }
+        Self::open_sqlite_with_frame_bytes(
+            path,
+            scope,
+            name,
+            microcrab_protocol::application::MAX_FRAME_BYTES,
+        )
+    }
+    #[cfg(feature = "storage-sqlite")]
+    pub fn open_sqlite_with_frame_bytes(
+        path: &Path,
+        scope: microcrab_storage::audit::AuditScope,
+        name: &str,
+        max_frame_bytes: usize,
+    ) -> Result<Self, Error> {
+        let mut store = microcrab_storage::usage::SqliteUsageStore::open_with_frame_bytes(
+            path,
+            scope,
+            name,
+            max_frame_bytes,
+        )?;
+        let consumption = store.recover(decode_consumption, accumulate_row)?;
         Self::start(consumption, Some(Persistence::Sqlite(store)))
     }
     #[cfg(feature = "storage-sqlite")]
@@ -205,53 +267,103 @@ impl UsageLedger {
         scope: &microcrab_storage::audit::AuditScope,
         name: &str,
     ) -> Result<UsageSnapshot, Error> {
-        let mut consumption = Consumption::default();
-        for row in microcrab_storage::usage::SqliteUsageStore::inspect(path, scope, name)? {
-            consumption.add(&serde_json::from_slice::<Usage>(&row)?);
-        }
+        let consumption = microcrab_storage::usage::SqliteUsageStore::inspect_replay(
+            path,
+            scope,
+            name,
+            decode_consumption,
+            accumulate_row,
+        )?;
         Ok(consumption.snapshot())
     }
     fn start(consumption: Consumption, mut file: Option<Persistence>) -> Result<Self, Error> {
-        let consumption = Arc::new(Mutex::new(consumption));
-
+        let mut worker_consumption = consumption.clone();
         let (sender, receiver) = mpsc::channel();
+        let (finished, closed) = watch::channel(None);
         let worker = std::thread::Builder::new()
             .name("microcrab-usage".into())
             .spawn(move || {
                 let mut failure = None;
+                let mut since_checkpoint = 0usize;
+                let mut last_cursor = 0u64;
                 for command in receiver {
                     match command {
                         Command::Add(usage) => {
+                            worker_consumption.add(&usage);
                             if failure.is_none()
                                 && let Some(file) = &mut file
                             {
-                                let written = file.append(&usage);
-                                if let Err(error) = written {
-                                    failure = Some(error.to_string());
+                                since_checkpoint += 1;
+                                let checkpoint_now = since_checkpoint >= 16;
+                                let mut bytes = match serde_json::to_vec(&usage) {
+                                    Ok(b) => b,
+                                    Err(e) => {
+                                        failure = Some(e.to_string());
+                                        continue;
+                                    }
+                                };
+                                bytes.push(b'\n');
+                                let written: Result<u64, Error> = match file {
+                                    #[cfg(feature = "storage-file")]
+                                    Persistence::File(s) => s.append(&bytes),
+                                    #[cfg(feature = "storage-sqlite")]
+                                    Persistence::Sqlite(s) => s.append(&bytes).map(|id| id as u64),
+                                    #[cfg(not(any(
+                                        feature = "storage-file",
+                                        feature = "storage-sqlite"
+                                    )))]
+                                    _ => Err(Error::config("usage storage is unavailable")),
+                                };
+                                match written {
+                                    Ok(cursor) => {
+                                        last_cursor = cursor;
+                                        if checkpoint_now {
+                                            file.save_checkpoint(&worker_consumption, last_cursor);
+                                            since_checkpoint = 0;
+                                        }
+                                    }
+                                    Err(error) => failure = Some(error.to_string()),
                                 }
                             }
                         }
                         Command::Flush(reply) => {
+                            if failure.is_none()
+                                && since_checkpoint > 0
+                                && let Some(file) = &file
+                            {
+                                file.save_checkpoint(&worker_consumption, last_cursor);
+                                since_checkpoint = 0;
+                            }
                             let _ = reply
                                 .send(failure.as_ref().map_or(Ok(()), |error| Err(error.clone())));
                         }
-                        Command::Stop => break,
                     }
                 }
+                if failure.is_none()
+                    && since_checkpoint > 0
+                    && let Some(file) = &file
+                {
+                    file.save_checkpoint(&worker_consumption, last_cursor);
+                }
+                drop(file);
+                finished.send_replace(Some(failure.map_or(Ok(()), Err)));
             })?;
         Ok(Self(Arc::new(Inner {
-            sender,
-            worker: Mutex::new(Some(worker)),
-            consumption,
+            state: Mutex::new(LedgerState {
+                sender: Some(sender),
+                consumption,
+            }),
+            worker: Some(worker),
+            closed,
         })))
     }
     pub fn publish(&self, usage: Usage) {
-        self.0
-            .consumption
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .add(&usage);
-        let _ = self.0.sender.send(Command::Add(usage));
+        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(sender) = &state.sender
+            && sender.send(Command::Add(usage.clone())).is_ok()
+        {
+            state.consumption.add(&usage);
+        }
     }
     pub fn total(&self) -> Usage {
         self.snapshot().total
@@ -259,21 +371,60 @@ impl UsageLedger {
     /// Capture both views under one lock so coverage and totals share a boundary.
     pub fn snapshot(&self) -> UsageSnapshot {
         self.0
-            .consumption
+            .state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .consumption
             .snapshot()
     }
     pub async fn flush(&self) -> Result<(), Error> {
-        let (reply, response) = oneshot::channel();
-        self.0
-            .sender
-            .send(Command::Flush(reply))
-            .map_err(|_| Error::audit("usage writer disconnected"))?;
+        let response = {
+            let state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(sender) = &state.sender {
+                let (reply, response) = oneshot::channel();
+                sender
+                    .send(Command::Flush(reply))
+                    .map_err(|_| Error::audit("usage writer disconnected"))?;
+                Some(response)
+            } else {
+                None
+            }
+        };
+        let Some(response) = response else {
+            return self.wait_closed().await;
+        };
         response
             .await
             .map_err(|_| Error::audit("usage writer disconnected"))?
             .map_err(|error| Error::audit_with_private("usage ledger flush failed", error))
+    }
+
+    /// Stop accepting samples, drain accepted records and release the store.
+    /// Retained clones can read the final totals and await the same result.
+    pub async fn close(&self) -> Result<(), Error> {
+        self.0
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sender
+            .take();
+        self.wait_closed().await
+    }
+
+    async fn wait_closed(&self) -> Result<(), Error> {
+        let mut closed = self.0.closed.clone();
+        let result = closed
+            .wait_for(Option::is_some)
+            .await
+            .map_err(|_| Error::audit("usage writer disconnected before closing"))?;
+        match &*result {
+            Some(Ok(())) => Ok(()),
+            Some(Err(error)) => Err(Error::audit_with_private(
+                "usage ledger close failed",
+                error.clone(),
+            )),
+            None => unreachable!("watch predicate requires the close result"),
+        }
     }
 }
 
@@ -284,6 +435,7 @@ pub struct UsageAuditor {
     ledger: UsageLedger,
     aggregate: UsageLedger,
     inner: Arc<dyn Auditor>,
+    owns_child_ledger: bool,
 }
 
 impl UsageAuditor {
@@ -292,6 +444,18 @@ impl UsageAuditor {
             ledger,
             aggregate,
             inner,
+            owns_child_ledger: false,
+        }
+    }
+
+    pub(crate) fn new_child(
+        ledger: UsageLedger,
+        aggregate: UsageLedger,
+        inner: Arc<dyn Auditor>,
+    ) -> Self {
+        Self {
+            owns_child_ledger: true,
+            ..Self::new(ledger, aggregate, inner)
         }
     }
 }
@@ -337,6 +501,21 @@ impl Auditor for UsageAuditor {
                 .await
                 .map_err(|error| AuditorError(error.to_string()));
             sink.and(ledger).and(aggregate)
+        })
+    }
+
+    fn settle_terminal(&self) -> BoxFuture<'_, Result<(), AuditorError>> {
+        if !self.owns_child_ledger {
+            return self.flush();
+        }
+        Box::pin(async move {
+            let (ledger, sink, aggregate) = tokio::join!(
+                self.ledger.close(),
+                self.inner.flush(),
+                self.aggregate.flush(),
+            );
+            sink.and(ledger.map_err(|error| AuditorError(error.to_string())))
+                .and(aggregate.map_err(|error| AuditorError(error.to_string())))
         })
     }
 }
@@ -418,6 +597,93 @@ mod tests {
         assert_eq!(cache.cache_hit_rate, None);
     }
 
+    #[cfg(feature = "storage-file")]
+    #[tokio::test]
+    async fn close_releases_the_writer_before_ack_with_retained_clones() {
+        let directory = tempfile::tempdir().unwrap();
+        let ledger = UsageLedger::open(Some(directory.path())).unwrap();
+        let retained = ledger.clone();
+        for _ in 0..128 {
+            ledger.publish(usage(Some(7), Some(2)));
+        }
+        let expected = ledger.snapshot();
+        assert!(UsageLedger::open(Some(directory.path())).is_err());
+        {
+            use std::future::Future;
+            let mut close = std::pin::pin!(ledger.close());
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            // The first caller can disappear immediately after initiating close.
+            let _ = close.as_mut().poll(&mut context);
+        }
+        let (first, second) = tokio::join!(ledger.close(), retained.close());
+        first.unwrap();
+        second.unwrap();
+        retained.flush().await.unwrap();
+        retained.publish(usage(Some(999), Some(999)));
+        assert_eq!(retained.snapshot(), expected);
+        let reopened = UsageLedger::open(Some(directory.path())).unwrap();
+        assert_eq!(reopened.snapshot(), expected);
+        reopened.publish(usage(Some(1), Some(0)));
+        reopened.close().await.unwrap();
+        assert_eq!(retained.snapshot(), expected);
+    }
+
+    #[tokio::test]
+    async fn child_terminal_auditor_closes_only_the_child_ledger() {
+        let ledger = UsageLedger::open(None).unwrap();
+        let aggregate = UsageLedger::open(None).unwrap();
+        let auditor = UsageAuditor::new_child(
+            ledger.clone(),
+            aggregate.clone(),
+            Arc::new(microcrab_auditor::NoopAuditor),
+        );
+        ledger.publish(usage(Some(1), Some(0)));
+        aggregate.publish(usage(Some(1), Some(0)));
+        auditor.settle_terminal().await.unwrap();
+        ledger.publish(usage(Some(2), Some(0)));
+        aggregate.publish(usage(Some(2), Some(0)));
+        assert_eq!(ledger.total().samples, 1);
+        assert_eq!(aggregate.total().samples, 2);
+        aggregate.close().await.unwrap();
+    }
+
+    #[cfg(feature = "storage-file")]
+    #[test]
+    fn invalid_file_checkpoints_rebuild_totals_from_the_verified_prefix() {
+        let directory = tempfile::tempdir().unwrap();
+        let filename = "usage.jsonl";
+        let path = directory.path().join(filename);
+        let mut bytes = serde_json::to_vec(&usage(Some(100), Some(50))).unwrap();
+        bytes.push(b'\n');
+        let first = bytes.len() as u64;
+        bytes.extend(serde_json::to_vec(&usage(Some(50), Some(0))).unwrap());
+        bytes.push(b'\n');
+        std::fs::write(&path, &bytes).unwrap();
+        let expected = UsageLedger::read_snapshot_named(directory.path(), filename).unwrap();
+        let mut wrong = Consumption::default();
+        wrong.add(&usage(Some(999), Some(999)));
+        let wrong = serde_json::to_vec(&wrong).unwrap();
+        let summary_path = directory.path().join("usage.jsonl.summary.json");
+        for (offset, payload) in [
+            (first + 1, wrong.clone()),
+            (bytes.len() as u64 + 1, wrong),
+            (first, b"malformed".to_vec()),
+        ] {
+            let checkpoint = microcrab_storage::usage::UsageCheckpoint { offset, payload };
+            std::fs::write(&summary_path, serde_json::to_vec(&checkpoint).unwrap()).unwrap();
+            assert_eq!(
+                UsageLedger::read_snapshot_named(directory.path(), filename).unwrap(),
+                expected
+            );
+            let writer =
+                UsageLedger::open_named_with_frame_bytes(Some(directory.path()), filename, 1024)
+                    .unwrap();
+            assert_eq!(writer.snapshot(), expected);
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+    }
+
+    #[cfg(feature = "storage-file")]
     #[tokio::test]
     async fn reported_cache_replays_frozen_rows_without_rewriting_them() {
         let directory = tempfile::tempdir().unwrap();
@@ -459,6 +725,7 @@ mod tests {
         assert_eq!(reopened.snapshot(), live);
     }
 
+    #[cfg(feature = "storage-file")]
     #[tokio::test]
     async fn usage_flush_reopens_append_only_totals() {
         let directory = tempfile::tempdir().unwrap();

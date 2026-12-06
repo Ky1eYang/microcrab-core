@@ -1,6 +1,6 @@
 //! Bounded JSON transfers; digest, length and sequence are verified before use.
 use super::*;
-use microcrab_host_protocol::{MAX_CHUNK_BYTES, MAX_TRANSFER_BYTES, TransferRef};
+use microcrab_host_protocol::{MAX_CHUNK_BYTES, TransferRef};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 pub(crate) struct Incoming {
@@ -49,10 +49,7 @@ impl RemoteHost {
         generation: u64,
         reference: TransferRef,
     ) -> Result<(), ToolError> {
-        if reference.transfer_id.is_empty()
-            || reference.byte_length > MAX_TRANSFER_BYTES as u64
-            || reference.sha256.len() != 64
-        {
+        if reference.transfer_id.is_empty() || reference.sha256.len() != 64 {
             return Err(unavailable("invalid Host transfer declaration"));
         }
         let route = self.route.lock().unwrap_or_else(|e| e.into_inner());
@@ -90,21 +87,12 @@ impl RemoteHost {
         let mut transfers = self.transfers.lock().unwrap_or_else(|e| e.into_inner());
         if reference.transfer_id.len() > 256
             || !matches!(reference.kind.as_str(), "json" | "bytes")
-            || transfers.len() >= microcrab_host_protocol::MAX_PENDING_REQUESTS
             || transfers.values().any(|transfer| {
                 transfer.request_id == request_id && transfer.generation == generation
             })
             || transfers.contains_key(&reference.transfer_id)
-            || transfers
-                .values()
-                .map(|transfer| transfer.reference.byte_length)
-                .sum::<u64>()
-                + reference.byte_length
-                > MAX_TRANSFER_BYTES as u64
         {
-            return Err(unavailable(
-                "Host transfer budget exhausted or duplicate transfer id",
-            ));
+            return Err(unavailable("duplicate Host transfer id or invalid kind"));
         }
         transfers.insert(
             reference.transfer_id.clone(),

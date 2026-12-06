@@ -100,6 +100,9 @@ impl AdmittedInvocation {
     pub(crate) fn original_arguments(&self) -> &serde_json::Value {
         &self.arguments
     }
+    pub(crate) fn admitted_revision(&self) -> u64 {
+        self.witness.revision
+    }
     pub(crate) fn validate_arguments(
         &self,
         arguments: &serde_json::Value,
@@ -412,7 +415,13 @@ impl PermissionController {
                         .arguments
                         .get("intent")
                         .and_then(serde_json::Value::as_str)
-                        == Some("send")))
+                        == Some("send"))
+                || (request.tool == "delegate"
+                    && request
+                        .arguments
+                        .get("auto_allow")
+                        .and_then(serde_json::Value::as_array)
+                        .is_some_and(|rules| !rules.is_empty())))
             && let Some(action) = actions.first_mut()
         {
             *action = action.strictest(Action::Ask);
@@ -439,6 +448,52 @@ impl PermissionController {
                 ),
             });
         }
+        let eval_args = invocation
+            .file_version_policy_arguments
+            .as_deref()
+            .unwrap_or(&request.arguments);
+        if request.subject.is_tool()
+            && !lineage.is_empty()
+            && request.tool != "escalate"
+            && !(request.tool == "send_message"
+                && request
+                    .arguments
+                    .get("intent")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("send"))
+            && actions.iter().take(2).any(|action| *action == Action::Ask)
+        {
+            let child_project = self.project_id();
+            let parent_match = lineage.first();
+            let mut granted = false;
+            for grant in self.delegated_grants()? {
+                if !grant.revoked
+                    && grant.child_session_id == request.session_id
+                    && grant.target_agent == local.config.agent
+                    && grant.target_mode == local.config.mode
+                    && grant.project_id == child_project
+                    && parent_match.is_some_and(|(parent, p_snap)| {
+                        grant.parent_controller_id == parent.identity
+                            && grant.parent_revision == p_snap.revision
+                    })
+                    && evaluate_delegated_rules(&grant.rules, &request.tool, eval_args)
+                        .map_err(configuration)?
+                {
+                    granted = true;
+                    break;
+                }
+            }
+            if granted
+                && microcrab_permission::matching_override(&local.config, &request.tool, eval_args)
+                    .map_err(configuration)? != Some(Action::Ask)
+            {
+                for action in actions.iter_mut().take(2) {
+                    if *action == Action::Ask {
+                        *action = Action::Allow;
+                    }
+                }
+            }
+        }
         let mut grants = Vec::new();
         let mut interactions = Vec::new();
         for ((owner, snapshot), action) in chain.into_iter().zip(actions) {
@@ -450,7 +505,7 @@ impl PermissionController {
                 let resolution = owner.resolve_ask(
                     snapshot,
                     &owned,
-                    invocation.image_approval_preview.as_ref(),
+                    invocation.tool_description.as_deref(),
                     &invocation.state,
                     issuer,
                     cancellation,
@@ -477,6 +532,7 @@ impl PermissionController {
                         revision: snapshot.revision,
                         source_kind: denial.source,
                         reason: denial.reason,
+                        user_reason: denial.user_reason,
                     });
                 }
                 // Exact predicates saw the canonical version, but this Ask/review

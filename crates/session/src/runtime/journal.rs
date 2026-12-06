@@ -1,8 +1,18 @@
 //! Runtime persistence; creators own storage, identity, and history selection.
 mod file_versions;
 mod memory;
-pub use file_versions::{FileVersions, MAX_FILE_VERSION_BYTES};
-pub(crate) use file_versions::{REREAD, exact as exact_file_version};
+mod mutation;
+pub mod file_versions_types {
+    pub use super::file_versions::{Authority, Entry, FileVersionHeader};
+}
+pub use file_versions::FileVersions;
+pub use mutation::{
+    AgentMutationRecord, EvidenceRef, HostEffectReceipt, HostEffectStatus,
+    MAX_EVIDENCE_BLOB_BYTES, MAX_MUTATION_EVIDENCE_REFS, MAX_MUTATION_PATHS,
+    MAX_MUTATION_RECEIPTS, MAX_MUTATION_TEXT_BYTES, MutationDirection, MutationInvocation,
+    MutationLedger, PendingMutation, PendingMutationStatus, PendingTravelCommit,
+    TravelFailureRecord, valid_sha256,
+};
 mod types;
 
 use crate::Error;
@@ -183,6 +193,43 @@ pub trait Journal: Send + Sync + 'static {
     fn supports_communication(&self) -> bool {
         false
     }
+    fn supports_mutations(&self) -> bool {
+        false
+    }
+    async fn load_mutation_ledger(&self, _session: &str) -> Result<Option<MutationLedger>, Error> {
+        Err(Error::config(
+            "Journal does not support durable mutation ledgers",
+        ))
+    }
+    async fn commit_mutation_ledger(
+        &self,
+        _session: &str,
+        _ledger: MutationLedger,
+    ) -> Result<(), Error> {
+        Err(Error::config(
+            "Journal does not support durable mutation ledgers",
+        ))
+    }
+    async fn reserve_evidence(&self, _session: &str, _bytes: u64) -> Result<(), Error> {
+        Err(Error::config(
+            "Journal does not support durable mutation evidence",
+        ))
+    }
+    async fn put_evidence(&self, _session: &str, _data: Vec<u8>) -> Result<EvidenceRef, Error> {
+        Err(Error::config(
+            "Journal does not support durable mutation evidence",
+        ))
+    }
+    async fn get_evidence(&self, _session: &str, _sha256: &str) -> Result<Vec<u8>, Error> {
+        Err(Error::config(
+            "Journal does not support durable mutation evidence",
+        ))
+    }
+    async fn verify_evidence(&self, _session: &str, _refs: &[EvidenceRef]) -> Result<(), Error> {
+        Err(Error::config(
+            "Journal does not support durable mutation evidence",
+        ))
+    }
     /// Commit a bounded inbox sidecar for this exact communication identity.
     /// Identical retries may observe the same revision; changed writes require
     /// the next revision. Unsupported implementations never acknowledge success.
@@ -223,6 +270,23 @@ pub trait Journal: Send + Sync + 'static {
         _boundary: NavigationBoundary,
     ) -> Result<(), Error> {
         self.commit(recover).await
+    }
+
+    async fn commit_with_mutations(
+        &self,
+        recover: Recover,
+        boundary: Option<NavigationBoundary>,
+        mutations: Vec<AgentMutationRecord>,
+    ) -> Result<(), Error> {
+        if !mutations.is_empty() {
+            return Err(Error::config(
+                "Journal does not support durable agent mutations",
+            ));
+        }
+        match boundary {
+            Some(boundary) => self.commit_boundary(recover, boundary).await,
+            None => self.commit(recover).await,
+        }
     }
 
     /// Publish a recovery selection before Session installs its runtime state.

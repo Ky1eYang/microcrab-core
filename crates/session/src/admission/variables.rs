@@ -7,28 +7,7 @@ pub(crate) const EXECUTION_CAPACITY_KEY: &str = "execution_capacity";
 /// Protected model namespaces. `host` and `agent` remain compatibility guards:
 /// HostInfo and SYSTEM's agent namespace carry those facts, not derived State.
 pub(crate) fn is_reserved_key(key: &str) -> bool {
-    matches!(
-        key,
-        "time"
-            | "notices"
-            | "session"
-            | "host"
-            | "agent"
-            | "agent_init"
-            | "agent_initialization_pending"
-            | "mode"
-            | "jobs"
-            | "permission"
-            | "subagents"
-            | "delegatable_agents"
-            | "correspondents"
-            | "external_speakers"
-            | "mode_prompt"
-            | "switchable_modes"
-            | "executions"
-            | EXECUTION_CAPACITY_KEY
-            | "tool_tasks"
-    )
+    microcrab_protocol::is_system_reserved_state_key(key) || key == "references"
 }
 
 pub(crate) fn validate_custom_key(key: &str) -> Result<(), Error> {
@@ -89,18 +68,4 @@ pub(crate) fn validate_secret(key: &str, value: &serde_json::Value) -> Result<()
         return Err(Error::config("Secret variable value must be 1..8192 bytes"));
     }
     Ok(())
-}
-
-/// Admit the candidate value before State installs it under its existing lock.
-pub(crate) fn admit(
-    value: &serde_json::Value,
-    context_budget: usize,
-) -> Result<super::Admission, Error> {
-    const MAX_CUSTOM_VARIABLE_BYTES: usize = 2 * 1024 * 1024;
-    super::Admission::serialized(
-        super::AdmissionSource::CustomVariables,
-        crate::LimitKind::CustomVariableBytes,
-        value,
-        MAX_CUSTOM_VARIABLE_BYTES.min(context_budget),
-    )
 }

@@ -31,7 +31,8 @@ pub struct GoogleConfig {
     pub api_key: Option<String>,
     /// Maximum network inactivity; received chunks renew it. No total call limit.
     pub timeout_ms: u64,
-    pub max_response_bytes: usize,
+    /// Maximum bytes in the complete serialized request body. None allows any size.
+    pub max_request_bytes: Option<u64>,
 }
 
 impl std::fmt::Debug for GoogleConfig {
@@ -41,7 +42,7 @@ impl std::fmt::Debug for GoogleConfig {
             .field("model", &self.model)
             .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
             .field("timeout_ms", &self.timeout_ms)
-            .field("max_response_bytes", &self.max_response_bytes)
+            .field("max_request_bytes", &self.max_request_bytes)
             .finish()
     }
 }
@@ -49,6 +50,7 @@ impl std::fmt::Debug for GoogleConfig {
 #[derive(Clone)]
 pub struct Google {
     auth: crate::AuthMode,
+    headers: Vec<(reqwest::header::HeaderName, reqwest::header::HeaderValue)>,
     config: GoogleConfig,
     function_response_media: bool,
     http: reqwest::Client,
@@ -67,46 +69,16 @@ impl std::fmt::Debug for Google {
 impl Google {
     pub fn new(config: GoogleConfig) -> Result<Self, Error> {
         let url = resolve_endpoint(&config.endpoint, &config.model, false)?;
-        let local = matches!(
-            url.host_str(),
-            Some("127.0.0.1" | "localhost" | "[::1]" | "::1")
-        ) || url
-            .host_str()
-            .and_then(|h| h.parse::<std::net::IpAddr>().ok())
-            .is_some_and(|ip| match ip {
-                std::net::IpAddr::V4(ipv4) => ipv4.is_loopback() || ipv4.is_private(),
-                std::net::IpAddr::V6(ipv6) => ipv6.is_loopback(),
-            });
-        if (!matches!(url.scheme(), "https") && !(url.scheme() == "http" && local))
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.fragment().is_some()
-            || url.host_str().is_none()
-        {
-            return Err(Error::config(
-                "provider endpoint requires HTTPS (or loopback HTTP), without credentials or fragment",
-            ));
-        }
-        if config.model.trim().is_empty() {
-            return Err(Error::config("provider model must be nonempty"));
-        }
-        if config.timeout_ms == 0 {
-            return Err(Error::config(
-                "provider inactivity timeout must be positive",
-            ));
-        }
-        if config.max_response_bytes == 0 {
-            return Err(Error::config(
-                "provider response byte budget must be positive",
-            ));
-        }
-        let http = crate::http::client_builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_millis(config.timeout_ms.min(20_000)))
-            .build()
-            .map_err(|_| Error::config("cannot construct provider HTTP client"))?;
+        let http = crate::http::build_provider_client(
+            &url,
+            true,
+            &config.model,
+            config.timeout_ms,
+            config.max_request_bytes,
+        )?;
         Ok(Self {
             auth: crate::AuthMode::default(),
+            headers: Vec::new(),
             config,
             function_response_media: false,
             http,
@@ -124,6 +96,14 @@ impl Google {
     pub fn with_auth_mode(mut self, auth: crate::AuthMode) -> Self {
         self.auth = auth;
         self
+    }
+
+    pub fn with_headers(
+        mut self,
+        headers: std::collections::BTreeMap<String, String>,
+    ) -> Result<Self, Error> {
+        self.headers = crate::config::parse_custom_headers(&headers)?;
+        Ok(self)
     }
 
     pub fn with_recording(mut self, recording: std::sync::Arc<dyn crate::ModelRecording>) -> Self {
@@ -175,6 +155,9 @@ impl Google {
                         match part {
                             InputPart::Text { text } => {
                                 user_parts.push(json!({"text": text}));
+                            }
+                            InputPart::Attachment { media_type, data, .. } => {
+                                user_parts.push(json!({"inlineData": {"mimeType": media_type, "data": STANDARD.encode(data)}}));
                             }
                             InputPart::Image { source } => {
                                 match source {
@@ -283,7 +266,7 @@ impl Google {
                     parts,
                 } => {
                     if !parts.is_empty() && !self.function_response_media {
-                        return Err(Error::protocol(
+                        return Err(Error::unsupported_attachment(
                             "Google route/model does not support multimodal function responses",
                         ));
                     }
@@ -311,6 +294,7 @@ impl Google {
                     for input in parts {
                         match input {
                             InputPart::Text { text: value } => text.push(value.clone()),
+                            InputPart::Attachment { media_type, data, .. } => media.push(json!({"inlineData":{"mimeType":media_type,"data":STANDARD.encode(data)}})),
                             InputPart::Image { source } => media.push(match source {
                                 ImageSource::Data { media_type, data } => json!({"inlineData": {"mimeType": media_type, "data": STANDARD.encode(data)}}),
                                 // Url does not carry a MIME witness. FunctionResponseFileData
@@ -376,9 +360,8 @@ impl Google {
         stream: bool,
     ) -> Result<Response, Error> {
         let endpoint = resolve_endpoint(&self.config.endpoint, &self.config.model, stream)?;
-        let mut builder = self
-            .http
-            .post(endpoint)
+        let mut builder =
+            crate::config::apply_custom_headers(self.http.post(endpoint), &self.headers)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .header(
                 reqwest::header::ACCEPT,
@@ -419,8 +402,6 @@ impl Google {
         let mut sse_reader = SseFrameReader::default();
         let mut sse_decoder = GoogleSseDecoder::default();
         let mut decode_error = None;
-        let limit = self.config.max_response_bytes;
-        let mut warned_large = false;
         let mut chunks = response.bytes_stream();
 
         while let Some(chunk) =
@@ -434,19 +415,7 @@ impl Google {
                     crate::failure::transport_error(error, "google", "response body"),
                 )
             })?;
-            let remaining = limit.saturating_sub(audit.received.len());
-            audit
-                .received
-                .extend_from_slice(&chunk[..chunk.len().min(remaining)]);
-            crate::failure::warn_large_response(audit.received.len(), limit, &mut warned_large);
-            if chunk.len() > remaining {
-                if !status.is_success() {
-                    return Err(Error::ProviderStatus {
-                        status: status.as_u16(),
-                    });
-                }
-                return Err(Error::Limit("provider response byte budget".into()));
-            }
+            audit.received.extend_from_slice(&chunk);
 
             if status.is_success() && is_sse && decode_error.is_none() {
                 match sse_reader.push(&chunk, false) {
@@ -504,7 +473,18 @@ impl Google {
                 .filter(|part| part.get("thought").and_then(Value::as_bool) == Some(true))
                 .filter_map(|part| part.get("text").and_then(Value::as_str).map(str::to_owned))
                 .collect::<Vec<_>>();
-            let response = decode_json_response(value, request)?;
+            let mut decoder = GoogleSseDecoder::default();
+            let deltas = decoder.push_value(&value)?;
+            let response = match decoder.finish(request) {
+                Err(Error::Provider(error)) if error.output_limit_details().is_some() => {
+                    for delta in deltas {
+                        audit.stream_delta(&delta);
+                        emit(&events, observation, delta).await?;
+                    }
+                    return Err(Error::Provider(error));
+                }
+                result => result?,
+            };
             audit.normalized();
             for text in reasoning {
                 emit(&events, observation, ModelEvent::ReasoningDelta { text }).await?;
@@ -589,9 +569,6 @@ impl Client for Google {
     ) -> Result<crate::ResponseOutcome, Error> {
         let ast = render_ast(content)?;
         let request = serde_json::to_string(&self.adapt(&ast)?)?;
-        if request.len() > content.max_bytes {
-            return Err(Error::Limit("provider request byte budget".into()));
-        }
         let call_id = uuid::Uuid::new_v4().to_string();
 
         let request = crate::call::intervene_request(
@@ -601,12 +578,14 @@ impl Client for Google {
             &cancellation,
             &call_id,
             request,
+            self.config.max_request_bytes,
         )
         .await?;
 
         if cancellation.is_cancelled() {
             return Err(Error::Cancelled);
         }
+        crate::call::check_request_size(&request, self.config.max_request_bytes)?;
 
         let mut observation = tokio::select! {
             biased;
@@ -720,6 +699,11 @@ impl GoogleSseDecoder {
                     .and_then(Value::as_array)
                 {
                     for part in parts {
+                        let truncated_call = candidate["finishReason"] == "MAX_TOKENS"
+                            && part.get("functionCall").is_some();
+                        if truncated_call && self.finish_reason.is_none() {
+                            continue;
+                        }
                         replay::validate_part(part)?;
                         if self.finish_reason.is_some()
                             && (!part.get("thoughtSignature").is_some_and(Value::is_string)
@@ -836,18 +820,20 @@ impl GoogleSseDecoder {
                 "provider SSE ended before its terminal frame",
             ));
         }
-        if !self.tool_calls.is_empty() && self.finish_reason.as_deref() == Some("MAX_TOKENS") {
-            return Err(Error::protocol(
-                "Google function calls stopped at the output limit",
-            ));
+        if self.finish_reason.as_deref() == Some("MAX_TOKENS") {
+            let output_tokens = extract_usage(&Value::Object(self.usage_metadata))
+                .ok()
+                .and_then(|usage| usage.output_tokens);
+            return Err(Error::Provider(crate::ProviderError::output_limit(
+                crate::OutputLimitFacts {
+                    finish_reason: "MAX_TOKENS",
+                    max_output_tokens: request.max_output_tokens,
+                    output_tokens,
+                },
+            )));
         }
         let mut usage = extract_usage(&Value::Object(self.usage_metadata))?;
         usage.provider_details = self.usage_details;
-        if self.finish_reason.as_deref() == Some("MAX_TOKENS") {
-            usage
-                .provider_details
-                .push(json!({"finishReason":"MAX_TOKENS"}));
-        }
         let provider_metadata = Some(crate::replay::from_google(
             self.parts,
             &self.content_text,
@@ -862,11 +848,7 @@ impl GoogleSseDecoder {
         crate::validate_response_with_finish(
             &response,
             &request.tools,
-            if self.finish_reason.as_deref() == Some("MAX_TOKENS") {
-                crate::EmptyCompletionFinish::Length
-            } else {
-                crate::EmptyCompletionFinish::Stop
-            },
+            crate::EmptyCompletionFinish::Stop,
         )?;
         Ok(response)
     }
@@ -906,6 +888,7 @@ fn extract_usage(value: &Value) -> Result<Usage, Error> {
     Ok(usage)
 }
 
+#[cfg(test)]
 fn decode_json_response(value: Value, request: &Request) -> Result<Response, Error> {
     let mut decoder = GoogleSseDecoder::default();
     decoder.push_value(&value)?;

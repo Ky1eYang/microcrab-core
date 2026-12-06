@@ -96,7 +96,6 @@ impl Context {
         }
         context.require_settled()?;
         context.items = request.items.clone();
-        context.check_budget(&context.items)?;
         Ok(context)
     }
     /// Observation may inspect an admitted assistant while its tool results are
@@ -157,8 +156,8 @@ impl Context {
         mut tools: Vec<ToolDefinition>,
         max_bytes: usize,
     ) -> Result<Self, Error> {
-        if system.trim().is_empty() || max_bytes == 0 {
-            return Err(Error::config("system and context budget must be nonempty"));
+        if system.trim().is_empty() {
+            return Err(Error::config("system must be nonempty"));
         }
         tools.sort_by(|a, b| a.name.cmp(&b.name));
         let mut names = HashSet::new();
@@ -170,7 +169,7 @@ impl Context {
                 return Err(Error::config("invalid or duplicate tool definition"));
             }
         }
-        let context = Self {
+        Ok(Self {
             epoch: 0,
             baseline_generation: 0,
             usage_evidence: None,
@@ -187,32 +186,11 @@ impl Context {
             used_call_ids: HashSet::new(),
             retired_call_ids: BTreeSet::new(),
             max_bytes,
-        };
-        context.check_budget(&context.items)?;
-        Ok(context)
+        })
     }
 
     pub(crate) fn frozen_tools(&self) -> &[ToolDefinition] {
         &self.tools
-    }
-
-    /// Current model-facing byte budget. Callers compare measurements against it
-    /// before deciding whether the embedding owner must confirm another block.
-    pub(crate) fn max_bytes(&self) -> usize {
-        self.max_bytes
-    }
-
-    /// Explicitly raise the model-facing byte budget after an embedding grant.
-    /// The caller updates the State witness in the same transition, so a reload
-    /// sees one agreed budget and no frozen Context bytes are rewritten.
-    pub(crate) fn grant_bytes(&mut self, max_bytes: usize) -> Result<(), Error> {
-        if max_bytes < self.max_bytes {
-            return Err(Error::config(
-                "context budget cannot shrink without explicit compaction",
-            ));
-        }
-        self.max_bytes = max_bytes;
-        Ok(())
     }
 
     /// Build a new protocol epoch from settled neutral history. Only the live
@@ -226,7 +204,6 @@ impl Context {
         next.auto_compaction_attempt = None;
         next.auto_compaction_retry = false;
         next.clear_transport_replay_hints()?;
-        next.check_budget(&next.items)?;
         *self = next;
         Ok(())
     }
@@ -290,7 +267,6 @@ impl Context {
             session.insert("epoch".into(), Value::from(next.epoch));
             next.synchronize_state(&state)?;
         }
-        next.check_budget(&next.items)?;
         *self = next;
         Ok(())
     }
@@ -305,6 +281,21 @@ impl Context {
     /// An explicit user environment update freezes a new catalog for the next
     /// model epoch. Prior definitions remain available to validate old calls on
     /// restart; the existing conversation and its State positions stay intact.
+    pub(crate) fn replace_tools_for_init(
+        &mut self,
+        tools: Vec<ToolDefinition>,
+    ) -> Result<(), Error> {
+        if self.epoch == 0 && self.items.is_empty() && self.historical_tools.is_empty() {
+            let mut next = Self::new(self.system.clone(), tools, self.max_bytes)?;
+            next.pending_epoch = self.pending_epoch;
+            next.compaction = self.compaction.clone();
+            next.committed_state = self.committed_state.clone();
+            *self = next;
+            return Ok(());
+        }
+        self.replace_tools_for_environment(tools)
+    }
+
     pub(crate) fn replace_tools_for_environment(
         &mut self,
         tools: Vec<ToolDefinition>,
@@ -337,20 +328,8 @@ impl Context {
             .or_insert_with(|| self.tools.clone());
         next.tools = tools;
         next.usage_evidence = None;
-        crate::budget::check(
-            crate::LimitKind::ContextBytes,
-            serde_json::to_vec(&next.historical_tools)?.len(),
-            self.max_bytes,
-        )
-        .map_err(|error| match error {
-            Error::Limit(limit) => Error::Limit(
-                limit.with_label("historical tool catalog budget; compact before changing tools"),
-            ),
-            other => other,
-        })?;
         next.pending_epoch = true;
         next.next_model_epoch()?;
-        next.check_budget(&next.items)?;
         *self = next;
         Ok(())
     }
@@ -424,7 +403,7 @@ impl Context {
             .unwrap_or_else(|| StateFrame::patch(Map::new(), Vec::new(), None));
         items.push(ContentItem::State(frame));
         for (input, source, envelope) in inputs {
-            crate::admission::input::validate_resolved(&input, self.max_bytes)?;
+            crate::admission::input::validate_resolved(&input)?;
             items.push(ContentItem::User {
                 parts: input.parts,
                 source,
@@ -434,7 +413,7 @@ impl Context {
         let mut candidate = self.clone();
         candidate.items = items;
         candidate.committed_state = Some(state.clone());
-        // Validate disclosed addresses and escaped wire size before publication.
+        // Validate carrier structure before publication.
         microcrab_transport::render_ast(&candidate.content(1)?)?;
         *self = candidate;
         Ok(())
@@ -443,10 +422,7 @@ impl Context {
     pub fn synchronize_state(&mut self, state: &Value) -> Result<(), Error> {
         self.require_settled()?;
         if let Some(frame) = self.state_frame(state)? {
-            let mut items = self.items.clone();
-            items.push(ContentItem::State(frame));
-            self.check_budget(&items)?;
-            self.items = items;
+            self.items.push(ContentItem::State(frame));
         }
         self.committed_state = Some(state.clone());
         Ok(())
@@ -498,7 +474,7 @@ impl Context {
         })
     }
 
-    pub fn append_response(&mut self, response: &Response) -> Result<(), Error> {
+    pub(crate) fn validate_response_candidate(&self, response: &Response) -> Result<(), Error> {
         self.require_settled()?;
         validate_response(response, &self.tools)?;
         if response
@@ -508,18 +484,20 @@ impl Context {
         {
             return Err(Error::protocol("tool call id was already used"));
         }
+        Ok(())
+    }
+
+    pub fn append_response(&mut self, response: &Response) -> Result<(), Error> {
+        self.validate_response_candidate(response)?;
         let mut tool_calls = response.tool_calls.clone();
         for call in &mut tool_calls {
             call.arguments.sort_all_objects();
         }
-        let mut items = self.items.clone();
-        items.push(ContentItem::Assistant {
+        self.items.push(ContentItem::Assistant {
             content: response.content.clone(),
             provider_metadata: response.provider_metadata.clone(),
             tool_calls,
         });
-        self.check_budget(&items)?;
-        self.items = items;
         // The latest accepted response replaces prior measurement authority.
         self.usage_evidence = None;
         for call in &response.tool_calls {
@@ -544,78 +522,12 @@ impl Context {
         if !self.pending_calls.contains(&call_id) {
             return Err(Error::protocol("tool result has no pending call"));
         }
-        let mut items = self.items.clone();
-        items.push(ContentItem::Tool {
+        self.items.push(ContentItem::Tool {
             parts,
             call_id: call_id.clone(),
             content,
         });
-        self.check_budget(&items)?;
-        self.items = items;
         self.pending_calls.remove(&call_id);
-        Ok(())
-    }
-
-    /// Retain the Server copy as an append-only framework carrier after the
-    /// original tool receipt. A projected URL never reaches this method.
-    pub(crate) fn append_retained_tool_image(
-        &mut self,
-        call_id: &str,
-        item: ContentItem,
-    ) -> Result<(), Error> {
-        self.require_settled()?;
-        let ContentItem::User {
-            parts,
-            source: Some(UserSource::Framework),
-            envelope: Some(CarrierEnvelopeVersion::RetainedToolImage { call_id: related }),
-        } = &item
-        else {
-            return Err(Error::protocol("invalid retained tool image carrier"));
-        };
-        let mut recent = self
-            .items
-            .iter()
-            .rev()
-            .take_while(|item| !matches!(item, ContentItem::Assistant { .. }));
-        let mut found = false;
-        for item in &mut recent {
-            match item {
-                ContentItem::User {
-                    envelope: Some(CarrierEnvelopeVersion::RetainedToolImage { call_id: existing }),
-                    ..
-                } if existing == call_id => {
-                    return Err(Error::protocol("retained tool image already settled"));
-                }
-                ContentItem::Tool {
-                    call_id: observed,
-                    content,
-                    ..
-                } if observed == call_id && is_pending_https_image(content) => found = true,
-                _ => {}
-            }
-        }
-        if related != call_id
-            || !matches!(
-                parts.as_slice(),
-                [
-                    InputPart::Text { .. },
-                    InputPart::Image {
-                        source: microcrab_protocol::ImageSource::Data { .. }
-                    }
-                ]
-            )
-            || !found
-        {
-            return Err(Error::protocol(
-                "retained tool image has no corresponding result",
-            ));
-        }
-        crate::admission::image::validate_tool_parts(&parts[1..])?;
-        self.items.push(item);
-        if let Err(error) = self.check_budget(&self.items) {
-            self.items.pop();
-            return Err(error);
-        }
         Ok(())
     }
 
@@ -624,7 +536,7 @@ impl Context {
         if max_output_tokens == 0 {
             return Err(Error::config("max output tokens must be positive"));
         }
-        self.check_budget(&self.items)
+        Ok(())
     }
 
     /// Assemble system, judged state, user text, and tools for the LLM client.
@@ -660,7 +572,6 @@ impl Context {
                 }],
             },
         ];
-        self.check_budget(&items)?;
         if self
             .compaction
             .as_ref()
@@ -844,14 +755,6 @@ impl Context {
         Ok(measurement)
     }
 
-    fn check_budget(&self, items: &[ContentItem]) -> Result<(), Error> {
-        let bytes = measurement::budget_bytes(&self.system, items, &self.tools)?.len();
-        crate::budget::check(crate::LimitKind::ContextBytes, bytes, self.max_bytes)
-    }
-}
-
-pub(crate) fn is_pending_https_image(content: &str) -> bool {
-    content == r#"{"source_kind":"https","status":"awaiting_provider_and_archive"}"#
 }
 
 pub(crate) fn validate_response(
@@ -1120,9 +1023,9 @@ mod protocol_epoch_tests {
     }
 
     #[test]
-    fn recovery_refresh_preserves_frozen_expand_schema_and_checks_budget_atomically() {
-        let mut tool = crate::runtime::tool::expand::Expand::definition();
-        tool.parameters["oneOf"] = json!([{"required":["ids"]},{"required":["reference"]}]);
+    fn recovery_refresh_preserves_frozen_reference_schema_above_legacy_budget() {
+        let mut tool = crate::runtime::tool::reference::Reference::definition();
+        tool.parameters["oneOf"] = json!([{"required":["action"]}]);
         let mut context = Context::new("system".into(), vec![tool], 65536).unwrap();
         context
             .admit_user(
@@ -1135,24 +1038,17 @@ mod protocol_epoch_tests {
         candidate.refresh_recovery_epoch().unwrap();
         assert_eq!(candidate.tools, frozen.tools);
         assert!(candidate.tools[0].parameters.get("oneOf").is_some());
-        context.max_bytes =
-            measurement::budget_bytes(&context.system, &context.items, &context.tools)
-                .unwrap()
-                .len();
-        let before = serde_json::to_vec(&context.snapshot().unwrap()).unwrap();
-        assert!(matches!(
-            context.refresh_recovery_epoch(),
-            Err(Error::Limit(_))
-        ));
-        assert_eq!(
-            serde_json::to_vec(&context.snapshot().unwrap()).unwrap(),
-            before
-        );
+        context.max_bytes = 1;
+        context.refresh_recovery_epoch().unwrap();
+        assert_eq!(context.snapshot().unwrap().max_bytes, 1);
+        assert_eq!(context.tools, frozen.tools);
+        assert_eq!(context.items, candidate.items);
     }
 
     #[test]
     fn recovery_refresh_rejects_unsettled_and_overflow_without_changes() {
         let tool = ToolDefinition {
+            attachment_types: Vec::new(),
             name: "lookup".into(),
             description: "lookup".into(),
             parameters: json!({"type":"object"}),

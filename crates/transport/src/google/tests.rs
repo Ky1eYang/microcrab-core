@@ -10,6 +10,7 @@ fn request() -> Request {
             }],
         }],
         tools: vec![ToolDefinition {
+            attachment_types: Vec::new(),
             name: "lookup".into(),
             description: "Lookup a value".into(),
             parameters: json!({"type":"object"}),
@@ -39,6 +40,7 @@ fn adaptation_preserves_job_id_union_schema() {
     });
     let mut request = request();
     request.tools = vec![ToolDefinition {
+        attachment_types: Vec::new(),
         name: "job".into(),
         description: "Control executions".into(),
         parameters: schema.clone(),
@@ -48,7 +50,7 @@ fn adaptation_preserves_job_id_union_schema() {
         model: "gemini-test".into(),
         api_key: None,
         timeout_ms: 1000,
-        max_response_bytes: 65536,
+        max_request_bytes: None,
     })
     .unwrap();
     let body = client.adapt(&request).unwrap();
@@ -104,7 +106,7 @@ fn native_rewrite_preserves_frozen_fields_and_rejects_alias_pairs() {
     valid["generationConfig"]["temperature"] = json!(0.1);
     valid["generationConfig"]["maxOutputTokens"] = json!(16);
     valid["contents"][0]["parts"][0]["text"] = json!("explicit rewrite");
-    crate::validate_request_rewrite(&old.to_string(), &valid.to_string(), 65536).unwrap();
+    crate::validate_request_rewrite(&old.to_string(), &valid.to_string()).unwrap();
     let mut cases = vec![];
     for (alias, field) in [
         ("system_instruction", "systemInstruction"),
@@ -136,9 +138,7 @@ fn native_rewrite_preserves_frozen_fields_and_rejects_alias_pairs() {
     value["contents"][0]["parts"][0]["function_call"] = json!({"name":"lookup"});
     cases.push(value);
     for value in cases {
-        assert!(
-            crate::validate_request_rewrite(&old.to_string(), &value.to_string(), 65536).is_err()
-        );
+        assert!(crate::validate_request_rewrite(&old.to_string(), &value.to_string()).is_err());
     }
 }
 
@@ -186,7 +186,7 @@ fn decoder_preserves_signed_parallel_calls_on_exact_parts_and_rejects_truncation
         model: "gemini-test".into(),
         api_key: None,
         timeout_ms: 1000,
-        max_response_bytes: 65536,
+        max_request_bytes: None,
     })
     .unwrap();
     let body = client.adapt(&history).unwrap();
@@ -203,7 +203,7 @@ fn decoder_preserves_signed_parallel_calls_on_exact_parts_and_rejects_truncation
             .all(|part| part["functionCall"]["args"] == json!({}))
     );
     let authored = body.to_string();
-    assert!(validate_request_rewrite(&authored, &authored, 65536).is_ok());
+    assert!(crate::validate_request_rewrite(&authored, &authored).is_ok());
     for action in ["replace", "remove", "arguments"] {
         let mut changed = body.clone();
         let signed = &mut changed["contents"][1]["parts"][0];
@@ -214,7 +214,7 @@ fn decoder_preserves_signed_parallel_calls_on_exact_parts_and_rejects_truncation
             }
             _ => signed["functionCall"]["args"] = json!({"changed":true}),
         }
-        assert!(validate_request_rewrite(&authored, &changed.to_string(), 65536).is_err());
+        assert!(crate::validate_request_rewrite(&authored, &changed.to_string()).is_err());
     }
     for signature in [None, Some("b3BhcXVlLWZpcnN0")] {
         let mut part = json!({"functionCall":{"id":"call","name":"lookup","args":{}}});
@@ -238,7 +238,7 @@ fn adaptation_wraps_scalar_results_and_rejects_orphan_tool_identity() {
         model: "gemini-test".into(),
         api_key: None,
         timeout_ms: 1000,
-        max_response_bytes: 65536,
+        max_request_bytes: None,
     })
     .unwrap();
     let mut request = request();
@@ -391,7 +391,7 @@ fn replay_client() -> Google {
         model: "gemini-test".into(),
         api_key: None,
         timeout_ms: 1000,
-        max_response_bytes: 65_536,
+        max_request_bytes: None,
     })
     .unwrap()
 }
@@ -446,7 +446,7 @@ fn json_and_sse_preserve_hidden_thoughts_empty_signed_tail_and_signature_only_pa
     append_native(&mut history, streamed);
     let body = replay_client().adapt(&history).unwrap();
     assert_eq!(body["contents"][1]["parts"], parts);
-    assert!(validate_request_rewrite(&body.to_string(), &body.to_string(), 65_536).is_ok());
+    assert!(crate::validate_request_rewrite(&body.to_string(), &body.to_string()).is_ok());
 }
 
 #[test]
@@ -548,7 +548,7 @@ fn evidence_model_contents_keep_group_boundaries_and_signed_rewrites_keep_positi
             }
         }
         assert!(
-            validate_request_rewrite(&authored, &changed.to_string(), 65_536).is_err(),
+            crate::validate_request_rewrite(&authored, &changed.to_string()).is_err(),
             "{action}"
         );
     }
@@ -692,4 +692,24 @@ fn native_envelopes_reject_aliases_but_function_args_keep_underscore_keys() {
     ] {
         assert!(replay::validate_part(&part).is_err());
     }
+}
+
+#[test]
+fn output_limit_precedes_validation_of_truncated_function_parts() {
+    let terminal = json!({
+        "candidates":[{"content":{"parts":[{"text":"partial"},
+            {"functionCall":{"name":"echo","args":"{"}}]},"finishReason":"MAX_TOKENS"}],
+        "usageMetadata":{"candidatesTokenCount":12,"thoughtsTokenCount":4}
+    });
+    let Err(Error::Provider(error)) = decode_json_response(terminal, &request()) else {
+        panic!("expected provider output limit");
+    };
+    assert_eq!(
+        error.output_limit_details(),
+        Some(crate::OutputLimitFacts {
+            finish_reason: "MAX_TOKENS",
+            max_output_tokens: request().max_output_tokens,
+            output_tokens: Some(16),
+        })
+    );
 }

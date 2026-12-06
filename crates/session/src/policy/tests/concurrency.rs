@@ -25,6 +25,7 @@ impl PermissionInteraction for TimedInteraction {
         Ok(AskReply {
             action: self.user_action,
             reason: "user_once".into(),
+            user_reason: None,
         })
     }
     async fn review(&self, _: &ReviewResult, _: Instant) -> Result<Instant, PermissionError> {
@@ -41,6 +42,7 @@ impl PermissionInteraction for TimedInteraction {
             } else {
                 "timeout".into()
             },
+            user_reason: None,
         })
     }
 }
@@ -146,46 +148,6 @@ async fn settled_review_denial_reaches_model_diagnostic() {
     assert_eq!(result.decision_source, Some(PermissionDecisionSource::ActionReview));
     assert_eq!(result.effects, EffectKnowledge::NotStarted);
     assert_eq!(result.reason.unwrap().as_str(), "Action Review denied the operation: review fixture");
-}
-
-#[tokio::test(start_paused = true)]
-async fn redacted_image_review_cannot_auto_allow() {
-    let port = timed(200, Action::Allow, 0);
-    let owner = PermissionController::new(Arc::new(TimedAdapter(Some(port.clone()))));
-    let probe = review_probe(Action::Allow);
-    owner
-        .bind(probe.clone(), Arc::new(crate::NoopAuditor))
-        .unwrap();
-    owner
-        .bind_one_shot_executor(crate::Session::one_shot_executor())
-        .unwrap();
-    let snapshot = owner.snapshot().unwrap();
-    let context = invocation();
-    let mut request = request(
-        &owner,
-        &context,
-        json!({"image_url":"file:private-witness"}),
-    );
-    request.tool = "view_image".into();
-    let preview = crate::runtime::tool::view_image::ApprovalPreview {
-        owner: json!({"image_url":"file:///workspace/exact.png"}),
-        reviewer: json!({"image_url":"[local file URI redacted]"}),
-    };
-    let result = owner
-        .resolve_ask(
-            &snapshot,
-            &request,
-            Some(&preview),
-            &context.state,
-            &issuer(),
-            &context.cancellation,
-        )
-        .await
-        .unwrap();
-    assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
-    assert_eq!(result.0, Action::Deny);
-    assert_eq!(port.review_calls.load(Ordering::SeqCst), 0);
-    assert!(port.settled.load(Ordering::SeqCst));
 }
 
 #[tokio::test(start_paused = true)]

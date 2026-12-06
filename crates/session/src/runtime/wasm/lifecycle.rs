@@ -17,6 +17,9 @@ impl AgentLifecycle {
     pub fn component(&self) -> &str {
         &self.compiled.evidence_component
     }
+    pub(crate) fn supports_mutation_travel(&self) -> bool {
+        self.compiled.mutation_travel
+    }
     pub fn generation(&self, state: &crate::State) -> Result<u64, Error> {
         Ok(state.wasm_instances().slot(&self.compiled)?.generation)
     }
@@ -45,7 +48,7 @@ impl AgentLifecycle {
     /// Direct embedding must supply a separately admitted AgentInit subject,
     /// typed admission proof and execution identity, and persist its own intent.
     /// Session supplies these duties automatically before ordinary model sending.
-    pub async fn initialize(&self, mut invocation: ToolContext) -> Result<(), Error> {
+    pub async fn initialize(&self, mut invocation: ToolContext) -> Result<Vec<String>, Error> {
         invocation
             .ensure_admitted(Some(self.admission_identity()))
             .map_err(admission_error)?;
@@ -83,58 +86,147 @@ impl AgentLifecycle {
             .state
             .is_attached()
             .then(|| SessionBinding::from_state(invocation.state.clone()));
-        let dispatch = tracing::dispatcher::get_default(Clone::clone);
-        tokio::task::spawn_blocking(move || {
-            tracing::dispatcher::with_default(&dispatch, || {
-                let epoch = slot.cancellation.clone();
-                let ready = lease.ready();
-                slot.run(lease, |cached| {
-                    if ready {
-                        // A replacement inherits only the settled permission to
-                        // invoke. It never repeats the initialization export.
-                        return Ok(());
-                    }
-                    let result = compiled.run(
-                        cached,
-                        cancellation,
-                        epoch,
-                        Some(runtime),
-                        binding,
-                        Some(invocation),
-                        Some((String::new(), serde_json::json!({}))),
-                        |bindings, store, boundary| {
-                            store.data_mut().guest_observation = compiled
-                                .observation_scope(Phase::Init, None)
-                                .map(|scope| (scope, Phase::Init));
-                            let result = bindings.call_init(&mut *store).map_err(|error| {
-                                compiled.execution_failure(boundary, error, Phase::Init)
-                            })?;
-                            match result {
-                                InitResult::Ready => Ok(()),
-                                InitResult::Failed(error) => {
-                                    let failure = crate::runtime::execution::ToolFailure::failed(
-                                        error.code,
-                                        error.message,
-                                    );
-                                    failure.validate()?;
-                                    Err(Error::ToolFailure(failure))
-                                }
-                            }
+        let ingress = if compiled.session_script {
+            Some(references::Ingress::new(&invocation, &cancellation).await?)
+        } else {
+            None
+        };
+        let ready = lease.ready();
+        slot.run_actor(lease, &runtime, |actor, epoch| {
+            let invocation = invocation.clone();
+            let cancellation = cancellation.clone();
+            let runtime = runtime.clone();
+            async move {
+                if ready {
+                    // A replacement inherits only the settled permission to
+                    // invoke. It never repeats the initialization export.
+                    return (
+                        Ok(Vec::new()),
+                        super::actor::ActorOutcomeMeta {
+                            init_ready: true,
+                            poisoned: false,
+                            failure_evidence: None,
+                            recovery_cleanup: None,
                         },
                     );
-                    if let Some(instance) = cached.as_mut() {
-                        instance.init_ready = result.is_ok();
-                        // Guest-reported failure is terminal too. A later tool must
-                        // never silently recreate a store and repeat external effects.
-                        instance.poisoned |= result.is_err();
+                }
+                let reply = actor
+                    .init(
+                        cancellation.clone(),
+                        binding,
+                        invocation.clone(),
+                        ingress.clone(),
+                        runtime,
+                    )
+                    .await;
+                let reply = match reply {
+                    Ok(reply) => reply,
+                    Err(err) => {
+                        let failure_evidence = FailureEvidence::from_error(&err);
+                        return (
+                            Err(err),
+                            super::actor::ActorOutcomeMeta {
+                                init_ready: false,
+                                poisoned: true,
+                                failure_evidence,
+                                recovery_cleanup: None,
+                            },
+                        );
                     }
-                    result
-                })
+                };
+                let super::actor::InitReply {
+                    result,
+                    excluded_tools,
+                    mut meta,
+                } = reply;
+                let final_res = match result {
+                    Ok(Some(staged)) => {
+                        let commit_cancel = cancellation.child_token();
+                        let commit = staged.commit(&invocation, &commit_cancel);
+                        tokio::pin!(commit);
+                        tokio::select! {
+                            biased;
+                            _ = epoch.cancelled() => {
+                                commit_cancel.cancel();
+                                commit.await.map(|_| excluded_tools)
+                            }
+                            res = &mut commit => res.map(|_| excluded_tools),
+                        }
+                    }
+                    Ok(None) => Ok(excluded_tools),
+                    Err(err) => Err(err),
+                };
+                meta.init_ready = final_res.is_ok();
+                meta.poisoned |= final_res.is_err();
+                (final_res, meta)
+            }
+        })
+        .await
+    }
+
+    pub(crate) async fn travel_mutation(
+        &self,
+        state: &crate::State,
+        scope: super::MutationScope,
+        request: super::mutation_travel::TravelRequest,
+        cancellation: CancellationToken,
+    ) -> Result<TravelStepOutcome, Error> {
+        if !self.compiled.mutation_travel {
+            return Err(Error::wasm(
+                "Agent component does not support mutation travel for its ABI",
+            ));
+        }
+        let _ = state;
+        let compiled = self.compiled.clone();
+        let runtime = tokio::runtime::Handle::current();
+        let travel_scope = scope.clone();
+        let dispatch = tracing::dispatcher::get_default(Clone::clone);
+        let wit_result = tokio::task::spawn_blocking(move || {
+            tracing::dispatcher::with_default(&dispatch, || {
+                // Run travel in an isolated ephemeral instance so cold-recovered
+                // sessions work without init() and travel failures never poison
+                // the retained conversation slot.
+                let mut ephemeral: Option<Instance> = None;
+                compiled.run_with_instance(
+                    &mut ephemeral,
+                    cancellation,
+                    CancellationToken::new(),
+                    Some(runtime),
+                    None,
+                    None,
+                    None,
+                    |instance, boundary| {
+                        let st = instance.store.data_mut();
+                        st.mutation_scope = Some(travel_scope);
+                        st.operation_calls_remaining = 255;
+                        super::mutation_travel::call_travel_mutation(
+                            &instance.component_instance,
+                            &mut instance.store,
+                            compiled.abi.mutation(),
+                            request,
+                        )
+                        .map_err(|error| compiled.execution_failure(boundary, error, Phase::Travel))
+                    },
+                )
             })
         })
         .await
-        .map_err(|_| Error::lifecycle("initialization worker failed; effects may be unknown"))?
+        .map_err(|_| Error::wasm("WASM travel worker failed"))??;
+        let (intent, checkpoint, host_receipts, _) = scope.take_travel_outcome();
+        Ok(TravelStepOutcome {
+            wit_result,
+            intent,
+            checkpoint,
+            host_receipts,
+        })
     }
+}
+
+pub(crate) struct TravelStepOutcome {
+    pub(crate) wit_result: Result<(), super::mutation_travel::TravelFailure>,
+    pub(crate) intent: Option<super::mutation_scope::RegisteredIntent>,
+    pub(crate) checkpoint: Option<super::mutation_scope::SubmittedCheckpoint>,
+    pub(crate) host_receipts: Vec<crate::runtime::journal::HostEffectReceipt>,
 }
 
 pub(super) fn cleanup_init_processes(state: &mut RuntimeState) -> Result<(), Error> {
@@ -149,14 +241,20 @@ pub(super) fn cleanup_init_processes(state: &mut RuntimeState) -> Result<(), Err
     let Some(runtime) = state.runtime.clone() else {
         return Ok(());
     };
-    let handles: Vec<_> = state.process_grants.keys().copied().collect();
+    let handles: Vec<_> = state
+        .process_grants
+        .keys()
+        .chain(state.private_process_grants.keys())
+        .copied()
+        .collect();
     let started = Instant::now();
-    let result = runtime.block_on(async {
+    let result = block_on_host(&runtime, async {
         let mut failed = false;
         for id in handles {
             let handle =
                 microcrab_host_api::process::ProcessHandle(microcrab_host_api::HandleId(id));
-            if context.processes.owns_process(handle)
+            if (context.processes.owns_process(handle)
+                || context.processes.owns_private_process(handle))
                 && context
                     .processes
                     .release_process(handle, CancellationToken::new())
@@ -177,6 +275,7 @@ pub(super) fn cleanup_init_processes(state: &mut RuntimeState) -> Result<(), Err
     state.deadline += started.elapsed();
     if result.is_ok() {
         state.process_grants.clear();
+        state.private_process_grants.clear();
     }
     result
 }

@@ -87,6 +87,8 @@ struct Guest {
     package: String,
     module: String,
     component: String,
+    manifest_dir: PathBuf,
+    compose_auxiliary: Option<String>,
 }
 fn discover(metadata: &Value, selected: &BTreeSet<String>) -> Result<Vec<Guest>> {
     let members: BTreeSet<_> = metadata["workspace_members"]
@@ -136,6 +138,16 @@ fn discover(metadata: &Value, selected: &BTreeSet<String>) -> Result<Vec<Guest>>
             if !names.insert(component) {
                 return Err(format!("duplicate component name {component}").into());
             }
+            let manifest_path = package["manifest_path"]
+                .as_str()
+                .ok_or("package manifest_path missing")?;
+            let manifest_dir = Path::new(manifest_path)
+                .parent()
+                .ok_or("manifest_path missing parent")?
+                .to_path_buf();
+            let compose_auxiliary = package["metadata"]["microcrab"]["compose-auxiliary"]
+                .as_str()
+                .map(str::to_owned);
             guests.push(Guest {
                 package: name.to_owned(),
                 module: target["name"]
@@ -143,6 +155,8 @@ fn discover(metadata: &Value, selected: &BTreeSet<String>) -> Result<Vec<Guest>>
                     .ok_or("cdylib target name missing")?
                     .to_owned(),
                 component: component.to_owned(),
+                manifest_dir,
+                compose_auxiliary,
             });
         }
     }
@@ -221,9 +235,14 @@ pub(crate) fn run(args: impl Iterator<Item = String>) -> Result<()> {
     for guest in &guests {
         build.arg("-p").arg(&guest.package);
     }
+    // Profiles share composition scratch, published components and installation sources.
+    let aux_dir = target_dir.join("auxiliary");
+    let _lock = crate::build_auxiliary::lock_output(&aux_dir)?;
     execute(&mut build, "guest Cargo build")?;
 
     let profile = if options.release { "release" } else { "debug" };
+    let mut aux_cache: std::collections::BTreeMap<String, PathBuf> =
+        std::collections::BTreeMap::new();
     let mut components = Vec::new();
     // Stage every selected output before publishing any. Conversion or validation
     // failure cannot install a partly built selection or clobber a working file.
@@ -234,17 +253,36 @@ pub(crate) fn run(args: impl Iterator<Item = String>) -> Result<()> {
             .join(format!("{}.wasm", guest.module));
         let destination = target_dir.join(format!("{}.wasm", guest.component));
         let stage = Staged::new(&destination)?;
-        let mut convert = Command::new("wasm-tools");
-        convert
-            .args(["component", "new"])
-            .arg(&module)
-            .arg("-o")
-            .arg(&stage.path);
-        execute(&mut convert, "component conversion")?;
-        if options.validate || options.install.is_some() {
-            let mut validate = Command::new("wasm-tools");
-            validate.arg("validate").arg(&stage.path);
-            execute(&mut validate, "component validation")?;
+        if let Some(aux_name) = &guest.compose_auxiliary {
+            let aux_path = if let Some(existing) = aux_cache.get(aux_name) {
+                existing.clone()
+            } else {
+                let built = crate::build_auxiliary::build_to(aux_name, &aux_dir)?;
+                aux_cache.insert(aux_name.clone(), built.clone());
+                built
+            };
+            compose_guest_component(
+                &root,
+                &aux_dir,
+                guest,
+                aux_name,
+                &aux_path,
+                &module,
+                &stage.path,
+            )?;
+        } else {
+            let mut convert = Command::new("wasm-tools");
+            convert
+                .args(["component", "new"])
+                .arg(&module)
+                .arg("-o")
+                .arg(&stage.path);
+            execute(&mut convert, "component conversion")?;
+            if options.validate || options.install.is_some() {
+                let mut validate = Command::new("wasm-tools");
+                validate.args(["validate", "--features", "cm-async"]).arg(&stage.path);
+                execute(&mut validate, "component validation")?;
+            }
         }
         components.push((stage, destination));
     }
@@ -269,6 +307,108 @@ pub(crate) fn run(args: impl Iterator<Item = String>) -> Result<()> {
     }
     Ok(())
 }
+fn compose_guest_component(
+    root: &Path,
+    aux_dir: &Path,
+    guest: &Guest,
+    aux_name: &str,
+    aux_path: &Path,
+    module: &Path,
+    output: &Path,
+) -> Result<()> {
+    let work = aux_dir.join("work").join(&guest.component);
+    let wit_dir = work.join("wit");
+    let copy_wit = |src: &Path, rel: &str| -> Result<()> {
+        let dst = wit_dir.join(rel);
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let bytes = fs::read(src)?;
+        if fs::read(&dst).ok().as_deref() != Some(bytes.as_slice()) {
+            fs::write(&dst, bytes)?;
+        }
+        Ok(())
+    };
+    copy_wit(&guest.manifest_dir.join("wit/world.wit"), "world.wit")?;
+    copy_wit(&root.join("crates/agent/wit/wit/agent.wit"), "deps/agent/agent.wit")?;
+    copy_wit(
+        &root.join("crates/agent/wit/framed/agent.wit"),
+        "deps/agent-framed/agent.wit",
+    )?;
+    copy_wit(&root.join("crates/host/wit/host.wit"), "deps/host/host.wit")?;
+    copy_wit(&root.join("crates/session/wit/session.wit"), "deps/session/session.wit")?;
+    copy_wit(
+        &root
+            .join("crates/agent/auxiliary")
+            .join(aux_name)
+            .join("wit/world.wit"),
+        &format!("deps/{aux_name}/world.wit"),
+    )?;
+
+    let raw_component = work.join(format!("{}.raw.wasm", guest.component));
+    execute(
+        Command::new("wasm-tools")
+            .args(["component", "new"])
+            .arg(module)
+            .arg("-o")
+            .arg(&raw_component),
+        "guest raw component conversion",
+    )?;
+
+    let outer_world = format!("{}-outer", guest.component);
+    let outer_dummy = work.join(format!("{}.outer.dummy.wasm", guest.component));
+    execute(
+        Command::new("wasm-tools")
+            .args([
+                "component",
+                "embed",
+                "--dummy-names",
+                "legacy",
+                "--async-stackful",
+                "--world",
+                &outer_world,
+                "--encoding",
+                "utf8",
+            ])
+            .arg(&wit_dir)
+            .arg("-o")
+            .arg(&outer_dummy),
+        "guest outer dummy embed",
+    )?;
+
+    let outer_shell = work.join(format!("{}.outer.shell.wasm", guest.component));
+    execute(
+        Command::new("wasm-tools")
+            .args(["component", "new"])
+            .arg(&outer_dummy)
+            .arg("-o")
+            .arg(&outer_shell),
+        "guest outer shell conversion",
+    )?;
+
+    let outer_bytes = fs::read(&outer_shell)?;
+    let aux_bytes = fs::read(aux_path)?;
+    let raw_bytes = fs::read(&raw_component)?;
+    let composed = crate::compose::compose(&outer_bytes, &aux_bytes, &raw_bytes)?;
+    fs::write(output, composed)?;
+
+    execute(
+        Command::new("wasm-tools")
+            .args(["validate", "--features", "all"])
+            .arg(output),
+        "composed component validation",
+    )?;
+    execute(
+        Command::new("wasm-tools")
+            .args(["component", "targets"])
+            .arg(&wit_dir)
+            .args(["--world", &outer_world])
+            .arg(output),
+        "composed component WIT conformance",
+    )?;
+    Ok(())
+}
+
 pub(super) fn execute(command: &mut Command, stage: &str) -> Result<()> {
     // Inherit stdio: normal diagnostics remain visible and no child output pipe
     // is needed for build/conversion. Metadata is the sole structured capture.

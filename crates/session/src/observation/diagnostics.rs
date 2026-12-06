@@ -12,7 +12,7 @@ pub(crate) fn project_error(error: &crate::Error) -> ToolDiagnostic {
     let facts = FailureFacts::from_error(error);
     let (code, layer, phase) = match error {
         Error::Diagnostic(diagnostic) => {
-            let mut diagnostic = diagnostic.clone();
+            let mut diagnostic = diagnostic.as_ref().clone();
             diagnostic.reason = diagnostic
                 .reason
                 .as_ref()
@@ -120,6 +120,7 @@ pub enum DiagnosticLayer {
 #[serde(rename_all = "snake_case")]
 pub enum DiagnosticPhase {
     Unknown,
+    AgentInitialization,
     Validation,
     Authorization,
     HostOperation,
@@ -154,12 +155,13 @@ pub enum LimitOwner {
     ExecutionBuffers,
 }
 
-/// Allowlisted engine failures and typed runtime stops. A limit is the configured
-/// allowance for the failed operation, not measured fuel used or elapsed time.
+/// Allowlisted engine failures and typed runtime stops. A timeout records the
+/// configured allowance for the operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "cause", rename_all = "snake_case", deny_unknown_fields)]
 pub enum WasmFailure {
     Unreachable,
+    /// Historical diagnostic retained for reading existing execution records.
     OutOfFuel {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fuel_limit: Option<u64>,
@@ -248,6 +250,8 @@ pub struct ToolDiagnostic {
     pub wasm_failure: Option<WasmFailure>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decision_source: Option<PermissionDecisionSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_reason: Option<SafeDiagnosticReason>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -298,6 +302,7 @@ impl ToolDiagnostic {
             retryable: None,
             wasm_failure: None,
             decision_source: None,
+            user_reason: None,
         }
     }
     pub fn summary(&self) -> &str {
@@ -346,65 +351,6 @@ impl ToolDiagnostic {
             }
         }
     }
-    /// Conservative JSON bound for every public diagnostic. Enum strings are
-    /// selected independently at their largest encoded width, optional fields are
-    /// all present, and both timeout counters use their widest u64 representation.
-    pub(crate) fn max_result_bytes() -> usize {
-        Self::result_byte_bounds().0
-    }
-    pub(crate) fn max_context_result_bytes() -> usize {
-        Self::result_byte_bounds().1
-    }
-    fn result_byte_bounds() -> (usize, usize) {
-        static MAX: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
-        *MAX.get_or_init(|| {
-            use DiagnosticCode as C;
-            use DiagnosticLayer as L;
-            use DiagnosticOperation as O;
-            use DiagnosticPhase as P;
-            use EffectKnowledge as E;
-            use LimitOwner as W;
-            let codes = [C::InvalidArgument, C::PathOutsideRoot, C::Timeout, C::Cancelled, C::PermissionDenied,
-                C::Unsupported, C::Conflict, C::OutputLimit, C::NotFound, C::Io,
-                C::WasmTrap, C::WasmPoisoned, C::ToolFailed];
-            let owners = [W::RuntimeHostOperation, W::HostShell, W::ExecutionBuffers];
-            fn widest<T: Serialize>(values: &[T]) -> serde_json::Value {
-                values.iter().map(|value| serde_json::json!(value))
-                    .max_by_key(|value| value.to_string().len())
-                    .expect("closed diagnostic enum has at least one variant")
-            }
-            let summary = codes.iter().flat_map(|code| owners.iter().map(move |owner| {
-                let mut diagnostic = Self::new(*code, L::Runtime, P::Unknown);
-                diagnostic.limit_owner = Some(*owner);
-                diagnostic.summary().to_owned()
-            })).max_by_key(|summary| serde_json::json!(summary).to_string().len())
-                .expect("closed diagnostic summaries are nonempty");
-            // A control byte takes six JSON bytes, then its escape backslash is
-            // escaped again when the tool result becomes Context text. Reserve
-            // both occurrences (summary and reason) at that worst-case width.
-            let reason = "\u{1}".repeat(SafeDiagnosticReason::MAX_BYTES);
-            let summary = if serde_json::json!(&reason).to_string().len() > serde_json::json!(&summary).to_string().len() { reason.clone() } else { summary };
-            let envelope = serde_json::json!({"error":summary,"diagnostic":{
-                "code":widest(&codes), "layer":widest(&[L::Runtime,L::Host,L::Guest]),
-                "phase":widest(&[P::Unknown,P::Validation,P::Authorization,P::HostOperation,P::GuestExecution,P::OutputValidation]),
-                "effects":widest(&[E::Unknown,E::NotStarted,E::MayHaveOccurred,E::Committed]),
-                "operation_effects":widest(&[E::Unknown,E::NotStarted,E::MayHaveOccurred,E::Committed]),
-                "operation":widest(&[O::Shell,O::Read,O::Write,O::Glob,O::Grep,O::CacheCapture,O::Resource,O::Job]),
-                "requested_timeout_ms":u64::MAX, "effective_timeout_ms":u64::MAX,
-                "limit_owner":widest(&owners), "evidence_id":u64::MAX, "retryable":false,
-                "reason":reason, "json_line":u64::MAX, "json_column":u64::MAX,
-                "decision_source":widest(&[PermissionDecisionSource::ActionReview, PermissionDecisionSource::User,
-                    PermissionDecisionSource::Timeout, PermissionDecisionSource::Unavailable, PermissionDecisionSource::Interaction]),
-                // Reserve the widest cause name and widest budget field independently.
-                "wasm_failure":{
-                    "cause":serde_json::json!(WasmFailure::BadConversionToInteger)["cause"],
-                    "wall_timeout_ms":u64::MAX
-                }
-            }}).to_string();
-            let context_bytes = serde_json::json!(&envelope).to_string().len() - 2;
-            (envelope.len(), context_bytes)
-        })
-    }
     pub fn result_json(&self) -> String {
         Observation {
             kind: ObservationKind::ToolDiagnostic,
@@ -412,7 +358,16 @@ impl ToolDiagnostic {
             failure: Some(self.failure_class()),
         }
         .trace();
-        serde_json::json!({"error":self.summary(),"diagnostic":self}).to_string()
+        let error_text: std::borrow::Cow<'_, str> = match (self.code, self.decision_source, &self.user_reason) {
+            (DiagnosticCode::PermissionDenied, Some(PermissionDecisionSource::User), Some(user)) => {
+                std::borrow::Cow::Owned(format!("The user denied the operation: {}", user.as_str()))
+            }
+            (_, _, Some(user)) => {
+                std::borrow::Cow::Owned(format!("{}: {}", self.summary(), user.as_str()))
+            }
+            _ => std::borrow::Cow::Borrowed(self.summary()),
+        };
+        serde_json::json!({"error": error_text, "diagnostic": self}).to_string()
     }
 }
 impl std::fmt::Display for ToolDiagnostic {
@@ -426,7 +381,7 @@ impl std::error::Error for ToolDiagnostic {}
 mod tests {
     use super::*;
     #[test]
-    fn bounded_reasons_reserve_both_json_escape_layers_and_keep_old_bytes() {
+    fn bounded_reasons_roundtrip_escaped_text_and_keep_old_bytes() {
         let legacy =
             r#"{"code":"tool_failed","layer":"runtime","phase":"unknown","effects":"unknown"}"#;
         let old: ToolDiagnostic = serde_json::from_str(legacy).unwrap();
@@ -441,12 +396,8 @@ mod tests {
             diagnostic.json_line = Some(u64::MAX);
             diagnostic.json_column = Some(u64::MAX);
             assert_eq!(diagnostic.summary(), reason);
-            let result = diagnostic.result_json();
-            assert!(result.len() <= ToolDiagnostic::max_result_bytes());
-            assert!(
-                serde_json::json!(result).to_string().len() - 2
-                    <= ToolDiagnostic::max_context_result_bytes()
-            );
+            let result: serde_json::Value = serde_json::from_str(&diagnostic.result_json()).unwrap();
+            assert_eq!(result["diagnostic"]["reason"], reason);
         }
         assert!(
             serde_json::from_value::<SafeDiagnosticReason>(serde_json::json!("x".repeat(2049)))
@@ -474,69 +425,6 @@ mod tests {
         let diagnostic = crate::Error::Json(source).tool_diagnostic();
         assert!(diagnostic.summary().contains("invalid type"));
         assert!(!diagnostic.result_json().contains("private-secret"));
-    }
-
-    #[test]
-    fn diagnostic_result_reservation_covers_all_summary_branches_and_optional_fields() {
-        use DiagnosticCode as C;
-        let codes = [
-            C::InvalidArgument,
-            C::PathOutsideRoot,
-            C::Timeout,
-            C::Cancelled,
-            C::PermissionDenied,
-            C::Unsupported,
-            C::Conflict,
-            C::OutputLimit,
-            C::NotFound,
-            C::Io,
-            C::WasmTrap,
-            C::WasmPoisoned,
-            C::ToolFailed,
-        ];
-        for code in codes {
-            for owner in [
-                None,
-                Some(LimitOwner::RuntimeHostOperation),
-                Some(LimitOwner::HostShell),
-                Some(LimitOwner::ExecutionBuffers),
-            ] {
-                let mut diagnostic = ToolDiagnostic::new(
-                    code,
-                    DiagnosticLayer::Runtime,
-                    DiagnosticPhase::OutputValidation,
-                );
-                diagnostic.effects = EffectKnowledge::MayHaveOccurred;
-                diagnostic.operation_effects = Some(EffectKnowledge::MayHaveOccurred);
-                diagnostic.operation = Some(DiagnosticOperation::CacheCapture);
-                diagnostic.requested_timeout_ms = Some(u64::MAX);
-                diagnostic.effective_timeout_ms = Some(u64::MAX);
-                diagnostic.limit_owner = owner;
-                diagnostic.evidence_id = Some(u64::MAX);
-                diagnostic.retryable = Some(false);
-                for operation in [DiagnosticOperation::CacheCapture, DiagnosticOperation::Job] {
-                    diagnostic.operation = Some(operation);
-                    for wasm_failure in [
-                        None,
-                        Some(WasmFailure::BadConversionToInteger),
-                        Some(WasmFailure::OutOfFuel {
-                            fuel_limit: Some(u64::MAX),
-                        }),
-                        Some(WasmFailure::WallDeadline {
-                            wall_timeout_ms: Some(u64::MAX),
-                        }),
-                    ] {
-                        diagnostic.wasm_failure = wasm_failure;
-                        let result = diagnostic.result_json();
-                        assert!(result.len() <= ToolDiagnostic::max_result_bytes());
-                        assert!(
-                            serde_json::json!(result).to_string().len() - 2
-                                <= ToolDiagnostic::max_context_result_bytes()
-                        );
-                    }
-                }
-            }
-        }
     }
 
     #[test]

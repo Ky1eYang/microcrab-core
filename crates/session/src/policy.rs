@@ -50,6 +50,7 @@ pub enum PermissionError {
         revision: u64,
         source_kind: crate::observation::diagnostics::PermissionDecisionSource,
         reason: crate::observation::diagnostics::SafeDiagnosticReason,
+        user_reason: Option<crate::observation::diagnostics::SafeDiagnosticReason>,
     },
     #[error("admitted invocation has already entered tool execution")]
     AlreadyDispatched,
@@ -67,7 +68,7 @@ impl PermissionError {
             DiagnosticCode, DiagnosticLayer, DiagnosticPhase, SafeDiagnosticReason, ToolDiagnostic,
         };
         match self {
-            Self::SettledDenied { source_kind, reason, .. } => {
+            Self::SettledDenied { source_kind, reason, user_reason, .. } => {
                 use crate::observation::diagnostics::EffectKnowledge;
                 let mut diagnostic = ToolDiagnostic::new(
                     DiagnosticCode::PermissionDenied,
@@ -75,9 +76,10 @@ impl PermissionError {
                     DiagnosticPhase::Authorization,
                 );
                 diagnostic.reason = Some(reason);
+                diagnostic.user_reason = user_reason;
                 diagnostic.decision_source = Some(source_kind);
                 diagnostic.effects = EffectKnowledge::NotStarted;
-                crate::Error::Diagnostic(diagnostic)
+                crate::Error::diagnostic(diagnostic)
             }
             Self::Denied
             | Self::PolicyDenied { .. }
@@ -89,7 +91,7 @@ impl PermissionError {
                     DiagnosticPhase::Authorization,
                 );
                 diagnostic.reason = Some(SafeDiagnosticReason::new(&self.to_string()));
-                crate::Error::Diagnostic(diagnostic)
+                crate::Error::diagnostic(diagnostic)
             }
             Self::Cancelled => crate::Error::Cancelled,
             other => crate::Error::config_with_private(other.public_reason(), other.to_string()),
@@ -177,6 +179,8 @@ pub struct PermissionController {
     adapter: Arc<dyn SessionPermission>,
     services: RwLock<Option<ReviewServices>>,
     session_id: RwLock<Option<String>>,
+    project_id: RwLock<Option<String>>,
+    delegated_grants: RwLock<Vec<DelegatedGrant>>,
     session_closed: RwLock<Option<Arc<std::sync::atomic::AtomicBool>>>,
     grant_persistence: RwLock<Option<Arc<dyn FutureGrantPersistence>>>,
     grant_reserved: std::sync::atomic::AtomicBool,
@@ -215,6 +219,8 @@ impl PermissionController {
             adapter,
             services: RwLock::new(None),
             session_id: RwLock::new(None),
+            project_id: RwLock::new(None),
+            delegated_grants: RwLock::new(Vec::new()),
             session_closed: RwLock::new(None),
             grant_persistence: RwLock::new(None),
             grant_reserved: std::sync::atomic::AtomicBool::new(false),
@@ -454,6 +460,101 @@ impl PermissionController {
             .one_shot_auditor = auditor;
         Ok(())
     }
+    pub fn identity(&self) -> u64 {
+        self.identity
+    }
+    pub fn bind_project_id(&self, id: Option<&str>) -> Result<(), PermissionError> {
+        if let Some(id) = id
+            && (id.is_empty() || id.len() > 256)
+        {
+            return Err(PermissionError::InvalidConfiguration(
+                "invalid permission project identity".into(),
+            ));
+        }
+        *self
+            .project_id
+            .write()
+            .map_err(|_| PermissionError::Unavailable)? = id.map(str::to_owned);
+        Ok(())
+    }
+    pub fn project_id(&self) -> Option<String> {
+        self.project_id.read().ok().and_then(|p| p.clone())
+    }
+    pub fn delegated_grants(&self) -> Result<Vec<DelegatedGrant>, PermissionError> {
+        self.delegated_grants
+            .read()
+            .map(|g| g.clone())
+            .map_err(|_| PermissionError::Unavailable)
+    }
+    pub fn install_delegated_grant(&self, grant: DelegatedGrant) -> Result<PolicySnapshot, PermissionError> {
+        validate_delegated_grant(&grant)
+            .map_err(|e| PermissionError::InvalidConfiguration(e.to_string()))?;
+        let mut policy = self
+            .policy
+            .write()
+            .map_err(|_| PermissionError::InvalidConfiguration("policy lock unavailable".into()))?;
+        self.ensure_not_reserved()?;
+        let mut grants = self
+            .delegated_grants
+            .write()
+            .map_err(|_| PermissionError::Unavailable)?;
+        if grants.len() >= 16 && !grants.iter().any(|g| g.grant_id == grant.grant_id) {
+            return Err(PermissionError::InvalidConfiguration(
+                "delegated grant capacity exceeded".into(),
+            ));
+        }
+        let revision = policy
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| PermissionError::InvalidConfiguration("revision exhausted".into()))?;
+        if let Some(existing) = grants.iter_mut().find(|g| g.grant_id == grant.grant_id) {
+            *existing = grant;
+        } else {
+            grants.push(grant);
+        }
+        policy.revision = revision;
+        self.changed.send_replace(());
+        Ok(policy.clone())
+    }
+    pub fn replace_child_policy(
+        &self,
+        expected_revision: u64,
+        overrides: Vec<Permission>,
+        revoke_grant_ids: &[String],
+    ) -> Result<(PolicySnapshot, Vec<DelegatedGrant>), PermissionError> {
+        let mut policy = self
+            .policy
+            .write()
+            .map_err(|_| PermissionError::InvalidConfiguration("policy lock unavailable".into()))?;
+        self.ensure_not_reserved()?;
+        if policy.revision != expected_revision {
+            return Err(PermissionError::StalePolicy);
+        }
+        let mut next = policy.config.clone();
+        next.overrides = overrides;
+        validate(&next).map_err(|e| PermissionError::InvalidConfiguration(e.to_string()))?;
+        let mut grants = self
+            .delegated_grants
+            .write()
+            .map_err(|_| PermissionError::Unavailable)?;
+        for id in revoke_grant_ids {
+            if let Some(grant) = grants.iter_mut().find(|g| &g.grant_id == id) {
+                grant.revoked = true;
+            }
+        }
+        let revision = policy
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| PermissionError::InvalidConfiguration("revision exhausted".into()))?;
+        *policy = PolicySnapshot {
+            revision,
+            config: next,
+        };
+        let snapshot = policy.clone();
+        let current_grants = grants.clone();
+        self.changed.send_replace(());
+        Ok((snapshot, current_grants))
+    }
     pub fn snapshot(&self) -> Result<PolicySnapshot, PermissionError> {
         self.policy
             .read()
@@ -575,7 +676,7 @@ impl PermissionController {
         &self,
         snapshot: &PolicySnapshot,
         request: &PermissionRequest,
-        preview: Option<&crate::runtime::tool::view_image::ApprovalPreview>,
+        tool_description: Option<&str>,
         state: &crate::State,
         issuer: &crate::context::Content,
         cancellation: &CancellationToken,
@@ -609,11 +710,7 @@ impl PermissionController {
         };
         // Opening the lease-backed interaction precedes review. No executor can
         // therefore be bypassed by even a valid automatic reviewer Allow.
-        let owner_request = preview.map(|preview| PermissionRequest {
-            arguments: preview.owner.clone(),
-            ..request.clone()
-        });
-        let owner_request = owner_request.as_ref().unwrap_or(request);
+        let owner_request = request;
         let interaction = match self
             .adapter
             .open_interaction(owner_request, &attribution)
@@ -626,14 +723,23 @@ impl PermissionController {
                 deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(120),
             }),
         };
+        let is_delegated_grant_start = request.subject.is_tool()
+            && request.tool == "delegate"
+            && request
+                .arguments
+                .get("auto_allow")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|rules| !rules.is_empty());
         let review_cancellation = cancellation.child_token();
         let _cancel_review = crate::utils::cancel::CancelOnDrop(review_cancellation.clone());
-        let review_enabled = snapshot.config.review
+        let review_enabled = !is_delegated_grant_start
+            && snapshot.config.review
             && services
                 .as_ref()
                 .is_some_and(|services| services.one_shot_executor.is_some());
         let review = async {
-            if snapshot.config.review
+            if !is_delegated_grant_start
+                && snapshot.config.review
                 && let Some(ReviewServices {
                     client,
                     review_client,
@@ -648,11 +754,12 @@ impl PermissionController {
                     state,
                     issuer,
                     request,
-                    preview.map(|preview| &preview.reviewer),
+                    tool_description,
+                    None,
                     &review_cancellation,
                 )
                 .await
-            } else if snapshot.config.review {
+            } else if snapshot.config.review && !is_delegated_grant_start {
                 Err(PermissionError::Unavailable)
             } else {
                 std::future::pending().await
@@ -671,7 +778,14 @@ impl PermissionController {
                     review_cancellation.cancel();
                     if !review_done && review_enabled { let _ = (&mut review).await; }
                     let answer = answer?;
-                    if answer.action == Action::Ask || answer.reason.len() > 512 {
+                    if answer.action == Action::Ask
+                        || answer.reason.len() > 512
+                        || (answer.action == Action::Allow && answer.user_reason.is_some())
+                        || answer
+                            .user_reason
+                            .as_deref()
+                            .is_some_and(|r| validate_user_reason(r).is_err())
+                    {
                         return Ok((Action::Deny, None, None, Some(interaction::Denial::invalid_reply())));
                     }
                     let denial = (answer.action != Action::Allow).then(|| interaction::Denial::from_reply(&answer, None, state));
@@ -682,9 +796,6 @@ impl PermissionController {
                     let received_at=tokio::time::Instant::now();
                     if let Ok(result) = result
                         && result.action != Action::Ask
-                        // A redacted source preview cannot support an informed
-                        // automatic Allow. An explicit policy or owner can still allow.
-                        && (preview.is_none() || result.action != Action::Allow)
                         && received_at < initial_deadline
                     {
                         validate_review_result(&result, request).map_err(|e| PermissionError::InvalidConfiguration(e.to_string()))?;

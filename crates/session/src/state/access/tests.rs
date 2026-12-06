@@ -1,11 +1,12 @@
 //! Projection refresh and hook commits are atomic; previews never call user code.
 use super::*;
-use crate::state::reference::{DynReference, Reference, ReferenceContent, ReferenceInfo};
+use crate::state::reference::{
+    DynReference, Reference, ReferenceCapabilities, ReferenceContent, ReferenceEntry, ReferenceError,
+    ReferenceProjection,
+};
+use async_trait::async_trait;
 use std::sync::atomic::{AtomicUsize, Ordering};
-
-#[derive(Debug, thiserror::Error)]
-#[error("projection failed")]
-struct ProjectionError;
+use tokio_util::sync::CancellationToken;
 
 struct Projection {
     kind: &'static str,
@@ -13,26 +14,42 @@ struct Projection {
     fail: Arc<AtomicBool>,
     calls: Arc<AtomicUsize>,
 }
+
+#[async_trait]
 impl Reference for Projection {
-    type Error = ProjectionError;
     fn kind(&self) -> &str {
         self.kind
     }
-    async fn load(&self) -> Result<(), Self::Error> {
+
+    fn capabilities(&self) -> ReferenceCapabilities {
+        ReferenceCapabilities::read_only()
+    }
+
+    async fn load(&self, _cancel: CancellationToken) -> Result<(), ReferenceError> {
         Ok(())
     }
-    fn list(&self) -> Result<Vec<ReferenceInfo>, Self::Error> {
+
+    fn list(&self) -> Result<Vec<ReferenceEntry>, ReferenceError> {
         Ok(vec![])
     }
-    fn read(&self, _: &str) -> Result<Option<ReferenceContent>, Self::Error> {
-        Ok(None)
-    }
-    fn change(&self) -> Result<Option<Value>, Self::Error> {
+
+    fn projections(&self) -> Result<ReferenceProjection, ReferenceError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         if self.fail.load(Ordering::SeqCst) {
-            return Err(ProjectionError);
+            return Err(ReferenceError::failed("projection failed"));
         }
-        Ok(self.value.lock().unwrap().clone())
+        Ok(ReferenceProjection {
+            exact: self.value.lock().unwrap().clone(),
+            short_model: None,
+        })
+    }
+
+    async fn expand(
+        &self,
+        _: &str,
+        _cancel: CancellationToken,
+    ) -> Result<Option<ReferenceContent>, ReferenceError> {
+        Ok(None)
     }
 }
 fn projection(kind: &'static str, value: Value) -> Projection {
@@ -217,32 +234,47 @@ async fn immediate_hook_commits_preserve_owned_keys_and_terminal_policy_is_exter
     assert_eq!(state.variables(), json!({"terminal":true}));
 }
 
-#[test]
-fn bounded_custom_candidate_rejection_preserves_committed_variables() {
-    let state = State::new(Limits::default());
-    state
-        .apply_change(VariablesChange {
-            scoped_set: vec![],
-            set: Map::from_iter([("keep".into(), json!("committed"))]),
-            remove: vec![],
-        })
+#[tokio::test]
+async fn large_custom_candidate_and_prepared_secret_commit_together() {
+    let (state, _endpoint) = State::new(Limits {
+        max_context_bytes: 64,
+        ..Limits::default()
+    })
+    .bind_writer(
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let large = json!("x".repeat(2 * 1024 * 1024 + 1));
+    let before = state.inspection().unwrap().witness;
+    let commit = state
+        .change_checked(
+            VariablesChange {
+                set: Map::from_iter([("large".into(), large.clone())]),
+                ..Default::default()
+            },
+            before.clone(),
+        )
+        .await
         .unwrap();
-    let committed = state.variables();
-    state.update(|snapshot| snapshot.limits.max_context_bytes = 64);
-    let error = state
-        .apply_change(VariablesChange {
-            scoped_set: vec![],
-            set: Map::from_iter([("large".into(), json!("x".repeat(256)))]),
-            remove: vec!["keep".into()],
-        })
-        .unwrap_err();
-    let Error::Limit(limit) = error else {
-        panic!("expected custom byte limit")
-    };
-    assert_eq!(limit.kind, crate::LimitKind::CustomVariableBytes);
-    assert_eq!(limit.budget_bytes, Some(64));
-    assert!(!limit.is_pre_effect());
-    assert_eq!(state.variables(), committed);
+    assert_eq!(commit.before, before);
+    assert!(commit.changed);
+
+    let secret = state
+        .prepare_secret_write(std::collections::BTreeMap::from([(
+            "token".into(),
+            "PRIVATE_FIXTURE".into(),
+        )]))
+        .await
+        .unwrap();
+    assert!(state.extract("token").is_none());
+    let secret_commit = secret.commit().unwrap();
+    assert_eq!(secret_commit.before, commit.after);
+    assert!(secret_commit.changed);
+    assert_eq!(state.extract("large"), Some(large));
+    assert_eq!(state.extract("token"), Some(json!("{{secret:token}}")));
+    let saved = serde_json::to_value(state.recovery_snapshot()).unwrap();
+    assert!(saved["variables"].get("token").is_none());
+    assert!(saved["variable_metadata"].get("token").is_none());
 }
 
 #[test]
@@ -316,7 +348,7 @@ async fn committed_references_are_readable_by_auditors_but_never_custom_extracti
 }
 
 #[test]
-fn preloaded_reference_replacement_is_atomic_bounded_and_preserves_other_kinds() {
+fn preloaded_reference_replacement_is_atomic_and_preserves_other_kinds() {
     let state = State::new(Limits::default());
     state
         .install_references(
@@ -355,17 +387,13 @@ fn preloaded_reference_replacement_is_atomic_bounded_and_preserves_other_kinds()
             .is_err()
     );
     assert_eq!(state.extract("collision"), Some(json!(7)));
-    let before = state.view().unwrap();
     state.update(|snapshot| snapshot.limits.max_context_bytes = 256);
-    assert!(
-        state
-            .replace_reference(
-                DynReference::new(projection("skills", json!("x".repeat(1024)))).unwrap()
-            )
-            .is_err()
-    );
-    assert_eq!(state.view().unwrap(), before);
-    state.update(|snapshot| snapshot.limits = Limits::default());
+    let large = json!("x".repeat(1024));
+    state
+        .replace_reference(DynReference::new(projection("skills", large.clone())).unwrap())
+        .unwrap();
+    assert_eq!(state.view().unwrap()["skills"], large);
+    assert_eq!(state.view().unwrap()["memory"], json!(["keep"]));
     let empty = projection("skills", Value::Null);
     *empty.value.lock().unwrap() = None;
     state
@@ -586,7 +614,7 @@ fn scopes_are_one_name_with_pure_values_and_separate_metadata() {
 }
 
 #[test]
-fn invisible_writes_reject_reserved_reference_duplicate_invalid_scope_and_budget_atomically() {
+fn invisible_writes_reject_invalid_changes_atomically_and_accept_large_values() {
     use microcrab_protocol::VariablePersistence::{Ephemeral, Persisted};
     let state = State::new(Limits::default());
     state
@@ -622,11 +650,19 @@ fn invisible_writes_reject_reserved_reference_duplicate_invalid_scope_and_budget
     let mut invalid = scoped("retained", json!(2), Ephemeral);
     invalid.scoped_set[0].visibility = microcrab_protocol::VariableVisibility::Visible;
     assert!(state.apply_change(invalid).is_err());
-    let mut oversized = scoped("large", json!("x".repeat(2 * 1024 * 1024)), Ephemeral);
-    oversized.remove.push("retained".into());
-    assert!(state.apply_change(oversized).is_err());
     assert_eq!(state.view_all().unwrap()["retained"], 1);
     assert_eq!(state.view().unwrap()["session"]["variables_revision"], 1);
+
+    let large = json!("x".repeat(2 * 1024 * 1024 + 1));
+    let mut change = scoped("large", large.clone(), Ephemeral);
+    change.remove.push("retained".into());
+    state.apply_change(change).unwrap();
+    let all = state.view_all().unwrap();
+    assert!(all.get("retained").is_none());
+    assert_eq!(all["large"], large);
+    let model = state.model_variables().unwrap();
+    assert!(model.get("large").is_none());
+    assert_eq!(model["session"]["variables_revision"], 2);
 }
 
 #[test]
@@ -748,6 +784,7 @@ fn initialization_evidence_is_invisible_persisted_and_owned_by_session() {
             attempt: 1,
             status: AgentInitStatus::Intent,
             cache_points: vec![],
+            excluded_tools: vec![],
         });
         // Historical custom entries must not shadow authoritative lifecycle facts.
         snapshot.variables = serde_json::from_value(json!({

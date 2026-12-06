@@ -117,6 +117,7 @@ mod tests {
     impl Tool for External {
         fn definition(&self) -> ToolDefinition {
             ToolDefinition {
+                attachment_types: Vec::new(),
                 name: "fixture_external".into(),
                 description: "same schema, different registration".into(),
                 parameters: json!({"type": "object"}),

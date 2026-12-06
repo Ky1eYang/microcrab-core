@@ -2,10 +2,7 @@
 use super::journal::RoundContinuation;
 use super::tool::{
     DialogueReplyOwner, DialogueReplyRegistration, ToolContext, ToolRegistration, ToolRegistry,
-    view_image,
 };
-
-mod image_media;
 pub(crate) mod permissions;
 use crate::ModelEvent;
 use crate::boundary::Boundary;
@@ -88,6 +85,8 @@ pub trait RuntimeHandler: Send + Sync {
 
 pub struct Runtime {
     tools: Arc<std::sync::RwLock<permissions::AppliedCatalog>>,
+    #[cfg(feature = "wasm")]
+    provisioned_wasm: Vec<Arc<dyn super::tool::Tool>>,
     controls:
         std::sync::RwLock<Option<std::sync::Weak<dyn super::tool::switch_mode::SessionControl>>>,
     reply_owner: std::sync::OnceLock<std::sync::Weak<dyn DialogueReplyOwner>>,
@@ -100,6 +99,14 @@ impl Runtime {
         tools: Vec<ToolRegistration>,
         permission: Arc<dyn SessionPermission>,
     ) -> Result<Self, Error> {
+        #[cfg(feature = "wasm")]
+        let provisioned_wasm: Vec<Arc<dyn super::tool::Tool>> = tools
+            .iter()
+            .filter_map(|registration| match registration {
+                ToolRegistration::Wasm(tool) => Some(tool.clone()),
+                _ => None,
+            })
+            .collect();
         let tools = ToolRegistry::new(tools)?;
         let initial_overrides = permission.initial_overrides();
         let controller = Arc::new(crate::policy::PermissionController::new(permission));
@@ -124,6 +131,8 @@ impl Runtime {
             tools: Arc::new(std::sync::RwLock::new(permissions::AppliedCatalog::new(
                 tools,
             ))),
+            #[cfg(feature = "wasm")]
+            provisioned_wasm,
             controls: std::sync::RwLock::new(None),
             reply_owner: std::sync::OnceLock::new(),
             permission: controller,
@@ -222,6 +231,7 @@ impl Runtime {
             .await
             .map_err(|e| PermissionError::InvalidConfiguration(e.diagnostic_reason()))?;
         let snapshot = self.permission.snapshot()?;
+        invocation.tool_description = registry.tool_description(&call.name).map(str::to_owned);
         let request = PermissionRequest {
             subject: invocation.subject.clone(),
             session_id: invocation.session_id.clone(),
@@ -310,6 +320,10 @@ impl Runtime {
             ));
         }
         let snapshot = self.permission.snapshot()?;
+        invocation.tool_description = Some(
+            "Initialize the registered WASM agent component within its declared host import scope."
+                .into(),
+        );
         let request = PermissionRequest {
             subject: invocation.subject.clone(),
             session_id: invocation.session_id.clone(),
@@ -368,6 +382,11 @@ impl Runtime {
     ) {
         *self.controls.write().unwrap_or_else(|e| e.into_inner()) = Some(control);
     }
+    pub(crate) fn delegate_executor(
+        &self,
+    ) -> Option<Arc<dyn super::tool::delegate::DelegateExecutor>> {
+        self.delegate.clone()
+    }
     pub(crate) fn bind_dialogue_reply_owner(&self, owner: std::sync::Weak<dyn DialogueReplyOwner>) {
         // Runtime is moved into a single Session; there is no public rebinding path.
         let _ = self.reply_owner.set(owner);
@@ -382,7 +401,7 @@ impl Runtime {
             .as_ref()
             .and_then(std::sync::Weak::upgrade)
     }
-    fn registry(&self) -> Arc<ToolRegistry> {
+    pub(crate) fn registry(&self) -> Arc<ToolRegistry> {
         self.tools
             .read()
             .unwrap_or_else(|error| error.into_inner())
@@ -441,6 +460,78 @@ impl Runtime {
     pub(crate) fn wasm_lifecycles(&self) -> Vec<super::wasm::AgentLifecycle> {
         self.registry().wasm_lifecycles()
     }
+    #[cfg(feature = "wasm")]
+    pub(crate) fn provisioned_wasm(&self) -> &[Arc<dyn super::tool::Tool>] {
+        &self.provisioned_wasm
+    }
+    #[cfg(feature = "wasm")]
+    pub(crate) fn has_excluded_wasm_tools(&self, component_identity: &str) -> bool {
+        let registry = self.registry();
+        self.provisioned_wasm.iter().any(|tool| {
+            tool.wasm_lifecycle()
+                .is_some_and(|lifecycle| lifecycle.admission_identity() == component_identity)
+                && registry.origin(&tool.definition().name).is_none()
+        })
+    }
+    #[cfg(feature = "wasm")]
+    pub(crate) fn apply_init_excluded_tools(
+        &self,
+        component_identity: &str,
+        excluded: &std::collections::BTreeSet<String>,
+        agent: Option<&crate::AgentInfo>,
+        selected_mode: Option<&str>,
+    ) -> Result<Arc<ToolRegistry>, Error> {
+        let registry = Arc::new(
+            self.registry()
+                .with_wasm_tools_for_component(component_identity, &self.provisioned_wasm)?
+                .excluding_wasm_tools(component_identity, excluded)?,
+        );
+        let provider = registry.provider_defaults()?;
+        let guest = agent
+            .and_then(|agent| {
+                agent
+                    .modes
+                    .iter()
+                    .find(|mode| Some(mode.name.as_str()) == selected_mode)
+            })
+            .map(|mode| mode.permissions.as_slice())
+            .unwrap_or(&[]);
+        let agent_name = agent.map_or("", |agent| agent.name.as_str());
+        let mut published = false;
+        for _ in 0..3 {
+            let policy = self
+                .permission
+                .tool_config_for_mode(
+                    &registry.origins(),
+                    &provider,
+                    guest,
+                    agent_name,
+                    selected_mode.unwrap_or(""),
+                )
+                .map_err(|error| {
+                    Error::config_with_private(error.public_reason(), error.to_string())
+                })?;
+            match self.publish_catalog(registry.clone(), provider.clone(), policy) {
+                Ok(()) => {
+                    published = true;
+                    break;
+                }
+                Err(crate::policy::PermissionError::StalePolicy) => continue,
+                Err(error) => {
+                    return Err(Error::config_with_private(
+                        error.public_reason(),
+                        error.to_string(),
+                    ));
+                }
+            }
+        }
+        if !published {
+            return Err(Error::config(
+                "permission policy changed during init tool publication",
+            ));
+        }
+        Ok(registry)
+    }
     pub fn definitions(&self) -> Vec<ToolDefinition> {
         self.registry().definitions()
     }
@@ -466,9 +557,9 @@ impl Runtime {
         let limits = state.snapshot().limits;
         limits.validate()?;
         super::execution::job::require_current_definition(context.frozen_tools())?;
-        view_image::require_current_definition(context.frozen_tools())?;
         let turn = cancellation.child_token();
         let _cancel = CancelOnDrop(turn.clone());
+        state.refresh_writable_references(turn.clone()).await?;
         self.run_turn(
             state,
             context,
@@ -504,30 +595,6 @@ impl Runtime {
         })
     }
 
-    /// Ask the embedding owner for one more block. `Ok(false)` means the owner
-    /// declined or the embedding has no callback; the caller then keeps its
-    /// existing recoverable-continuation path instead of dispatching effects.
-    async fn confirm_checkpoint<R: RoundRecorder>(
-        &self,
-        recorder: &R,
-        state: &State,
-        kind: crate::budget::ConfirmationKind,
-        used: usize,
-        block: usize,
-        cancellation: &CancellationToken,
-    ) -> Result<bool, Error> {
-        let exhaustion = recorder.round_exhaustion();
-        if matches!(exhaustion, crate::budget::Exhaustion::Stop) {
-            return Ok(false);
-        }
-        let request = self.confirmation_request(state, kind, used, block)?;
-        let decision = exhaustion.resolve(request, cancellation.clone()).await?;
-        if cancellation.is_cancelled() {
-            return Err(Error::Cancelled);
-        }
-        Ok(decision == crate::budget::RoundLimitDecision::Continue)
-    }
-
     #[expect(
         clippy::too_many_arguments,
         reason = "The turn loop forwards independently borrowed Context, model, audit, recorder and cancellation owners"
@@ -543,17 +610,26 @@ impl Runtime {
         continuation: Option<RoundContinuation>,
         events: Option<mpsc::Sender<ModelEvent>>,
     ) -> Result<TurnOutcome, Error> {
-        // Renewable consumption checkpoints may raise the Context budget mid-turn,
-        // so this copy is refreshed after an explicit grant.
         recorder.set_model_retry_ready(false);
-        let mut limits = state.snapshot().limits;
+        let limits = state.snapshot().limits;
+        let mut next_output_tokens = None;
         if let Some(settled) = continuation
             .as_ref()
             .filter(|value| !value.request_prepared && !value.state_observation_pending)
         {
-            recorder
-                .compact_boundary(context, Some(settled.clone()), false, &cancellation)
+            let output_tokens = recorder
+                .resolve_output_tokens(limits.max_output_tokens)
                 .await?;
+            recorder
+                .compact_boundary(
+                    context,
+                    Some(settled.clone()),
+                    false,
+                    output_tokens,
+                    &cancellation,
+                )
+                .await?;
+            next_output_tokens = Some(output_tokens);
         }
         let mut prepared = continuation
             .as_ref()
@@ -563,8 +639,6 @@ impl Runtime {
             .unwrap_or((1, 0, Usage::default()));
         let mut sending = true;
         let mut last_content = String::new();
-        let https = Arc::new(std::sync::Mutex::new(None));
-        let mut invalid_image = None;
         loop {
             if cancellation.is_cancelled() {
                 if prepared {
@@ -679,26 +753,6 @@ impl Runtime {
                     stop_reason,
                 });
             }
-            let pending_image = https
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .take();
-            let projecting_image = pending_image.is_some();
-            if !prepared_request && let Err(error) = recorder.check_request(context) {
-                recorder
-                    .record(
-                        context,
-                        (!projecting_image).then(|| RoundContinuation {
-                            next_round: round,
-                            unattended_rounds: unattended,
-                            usage: usage.clone(),
-                            request_prepared: false,
-                            state_observation_pending: false,
-                        }),
-                    )
-                    .await?;
-                return Err(error);
-            }
             unattended = unattended.checked_add(1).ok_or_else(|| {
                 crate::budget::reject(
                     crate::LimitKind::Arithmetic,
@@ -708,14 +762,18 @@ impl Runtime {
             recorder.observe_context(context)?;
             let (epoch, items) = context.admitted_items();
             client.observe_admitted(epoch, items, None).await;
-            let mut content = context.content(limits.max_output_tokens)?;
+            let output_tokens = match next_output_tokens.take() {
+                Some(limit) => limit,
+                None => {
+                    recorder
+                        .resolve_output_tokens(limits.max_output_tokens)
+                        .await?
+                }
+            };
+            let mut content = context.content(output_tokens)?;
             content.turn_id = state.snapshot().turn_id;
             content.round = Some(round as u64);
-            let usage_request = if projecting_image {
-                None
-            } else {
-                context.capture_usage_request(recorder.request_route(&content)?)?
-            };
+            let usage_request = context.capture_usage_request(recorder.request_route(&content)?)?;
             let usage_auditor = UsageRequestAuditor {
                 inner: auditor,
                 rewritten: std::sync::atomic::AtomicBool::new(false),
@@ -725,129 +783,33 @@ impl Runtime {
             // wait even when an embedding Client does not observe its token.
             // Only this model wait and pure response validation certify no admitted batch.
             let candidate: Result<_, Error> = async {
-                let outcome = if let Some(pending_image) = pending_image {
-                    image_media::run(context, &mut content, pending_image, state, client, &usage_auditor, recorder, &cancellation, events.clone(), RoundContinuation {
-                        next_round: round, unattended_rounds: unattended - 1, usage: usage.clone(), request_prepared: true, state_observation_pending: false,
-                    }).await?
-                } else {
-                    tokio::select! { biased;
-                        _ = cancellation.cancelled() => Err(microcrab_transport::Error::Cancelled),
-                        result = client.stream_admitted_outcome(&content, &usage_auditor, state, cancellation.clone(), events.clone()) => result,
-                    }.map_err(Error::from)?
-                };
+                let outcome = tokio::select! { biased;
+                    _ = cancellation.cancelled() => Err(microcrab_transport::Error::Cancelled),
+                    result = client.stream_admitted_outcome(&content, &usage_auditor, state, cancellation.clone(), events.clone()) => result,
+                }.map_err(Error::from)?;
                 let response = outcome.response;
                 if cancellation.is_cancelled() {
                     return Err(Error::Cancelled);
                 }
-                for call in &response.tool_calls {
-                    if !content
-                        .tools
-                        .iter()
-                        .any(|definition| definition.name == call.name)
-                    {
-                        return Err(Error::protocol(
-                            "model called a tool absent from the frozen Context catalog",
-                        ));
-                    }
-                }
-                // Validate and measure the unadmitted response against a probe budget
-                // first, so a protocol violation keeps its quarantine and the exact
-                // required bytes are known before any grant or Context mutation.
-                let mut probe = context.clone();
-                probe.grant_bytes(usize::MAX)?;
-                probe.append_response(&response)?;
-                let measured = probe.measure()?;
-                let mut required = measured.bytes;
-                for call in &response.tool_calls {
-                    let framing = serde_json::to_vec(&crate::context::ContentItem::Tool {
-                        parts: vec![],
-                        call_id: call.id.clone(),
-                        content: String::new(),
-                    })?
-                    .len()
-                    .saturating_add(1);
-                    required = required
-                        .saturating_add(tool_result_reservation_bytes(
-                            call,
-                            &limits,
-                            self.registry().media_output_bytes(&call.name),
-                        ))
-                        .saturating_add(framing);
-                }
-                // Renewable consumption checkpoints: crossing one asks the embedding
-                // owner instead of failing an otherwise valid model response. Both
-                // questions are pre-effect, so a Stop keeps the existing recoverable
-                // continuation and a Continue never replays a dispatched call.
-                if response.tool_calls.len() > limits.max_tool_calls_per_round {
-                    let granted = self
-                        .confirm_checkpoint(
-                            recorder,
-                            state,
-                            crate::budget::ConfirmationKind::ToolCalls,
-                            response.tool_calls.len(),
-                            limits.max_tool_calls_per_round,
-                            &cancellation,
-                        )
-                        .await?;
-                    if !granted {
-                        return Err(Error::Limit(
-                            crate::LimitError::new(crate::LimitKind::ToolCalls)
-                                .counts(response.tool_calls.len(), limits.max_tool_calls_per_round)
-                                .calls(response.tool_calls.len())
-                                .before_effects(),
-                        ));
-                    }
-                }
-                let available = context.max_bytes();
-                if required > available {
-                    // One block is at least the deficit and at least a Mebibyte, so a
-                    // grant buys usable headroom instead of asking again for a few bytes.
-                    let block = required.saturating_sub(available).max(1024 * 1024);
-                    let granted = self
-                        .confirm_checkpoint(
-                            recorder,
-                            state,
-                            crate::budget::ConfirmationKind::ContextBytes,
-                            required,
-                            block,
-                            &cancellation,
-                        )
-                        .await?;
-                    if !granted {
-                        return Err(Error::Limit(
-                            crate::LimitError::new(crate::LimitKind::ToolResultReservation)
-                                .bytes(required, available)
-                                .calls(response.tool_calls.len())
-                                .before_effects(),
-                        ));
-                    }
-                    // One block is at least the deficit and at least a Mebibyte, so a
-                    // grant buys usable headroom instead of asking again for a few bytes.
-                    let next = available.saturating_add(block);
-                    context.grant_bytes(next)?;
-                    // One agreed budget in both witnesses, without rewriting history.
-                    state.update(|snapshot| snapshot.limits.max_context_bytes = next);
-                    limits = state.snapshot().limits;
-                }
+                context.validate_response_candidate(&response)?;
                 Ok((response, outcome.attempt))
             }
             .await;
             let (response, attempt) = match candidate {
                 Ok(outcome) => outcome,
                 Err(error) => {
-                    if !projecting_image
-                        && (matches!(
-                            &error,
-                            Error::Cancelled
-                                | Error::ProviderStatus { .. }
-                                | Error::Transport
-                                | Error::TransportFailure(_)
-                                | Error::ProviderTimeout
-                                | Error::ProviderIdleTimeout(_)
-                                | Error::Provider(_)
-                                | Error::Protocol(_)
-                                | Error::Json(_)
-                        ) || matches!(&error, Error::Limit(limit) if limit.is_pre_effect()))
+                    if matches!(
+                        &error,
+                        Error::Cancelled
+                            | Error::ProviderStatus { .. }
+                            | Error::Transport
+                            | Error::TransportFailure(_)
+                            | Error::ProviderTimeout
+                            | Error::ProviderIdleTimeout(_)
+                            | Error::Provider(_)
+                            | Error::Protocol(_)
+                            | Error::Json(_)
+                    ) || matches!(&error, Error::Limit(limit) if limit.is_pre_effect())
                     {
                         recorder
                             .record(
@@ -867,9 +829,6 @@ impl Runtime {
                 }
             };
             if cancellation.is_cancelled() {
-                if projecting_image {
-                    return Err(Error::Cancelled);
-                }
                 recorder
                     .record(
                         context,
@@ -905,6 +864,7 @@ impl Runtime {
             let assistant_index = context.admitted_items().1.len();
             context.append_response(&response)?;
             recorder.set_model_retry_ready(false);
+            recorder.observe_context(context)?;
             let (epoch, items) = context.admitted_items();
             client
                 .observe_response_admitted(epoch, items, assistant_index, attempt.as_ref())
@@ -951,28 +911,16 @@ impl Runtime {
                     &cancellation,
                 )
                 .await?;
-                let malformed = self
-                    .execute_calls(
-                        state,
-                        context,
-                        &response,
-                        auditor,
-                        &cancellation,
-                        recorder,
-                        client,
-                        &https,
-                    )
-                    .await?;
-                invalid_image = match (invalid_image, malformed) {
-                    (Some((old, count)), Some(current)) if old == current => {
-                        Some((current, count + 1_u8))
-                    }
-                    (_, Some(current)) => Some((current, 1)),
-                    _ => None,
-                };
-                if invalid_image.as_ref().is_some_and(|(_, count)| *count >= 3) {
-                    stop_reason = TurnStopReason::RepeatedInvalidToolArguments;
-                }
+                self.execute_calls(
+                    state,
+                    context,
+                    &response,
+                    auditor,
+                    &cancellation,
+                    recorder,
+                    client,
+                )
+                .await?;
                 crate::observation::hooks::boundary(
                     auditor,
                     state,
@@ -991,28 +939,10 @@ impl Runtime {
             if let Some(control) = self.controls() {
                 control.apply_pending_mode()?;
             }
-            if stop_reason == TurnStopReason::RepeatedInvalidToolArguments {
-                recorder.record(context, None).await?;
-                return Ok(TurnOutcome {
-                    content: last_content,
-                    rounds: round,
-                    usage,
-                    stop_reason,
-                });
-            }
             let next_round = round.checked_add(1).ok_or_else(|| {
                 crate::budget::reject(crate::LimitKind::Arithmetic, "round ordinal overflow")
             })?;
-            let pending_archive = https
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .is_some();
-            if sending && pending_archive {
-                // Persist the settled receipt without certifying a provider retry:
-                // the fresh source is invocation-local and cannot be replayed.
-                recorder.record(context, None).await?;
-            }
-            if sending && !pending_archive {
+            if sending {
                 recorder
                     .record(
                         context,
@@ -1026,22 +956,29 @@ impl Runtime {
                     )
                     .await?;
             }
-            if !pending_archive {
+            let boundary_output_tokens = if sending {
                 recorder
-                    .compact_boundary(
-                        context,
-                        sending.then(|| RoundContinuation {
-                            next_round,
-                            unattended_rounds: unattended,
-                            usage: usage.clone(),
-                            request_prepared: false,
-                            state_observation_pending: false,
-                        }),
-                        !sending,
-                        &cancellation,
-                    )
-                    .await?;
-            }
+                    .resolve_output_tokens(limits.max_output_tokens)
+                    .await?
+            } else {
+                output_tokens
+            };
+            recorder
+                .compact_boundary(
+                    context,
+                    sending.then(|| RoundContinuation {
+                        next_round,
+                        unattended_rounds: unattended,
+                        usage: usage.clone(),
+                        request_prepared: false,
+                        state_observation_pending: false,
+                    }),
+                    !sending,
+                    boundary_output_tokens,
+                    &cancellation,
+                )
+                .await?;
+            next_output_tokens = Some(boundary_output_tokens);
             round = next_round;
         }
     }
@@ -1059,9 +996,7 @@ impl Runtime {
         cancellation: &CancellationToken,
         recorder: &impl RoundRecorder,
         client: &dyn Client,
-        https: &Arc<std::sync::Mutex<Option<view_image::PendingHttps>>>,
-    ) -> Result<Option<String>, Error> {
-        let mut malformed_image = None;
+    ) -> Result<(), Error> {
         let limits = state.snapshot().limits;
         let tool_registry = self.registry();
         // The assistant was appended before entering this batch; execution order
@@ -1109,20 +1044,8 @@ impl Runtime {
                     Instant::now(),
                 )
             });
-            let authored_image_arguments = (normalized.name == view_image::NAME
-                && tool_registry.origin(&normalized.name)
-                    == Some(super::tool::ToolOrigin::Builtin))
-            .then(|| normalized.arguments.clone());
-            let image_source = authored_image_arguments.as_ref().map(|arguments| {
-                view_image::bind_dispatch(arguments, state, limits.max_context_bytes).map(Arc::new)
-            });
-            if response.tool_calls.len() == 1
-                && let Some(Err(error)) = &image_source
-            {
-                malformed_image = image_media::malformed_key(&normalized.arguments, error);
-            }
             let mut expansion_error = None;
-            if prepared.is_none() && image_source.is_none() {
+            if prepared.is_none() {
                 let injection = crate::observation::hooks::intervene_recorded(
                     auditor,
                     state,
@@ -1140,7 +1063,6 @@ impl Runtime {
                     },
                 )
                 .await?;
-                let rewritten = injection.tool_arguments.is_some();
                 if let Some(arguments) = injection.tool_arguments {
                     normalized.arguments = arguments;
                 }
@@ -1150,11 +1072,14 @@ impl Runtime {
                 // Visible expansion is a derived copy. Context and the ToolCall audit
                 // retain the authored or hook-replaced placeholders.
                 if !tool_registry.uses_literal_sources(&normalized) {
-                    match super::tool::injection::expand_visible(
+                    match super::tool::injection::expand_dispatch(
                         &normalized.arguments,
-                        &state.injection_view(),
+                        state,
                         limits.max_context_bytes,
-                    ) {
+                        cancellation,
+                    )
+                    .await
+                    {
                         Ok((arguments, mask)) => {
                             if normalized.name == "job"
                                 && super::execution::job::is_redirect(&arguments)
@@ -1171,26 +1096,6 @@ impl Runtime {
                     }
                 }
                 if expansion_error.is_none() {
-                    if rewritten || text_conversions != 0 {
-                        // A rewrite may turn a small status response into a destructive
-                        // drain. Re-admit it together with remaining calls so it cannot
-                        // spend capacity already reserved for their results.
-                        let mut reserved = context.clone();
-                        reserve_tool_result(
-                            &mut reserved,
-                            &normalized,
-                            &limits,
-                            tool_registry.media_output_bytes(&normalized.name),
-                        )?;
-                        for (_, remaining, _, _, _) in &pending {
-                            reserve_tool_result(
-                                &mut reserved,
-                                remaining,
-                                &limits,
-                                tool_registry.media_output_bytes(&remaining.name),
-                            )?;
-                        }
-                    }
                     // Restoring or replacing arguments may create a cross-plane wait. Defer
                     // it without repeating the hook or its committed variables.
                     if is_pending_work_wait(&normalized)
@@ -1250,24 +1155,6 @@ impl Runtime {
                 None
             };
             let call = &normalized;
-            // A registration may have changed since model response admission.
-            // Pin its actual declaration and reserve this entire remaining batch
-            // before any invocation can begin Host effects.
-            let mut result_probe = context.clone();
-            reserve_tool_result(
-                &mut result_probe,
-                call,
-                &limits,
-                tool_registry.media_output_bytes(&call.name),
-            )?;
-            for (_, remaining, _, _, _) in &pending {
-                reserve_tool_result(
-                    &mut result_probe,
-                    remaining,
-                    &limits,
-                    tool_registry.media_output_bytes(&remaining.name),
-                )?;
-            }
             // Registry ownership replaces call/turn CancelOnDrop after transfer.
             let tool_token = CancellationToken::new();
             let snapshot_config = self
@@ -1297,32 +1184,8 @@ impl Runtime {
                 mode,
             );
             let mut invocation = invocation;
-            let image_bound = image_source.is_some();
-            let image_error = match image_source {
-                Some(Ok(source)) => {
-                    if matches!(source.as_ref(), view_image::Source::Https(_))
-                        && client.public_https_image_attempts() > 0
-                    {
-                        invocation.image_model = client.pin_public_https_image_route();
-                        invocation.image_https = Some(https.clone());
-                    }
-                    if let Some(authored) = &authored_image_arguments {
-                        invocation.image_approval_preview =
-                            Some(view_image::approval_preview(authored, &source));
-                    }
-                    invocation.image_source = Some(source);
-                    None
-                }
-                Some(Err(error)) => Some(error),
-                None => None,
-            };
-            let action_error = image_error
-                .or(expansion_error)
-                .or_else(|| {
-                    (!image_bound)
-                        .then(|| tool_registry.clone().validate(call).err())
-                        .flatten()
-                })
+            let action_error = expansion_error
+                .or_else(|| tool_registry.clone().validate(call).err())
                 .or_else(|| {
                     if call.name == "job" {
                         crate::runtime::execution::job::validate(&call.arguments)
@@ -1364,43 +1227,10 @@ impl Runtime {
                 executions.admit_detached(descriptor, invocation.cancellation.clone())?;
             invocation.execution_id = Some(reserved);
             executions.mark(reserved, super::execution::ExecutionStatus::Waiting);
-            if let Some(arguments) = authored_image_arguments {
-                // A bound image is not a rewrite hook: publish only the safe
-                // authored evidence, correlated before permission or Host effects.
-                let snapshot = state.snapshot();
-                auditor.publish(
-                    Moment::ToolCall,
-                    AuditBody {
-                        epoch: snapshot.epoch_id,
-                        turn_id: snapshot.turn_id,
-                        round: snapshot.round_id,
-                        tool_call_id: Some(call.id.clone()),
-                        tool_execution_id: Some(reserved.0),
-                        started_at_unix_ms: clock.0,
-                        authored_image_arguments: true,
-                        tool_presentation: tool_registry.interaction_presentation(&call.name),
-                        payload: HookPayload::ToolCall {
-                            name: call.name.clone(),
-                            arguments,
-                        },
-                        ..Default::default()
-                    },
-                );
-            }
             recorder.record_task_admission(context).await?;
             let invocation_cancellation = invocation.cancellation.clone();
             let issuer = context.review_issuer(1024);
-            // The sealed policy/dispatch arguments preserve the exact bound
-            // source witness. They never replace Context, audit or descriptor data.
-            let image_policy_call =
-                invocation
-                    .image_source
-                    .as_ref()
-                    .map(|source| microcrab_protocol::ToolCall {
-                        arguments: source.policy_arguments(),
-                        ..call.clone()
-                    });
-            let dispatch_call = image_policy_call.as_ref().unwrap_or(call);
+            let dispatch_call = call;
             #[cfg(feature = "wasm")]
             let action_error = match action_error {
                 Some(error) => Some(error),
@@ -1416,6 +1246,8 @@ impl Runtime {
                     .permission
                     .snapshot()
                     .map_err(|e| Error::config_with_private(e.public_reason(), e.to_string()))?;
+                invocation.tool_description =
+                    tool_registry.tool_description(&call.name).map(str::to_owned);
                 let request = PermissionRequest {
                     subject: invocation.subject.clone(),
                     session_id: invocation.session_id.clone(),
@@ -1438,6 +1270,7 @@ impl Runtime {
                 }
             }
             let allowed = invocation.admission.is_some();
+            let mut worker_cleanup_unacknowledged = None;
             let result = if invocation_cancelled || invocation_cancellation.is_cancelled() {
                 Err(Error::Cancelled)
             } else if let Some(error) = action_error {
@@ -1467,10 +1300,9 @@ impl Runtime {
                         let controls = self.controls();
                         let reply_owner = self.reply_owner.get().cloned();
                         let execution_cancellation = invocation.cancellation.clone();
-                        match executions.start_with_media_output(
+                        match executions.start(
                             descriptor,
                             execution_cancellation,
-                            tool_registry.media_output_bytes(&call.name),
                             move |progress| {
                                 invocation.execution_id = Some(progress.execution_id());
                                 invocation.execution_progress = Some(progress);
@@ -1511,34 +1343,21 @@ impl Runtime {
                                 execution.activate()?;
                                 // Tools own observation/yield and self-reported timeouts. Waiting
                                 // for a question or a long tool is not Runtime timeout evidence.
-                                let result = loop {
+                                let redirect = call.name == "job"
+                                    && super::execution::job::is_redirect(&call.arguments);
+                                let (result, cleanup_unacknowledged) = loop {
                                     tokio::select! {
                                         biased;
                                         _ = cancellation.cancelled() => {
-                                            if call.name == "job" && super::execution::job::is_redirect(&call.arguments) {
-                                                // Preserve a returned commit receipt even if the Turn waiter is cancelled.
-                                                // A worker lost after dispatch is not evidence of no mutation.
-                                                let _ = executions.cancel(execution.id).await;
-                                                break match execution.wait_output().await {
-                                                    Err(Error::Closed | Error::ExecutionInterrupted) =>
-                                                        Err(super::execution::job::uncertain_redirect(reserved)),
-                                                    result => result,
-                                                };
+                                            let cancelled = executions.cancel(execution.id).await;
+                                            let (result, cleanup_unacknowledged) = execution.wait_output().await;
+                                            if redirect {
+                                                // Preserve the receipt from a redirect that committed before cancellation.
+                                                break (result, cleanup_unacknowledged);
                                             }
-                                            executions.cancel(execution.id).await?;
-                                            let _ = execution.wait_output().await;
-                                            break Err(Error::Cancelled);
+                                            break (cancelled.and(Err(Error::Cancelled)), cleanup_unacknowledged);
                                         },
-                                        result = execution.wait_output() => {
-                                            break match result {
-                                                Err(Error::Closed | Error::ExecutionInterrupted)
-                                                    if call.name == "job" && super::execution::job::is_redirect(&call.arguments) =>
-                                                {
-                                                    Err(super::execution::job::uncertain_redirect(reserved))
-                                                }
-                                                result => result,
-                                            };
-                                        },
+                                        completion = execution.wait_output() => break completion,
                                         _ = recorder.wait_for_steer(), if observation_interrupt
                                             .as_ref().is_some_and(|signal| !signal.is_cancelled()) => {
                                             // Only the read-only observation is interrupted. Job
@@ -1551,7 +1370,13 @@ impl Runtime {
                                 };
                                 // A Buffered return transfers lifetime to its Session owner.
                                 execution.detach();
-                                result
+                                worker_cleanup_unacknowledged = cleanup_unacknowledged;
+                                match result {
+                                    Err(Error::Closed | Error::ExecutionInterrupted) if redirect => {
+                                        Err(super::execution::job::uncertain_redirect(reserved))
+                                    }
+                                    result => result,
+                                }
                             }
                         }
                     }
@@ -1561,22 +1386,11 @@ impl Runtime {
                     .unwrap_or(PermissionError::Denied)
                     .into_runtime_error())
             };
-            if let Err(error) = &result {
-                executions.finish_error(reserved, error).await;
-            }
-            let result = result.and_then(|output| {
-                let budget = if call.name == "job" {
-                    crate::runtime::execution::job::output_budget(&limits)
-                } else {
-                    limits.max_tool_output_bytes
-                };
-                crate::budget::check(crate::LimitKind::ToolOutput, output.content.len(), budget)
-                    .map_err(|error| match error {
-                        Error::Limit(limit) => Error::Limit(limit.with_label("tool output budget")),
-                        other => other,
-                    })?;
-                Ok(output)
-            });
+            let cleanup_unacknowledged = match (worker_cleanup_unacknowledged, &result) {
+                (Some(unacknowledged), _) => unacknowledged,
+                (None, Err(error)) => executions.finish_unsettled_error(reserved, error).await,
+                (None, Ok(_)) => false,
+            };
             // Some valid output receipts carry a failed terminal execution while
             // the invocation still returns a body to Context. Read the exact
             // reservation, never infer its outcome from that body.
@@ -1591,21 +1405,11 @@ impl Runtime {
             };
             // Use one canonical safe error projection for both the admitted
             // model feedback and ToolResult audit (media retains metadata only).
-            let error_feedback = result.as_ref().err().map(|error| {
-                let content = match error {
-                    Error::ToolFailure(failure) => {
-                        serde_json::json!({"content":"","failure":failure}).to_string()
-                    }
-                    _ => executions.error_result_with_effects(reserved, error),
-                };
-                if content.len() > error_result_reservation_bytes()
-                    || serde_json::json!(&content).to_string().len() - 2
-                        > error_result_context_reservation_bytes()
-                {
-                    error.tool_diagnostic().result_json()
-                } else {
-                    content
+            let error_feedback = result.as_ref().err().map(|error| match error {
+                Error::ToolFailure(failure) => {
+                    serde_json::json!({"content":"","failure":failure}).to_string()
                 }
+                _ => executions.redacted_error_result(reserved, error),
             });
             let note = (text_conversions != 0).then_some(TEXT_ARGUMENT_CONVERSION_NOTE);
             let with_note = |mut content: String| {
@@ -1630,11 +1434,13 @@ impl Runtime {
                     error: error_feedback.clone().map(with_note),
                 },
             };
-            if let HookPayload::ToolResult { result, error } = &payload
+            let retention = if let HookPayload::ToolResult { result, error } = &payload
                 && let Some(content) = result.as_ref().or(error.as_ref())
             {
-                executions.retain_invocation_result(reserved, content)?;
-            }
+                executions.retain_invocation_result(reserved, content)
+            } else {
+                Ok(())
+            };
             auditor.publish(
                 Moment::ToolResult,
                 AuditBody {
@@ -1650,6 +1456,10 @@ impl Runtime {
                     ..Default::default()
                 },
             );
+            if let Err(fault) = recorder.check_tool_settlement(cleanup_unacknowledged) {
+                return Err(result.err().unwrap_or(fault));
+            }
+            retention?;
             let output = match result {
                 Ok(output) => output,
                 Err(Error::Cancelled) if cancellation.is_cancelled() => {
@@ -1676,18 +1486,14 @@ impl Runtime {
             let parts = output
                 .attachments
                 .into_iter()
-                .map(|attachment| microcrab_protocol::InputPart::Image {
-                    source: microcrab_protocol::ImageSource::Data {
-                        media_type: attachment.media_type,
-                        data: attachment.data,
-                    },
-                })
+                .map(super::execution::MediaAttachment::into_part)
                 .collect();
             context.append_tool_result_with_parts(
                 call.id.clone(),
                 with_note(output.content),
                 parts,
             )?;
+            recorder.observe_context(context)?;
             let (epoch, items) = context.admitted_items();
             if let Some(assistant_index) = assistant_index {
                 client
@@ -1706,7 +1512,7 @@ impl Runtime {
             executions.acknowledge_result_delivered(reserved);
             recorder.observe_context(context)?;
         }
-        Ok(malformed_image)
+        Ok(())
     }
 }
 
@@ -1719,66 +1525,6 @@ fn is_pending_work_wait(call: &microcrab_protocol::ToolCall) -> bool {
             == Some(-1)
 }
 const TEXT_ARGUMENT_CONVERSION_NOTE: &str = "\n[Runtime: schema-opted-in textual argument conversion applied on the execution copy. Original tool-call evidence is unchanged.]";
-
-fn error_result_reservation_bytes() -> usize {
-    crate::observation::diagnostics::ToolDiagnostic::max_result_bytes()
-        .max(super::execution::ToolFailure::max_result_bytes())
-}
-fn error_result_context_reservation_bytes() -> usize {
-    crate::observation::diagnostics::ToolDiagnostic::max_context_result_bytes()
-        .max(super::execution::ToolFailure::max_context_result_bytes())
-}
-fn tool_result_reservation_bytes(
-    call: &microcrab_protocol::ToolCall,
-    limits: &crate::Limits,
-    declared_media_bytes: usize,
-) -> usize {
-    let output = if call.name == "job"
-        && call
-            .arguments
-            .get("action")
-            .and_then(serde_json::Value::as_str)
-            .and_then(crate::runtime::execution::job::canonical)
-            .is_some_and(|action| action == "read")
-    {
-        crate::runtime::execution::job::output_budget(limits)
-    } else {
-        limits.max_tool_output_bytes
-    };
-    // Success text can escape sixfold. Error encoders already account for their
-    // own JSON and outer string escaping; multiplying that whole JSON by six
-    // again rejects valid small Context budgets unnecessarily.
-    output
-        .saturating_mul(6)
-        .max(error_result_context_reservation_bytes())
-        .saturating_add(TEXT_ARGUMENT_CONVERSION_NOTE.len() + 1)
-        .saturating_add(crate::admission::image::tool_context_reservation(
-            declared_media_bytes.min(limits.max_tool_image_bytes),
-        ))
-}
-fn reserve_tool_result(
-    context: &mut Context,
-    call: &microcrab_protocol::ToolCall,
-    limits: &crate::Limits,
-    declared_media_bytes: usize,
-) -> Result<(), Error> {
-    let bytes = tool_result_reservation_bytes(call, limits, declared_media_bytes);
-    crate::budget::check(
-        crate::LimitKind::ToolResultReservation,
-        bytes,
-        limits.max_context_bytes,
-    )
-    .map_err(|error| match error {
-        Error::Limit(limit) => Error::Limit(limit.calls(1)),
-        other => other,
-    })?;
-    context
-        .append_tool_result(call.id.clone(), "x".repeat(bytes))
-        .map_err(|error| match error {
-            Error::Limit(limit) => Error::Limit(limit.before_effects()),
-            other => other,
-        })
-}
 
 impl RuntimeHandler for Runtime {
     async fn execute_turn(
@@ -1827,20 +1573,31 @@ pub(crate) async fn start_round(
 
 /// Commits only settled model/tool batches; no partial generated call is recoverable.
 pub(crate) trait RoundRecorder: Send + Sync {
+    fn check_tool_settlement(&self, cleanup_unacknowledged: bool) -> Result<(), Error> {
+        if cleanup_unacknowledged {
+            return Err(Error::ExecutionInterrupted);
+        }
+        Ok(())
+    }
+
     fn wait_for_steer(&self) -> impl std::future::Future<Output = ()> + Send {
         std::future::pending()
     }
     fn request_route(&self, _: &crate::context::Content) -> Result<Option<String>, Error> {
         Ok(None)
     }
-    fn check_request(&self, _: &Context) -> Result<(), Error> {
-        Ok(())
+    fn resolve_output_tokens(
+        &self,
+        fallback: u32,
+    ) -> impl std::future::Future<Output = Result<u32, Error>> + Send {
+        async move { Ok(fallback) }
     }
     fn compact_boundary(
         &self,
         _: &mut Context,
         _: Option<RoundContinuation>,
         _: bool,
+        _: u32,
         _: &CancellationToken,
     ) -> impl std::future::Future<Output = Result<(), Error>> + Send {
         async { Ok(()) }

@@ -41,19 +41,19 @@ pub use session::{
     SettlementGuard, TurnRouting,
 };
 pub use state::{
-    BytesVariableAvailability, BytesVariableKind, BytesVariableLifecycle, BytesVariableMetadata,
-    BytesWriteReceipt, DynReference, ListedReference, PreparedBytesWrite, Reference,
-    ReferenceContent, ReferenceInfo, SessionState, State, VariableCommit, VariableDescriptor,
-    VariableInspection, VariableWitness,
+    CompositeReference, DynReference, ListedReference, Reference, ReferenceCapabilities,
+    ReferenceContent, ReferenceEntry, ReferenceError, ReferenceErrorKind, ReferenceInfo,
+    ReferenceNodeKind, ReferencePatch, ReferencePayload, ReferenceProjection, ReferenceQuota,
+    ReferenceWrite, SessionState, State, VariableCommit, VariableDescriptor, VariableInspection,
+    VariableWitness,
 };
 
 pub use microcrab_agent_types::{AgentInfo, AgentMode, AgentRole, HostInfo, OsFamily};
 pub use runtime::execution;
 pub use runtime::journal::{Journal, NavigationBoundary, Recover, RoundContinuation};
 pub use runtime::tool::delegate::DelegateExecutor;
-#[cfg(feature = "wasm")]
-pub use runtime::wasm::ComponentCapability;
 
 pub use inner::delegation::{
     ChildFactory, ChildSession, Children, Completion, DelegateUsage, OwnedDelegateExecutor,
 };
+pub use inner::{TravelOutcome, TravelPlan};

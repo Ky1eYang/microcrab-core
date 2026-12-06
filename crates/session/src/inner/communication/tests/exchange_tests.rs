@@ -29,6 +29,7 @@ impl SessionPermission for Approver {
         Ok(AskReply {
             action: Action::Allow,
             reason: "explicit fixture approval".into(),
+            user_reason: None,
         })
     }
 }
@@ -98,8 +99,8 @@ async fn call(
     context
         .begin_dispatch(None)
         .map_err(|error| error.into_runtime_error())?;
-    let result = if tool == "escalate" {
-        session.inner.escalate_owned(args, context.clone()).await
+    let result = if tool == "report" {
+        session.inner.report_owned(args, context.clone()).await
     } else {
         session
             .inner
@@ -199,10 +200,10 @@ async fn directed_exchanges_reply_once_reverse_pair_independent_and_caller_asks(
         source.correspondent.as_ref().unwrap().relation,
         CorrespondentRelation::Child
     );
-    call(&child, "escalation", "escalate", json!({"body":"one way"}))
+    call(&child, "reporting", "report", json!({"body":"one way"}))
         .await
         .unwrap();
-    assert_eq!(child_asks.0.load(Ordering::SeqCst), 2);
+    assert_eq!(child_asks.0.load(Ordering::SeqCst), 1, "report is allowed by default");
     assert!(matches!(
         &root
             .state()

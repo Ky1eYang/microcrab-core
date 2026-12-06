@@ -87,6 +87,7 @@ struct Effect(Arc<AtomicUsize>);
 impl Tool for Effect {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
+            attachment_types: Vec::new(),
             name: "effect".into(),
             description: "Observable effect".into(),
             parameters: json!({"type":"object"}),

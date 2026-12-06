@@ -20,7 +20,8 @@ pub struct OpenAiResponseConfig {
     pub api_key: Option<String>,
     /// Maximum network inactivity; received chunks renew it. No total call limit.
     pub timeout_ms: u64,
-    pub max_response_bytes: usize,
+    /// Maximum bytes in the complete serialized request body. None allows any size.
+    pub max_request_bytes: Option<u64>,
 }
 
 impl std::fmt::Debug for OpenAiResponseConfig {
@@ -30,7 +31,7 @@ impl std::fmt::Debug for OpenAiResponseConfig {
             .field("model", &self.model)
             .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
             .field("timeout_ms", &self.timeout_ms)
-            .field("max_response_bytes", &self.max_response_bytes)
+            .field("max_request_bytes", &self.max_request_bytes)
             .finish()
     }
 }
@@ -76,6 +77,7 @@ fn derive_prompt_cache_key(model: &str, system: &str) -> String {
 #[derive(Clone)]
 pub struct OpenAiResponse {
     auth: crate::AuthMode,
+    headers: Vec<(reqwest::header::HeaderName, reqwest::header::HeaderValue)>,
     config: OpenAiResponseConfig,
     options: OpenAiResponseRequestOptions,
     resolved_endpoint: String,
@@ -101,46 +103,16 @@ impl OpenAiResponse {
         let endpoint = resolve_endpoint(&config.endpoint)?;
         let url = reqwest::Url::parse(&endpoint)
             .map_err(|_| Error::config("invalid provider endpoint"))?;
-        let local = matches!(
-            url.host_str(),
-            Some("127.0.0.1" | "localhost" | "[::1]" | "::1")
-        ) || url
-            .host_str()
-            .and_then(|h| h.parse::<std::net::IpAddr>().ok())
-            .is_some_and(|ip| match ip {
-                std::net::IpAddr::V4(ipv4) => ipv4.is_loopback() || ipv4.is_private(),
-                std::net::IpAddr::V6(ipv6) => ipv6.is_loopback(),
-            });
-        if (!matches!(url.scheme(), "https") && !(url.scheme() == "http" && local))
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.fragment().is_some()
-            || url.host_str().is_none()
-        {
-            return Err(Error::config(
-                "provider endpoint requires HTTPS (or loopback HTTP), without credentials or fragment",
-            ));
-        }
-        if config.model.trim().is_empty() {
-            return Err(Error::config("provider model must be nonempty"));
-        }
-        if config.timeout_ms == 0 {
-            return Err(Error::config(
-                "provider inactivity timeout must be positive",
-            ));
-        }
-        if config.max_response_bytes == 0 {
-            return Err(Error::config(
-                "provider response byte budget must be positive",
-            ));
-        }
-        let http = crate::http::client_builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_millis(config.timeout_ms.min(20_000)))
-            .build()
-            .map_err(|_| Error::config("cannot construct provider HTTP client"))?;
+        let http = crate::http::build_provider_client(
+            &url,
+            true,
+            &config.model,
+            config.timeout_ms,
+            config.max_request_bytes,
+        )?;
         Ok(Self {
             auth: crate::AuthMode::default(),
+            headers: Vec::new(),
             config,
             options: OpenAiResponseRequestOptions::default(),
             resolved_endpoint: endpoint,
@@ -162,6 +134,14 @@ impl OpenAiResponse {
     pub fn with_auth_mode(mut self, auth: crate::AuthMode) -> Self {
         self.auth = auth;
         self
+    }
+
+    pub fn with_headers(
+        mut self,
+        headers: std::collections::BTreeMap<String, String>,
+    ) -> Result<Self, Error> {
+        self.headers = crate::config::parse_custom_headers(&headers)?;
+        Ok(self)
     }
 
     pub fn with_recording(mut self, recording: std::sync::Arc<dyn crate::ModelRecording>) -> Self {
@@ -196,6 +176,7 @@ impl OpenAiResponse {
                                     "text": text,
                                 }));
                             }
+                            InputPart::Attachment { .. } => return Err(Error::unsupported_attachment("OpenAI Responses route does not support this attachment part")),
                             InputPart::Image { source } => match source {
                                 ImageSource::Attachment { .. } => {
                                     return Err(Error::protocol(
@@ -256,6 +237,7 @@ impl OpenAiResponse {
                         for part in parts {
                             blocks.push(match part {
                                 InputPart::Text { text } => json!({"type": "input_text", "text": text}),
+                                InputPart::Attachment { .. } => return Err(Error::unsupported_attachment("OpenAI Responses route does not support this attachment part")),
                                 InputPart::Image { source } => {
                                     let url = match source {
                                         ImageSource::Data { media_type, data } => format!("data:{media_type};base64,{}", STANDARD.encode(data)),
@@ -334,15 +316,16 @@ impl OpenAiResponse {
         observation: &crate::observation::CallObservation,
         events: Option<tokio::sync::mpsc::Sender<ModelEvent>>,
     ) -> Result<Response, Error> {
-        let mut builder = self
-            .http
-            .post(&self.resolved_endpoint)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .header(
-                reqwest::header::ACCEPT,
-                "text/event-stream, application/json",
-            )
-            .body(wire_request);
+        let mut builder = crate::config::apply_custom_headers(
+            self.http.post(&self.resolved_endpoint),
+            &self.headers,
+        )
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .header(
+            reqwest::header::ACCEPT,
+            "text/event-stream, application/json",
+        )
+        .body(wire_request);
 
         builder = self.auth.apply(
             builder,
@@ -379,8 +362,6 @@ impl OpenAiResponse {
         let mut sse_reader = SseFrameReader::default();
         let mut sse_decoder = OpenAiResponsesSseDecoder::default();
         let mut decode_error = None;
-        let limit = self.config.max_response_bytes;
-        let mut warned_large = false;
         let mut chunks = response.bytes_stream();
 
         while let Some(chunk) =
@@ -394,19 +375,7 @@ impl OpenAiResponse {
                     crate::failure::transport_error(error, "openai_response", "response body"),
                 )
             })?;
-            let remaining = limit.saturating_sub(audit.received.len());
-            audit
-                .received
-                .extend_from_slice(&chunk[..chunk.len().min(remaining)]);
-            crate::failure::warn_large_response(audit.received.len(), limit, &mut warned_large);
-            if chunk.len() > remaining {
-                if !status.is_success() {
-                    return Err(Error::ProviderStatus {
-                        status: status.as_u16(),
-                    });
-                }
-                return Err(Error::Limit("provider response byte budget".into()));
-            }
+            audit.received.extend_from_slice(&chunk);
 
             if status.is_success() && is_sse && decode_error.is_none() {
                 match sse_reader.push(&chunk, false) {
@@ -479,6 +448,29 @@ impl OpenAiResponse {
                     })
                 })
                 .collect::<Vec<_>>();
+            let response = value.get("response").unwrap_or(&value);
+            if value.get("error").is_none_or(Value::is_null) && is_output_limited(response) {
+                for text in reasoning {
+                    emit(&events, observation, ModelEvent::ReasoningDelta { text }).await?;
+                }
+                for text in response["output"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|item| item["type"] == "message")
+                    .flat_map(|item| item["content"].as_array().into_iter().flatten())
+                    .filter(|part| part["type"] == "output_text")
+                    .filter_map(|part| part["text"].as_str())
+                {
+                    emit(
+                        &events,
+                        observation,
+                        ModelEvent::TextDelta { text: text.into() },
+                    )
+                    .await?;
+                }
+                return Err(output_limit(request, &response["usage"]));
+            }
             let response = decode_json_response(value, request)?;
             audit.normalized();
             for text in reasoning {
@@ -564,9 +556,6 @@ impl Client for OpenAiResponse {
     ) -> Result<crate::ResponseOutcome, Error> {
         let ast = render_ast(content)?;
         let request = serde_json::to_string(&self.adapt(&ast)?)?;
-        if request.len() > content.max_bytes {
-            return Err(Error::Limit("provider request byte budget".into()));
-        }
         let call_id = uuid::Uuid::new_v4().to_string();
 
         let request = crate::call::intervene_request(
@@ -576,12 +565,14 @@ impl Client for OpenAiResponse {
             &cancellation,
             &call_id,
             request,
+            self.config.max_request_bytes,
         )
         .await?;
 
         if cancellation.is_cancelled() {
             return Err(Error::Cancelled);
         }
+        crate::call::check_request_size(&request, self.config.max_request_bytes)?;
 
         let mut observation = tokio::select! {
             biased;
@@ -631,6 +622,7 @@ struct OpenAiResponsesSseDecoder {
     closed_items: std::collections::HashSet<u32>,
     usage: Option<Usage>,
     terminal: Option<Value>,
+    output_limit: Option<Value>,
 }
 #[derive(Default)]
 struct PartialToolCall {
@@ -1103,6 +1095,37 @@ impl OpenAiResponsesSseDecoder {
                     .ok_or_else(|| Error::protocol("Responses final item missing"))?;
                 self.reconcile_item(index, item)?;
             }
+            "response.metadata" => {
+                if value.get("type").and_then(Value::as_str) != Some(kind) {
+                    return Err(Error::protocol(
+                        "Responses metadata event type missing or invalid",
+                    ));
+                }
+                if value
+                    .get("sequence_number")
+                    .and_then(Value::as_u64)
+                    .is_none()
+                {
+                    return Err(Error::protocol(
+                        "Responses metadata sequence number missing or invalid",
+                    ));
+                }
+                if value
+                    .get("response_id")
+                    .and_then(Value::as_str)
+                    .is_none_or(str::is_empty)
+                {
+                    return Err(Error::protocol(
+                        "Responses metadata response id missing or invalid",
+                    ));
+                }
+                if !value.get("metadata").is_some_and(Value::is_object) {
+                    return Err(Error::protocol(
+                        "Responses metadata object missing or invalid",
+                    ));
+                }
+                // Advisories are supplemental and do not contribute to the decoded output.
+            }
             "response.completed" => {
                 let response = value
                     .get("response")
@@ -1139,7 +1162,14 @@ impl OpenAiResponsesSseDecoder {
                 return Err(crate::media::in_band_fetch_rejection(&value)
                     .unwrap_or_else(|| crate::failure::provider_failure(&value)));
             }
-            "response.incomplete" => return Err(crate::failure::provider_failure(&value)),
+            "response.incomplete" => {
+                let response = &value["response"];
+                if !is_output_limited(response) {
+                    return Err(crate::failure::provider_failure(&value));
+                }
+                self.output_limit = Some(response["usage"].clone());
+                self.completed = true;
+            }
             "response.created"
             | "response.in_progress"
             | "response.content_part.added"
@@ -1223,6 +1253,9 @@ impl OpenAiResponsesSseDecoder {
         Ok(events)
     }
     fn finish(self, request: &Request) -> Result<Response, Error> {
+        if let Some(usage) = self.output_limit {
+            return Err(output_limit(request, &usage));
+        }
         let ordered_text = self.ordered_stream(false)?;
         let ordered_reasoning = self.ordered_stream(true)?;
         if !self.completed {
@@ -1336,6 +1369,25 @@ fn reasoning_text(metadata: &Option<microcrab_protocol::AssistantProviderMetadat
         _ => String::new(),
     }
 }
+fn is_output_limited(value: &Value) -> bool {
+    value["status"] == "incomplete"
+        && value
+            .pointer("/incomplete_details/reason")
+            .and_then(Value::as_str)
+            == Some("max_output_tokens")
+        && value.get("error").is_none_or(Value::is_null)
+}
+
+fn output_limit(request: &Request, usage: &Value) -> Error {
+    Error::Provider(crate::ProviderError::output_limit(
+        crate::OutputLimitFacts {
+            finish_reason: "max_output_tokens",
+            max_output_tokens: request.max_output_tokens,
+            output_tokens: usage.get("output_tokens").and_then(Value::as_u64),
+        },
+    ))
+}
+
 fn validate_response_status(value: &Value) -> Result<(), Error> {
     // Missing status is the explicit gateway JSON compatibility policy. Present nonterminal statuses fail.
     if let Some(status) = value.get("status") {
@@ -1402,6 +1454,10 @@ fn decode_json_response_inner(
         .is_some()
     {
         return Err(crate::failure::provider_failure(&value));
+    }
+    let response = value.get("response").unwrap_or(&value);
+    if is_output_limited(response) {
+        return Err(output_limit(request, &response["usage"]));
     }
     validate_response_status(&value)?;
     if matches!(
@@ -1573,6 +1629,7 @@ mod tests {
             epoch: 1,
             messages: vec![],
             tools: vec![ToolDefinition {
+                attachment_types: Vec::new(),
                 name: "echo".into(),
                 description: String::new(),
                 parameters: json!({"type":"object"}),
@@ -1623,6 +1680,7 @@ mod tests {
         });
         let mut request = request();
         request.tools = vec![ToolDefinition {
+            attachment_types: Vec::new(),
             name: "job".into(),
             description: "Control executions".into(),
             parameters: schema.clone(),
@@ -1632,7 +1690,7 @@ mod tests {
             model: "fixture".into(),
             api_key: None,
             timeout_ms: 1000,
-            max_response_bytes: 65536,
+            max_request_bytes: None,
         })
         .unwrap();
         let body = client.adapt(&request).unwrap();
@@ -1646,7 +1704,7 @@ mod tests {
             model: "gpt-6.2-sol".into(),
             api_key: None,
             timeout_ms: 1000,
-            max_response_bytes: 65536,
+            max_request_bytes: None,
         };
         let req = |system: &str| Request {
             epoch: 1,
@@ -1849,6 +1907,33 @@ mod tests {
             decoder.finish(&request()).expect("complete stream").content,
             "hello"
         );
+    }
+
+    #[test]
+    fn incomplete_output_limit_discards_partial_tools() {
+        let terminal = json!({"type":"response.incomplete","response":{
+            "status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},
+            "usage":{"output_tokens":100}
+        }});
+        let mut decoder = OpenAiResponsesSseDecoder::default();
+        partial_tool_call(&mut decoder);
+        push(&mut decoder, terminal.clone()).unwrap();
+        for result in [
+            decoder.finish(&request()),
+            decode_json_response(terminal, &request()),
+        ] {
+            let Err(Error::Provider(error)) = result else {
+                panic!("expected provider output limit");
+            };
+            assert_eq!(
+                error.output_limit_details(),
+                Some(crate::OutputLimitFacts {
+                    finish_reason: "max_output_tokens",
+                    max_output_tokens: request().max_output_tokens,
+                    output_tokens: Some(100),
+                })
+            );
+        }
     }
 
     #[test]

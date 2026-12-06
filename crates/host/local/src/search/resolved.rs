@@ -1,11 +1,9 @@
 //! Resolved path filtering and planned traversal for the new glob capability.
-use super::{DEPTH, ENTRIES, LINE_BYTES, RESULTS, glob, match_path};
-use crate::paths::{
-    Policy, admit, admit_link_node, cancelled, link_node, protected, reparse, returned,
-};
+use super::{glob, match_path};
+use crate::paths::{admit, admit_link_node, cancelled, link_node, reparse, returned};
 use microcrab_host_api::{
-    GlobEntry, GlobEntryKind, GlobRequest, GlobScanIncomplete, GlobScanReason, ResolvedGlobOutput,
-    ToolError, is_portable_file_name, validate_glob_ignored_paths,
+    GlobEntry, GlobEntryKind, GlobRequest, ResolvedGlobOutput, ToolError, is_portable_file_name,
+    validate_glob_ignored_paths,
 };
 use std::{collections::BTreeSet, fs, path::Path};
 use tokio_util::sync::CancellationToken;
@@ -41,7 +39,12 @@ impl<'a> IgnoredPaths<'a> {
             return (false, false);
         };
         #[cfg(windows)]
-        let text = &text.replace('\\', "/");
+        let owned;
+        #[cfg(windows)]
+        let text = {
+            owned = text.replace('\\', "/");
+            owned.as_str()
+        };
         let subtree = (is_dir && self.subtrees.contains(text))
             || text
                 .match_indices('/')
@@ -80,7 +83,6 @@ impl<'a> Plan<'a> {
 
 pub(crate) fn search(
     root: &Path,
-    policy: &Policy,
     request: GlobRequest,
     paths: Vec<String>,
     token: &CancellationToken,
@@ -91,32 +93,29 @@ pub(crate) fn search(
             "resolved glob uses only ignored_list; use an empty list to disable filtering",
         ));
     }
-    if request.max_results == 0 || request.max_results > RESULTS {
+    if request.max_results == 0 {
         return Err(ToolError::invalid_request(
-            "glob result budget must be between 1 and 4096",
+            "glob result budget must be positive",
         ));
     }
     validate_glob_ignored_paths(&paths)?;
     let ignored = IgnoredPaths::new(&paths);
     let matcher = glob(&request.pattern)?;
-    let search = admit(root, &request.root, policy)?;
+    let search = admit(root, &request.root)?;
     let metadata = fs::symlink_metadata(&search)?;
     let mut out = ResolvedGlobOutput {
         entries: Vec::new(),
         truncated: false,
         scan_incomplete: None,
     };
-    let mut output_bytes = 0;
-    let mut emit = |out: &mut ResolvedGlobOutput, path: &Path, kind| {
+    let emit = |out: &mut ResolvedGlobOutput, path: &Path, kind| {
         if !matcher.is_match(match_path(path, &search)) {
             return;
         }
         let relative = returned(root, path);
-        let size = relative.as_os_str().len() + 32;
-        if out.entries.len() == request.max_results || size > LINE_BYTES - output_bytes {
+        if out.entries.len() == request.max_results {
             out.truncated = true;
         } else {
-            output_bytes += size;
             out.entries.push(GlobEntry {
                 path: relative.to_path_buf(),
                 kind,
@@ -143,34 +142,22 @@ pub(crate) fn search(
 
     let plan = Plan::new(&request.pattern);
     let mut pending = vec![(search.clone(), 0)];
-    let mut observed = 0;
-    'scan: while let Some((directory, depth)) = pending.pop() {
+    while let Some((directory, depth)) = pending.pop() {
         cancelled(token)?;
-        admit(root, &directory, policy)?;
+        admit(root, &directory)?;
         let required = plan.components.get(depth);
         for entry in fs::read_dir(&directory)? {
             cancelled(token)?;
-            observed += 1;
-            if observed > ENTRIES {
-                out.scan_incomplete = Some(GlobScanIncomplete {
-                    reason: GlobScanReason::Entries,
-                    limit: ENTRIES,
-                    observed,
-                });
-                break 'scan;
-            }
             let entry = entry?;
             let name = entry.file_name();
             if required.is_some_and(|part| name != *part) {
                 continue;
             }
             // In a literal-prefix directory this is the sole possibly relevant
-            // child, regardless of whether it is hidden, protected or a link.
+            // child, regardless of whether it is hidden or a link.
             let mut select = || -> Result<(), ToolError> {
                 let path = entry.path();
-                if (!request.include_hidden && name.to_string_lossy().starts_with('.'))
-                    || protected(&path, policy)
-                {
+                if !request.include_hidden && name.to_string_lossy().starts_with('.') {
                     return Ok(());
                 }
                 let metadata = fs::symlink_metadata(&path)?;
@@ -178,7 +165,7 @@ pub(crate) fn search(
                     if !request.include_directories {
                         return Ok(());
                     }
-                    let node = admit_link_node(root, &path, policy)?;
+                    let node = admit_link_node(root, &path)?;
                     if !link_node(&node, &metadata)? {
                         return Ok(());
                     }
@@ -196,7 +183,7 @@ pub(crate) fn search(
                     return Ok(());
                 }
                 if kind != GlobEntryKind::Symlink {
-                    admit(root, &path, policy)?;
+                    admit(root, &path)?;
                 }
                 if !excluded && (kind == GlobEntryKind::File || request.include_directories) {
                     emit(&mut out, &path, kind);
@@ -204,15 +191,7 @@ pub(crate) fn search(
                 if kind == GlobEntryKind::Directory
                     && (!plan.exact || depth + 1 < plan.components.len())
                 {
-                    if depth == DEPTH {
-                        out.scan_incomplete.get_or_insert(GlobScanIncomplete {
-                            reason: GlobScanReason::Depth,
-                            limit: DEPTH,
-                            observed: depth + 1,
-                        });
-                    } else {
-                        pending.push((path, depth + 1));
-                    }
+                    pending.push((path, depth + 1));
                 }
                 Ok(())
             };

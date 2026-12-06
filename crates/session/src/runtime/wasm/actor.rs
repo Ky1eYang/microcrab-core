@@ -1,0 +1,894 @@
+//! Long-lived single-`Store` `Store::run_concurrent` actor per retained `Slot`.
+//! Serializes foreground guest calls via `Slot`'s `Worker` lock while allowing
+//! background `StreamJob` callbacks and concurrent subsequent invocations to share
+//! the same retained WASM instance and `Store`.
+
+use super::{
+    Compiled, EpochTicker, FailureEvidence, GuestBindings, MutationScope, Phase, RecoveryCleanup,
+    RuntimeState, SessionBinding, ToolContext, clear_foreground_state,
+    microcrab::session0_6_0::types as abi, output, prepare_foreground_store, references,
+    settle_foreground_store, stream_job,
+};
+use crate::Error;
+use futures_util::task::noop_waker_ref;
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::{Arc, Mutex},
+    task::Context,
+    time::{Duration, Instant},
+};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio_util::sync::CancellationToken;
+use wasmtime::{
+    AsContextMut, Engine,
+    component::{Accessor, AccessorTask, JoinHandle},
+};
+
+#[derive(Default)]
+pub(super) struct ActorOutcomeMeta {
+    pub init_ready: bool,
+    pub poisoned: bool,
+    pub failure_evidence: Option<FailureEvidence>,
+    pub recovery_cleanup: Option<RecoveryCleanup>,
+}
+
+pub(super) struct InitReply {
+    pub result: Result<Option<references::StagedReferences>, Error>,
+    pub excluded_tools: Vec<String>,
+    pub meta: ActorOutcomeMeta,
+}
+
+pub(super) struct InvokeReply {
+    pub result: Result<(super::NativeToolOutput, Option<references::StagedReferences>), Error>,
+    pub meta: ActorOutcomeMeta,
+}
+
+pub(super) enum ActorCommand {
+    Init {
+        cancellation: CancellationToken,
+        binding: Option<SessionBinding>,
+        invocation: ToolContext,
+        ingress: Option<references::Ingress>,
+        runtime: tokio::runtime::Handle,
+        reply: oneshot::Sender<InitReply>,
+    },
+    Invoke {
+        name: String,
+        arguments: String,
+
+        cancellation: CancellationToken,
+        binding: Option<SessionBinding>,
+        invocation: ToolContext,
+        ingress: Option<references::Ingress>,
+        mutation_scope: Option<MutationScope>,
+        runtime: tokio::runtime::Handle,
+        reply: oneshot::Sender<InvokeReply>,
+    },
+}
+
+pub(super) struct StoreActorHandle {
+    cmd_tx: mpsc::UnboundedSender<ActorCommand>,
+    engine: Engine,
+}
+
+impl StoreActorHandle {
+    pub(super) fn spawn(
+        compiled: Arc<Compiled>,
+        epoch_ended: CancellationToken,
+        runtime: tokio::runtime::Handle,
+    ) -> Self {
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let engine = compiled.engine.clone();
+        let actor_runtime = runtime.clone();
+        let dispatch = tracing::dispatcher::get_default(Clone::clone);
+        let _ = tokio::task::spawn_blocking(move || {
+            tracing::dispatcher::with_default(&dispatch, || {
+                actor_runtime.block_on(run_actor_loop(
+                    compiled,
+                    epoch_ended,
+                    actor_runtime.clone(),
+                    cmd_rx,
+                ));
+            });
+        });
+        Self { cmd_tx, engine }
+    }
+
+    pub(super) fn interrupt(&self) {
+        self.engine.increment_epoch();
+    }
+
+    pub(super) async fn init(
+        &self,
+        cancellation: CancellationToken,
+        binding: Option<SessionBinding>,
+        invocation: ToolContext,
+        ingress: Option<references::Ingress>,
+        runtime: tokio::runtime::Handle,
+    ) -> Result<InitReply, Error> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ActorCommand::Init {
+                cancellation,
+                binding,
+                invocation,
+                ingress,
+                runtime,
+                reply: tx,
+            })
+            .map_err(|_| {
+                Error::lifecycle("initialization worker stopped; effects may be unknown")
+            })?;
+        rx.await
+            .map_err(|_| Error::lifecycle("initialization worker failed; effects may be unknown"))
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Dispatches full admitted foreground invoke scope into the retained StoreActor"
+    )]
+    pub(super) async fn invoke(
+        &self,
+        name: String,
+        arguments: String,
+
+        cancellation: CancellationToken,
+        binding: Option<SessionBinding>,
+        invocation: ToolContext,
+        ingress: Option<references::Ingress>,
+        mutation_scope: Option<MutationScope>,
+        runtime: tokio::runtime::Handle,
+    ) -> Result<InvokeReply, Error> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ActorCommand::Invoke {
+                name,
+                arguments,
+
+                cancellation,
+                binding,
+                invocation,
+                ingress,
+                mutation_scope,
+                runtime,
+                reply: tx,
+            })
+            .map_err(|_| Error::wasm("WASM store actor closed"))?;
+        rx.await
+            .map_err(|_| Error::wasm("WASM worker failed"))
+    }
+}
+
+impl Drop for StoreActorHandle {
+    fn drop(&mut self) {
+        self.engine.increment_epoch();
+    }
+}
+
+struct InitActorTask {
+    compiled: Arc<Compiled>,
+    bindings: Arc<GuestBindings>,
+    epoch_ended: CancellationToken,
+    runtime: tokio::runtime::Handle,
+    cancellation: CancellationToken,
+    binding: Option<SessionBinding>,
+    invocation: ToolContext,
+    ingress: Option<references::Ingress>,
+    poison_tx: watch::Sender<bool>,
+    pending_reply: Arc<Mutex<Option<PendingForegroundReply>>>,
+}
+
+impl AccessorTask<RuntimeState> for InitActorTask {
+    async fn run(self, accessor: &Accessor<RuntimeState>) -> wasmtime::Result<()> {
+        let send_init = |reply_msg: InitReply| {
+            if let Some(PendingForegroundReply::Init { reply, .. }) = self
+                .pending_reply
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                let _ = reply.send(reply_msg);
+            }
+        };
+        let boundary = super::EvidenceBoundary::new(
+            &self.compiled.evidence_component,
+            Some(&self.invocation),
+        );
+        if self.cancellation.is_cancelled() || self.epoch_ended.is_cancelled() {
+            send_init(InitReply {
+                result: Err(Error::Cancelled),
+                excluded_tools: Vec::new(),
+                meta: ActorOutcomeMeta::default(),
+            });
+            return Ok(());
+        }
+        let deadline = Instant::now() + Duration::from_millis(self.compiled.limits.timeout_ms);
+        let ticker = match EpochTicker::start(self.compiled.engine.clone()) {
+            Ok(ticker) => ticker,
+            Err(err) => {
+                send_init(InitReply {
+                    result: Err(err),
+                    excluded_tools: Vec::new(),
+                    meta: ActorOutcomeMeta::default(),
+                });
+                return Ok(());
+            }
+        };
+
+        let prep = accessor.with(|mut access| {
+            prepare_foreground_store(
+                &self.compiled,
+                access.as_context_mut(),
+                self.cancellation.clone(),
+                self.epoch_ended.clone(),
+                deadline,
+                Some(self.runtime.clone()),
+                self.binding,
+                Some(self.invocation),
+                Some((String::new(), serde_json::json!({}))),
+            )?;
+            let state = access.data_mut();
+            state.references = self.ingress;
+            Ok::<_, Error>(())
+        });
+        if let Err(err) = prep {
+            drop(ticker);
+            let meta = accessor.with(|mut access| {
+                let failure_evidence = FailureEvidence::from_error(&err);
+                let poisoned = failure_evidence.is_some() || matches!(&err, Error::Wasm(_));
+                access.data_mut().idle_background = true;
+                clear_foreground_state(access.data_mut());
+                ActorOutcomeMeta {
+                    init_ready: false,
+                    poisoned,
+                    failure_evidence,
+                    recovery_cleanup: None,
+                }
+            });
+            if meta.poisoned {
+                let _ = self.poison_tx.send(true);
+            }
+            send_init(InitReply {
+                result: Err(err),
+                excluded_tools: Vec::new(),
+                meta,
+            });
+            return Ok(());
+        }
+
+        let call_res = self.bindings.call_init(accessor).await;
+        drop(ticker);
+
+        let reply = accessor.with(|mut access| {
+            let mapped = call_res
+                .map_err(|err| {
+                    self.compiled
+                        .execution_failure(&boundary, err, Phase::Init)
+                })
+                .and_then(|res| match res {
+                    super::InitResult::Ready => Ok(access
+                        .data_mut()
+                        .references
+                        .as_mut()
+                        .and_then(references::Ingress::take)),
+                    super::InitResult::Failed(err) => {
+                        let failure = crate::runtime::execution::ToolFailure::failed(
+                            err.code,
+                            err.message,
+                        );
+                        failure.validate()?;
+                        Err(Error::ToolFailure(failure))
+                    }
+                });
+            let excluded_tools = if mapped.is_ok() {
+                std::mem::take(&mut access.data_mut().init_excluded_tools)
+            } else {
+                Vec::new()
+            };
+            let (settled, mut meta) = settle_foreground_store(
+                &self.compiled,
+                access.as_context_mut(),
+                &boundary,
+                &self.cancellation,
+                &self.epoch_ended,
+                mapped,
+                false,
+            );
+            // Guest-reported InitResult::Failed is terminal on the Slot too.
+            meta.init_ready = settled.is_ok();
+            meta.poisoned |= settled.is_err();
+            access.data_mut().idle_background = true;
+            clear_foreground_state(access.data_mut());
+            InitReply {
+                result: settled,
+                excluded_tools,
+                meta,
+            }
+        });
+        if reply.meta.poisoned {
+            let _ = self.poison_tx.send(true);
+        }
+        send_init(reply);
+        Ok(())
+    }
+}
+
+struct InvokeActorTask {
+    compiled: Arc<Compiled>,
+    bindings: Arc<GuestBindings>,
+    epoch_ended: CancellationToken,
+    runtime: tokio::runtime::Handle,
+    name: String,
+    arguments: String,
+
+    cancellation: CancellationToken,
+    binding: Option<SessionBinding>,
+    invocation: ToolContext,
+    ingress: Option<references::Ingress>,
+    mutation_scope: Option<MutationScope>,
+    poison_tx: watch::Sender<bool>,
+    pending_reply: Arc<Mutex<Option<PendingForegroundReply>>>,
+}
+
+impl AccessorTask<RuntimeState> for InvokeActorTask {
+    async fn run(self, accessor: &Accessor<RuntimeState>) -> wasmtime::Result<()> {
+        let InvokeActorTask {
+            compiled,
+            bindings,
+            epoch_ended,
+            runtime,
+            name,
+            arguments,
+
+            cancellation,
+            binding,
+            invocation,
+            ingress,
+            mutation_scope,
+            poison_tx,
+            pending_reply,
+        } = self;
+        let send_invoke = |reply_msg: InvokeReply| {
+            if let Some(PendingForegroundReply::Invoke { reply, .. }) = pending_reply
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                let _ = reply.send(reply_msg);
+            }
+        };
+        let boundary =
+            super::EvidenceBoundary::new(&compiled.evidence_component, Some(&invocation));
+        if cancellation.is_cancelled() || epoch_ended.is_cancelled() {
+            send_invoke(InvokeReply {
+                result: Err(Error::Cancelled),
+                meta: ActorOutcomeMeta::default(),
+            });
+            return Ok(());
+        }
+        if let Err(err) = invocation
+            .ensure_admitted(Some(&compiled.admission_identity))
+            .map_err(super::admission_error)
+        {
+            send_invoke(InvokeReply {
+                result: Err(err),
+                meta: ActorOutcomeMeta::default(),
+            });
+            return Ok(());
+        }
+        let deadline = Instant::now() + Duration::from_millis(compiled.limits.timeout_ms);
+        let ticker = match EpochTicker::start(compiled.engine.clone()) {
+            Ok(ticker) => ticker,
+            Err(err) => {
+                send_invoke(InvokeReply {
+                    result: Err(err),
+                    meta: ActorOutcomeMeta::default(),
+                });
+                return Ok(());
+            }
+        };
+
+        let prep = accessor.with(|mut access| {
+            let invoke_args_val: serde_json::Value =
+                serde_json::from_str(&arguments).unwrap_or(serde_json::Value::Null);
+            prepare_foreground_store(
+                &compiled,
+                access.as_context_mut(),
+                cancellation.clone(),
+                epoch_ended.clone(),
+                deadline,
+                Some(runtime.clone()),
+                binding,
+                Some(invocation.clone()),
+                Some((name.clone(), invoke_args_val)),
+            )?;
+            let state = access.data_mut();
+            state.references = ingress;
+            state.mutation_scope = mutation_scope;
+            Ok::<_, Error>(())
+        });
+        if let Err(err) = prep {
+            drop(ticker);
+            drop(invocation);
+            let meta = accessor.with(|mut access| {
+                let failure_evidence = FailureEvidence::from_error(&err);
+                let poisoned = failure_evidence.is_some() || matches!(&err, Error::Wasm(_));
+                access.data_mut().idle_background = true;
+                clear_foreground_state(access.data_mut());
+                ActorOutcomeMeta {
+                    init_ready: false,
+                    poisoned,
+                    failure_evidence,
+                    recovery_cleanup: None,
+                }
+            });
+            if meta.poisoned {
+                let _ = poison_tx.send(true);
+            }
+            send_invoke(InvokeReply {
+                result: Err(err),
+                meta,
+            });
+            return Ok(());
+        }
+
+        let framed_invoke = bindings.framed.is_some();
+        let call_res = if let Some(function) = bindings.framed {
+            let result = super::framed::invoke(
+                function,
+                accessor,
+                name,
+                arguments,
+                compiled.limits.memory_bytes,
+            )
+            .await;
+            let (content, known_write_committed) = accessor.with(|mut access| {
+                let state = access.data_mut();
+                (state.framed_content.take(), state.known_write_committed)
+            });
+            result
+                .map_err(|error| compiled.execution_failure(&boundary, error, Phase::Invoke))
+                .and_then(|result| {
+                    content
+                        .ok_or_else(|| Error::wasm("framed invocation lost its content scope"))?
+                        .finish(result)
+                        .map_err(|error| super::framed::output_error(error, known_write_committed))
+                })
+        } else {
+            bindings.call_invoke(accessor, name, arguments).await
+                .map_err(|error| compiled.execution_failure(&boundary, error, Phase::Invoke))
+        };
+        drop(ticker);
+
+        let reply_msg = accessor.with(|mut access| {
+            let lifted: Result<(super::NativeToolOutput, Option<references::StagedReferences>), Error> =
+                call_res
+                    .and_then(|outcome| match outcome {
+                        Ok(abi::ToolOutput::StreamJob(job)) => {
+                            let native = stream_job::attach_stream_job(
+                                &mut access,
+                                job,
+                                &invocation,
+                                epoch_ended.clone(),
+                            )?;
+                            let staged = access
+                                .data_mut()
+                                .references
+                                .as_mut()
+                                .and_then(references::Ingress::take);
+                            Ok((native, staged))
+                        }
+                        other => {
+                            let state = access.data_mut();
+                            let prepared = output::lift(state, other, framed_invoke).map_err(|error| {
+                                if framed_invoke {
+                                    super::framed::output_error(error, state.known_write_committed)
+                                } else {
+                                    error
+                                }
+                            })?;
+                            let success = match &prepared.outcome {
+                                super::NativeToolOutput::Final(out) => out.failure.is_none(),
+                                super::NativeToolOutput::Buffered(_) => true,
+                            };
+                            let staged = if success {
+                                access
+                                    .data_mut()
+                                    .references
+                                    .as_mut()
+                                    .and_then(references::Ingress::take)
+                            } else {
+                                None
+                            };
+                            Ok((prepared.outcome, staged))
+                        }
+                    });
+            let guest_failed = matches!(
+                &lifted,
+                Ok((super::NativeToolOutput::Final(out), _)) if out.failure.is_some()
+            );
+            let (settled, meta) = settle_foreground_store(
+                &compiled,
+                access.as_context_mut(),
+                &boundary,
+                &cancellation,
+                &epoch_ended,
+                lifted,
+                guest_failed,
+            );
+            access.data_mut().idle_background = true;
+            clear_foreground_state(access.data_mut());
+            InvokeReply {
+                result: settled,
+                meta,
+            }
+        });
+        drop(invocation);
+        if reply_msg.meta.poisoned {
+            let _ = poison_tx.send(true);
+        }
+        send_invoke(reply_msg);
+        Ok(())
+    }
+}
+
+enum PendingForegroundReply {
+    Init {
+        boundary: super::EvidenceBoundary,
+        cancellation: CancellationToken,
+        reply: oneshot::Sender<InitReply>,
+    },
+    Invoke {
+        boundary: super::EvidenceBoundary,
+        cancellation: CancellationToken,
+        reply: oneshot::Sender<InvokeReply>,
+    },
+}
+
+async fn run_actor_loop(
+    compiled: Arc<Compiled>,
+    epoch_ended: CancellationToken,
+    runtime: tokio::runtime::Handle,
+    mut cmd_rx: mpsc::UnboundedReceiver<ActorCommand>,
+) {
+    let first = tokio::select! {
+        biased;
+        _ = epoch_ended.cancelled() => None,
+        cmd = cmd_rx.recv() => cmd,
+    };
+    let Some(first_cmd) = first else {
+        return;
+    };
+
+    let (first_cancel, boundary) = match &first_cmd {
+        ActorCommand::Init {
+            cancellation,
+            invocation,
+            ..
+        }
+        | ActorCommand::Invoke {
+            cancellation,
+            invocation,
+            ..
+        } => (
+            cancellation.clone(),
+            super::EvidenceBoundary::new(&compiled.evidence_component, Some(invocation)),
+        ),
+    };
+    let deadline = Instant::now() + Duration::from_millis(compiled.limits.timeout_ms);
+    let inst_ticker = EpochTicker::start(compiled.engine.clone());
+    let mut instance = match inst_ticker {
+        Ok(_ticker) => match compiled
+            .instantiate_async(
+                first_cancel,
+                epoch_ended.clone(),
+                deadline,
+                Some(&runtime),
+                &boundary,
+            )
+            .await
+        {
+            Ok(instance) => instance,
+            Err(err) => {
+                let failure_evidence = FailureEvidence::from_error(&err);
+                let meta = ActorOutcomeMeta {
+                    init_ready: false,
+                    poisoned: true,
+                    failure_evidence,
+                    recovery_cleanup: None,
+                };
+                match first_cmd {
+                    ActorCommand::Init { reply, .. } => {
+                        let _ = reply.send(InitReply {
+                            result: Err(err),
+                            excluded_tools: Vec::new(),
+                            meta,
+                        });
+                    }
+                    ActorCommand::Invoke { reply, .. } => {
+                        let _ = reply.send(InvokeReply {
+                            result: Err(err),
+                            meta,
+                        });
+                    }
+                }
+                return;
+            }
+        },
+        Err(err) => {
+            let meta = ActorOutcomeMeta {
+                init_ready: false,
+                poisoned: true,
+                failure_evidence: FailureEvidence::from_error(&err),
+                recovery_cleanup: None,
+            };
+            match first_cmd {
+                ActorCommand::Init { reply, .. } => {
+                    let _ = reply.send(InitReply {
+                        result: Err(err),
+                        excluded_tools: Vec::new(),
+                        meta,
+                    });
+                }
+                ActorCommand::Invoke { reply, .. } => {
+                    let _ = reply.send(InvokeReply {
+                        result: Err(err),
+                        meta,
+                    });
+                }
+            }
+            return;
+        }
+    };
+
+    let bindings = Arc::new(instance.bindings);
+    let (poison_tx, mut poison_rx) = watch::channel(false);
+    let pending_reply: Arc<Mutex<Option<PendingForegroundReply>>> = Arc::new(Mutex::new(None));
+    let pending_concurrent = Arc::clone(&pending_reply);
+    let actor_compiled = Arc::clone(&compiled);
+    let actor_epoch_ended = epoch_ended.clone();
+
+    if let Err(err) = instance
+        .store
+        .run_concurrent(async move |accessor| {
+            let mut joins: Vec<JoinHandle> = Vec::new();
+            let dispatch_cmd = |cmd: ActorCommand,
+                                joins: &mut Vec<JoinHandle>| match cmd {
+                ActorCommand::Init {
+                    cancellation,
+                    binding,
+                    invocation,
+                    ingress,
+                    runtime,
+                    reply,
+                } => {
+                    let bnd = super::EvidenceBoundary::new(
+                        &actor_compiled.evidence_component,
+                        Some(&invocation),
+                    );
+                    *pending_concurrent.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(PendingForegroundReply::Init {
+                            boundary: bnd,
+                            cancellation: cancellation.clone(),
+                            reply,
+                        });
+                    if let Ok(j) = accessor.spawn(InitActorTask {
+                        compiled: actor_compiled.clone(),
+                        bindings: bindings.clone(),
+                        epoch_ended: actor_epoch_ended.clone(),
+                        runtime,
+                        cancellation,
+                        binding,
+                        invocation,
+                        ingress,
+                        poison_tx: poison_tx.clone(),
+                        pending_reply: Arc::clone(&pending_concurrent),
+                    }) {
+                        joins.push(j);
+                    } else if let Some(PendingForegroundReply::Init { reply, .. }) =
+                        pending_concurrent
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take()
+                    {
+                        let _ = reply.send(InitReply {
+                            result: Err(Error::wasm("WASM worker spawn failed")),
+                            excluded_tools: Vec::new(),
+                            meta: ActorOutcomeMeta {
+                                init_ready: false,
+                                poisoned: true,
+                                failure_evidence: None,
+                                recovery_cleanup: None,
+                            },
+                        });
+                    }
+                }
+                ActorCommand::Invoke {
+                    name,
+                    arguments,
+
+                    cancellation,
+                    binding,
+                    invocation,
+                    ingress,
+                    mutation_scope,
+                    runtime,
+                    reply,
+                } => {
+                    let bnd = super::EvidenceBoundary::new(
+                        &actor_compiled.evidence_component,
+                        Some(&invocation),
+                    );
+                    *pending_concurrent.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(PendingForegroundReply::Invoke {
+                            boundary: bnd,
+                            cancellation: cancellation.clone(),
+                            reply,
+                        });
+                    if let Ok(j) = accessor.spawn(InvokeActorTask {
+                        compiled: actor_compiled.clone(),
+                        bindings: bindings.clone(),
+                        epoch_ended: actor_epoch_ended.clone(),
+                        runtime,
+                        name,
+                        arguments,
+
+                        cancellation,
+                        binding,
+                        invocation,
+                        ingress,
+                        mutation_scope,
+                        poison_tx: poison_tx.clone(),
+                        pending_reply: Arc::clone(&pending_concurrent),
+                    }) {
+                        joins.push(j);
+                    } else if let Some(PendingForegroundReply::Invoke { reply, .. }) =
+                        pending_concurrent
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take()
+                    {
+                        let _ = reply.send(InvokeReply {
+                            result: Err(Error::wasm("WASM worker spawn failed")),
+                            meta: ActorOutcomeMeta {
+                                init_ready: false,
+                                poisoned: true,
+                                failure_evidence: None,
+                                recovery_cleanup: None,
+                            },
+                        });
+                    }
+                }
+            };
+
+            dispatch_cmd(first_cmd, &mut joins);
+
+            loop {
+                joins.retain_mut(|j| {
+                    let mut cx = Context::from_waker(noop_waker_ref());
+                    Pin::new(j).poll(&mut cx).is_pending()
+                });
+                tokio::select! {
+                    biased;
+                    _ = actor_epoch_ended.cancelled() => {
+                        break;
+                    }
+                    changed = poison_rx.changed() => {
+                        if changed.is_err() || *poison_rx.borrow() {
+                            break;
+                        }
+                    }
+                    cmd = cmd_rx.recv() => {
+                        let Some(cmd) = cmd else {
+                            break;
+                        };
+                        dispatch_cmd(cmd, &mut joins);
+                    }
+                }
+            }
+
+            accessor.with(|mut access| {
+                let state = access.data_mut();
+                for cancel in state.active_stream_cancels.drain(..) {
+                    cancel.cancel();
+                }
+                for scope in state.net_sockets.values() {
+                    scope.cancel.cancel();
+                }
+            });
+            actor_compiled.engine.increment_epoch();
+            for j in joins {
+                j.abort();
+            }
+        })
+        .await
+    {
+        tracing::error!("StoreActor run_concurrent exited with error: {err:?}");
+        let (has_mutation, recovery_cleanup) = {
+            let state = instance.store.data_mut();
+            for cancel in state.active_stream_cancels.drain(..) {
+                cancel.cancel();
+            }
+            for scope in state.net_sockets.values() {
+                scope.cancel.cancel();
+            }
+            let has_mutation = state.has_mutation_outcome();
+            let cleanup = if state
+                .tool_context
+                .as_ref()
+                .is_some_and(|ctx| ctx.subject.is_tool())
+            {
+                super::RecoveryCleanup::capture(state)
+            } else {
+                None
+            };
+            clear_foreground_state(state);
+            (has_mutation, cleanup)
+        };
+        if let Some(pending) = pending_reply
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let stop_cancelled = err.chain().any(|c| {
+                matches!(
+                    c.downcast_ref::<crate::observation::wasm::Stop>(),
+                    Some(crate::observation::wasm::Stop::Cancelled)
+                )
+            });
+            match pending {
+                PendingForegroundReply::Init {
+                    boundary,
+                    cancellation,
+                    reply,
+                } => {
+                    let mapped = if epoch_ended.is_cancelled()
+                        || cancellation.is_cancelled()
+                        || stop_cancelled
+                    {
+                        Err(Error::Cancelled)
+                    } else {
+                        Err(compiled.execution_failure(&boundary, err, Phase::Init))
+                    };
+                    let failure_evidence =
+                        mapped.as_ref().err().and_then(FailureEvidence::from_error);
+                    let _ = reply.send(InitReply {
+                        result: mapped,
+                        excluded_tools: Vec::new(),
+                        meta: ActorOutcomeMeta {
+                            init_ready: false,
+                            poisoned: true,
+                            failure_evidence,
+                            recovery_cleanup: None,
+                        },
+                    });
+                }
+                PendingForegroundReply::Invoke {
+                    boundary,
+                    cancellation,
+                    reply,
+                } => {
+                    let mapped = if epoch_ended.is_cancelled()
+                        || ((cancellation.is_cancelled() || stop_cancelled) && !has_mutation)
+                    {
+                        Err(Error::Cancelled)
+                    } else {
+                        Err(compiled.execution_failure(&boundary, err, Phase::Invoke))
+                    };
+                    let failure_evidence =
+                        mapped.as_ref().err().and_then(FailureEvidence::from_error);
+                    let _ = reply.send(InvokeReply {
+                        result: mapped,
+                        meta: ActorOutcomeMeta {
+                            init_ready: false,
+                            poisoned: true,
+                            failure_evidence,
+                            recovery_cleanup,
+                        },
+                    });
+                }
+            }
+        }
+    }
+}

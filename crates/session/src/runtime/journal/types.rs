@@ -38,6 +38,8 @@ pub struct AgentInitRecord {
     pub status: AgentInitStatus,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cache_points: Vec<RecordedCachePoint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_tools: Vec<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
@@ -62,6 +64,23 @@ impl AgentInitRecord {
             failure.validate()?;
         }
         crate::runtime::cache::validate_points(&self.cache_points)?;
+        if self.excluded_tools.len() > 64 {
+            return Err(Error::config("initialization excluded tool budget exceeded"));
+        }
+        let mut seen_excluded = std::collections::HashSet::with_capacity(self.excluded_tools.len());
+        for name in &self.excluded_tools {
+            if name.is_empty()
+                || name.len() > 64
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                || !seen_excluded.insert(name.as_str())
+            {
+                return Err(Error::config(
+                    "invalid or duplicate initialization excluded tool name",
+                ));
+            }
+        }
         Ok(())
     }
 }
@@ -113,7 +132,13 @@ impl HistoricalAgent {
                 }
             }
         }
-        serde_json::from_value(self.0.clone()).map_err(|error| {
+        let mut descriptor = self.0.clone();
+        if let Some(fields) = descriptor.as_object_mut() {
+            // Legacy output bytes were a delivery limit, outside policy authority.
+            // The frozen descriptor keeps the exact historical field for replay.
+            fields.remove("tool_media_output_bytes");
+        }
+        serde_json::from_value(descriptor).map_err(|error| {
             Error::Config(
                 format!("historical agent is unavailable for current activation: {error}").into(),
             )
@@ -173,6 +198,14 @@ impl Recover {
         if let Some(report) = &self.cache_report {
             report.validate()?;
         }
+        if let Some(seed) = &self.state.agent_seed
+            && !super::mutation::valid_sha256(seed)
+        {
+            return Err(Error::config("invalid recovery agent seed"));
+        }
+        if let Some(barrier) = &self.state.travel_failure_barrier {
+            barrier.validate()?;
+        }
         self.state.limits.validate()?;
         if let Some(communication) = &self.state.communication {
             communication.validate()?;
@@ -213,11 +246,6 @@ impl Recover {
         crate::runtime::execution::ExecutionRegistry::validate_rows(
             &self.state.executions,
             &self.state.limits,
-        )?;
-        crate::budget::check(
-            crate::LimitKind::RecoveryBytes,
-            self.context.max_bytes,
-            self.state.limits.max_context_bytes,
         )?;
         if self.state.epoch_id != self.context.epoch {
             return Err(Error::config("recovery state/context epoch mismatch"));

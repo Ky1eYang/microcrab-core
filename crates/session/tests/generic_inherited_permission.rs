@@ -89,6 +89,7 @@ impl SessionPermission for HeldAsk {
         Ok(AskReply {
             action,
             reason: "explicit parent owner answer".into(),
+            user_reason: None,
         })
     }
 }
@@ -97,6 +98,7 @@ struct Effect(Arc<AtomicUsize>);
 impl Tool for Effect {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
+            attachment_types: Vec::new(),
             name: "scoped_write".into(),
             description: "One tool admission before effect".into(),
             parameters: json!({"type":"object"}),

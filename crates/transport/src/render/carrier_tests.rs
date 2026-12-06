@@ -267,8 +267,12 @@ fn new_carriers_need_explicit_witness_and_leading_frame() {
 }
 
 #[test]
-fn escaping_expansion_respects_the_wire_budget() {
-    let mut input = content(vec![snapshot(json!({})), carrier(None, &"<".repeat(100))]);
+fn carrier_escaping_preserves_expansion_beyond_the_old_budget() {
+    let mut input = content(vec![
+        snapshot(json!({})),
+        carrier(None, &"<&é>".repeat(100)),
+    ]);
     input.max_bytes = 400;
-    assert!(matches!(render_ast(&input), Err(Error::Limit(_))));
+    let request = render_ast(&input).unwrap();
+    assert!(text(&request.messages[1]).contains(&"&lt;&amp;é&gt;".repeat(100)));
 }

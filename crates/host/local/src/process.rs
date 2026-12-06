@@ -24,23 +24,112 @@ pub(crate) fn native_failure(
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub(crate) use windows::{ProcessTree, spawn};
+pub(crate) use windows::{HostResourcePool, ProcessTree, spawn};
 
 #[cfg(unix)]
-pub(crate) struct ProcessTree(u32);
+use crate::resource_policy::{ResourceLimits, ResourceMonitor};
+#[cfg(unix)]
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+
+#[cfg(unix)]
+pub(crate) struct HostResourcePool {
+    limits: ResourceLimits,
+    active: AtomicUsize,
+    monitor: Arc<ResourceMonitor>,
+}
+
+#[cfg(unix)]
+impl HostResourcePool {
+    pub(crate) fn new(limits: ResourceLimits, monitor: Arc<ResourceMonitor>) -> Self {
+        Self {
+            limits,
+            active: AtomicUsize::new(0),
+            monitor,
+        }
+    }
+}
+
+#[cfg(unix)]
+pub(crate) struct ProcessTree {
+    pid: u32,
+    pool: Arc<HostResourcePool>,
+}
 
 #[cfg(unix)]
 pub(crate) fn spawn(
     mut command: tokio::process::Command,
+    pool: &Arc<HostResourcePool>,
 ) -> std::io::Result<(tokio::process::Child, ProcessTree)> {
     command.process_group(0);
-    let child = command.spawn().inspect_err(|error| {
-        native_failure("process.spawn", "spawn", error, None);
-    })?;
-    let id = child
-        .id()
-        .ok_or_else(|| std::io::Error::other("spawned shell has no process id"))?;
-    Ok((child, ProcessTree(id)))
+    let active = pool.active.fetch_add(1, Ordering::AcqRel) + 1;
+    let mem_cap = match (
+        pool.limits.max_memory_bytes,
+        pool.limits.per_process_memory_bytes,
+    ) {
+        (Some(agg), Some(per)) => Some((agg / active as u64).max(1).min(per)),
+        (Some(agg), None) => Some((agg / active as u64).max(1)),
+        (None, Some(per)) => Some(per),
+        (None, None) => None,
+    };
+    let core_cap = pool.limits.max_logical_cores;
+    if mem_cap.is_some() || core_cap.is_some() {
+        // SAFETY: pre_exec runs in the forked child before exec and only calls async-signal-safe
+        // libc setrlimit / sched_setaffinity with stack-allocated structs.
+        unsafe {
+            command.pre_exec(move || {
+                if let Some(bytes) = mem_cap {
+                    let limit = libc::rlimit {
+                        rlim_cur: bytes as libc::rlim_t,
+                        rlim_max: bytes as libc::rlim_t,
+                    };
+                    #[cfg(target_os = "linux")]
+                    let resource = libc::RLIMIT_AS;
+                    #[cfg(not(target_os = "linux"))]
+                    let resource = libc::RLIMIT_DATA;
+                    let _ = libc::setrlimit(resource, &limit);
+                }
+                #[cfg(target_os = "linux")]
+                if let Some(cores) = core_cap {
+                    let mut set: libc::cpu_set_t = std::mem::zeroed();
+                    libc::CPU_ZERO(&mut set);
+                    let count = cores.min(libc::CPU_SETSIZE as usize);
+                    for cpu in 0..count {
+                        libc::CPU_SET(cpu, &mut set);
+                    }
+                    let _ = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
+                }
+                let _ = core_cap;
+                Ok(())
+            });
+        }
+    }
+    let child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            pool.active.fetch_sub(1, Ordering::AcqRel);
+            pool.monitor.notify_released();
+            native_failure("process.spawn", "spawn", &error, None);
+            return Err(error);
+        }
+    };
+    let id = match child.id() {
+        Some(id) => id,
+        None => {
+            pool.active.fetch_sub(1, Ordering::AcqRel);
+            pool.monitor.notify_released();
+            return Err(std::io::Error::other("spawned shell has no process id"));
+        }
+    };
+    Ok((
+        child,
+        ProcessTree {
+            pid: id,
+            pool: Arc::clone(pool),
+        },
+    ))
 }
 
 #[cfg(unix)]
@@ -48,14 +137,14 @@ impl ProcessTree {
     pub(crate) fn terminate(&self) -> std::io::Result<()> {
         // SAFETY: the positive pid identifies the process group created by spawn;
         // negation addresses only that group and no Rust memory is accessed.
-        if unsafe { libc::kill(-(self.0 as i32), libc::SIGKILL) } == -1 {
+        if unsafe { libc::kill(-(self.pid as i32), libc::SIGKILL) } == -1 {
             let error = std::io::Error::last_os_error();
             if error.raw_os_error() != Some(libc::ESRCH) {
                 native_failure(
                     "process.terminate",
                     "kill_process_group",
                     &error,
-                    Some(self.0),
+                    Some(self.pid),
                 );
                 return Err(error);
             }
@@ -68,5 +157,7 @@ impl ProcessTree {
 impl Drop for ProcessTree {
     fn drop(&mut self) {
         let _ = self.terminate();
+        self.pool.active.fetch_sub(1, Ordering::AcqRel);
+        self.pool.monitor.notify_released();
     }
 }

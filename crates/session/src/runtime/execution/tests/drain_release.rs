@@ -298,6 +298,7 @@ async fn explicit_release_reuses_inflight_restore_cleanup() {
 async fn finish_error_cleanup_retains_output_until_explicit_release() {
     let gate = CleanupGate::new(false);
     let (registry, id, writer) = buffered(gate.clone(), "partial failure output", false).await;
+    let terminal = registry.observe_terminal(id).unwrap();
     let owner = registry.clone();
     let finishing = tokio::spawn(async move {
         owner
@@ -305,6 +306,8 @@ async fn finish_error_cleanup_retains_output_until_explicit_release() {
             .await;
     });
     gate.entered().await;
+    assert!(registry.get(id).unwrap().status.is_pending());
+    assert_eq!(*terminal.borrow(), None);
     assert_eq!(
         registry.read(id, 0, 4096).unwrap().chunks[0].content,
         "partial failure output"
@@ -312,6 +315,7 @@ async fn finish_error_cleanup_retains_output_until_explicit_release() {
     assert!(writer.append(None, "late").is_err());
     gate.allowed.add_permits(1);
     finishing.await.unwrap();
+    assert_eq!(*terminal.borrow(), Some(ExecutionStatus::Failed));
     assert!(!registry.state.lock().unwrap().entries[&id].released);
     registry
         .release(id, CancellationToken::new())

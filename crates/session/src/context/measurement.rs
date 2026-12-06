@@ -204,6 +204,7 @@ mod tests {
     #[test]
     fn exact_budget_measurement_handles_escaped_multibyte_pending_tools() {
         let tool = ToolDefinition {
+            attachment_types: Vec::new(),
             name: "read".into(),
             description: "中文\n\"quoted\"".into(),
             parameters: json!({"type":"object"}),
@@ -284,49 +285,15 @@ mod tests {
         );
     }
     #[test]
-    fn shared_budget_rejection_retains_exact_context_and_safe_numeric_facts() {
-        let mut context = Context::new("s".into(), vec![], 256).unwrap();
-        context.admit_user("accepted", &json!({})).unwrap();
+    fn context_measurement_preserves_large_values_and_pending_epoch() {
+        let mut context = Context::new("s".into(), vec![], 1).unwrap();
+        context.admit_user("hello".repeat(500), &json!({})).unwrap();
         let before = context.measure().unwrap();
-        let error = context
-            .admit_user("secret".repeat(20), &json!({}))
-            .unwrap_err();
-        let Error::Limit(limit) = error else {
-            panic!("expected typed Context rejection")
-        };
-        assert_eq!(limit.kind, crate::budget::LimitKind::ContextBytes);
-        assert!(limit.required_bytes.unwrap() > limit.budget_bytes.unwrap());
-        assert_eq!(limit.budget_bytes, Some(256));
-        // The owner has no retry witness here; a kind alone never proves pre-effect.
-        assert!(!limit.is_pre_effect());
-        let diagnostic = limit.clone().with_label("secret owner diagnostic");
-        assert!(diagnostic.to_string().contains("secret"));
-        assert_eq!(diagnostic.sanitized(), limit.sanitized());
-        assert!(!diagnostic.sanitized().to_string().contains("secret"));
-        assert_eq!(context.measure().unwrap().fingerprint, before.fingerprint);
-        assert_eq!(context.items().len(), before.counts.items);
-
-        let boundary = Context::new("s".into(), vec![], 1000)
-            .unwrap()
-            .measure()
-            .unwrap()
-            .bytes;
-        Context::new("s".into(), vec![], boundary).unwrap();
-        let Error::Limit(limit) = Context::new("s".into(), vec![], boundary - 1).unwrap_err()
-        else {
-            panic!("expected exact-boundary rejection")
-        };
-        assert_eq!(limit.required_bytes, Some(boundary));
-        assert_eq!(limit.budget_bytes, Some(boundary - 1));
-    }
-
-    #[test]
-    fn admission_limit_uses_identical_serialization_and_read_does_not_change_epoch() {
-        let context = Context::new("s".into(), vec![], 1000).unwrap();
-        let bytes = context.measure().unwrap().bytes;
-        assert!(Context::new("s".into(), vec![], bytes).is_ok());
-        assert!(Context::new("s".into(), vec![], bytes - 1).is_err());
-        let mut context = Context::new("s".into(), vec![], 1000).unwrap();
+        assert!(before.bytes > 1);
+        let snapshot = context.snapshot().unwrap();
+        assert_eq!(snapshot.max_bytes, 1);
+        let reopened = Context::from_snapshot(snapshot).unwrap();
+        assert_eq!(reopened.measure().unwrap().fingerprint, before.fingerprint);
         context.compact("summary".into(), &json!({})).unwrap();
         let first = context.measure().unwrap();
         assert!(first.pending_epoch);

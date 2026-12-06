@@ -4,7 +4,7 @@ use microcrab_host_api::{
     ShellRequest,
     process::{ProcessHandle, ProcessState},
 };
-use microcrab_host_local::{LocalHost, ShellLimits};
+use microcrab_host_local::{LocalHost, ResourceLimits};
 use std::time::Duration;
 
 fn request(command: &str, output_bytes: usize) -> ShellRequest {
@@ -44,7 +44,7 @@ async fn settled(host: &LocalHost, handle: ProcessHandle) {
 #[tokio::test]
 async fn raw_process_exec_and_take_once_pipes_are_implemented() {
     let root = tempfile::tempdir().unwrap();
-    let host = LocalHost::new(root.path(), ShellLimits::default()).unwrap();
+    let host = LocalHost::new(root.path(), ResourceLimits::default()).unwrap();
     let ctx = OpContext::default();
     assert!(host.supports("process.spawn"));
     assert!(host.supports("shell.launch"));
@@ -100,7 +100,7 @@ async fn raw_process_exec_and_take_once_pipes_are_implemented() {
 #[tokio::test]
 async fn shell_pid_is_the_same_process_and_capture_owns_both_pipes() {
     let root = tempfile::tempdir().unwrap();
-    let host = LocalHost::new(root.path(), ShellLimits::default()).unwrap();
+    let host = LocalHost::new(root.path(), ResourceLimits::default()).unwrap();
     let ctx = OpContext::default();
     #[cfg(windows)]
     let command = "[Console]::Out.Write($PID)";
@@ -146,7 +146,7 @@ async fn shell_pid_is_the_same_process_and_capture_owns_both_pipes() {
 #[tokio::test]
 async fn stdin_and_eof_work_through_both_ports() {
     let root = tempfile::tempdir().unwrap();
-    let host = LocalHost::new(root.path(), ShellLimits::default()).unwrap();
+    let host = LocalHost::new(root.path(), ResourceLimits::default()).unwrap();
     let ctx = OpContext::default();
     #[cfg(windows)]
     let command = "[Console]::Out.Write([Console]::In.ReadToEnd())";
@@ -195,7 +195,7 @@ async fn stdin_and_eof_work_through_both_ports() {
 #[tokio::test]
 async fn process_kill_preserves_captured_shell_output_and_wait_cancellation_never_kills() {
     let root = tempfile::tempdir().unwrap();
-    let host = LocalHost::new(root.path(), ShellLimits::default()).unwrap();
+    let host = LocalHost::new(root.path(), ResourceLimits::default()).unwrap();
     let ctx = OpContext::default();
     #[cfg(windows)]
     let command =
@@ -257,16 +257,9 @@ async fn process_kill_preserves_captured_shell_output_and_wait_cancellation_neve
 }
 
 #[tokio::test]
-async fn receipt_survives_admission_token_cancellation_release_cleans_and_capacity_returns() {
+async fn receipt_survives_admission_token_cancellation_and_release_cleans_tree() {
     let root = tempfile::tempdir().unwrap();
-    let host = LocalHost::new(
-        root.path(),
-        ShellLimits {
-            max_concurrent: 1,
-            ..ShellLimits::default()
-        },
-    )
-    .unwrap();
+    let host = LocalHost::new(root.path(), ResourceLimits::default()).unwrap();
     let ctx = OpContext::default();
     let admission = OpContext::default();
     let handle = ShellApi::launch(&host, &admission, request(sleeping(), 128))
@@ -278,24 +271,9 @@ async fn receipt_survives_admission_token_cancellation_release_cleans_and_capaci
         ProcessApi::status(&host, &ctx, handle).await.unwrap().state,
         ProcessState::Running
     ));
-    let pending = tokio::spawn({
-        let host = host.clone();
-        async move {
-            ShellApi::launch(
-                &host,
-                &OpContext::default(),
-                request("echo forbidden > orphan", 128),
-            )
-            .await
-        }
-    });
-    tokio::task::yield_now().await;
-    pending.abort();
-    let _ = pending.await;
     // Releasing a running process kills and reaps its tree before returning.
     ProcessApi::release(&host, &ctx, handle).await.unwrap();
     assert!(!ProcessApi::has_running_processes(&host));
-    assert!(!root.path().join("orphan").exists());
     let next = ShellApi::launch(&host, &ctx, request("echo capacity", 128))
         .await
         .unwrap();
@@ -304,9 +282,39 @@ async fn receipt_survives_admission_token_cancellation_release_cleans_and_capaci
 }
 
 #[tokio::test]
+async fn resource_limits_support_default_200_percent_and_unlimited_mode() {
+    let defaults = ResourceLimits::default();
+    assert_eq!(defaults.max_cpu_percent, Some(200));
+    assert!(defaults.validate().is_ok());
+    assert!(!defaults.is_unlimited());
+
+    let unlimited = ResourceLimits::unlimited();
+    assert!(unlimited.is_unlimited());
+    assert!(unlimited.validate().is_ok());
+
+    let invalid = ResourceLimits {
+        max_cpu_percent: Some(0),
+        ..ResourceLimits::default()
+    };
+    assert!(invalid.validate().is_err());
+
+    let root = tempfile::tempdir().unwrap();
+    for limits in [defaults, unlimited] {
+        let host = LocalHost::new(root.path(), limits).unwrap();
+        let handle = ShellApi::launch(&host, &OpContext::default(), request("echo ok", 128))
+            .await
+            .unwrap();
+        settled(&host, handle).await;
+        ProcessApi::release(&host, &OpContext::default(), handle)
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
 async fn giant_unterminated_capture_is_bounded_and_nonzero_exit_is_process_status() {
     let root = tempfile::tempdir().unwrap();
-    let host = LocalHost::new(root.path(), ShellLimits::default()).unwrap();
+    let host = LocalHost::new(root.path(), ResourceLimits::default()).unwrap();
     let ctx = OpContext::default();
     #[cfg(windows)]
     let command = "[Console]::Out.Write(('x' * 10000)); [Console]::Error.Write('problem'); exit 7";
@@ -338,7 +346,7 @@ async fn giant_unterminated_capture_is_bounded_and_nonzero_exit_is_process_statu
 #[tokio::test]
 async fn dropping_last_host_stops_owned_process_tree() {
     let root = tempfile::tempdir().unwrap();
-    let host = LocalHost::new(root.path(), ShellLimits::default()).unwrap();
+    let host = LocalHost::new(root.path(), ResourceLimits::default()).unwrap();
     #[cfg(windows)]
     let command = "Set-Content -Path ready -Value yes; Start-Sleep -Seconds 1; Set-Content -Path survived -Value yes";
     #[cfg(unix)]

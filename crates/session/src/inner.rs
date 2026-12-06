@@ -13,10 +13,12 @@ mod insertion;
 mod model_admission;
 mod permissions;
 mod recovery;
+pub use recovery::{TravelOutcome, TravelPlan};
 use crate::boundary::Boundary;
 use crate::context::Context;
 use crate::runtime::{Runtime, TurnOutcome};
 use crate::utils::cancel::CancelOnDrop;
+use crate::utils::lock::lock_unpoisoned;
 use crate::{Client, Error, Limits, SessionState, State};
 use futures_util::FutureExt;
 use microcrab_agent_types::AgentInfo;
@@ -54,32 +56,82 @@ struct SessionClose {
     sender: tokio::sync::watch::Sender<Option<SessionCloseOutcome>>,
 }
 
-pub(crate) struct SessionInner {
-    pub(crate) prompt_config: crate::context::system::PromptConfig,
-    pub(crate) kind: crate::SessionKind,
-    directory: std::sync::RwLock<Arc<crate::runtime::messaging::LineageDirectory>>,
-    communication_transaction: Arc<tokio::sync::Mutex<()>>,
-    communication_loaded: AtomicBool,
+pub(crate) struct CommunicationChannels {
+    pub(crate) directory: std::sync::RwLock<Arc<crate::runtime::messaging::LineageDirectory>>,
+    pub(crate) transaction: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) loaded: AtomicBool,
     // Also the reply mutation fence: terminal settlement joins a started write.
-    dialogue_reply_store:
+    pub(crate) dialogue_reply_store:
         tokio::sync::Mutex<Option<Arc<dyn crate::state::communication::reply::DialogueReplyStore>>>,
-    durable_carrier_consumption: Mutex<
+    pub(crate) durable_carrier_consumption: Mutex<
         std::collections::BTreeMap<String, crate::state::communication::inbox::OperationReceipt>,
     >,
-    recovered_child_reservations:
+    pub(crate) recovered_child_reservations:
         Mutex<std::collections::BTreeMap<String, crate::state::communication::AgentId>>,
-    pub(crate) one_shot_claimed: AtomicBool,
+}
+
+pub(crate) struct DelegationState {
     #[expect(
         clippy::type_complexity,
         reason = "The optional watched cleanup receipt distinguishes absent, pending and acknowledged outcomes"
     )]
-    delegation_completion: Mutex<
+    pub(crate) completion: Mutex<
         Option<
             tokio::sync::watch::Receiver<
                 Option<Result<(), crate::observation::diagnostics::ToolDiagnostic>>,
             >,
         >,
     >,
+    pub(crate) children: Mutex<std::collections::BTreeMap<String, delegation::ChildRecord>>,
+    #[expect(
+        clippy::type_complexity,
+        reason = "Closed child history retains exact child identity, target and acknowledged cleanup result"
+    )]
+    pub(crate) closed_children: Mutex<
+        std::collections::VecDeque<(
+            String,
+            String,
+            Result<(), crate::observation::diagnostics::ToolDiagnostic>,
+        )>,
+    >,
+    pub(crate) parent_relationship: Mutex<Option<crate::DelegationRelationship>>,
+}
+
+pub(crate) struct ModeConfig {
+    pub(crate) limits: Mutex<Limits>,
+    // Explicit acknowledged mode intent overrides later historical selection.
+    // None preserves core recovery's historical-mode behavior; not a policy copy.
+    pub(crate) configured_mode: Mutex<(u64, Option<String>)>,
+    pending_mode: Mutex<Option<PendingMode>>,
+    #[expect(
+        clippy::type_complexity,
+        reason = "Pending tool publication retains its exact generation beside its owned tool definitions"
+    )]
+    pub(crate) pending_tools: Mutex<Option<(u64, Vec<Arc<dyn crate::runtime::tool::Tool>>)>>,
+    pub(crate) applied_tools: std::sync::atomic::AtomicU64,
+}
+
+pub(crate) struct NavigationTracking {
+    // Derived witness of the last explicitly selected immutable Journal bytes.
+    // Live task observations remain authoritative in the registry.
+    pub(crate) selected_checkpoint: Mutex<Option<(u64, crate::runtime::journal::Recover)>>,
+    // Foreground/restore owns transitions. A refreshed recovery defers its entry
+    // baseline until the first new input, preserving any original continuation.
+    pub(crate) epoch: Mutex<Option<u64>>,
+    pub(crate) continuation: Mutex<Option<crate::runtime::journal::RoundContinuation>>,
+    pub(crate) cache_report: Mutex<Option<crate::runtime::journal::RoundCacheReport>>,
+    pub(crate) restored: AtomicBool,
+    pub(crate) task_persisted_generation: std::sync::atomic::AtomicU64,
+    pub(crate) task_persistence_started: AtomicBool,
+    pub(crate) task_persistence_cancel: CancellationToken,
+}
+
+pub(crate) struct SessionInner {
+    pub(crate) prompt_config: crate::context::system::PromptConfig,
+    pub(crate) kind: crate::SessionKind,
+    pub(crate) communication: CommunicationChannels,
+    pub(crate) one_shot_claimed: AtomicBool,
+    pub(crate) delegation: DelegationState,
     inbox: Arc<crate::admission::inbox::Inbox>,
     _notice_sink: Arc<dyn crate::runtime::execution::ExecutionNoticeSink>,
     observation: crate::observation::activity::ActivityPublisher,
@@ -88,12 +140,7 @@ pub(crate) struct SessionInner {
     model_retry_ready: AtomicBool,
     replacing: AtomicBool,
     replacement: Arc<tokio::sync::Mutex<()>>,
-    #[expect(
-        clippy::type_complexity,
-        reason = "Pending tool publication retains its exact generation beside its owned tool definitions"
-    )]
-    pending_tools: Mutex<Option<(u64, Vec<Arc<dyn crate::runtime::tool::Tool>>)>>,
-    applied_tools: std::sync::atomic::AtomicU64,
+    pub(crate) mode_config: ModeConfig,
     route: Option<Arc<dyn crate::session::TurnRouting>>,
     model_admission: Option<Arc<dyn crate::ModelAdmission>>,
     inbox_validation_failed: AtomicBool,
@@ -111,24 +158,6 @@ pub(crate) struct SessionInner {
     pub(crate) is_main: bool,
     process_parent_session_id: Option<String>,
     state: State,
-    configured_limits: Mutex<Limits>,
-    // Explicit acknowledged mode intent overrides later historical selection.
-    // None preserves core recovery's historical-mode behavior; not a policy copy.
-    configured_mode: Mutex<(u64, Option<String>)>,
-    pending_mode: Mutex<Option<PendingMode>>,
-    delegated_children: Mutex<std::collections::BTreeMap<String, delegation::ChildRecord>>,
-    #[expect(
-        clippy::type_complexity,
-        reason = "Closed child history retains exact child identity, target and acknowledged cleanup result"
-    )]
-    closed_children: Mutex<
-        std::collections::VecDeque<(
-            String,
-            String,
-            Result<(), crate::observation::diagnostics::ToolDiagnostic>,
-        )>,
-    >,
-    pub(crate) parent_relationship: Mutex<Option<crate::DelegationRelationship>>,
     context: Mutex<Context>,
     live_context_measurement: Mutex<Option<crate::context::ContextMeasurement>>,
     context_measurement_changes: tokio::sync::watch::Sender<()>,
@@ -143,13 +172,6 @@ pub(crate) struct SessionInner {
     // Public work excludes public work; internal checkpoints only share storage
     // serialization and must never surface as a competing foreground operation.
     foreground: Arc<tokio::sync::Mutex<()>>,
-    task_persisted_generation: std::sync::atomic::AtomicU64,
-    // Derived witness of the last explicitly selected immutable Journal bytes.
-    // Live task observations remain authoritative in the registry.
-    selected_checkpoint: Mutex<Option<(u64, crate::runtime::journal::Recover)>>,
-    // Foreground/restore owns transitions. A refreshed recovery defers its entry
-    // baseline until the first new input, preserving any original continuation.
-    navigation_epoch: Mutex<Option<u64>>,
     started: AtomicBool,
     closed: Arc<AtomicBool>,
     faulted: Arc<AtomicBool>,
@@ -158,12 +180,8 @@ pub(crate) struct SessionInner {
     journal: Arc<dyn crate::runtime::journal::Journal>,
     agent: Option<AgentInfo>,
     catalog: Vec<AgentInfo>,
-    continuation: Mutex<Option<crate::runtime::journal::RoundContinuation>>,
-    cache_report: Mutex<Option<crate::runtime::journal::RoundCacheReport>>,
-    restored: AtomicBool,
+    pub(crate) navigation: NavigationTracking,
     self_weak: std::sync::Weak<SessionInner>,
-    task_persistence_started: AtomicBool,
-    task_persistence_cancel: CancellationToken,
     close_result: Mutex<Option<SessionClose>>,
 }
 
@@ -190,6 +208,7 @@ pub(crate) struct SessionParts {
     pub journal: Arc<dyn crate::runtime::journal::Journal>,
     pub host: Option<Arc<dyn microcrab_host_api::Host>>,
     pub references: Vec<crate::DynReference>,
+    pub default_writable_reference: Option<String>,
     pub session_id: String,
     pub processes_parent: Option<Arc<dyn crate::runtime::execution::process::ProcessControl>>,
     pub catalog: Vec<AgentInfo>,
@@ -242,10 +261,7 @@ impl SessionInner {
     fn select_mode_now(&self, mode: String, expected: Option<&PendingMode>) -> Result<(), Error> {
         self.validate_mode(&mode)?;
         self.ensure_open()?;
-        let mut configured = self
-            .configured_mode
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut configured = lock_unpoisoned(&self.mode_config.configured_mode);
         if let Some(expected) = expected
             && (expected.generation != configured.0 || expected.epoch != self.state().epoch_id)
         {
@@ -432,7 +448,7 @@ impl Drop for SessionInner {
             self.processes
                 .seal_session(self.state.processes().session_id());
         }
-        self.task_persistence_cancel.cancel();
+        self.navigation.task_persistence_cancel.cancel();
         if let Some(rename) = self
             .rename
             .get_mut()
@@ -499,10 +515,7 @@ impl crate::runtime::tool::switch_mode::SessionControl for SessionInner {
         if self.kind == crate::SessionKind::OneShot {
             return Err(Error::denied("one-shot Sessions cannot switch modes"));
         }
-        let configured = self
-            .configured_mode
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let configured = lock_unpoisoned(&self.mode_config.configured_mode);
         let snapshot = self.state();
         if invocation.session_id != self.state.processes().session_id()
             || invocation.mode != snapshot.selected_mode
@@ -514,7 +527,7 @@ impl crate::runtime::tool::switch_mode::SessionControl for SessionInner {
             .snapshot()
             .map_err(|e| Error::config_with_private(e.public_reason(), e.to_string()))?
             .revision;
-        let mut pending = self.pending_mode.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pending = lock_unpoisoned(&self.mode_config.pending_mode);
         if pending.is_some() {
             return Err(Error::tool(
                 "a mode transition is already pending for this batch",
@@ -531,20 +544,13 @@ impl crate::runtime::tool::switch_mode::SessionControl for SessionInner {
         )
     }
     fn apply_pending_mode(&self) -> Result<(), Error> {
-        let Some(pending) = self
-            .pending_mode
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
+        let Some(pending) = lock_unpoisoned(&self.mode_config.pending_mode).take()
         else {
             return Ok(());
         };
         self.select_mode_now(pending.target.clone(), Some(&pending))
     }
     fn discard_pending_mode(&self) {
-        self.pending_mode
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
+        lock_unpoisoned(&self.mode_config.pending_mode).take();
     }
 }

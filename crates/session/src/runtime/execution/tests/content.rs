@@ -202,3 +202,71 @@ async fn unavailable_old_arguments_are_not_fabricated_and_bad_pages_fail_closed(
     );
     registry.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn immutable_final_output_pages_preserve_the_full_original_utf8_after_restore() {
+    let limits = Limits {
+        max_tool_output_bytes: 32,
+        ..Limits::default()
+    };
+    let registry = ExecutionRegistry::new(limits.clone());
+    let original = "中🙂\n\"\\".repeat(4000);
+    let owned = original.clone();
+    let mut handle = registry
+        .start(row("final"), CancellationToken::new(), |_| async move {
+            Ok(ToolOutput::text(owned))
+        })
+        .unwrap();
+    let id = handle.id;
+    handle.activate().unwrap();
+    assert_eq!(handle.wait().await.unwrap(), original);
+    handle.detach();
+    let recovered = ExecutionRegistry::new(limits);
+    recovered.restore(&registry.recovery_snapshot()).unwrap();
+    for owner in [&registry, &recovered] {
+        let first = owner.read(id, 0, 512).unwrap();
+        assert_eq!(
+            serde_json::to_value(&first).unwrap(),
+            serde_json::to_value(owner.read(id, 0, 512).unwrap()).unwrap()
+        );
+        assert!(
+            owner
+                .read(id, 1, 512)
+                .unwrap_err()
+                .to_string()
+                .contains("UTF-8 boundary")
+        );
+        assert!(
+            owner
+                .read(id, original.len() as u64 + 1, 512)
+                .unwrap_err()
+                .to_string()
+                .contains("exceeds produced bytes")
+        );
+        let mut cursor = 0;
+        let mut reconstructed = String::new();
+        loop {
+            let page = owner.read(id, cursor, 512).unwrap();
+            assert_eq!(page.start_cursor, 0);
+            assert_eq!(page.end_cursor, original.len() as u64);
+            assert_eq!(page.revision, first.revision);
+            assert_eq!(page.cursor, cursor);
+            assert!(page.closed);
+            assert!(serde_json::to_vec(&page).unwrap().len() <= 512);
+            for chunk in page.chunks {
+                assert_eq!(chunk.cursor, cursor);
+                assert_eq!(chunk.next_cursor - cursor, chunk.content.len() as u64);
+                reconstructed.push_str(&chunk.content);
+                cursor = chunk.next_cursor;
+            }
+            assert_eq!(page.next_cursor, cursor);
+            if cursor == page.end_cursor {
+                break;
+            }
+            assert!(cursor > page.cursor);
+        }
+        assert_eq!(reconstructed, original);
+    }
+    registry.close().await.unwrap();
+    recovered.close().await.unwrap();
+}

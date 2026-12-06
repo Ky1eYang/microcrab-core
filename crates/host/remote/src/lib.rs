@@ -1,9 +1,13 @@
 //! Backend execution adapter. A route is replaceable; metadata and workspace are not.
 //! Disconnects never replay effects. Unknown receipts gate reattachment explicitly.
+#![forbid(unsafe_code)]
 mod calls;
 mod consumption;
 mod diagnostics;
+mod file_read;
+pub use file_read::NativeFileReadRoute;
 mod files;
+mod net;
 mod payload;
 mod private_file;
 mod process;
@@ -14,7 +18,7 @@ mod reconciliation;
 mod transfer;
 mod web_transport;
 use microcrab_host_api::{
-    Capabilities, Host, HostAPI, HostInfo, NetApi, Platform, ProcessApi, ShellApi, ToolError,
+    Capabilities, Host, HostAPI, HostInfo, Platform, ProcessApi, ShellApi, ToolError,
 };
 use microcrab_host_protocol::{HostDescriptor, HostFrame, OperationReceipt};
 use std::{
@@ -52,7 +56,9 @@ pub struct RemoteHost {
     diagnostics: Mutex<VecDeque<serde_json::Value>>,
     operation_history: Mutex<VecDeque<serde_json::Value>>,
     isolated_receipts: Mutex<BTreeMap<String, String>>,
+    file_read_slots: Arc<tokio::sync::Semaphore>,
     files: files::Files,
+    net: net::NetHandles,
     web: Mutex<web_transport::WebLane>,
 }
 struct Route {
@@ -67,6 +73,7 @@ struct Route {
     glob_paths: bool,
     web_transport_v1: bool,
     web_transport_ws_pull: bool,
+    file_read: Option<Arc<file_read::ReadRoute>>,
 }
 struct Pending {
     raw_read: bool,
@@ -104,9 +111,29 @@ impl RemoteHost {
                 operation.as_str(),
                 "file_mutation"
                     | "filesystem.stat"
+                    | "filesystem.list"
                     | "filesystem.open"
                     | "filesystem.read"
+                    | "filesystem.write"
+                    | "filesystem.fsync"
                     | "filesystem.close"
+                    | "filesystem.mkdir"
+                    | "filesystem.rename"
+                    | "filesystem.remove"
+                    | "filesystem.create-temp"
+                    | "filesystem.atomic-write"
+                    | "net.resolve"
+                    | "net.connect-tcp"
+                    | "net.listen-tcp"
+                    | "net.accept"
+                    | "net.read"
+                    | "net.write"
+                    | "net.close-socket"
+                    | "net.close-listener"
+                    | "net.bind-udp"
+                    | "net.send-to"
+                    | "net.recv-from"
+                    | "net.close-udp"
                     | "process.spawn"
                     | "process.status"
                     | "process.pid"
@@ -131,6 +158,8 @@ impl RemoteHost {
         }
         capabilities.process_kill_tree = capabilities.supports("process.kill-tree");
         capabilities.process_pty = capabilities.supports("process.resize-pty");
+        capabilities.net_listen = capabilities.supports("net.listen-tcp");
+        capabilities.net_udp = capabilities.supports("net.bind-udp");
         Ok(Arc::new_cyclic(|weak_self| Self {
             process_start_admission: tokio::sync::Mutex::new(()),
             processes: processes::Processes::default(),
@@ -154,7 +183,11 @@ impl RemoteHost {
             diagnostics: Mutex::new(VecDeque::new()),
             operation_history: Mutex::new(VecDeque::new()),
             isolated_receipts: Mutex::new(BTreeMap::new()),
+            file_read_slots: Arc::new(tokio::sync::Semaphore::new(
+                microcrab_host_protocol::MAX_PENDING_REQUESTS,
+            )),
             files: files::Files::default(),
+            net: net::NetHandles::default(),
             web: Mutex::default(),
         }))
     }
@@ -324,11 +357,46 @@ impl RemoteHost {
         lease_generation: String,
         bridge_instance_id: String,
         private_files: Option<Arc<dyn PrivateFileReader>>,
+        glob_capabilities: (bool, bool),
+        web_transport_capabilities: (bool, bool),
+    ) -> Result<(), ToolError> {
+        self.attach_route_with_native_capabilities(
+            outbound,
+            generation,
+            lease_generation,
+            bridge_instance_id,
+            private_files,
+            glob_capabilities,
+            web_transport_capabilities,
+            None,
+        )
+    }
+
+    /// The carrier supplies `file_read` only after an exact native Project
+    /// offer/ack. Its stop token must terminate the same Control stream.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep existing attachment fences explicit"
+    )]
+    pub fn attach_route_with_native_capabilities(
+        self: &Arc<Self>,
+        outbound: mpsc::Sender<HostFrame>,
+        generation: u64,
+        lease_generation: String,
+        bridge_instance_id: String,
+        private_files: Option<Arc<dyn PrivateFileReader>>,
         (glob_ignore, glob_paths): (bool, bool),
         (web_transport_v1, ws_pull): (bool, bool),
+        file_read: Option<NativeFileReadRoute>,
     ) -> Result<(), ToolError> {
         if generation == 0 || lease_generation.is_empty() || bridge_instance_id.is_empty() {
             return Err(unavailable("invalid Host route generation"));
+        }
+        if file_read
+            .as_ref()
+            .is_some_and(|read| read.version != microcrab_host_protocol::FILE_READ_V1)
+        {
+            return Err(unavailable("unsupported native Host file read version"));
         }
         let mut route = self.route.lock().unwrap_or_else(|e| e.into_inner());
         let previous = self.generation.load(Ordering::SeqCst);
@@ -353,6 +421,15 @@ impl RemoteHost {
             glob_paths,
             web_transport_v1,
             web_transport_ws_pull: web_transport_v1 && ws_pull,
+            file_read: file_read.map(|options| {
+                Arc::new(file_read::ReadRoute::new(
+                    options,
+                    generation,
+                    lease_generation.clone(),
+                    outbound.clone(),
+                    stop.clone(),
+                ))
+            }),
         });
         self.generation.store(generation, Ordering::SeqCst);
         self.publish_readiness_change();
@@ -468,6 +545,8 @@ impl RemoteHost {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .route_lost();
+        self.files.clear_remote();
+        self.net.clear_all();
         self.processes.notify_route_change();
         let pending = std::mem::take(&mut *self.pending.lock().unwrap_or_else(|e| e.into_inner()));
         self.transfers
@@ -485,6 +564,28 @@ impl RemoteHost {
             .keys()
             .cloned()
             .collect()
+    }
+
+    pub fn markdown_reference(
+        self: &Arc<Self>,
+        kind: impl Into<String>,
+        paths: Vec<std::path::PathBuf>,
+    ) -> Result<microcrab_host_api::DynReference, microcrab_host_api::ReferenceError> {
+        let host: Arc<dyn Host> = self.clone();
+        microcrab_host_api::DynReference::new(
+            microcrab_host_api::HostMarkdownReference::from_host(kind, host, paths),
+        )
+    }
+
+    pub fn skills_reference(
+        self: &Arc<Self>,
+        kind: impl Into<String>,
+        roots: Vec<std::path::PathBuf>,
+    ) -> Result<microcrab_host_api::DynReference, microcrab_host_api::ReferenceError> {
+        let host: Arc<dyn Host> = self.clone();
+        microcrab_host_api::DynReference::new(
+            microcrab_host_api::HostSkillsReference::from_host(kind, host, roots),
+        )
     }
 }
 impl Drop for RemoteHost {
@@ -512,7 +613,5 @@ impl HostAPI for RemoteHost {
         &self.capabilities
     }
 }
-#[async_trait::async_trait]
-impl NetApi for RemoteHost {}
 #[cfg(test)]
 mod tests;

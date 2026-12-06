@@ -19,7 +19,7 @@ async fn roundtrip(
         model: "test".into(),
         api_key: None,
         timeout_ms: 5000,
-        max_response_bytes: 65536,
+        max_request_bytes: None,
     })
     .unwrap();
     let content = Content {
@@ -28,6 +28,7 @@ async fn roundtrip(
         system: "system".into(),
         items: vec![],
         tools: vec![ToolDefinition {
+            attachment_types: Vec::new(),
             name: "lookup".into(),
             description: "fixture".into(),
             parameters: json!({"type":"object","properties":{"q":{"type":"string"}},"required":["q"],"additionalProperties":false}),
@@ -58,7 +59,11 @@ async fn roundtrip(
             "{result:?}"
         );
         if let Err(Error::Provider(detail)) = &result {
-            assert!(detail.public_protocol_reason().is_some(), "{detail:?}");
+            assert!(
+                detail.public_protocol_reason().is_some()
+                    || detail.output_limit_details().is_some(),
+                "{detail:?}"
+            );
         }
     }
     let _prepared = audit_rx.try_recv().unwrap();
@@ -96,8 +101,22 @@ fn call(arguments: &str) -> Value {
 }
 
 #[tokio::test]
+async fn output_limited_text_is_retained_only_as_preview() {
+    let json = json!({"choices":[{"message":{"role":"assistant","content":"partial answer"},"finish_reason":"length"}]}).to_string();
+    let sse = frame(json!({"delta":{"content":"partial answer"},"finish_reason":"length"}))
+        + "data: [DONE]\n\n";
+    for (content_type, body) in [("application/json", json), ("text/event-stream", sse)] {
+        let (response, events) = roundtrip(content_type, &body, false).await;
+        assert!(response.is_none());
+        assert!(events.iter().any(
+            |event| matches!(event, ModelEvent::TextDelta { text } if text == "partial answer")
+        ));
+    }
+}
+
+#[tokio::test]
 async fn json_and_sse_accept_only_approved_finish_aliases() {
-    for finish in ["stop", "end_turn", "stop_sequence", "length"] {
+    for finish in ["stop", "end_turn", "stop_sequence"] {
         let body = json!({"error":null,"choices":[{"message":{"role":"assistant","content":"a"},"finish_reason":finish}]}).to_string();
         assert_eq!(
             roundtrip("application/json", &body, true)

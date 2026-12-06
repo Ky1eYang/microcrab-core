@@ -1,12 +1,12 @@
 use microcrab_host_api::{Host, OsFamily};
 #[cfg(unix)]
 use microcrab_host_api::{OpContext, ProcessApi, ShellApi, ShellRequest};
-use microcrab_host_local::{LocalHost, ShellLimits};
+use microcrab_host_local::{LocalHost, ResourceLimits};
 
 #[test]
 fn local_info_reports_actual_host_and_frozen_interpreter() {
     let root = tempfile::tempdir().unwrap();
-    let host = LocalHost::new(root.path(), ShellLimits::default()).unwrap();
+    let host = LocalHost::new(root.path(), ResourceLimits::default()).unwrap();
     let info = host.info().unwrap();
     assert_eq!(info.os, std::env::consts::OS);
     assert_eq!(info.arch, std::env::consts::ARCH);
@@ -35,7 +35,7 @@ fn local_info_reports_actual_host_and_frozen_interpreter() {
 #[tokio::test]
 async fn unix_host_executes_bash_syntax() {
     let root = tempfile::tempdir().unwrap();
-    let host = LocalHost::new(root.path(), ShellLimits::default()).unwrap();
+    let host = LocalHost::new(root.path(), ResourceLimits::default()).unwrap();
     // Arrays and [[ ]] distinguish the required Bash interpreter from POSIX sh.
     let ctx = OpContext::default();
     let handle = ShellApi::launch(

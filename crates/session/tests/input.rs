@@ -372,14 +372,14 @@ async fn resolves_local_image_before_context_and_preserves_variables() {
 }
 
 #[tokio::test]
-async fn resolved_data_is_rechecked_even_when_host_ignores_bound() {
+async fn resolved_data_must_match_the_host_path_image_format() {
     let client = Arc::new(Capture::default());
     let limits = microcrab_session::Limits {
         max_context_bytes: 32_768,
         ..Default::default()
     };
     let host = Arc::new(FileHost {
-        bytes: vec![255; microcrab_session::admission::image::MAX_IMAGE_BYTES + 1],
+        bytes: jpeg(),
         reads: Mutex::new(vec![]),
     });
     let session = Session::builder_arc(client.clone(), runtime())
@@ -393,7 +393,7 @@ async fn resolved_data_is_rechecked_even_when_host_ignores_bound() {
                 path: "picture.png".into()
             })]))
             .await,
-        Err(Error::Config(message)) if message.contains("20 MiB")
+        Err(Error::Config(message)) if message.contains("encoded image metadata")
     ));
     assert_eq!(
         host.reads.lock().unwrap()[0].1,
@@ -525,7 +525,7 @@ async fn wire_request(parts: Vec<InputPart>) -> Value {
         model: "test".into(),
         api_key: None,
         timeout_ms: 5000,
-        max_response_bytes: 4096,
+        max_request_bytes: None,
     })
     .unwrap();
     let mut context = Context::new("system".into(), vec![], 32_768).unwrap();

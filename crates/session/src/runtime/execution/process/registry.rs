@@ -1,15 +1,14 @@
 //! Process identity, bounded admission, descendant routing and owned Host cleanup.
-use super::{ProcessControl, SessionProcessState, SessionProcessStatus};
-use crate::{Error, Limits, observation::diagnostics::ToolDiagnostic};
-use async_trait::async_trait;
-use futures_util::{FutureExt, StreamExt};
-use microcrab_host_api::{
-    BoxStream, Bytes, ErrorCategory, Host, HostError, OpContext, PrivateShellRequest, ProcessApi,
-    ShellApi, ShellCaptureStatus, ShellPosition, ShellRequest, ToolError,
-    process::{ProcessHandle, ProcessSpec, ProcessState, Signal},
+use super::{
+    SessionProcessStatus,
+    launch::{Admission, RawPipe, redact_process_status, release_handle},
 };
+#[cfg(test)]
+use super::{ProcessControl, SessionProcessState};
+use crate::{Error, Limits, observation::diagnostics::ToolDiagnostic};
+use futures_util::FutureExt;
+use microcrab_host_api::{Host, OpContext, ProcessApi, process::ProcessHandle};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     panic::AssertUnwindSafe,
@@ -17,21 +16,19 @@ use std::{
         Arc, Mutex, Weak,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{Notify, oneshot};
 
 // All tree attachments share this short synchronous transaction. Traversal and
 // parent claims cannot race another attachment into a reciprocal ownership cycle.
-static HIERARCHY: Mutex<()> = Mutex::new(());
+pub(super) static HIERARCHY: Mutex<()> = Mutex::new(());
 use tokio_util::sync::CancellationToken;
-use tracing::Instrument;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct ProcessId(pub u64);
+pub(crate) struct ProcessId(pub u64);
 
-pub struct OwnedProcess {
-    redaction: super::super::InvocationRedaction,
+pub(crate) struct OwnedProcess {
+    pub(super) redaction: super::super::InvocationRedaction,
     pub process_id: ProcessId,
     pub tool_name: String,
     pub session_id: String,
@@ -41,23 +38,23 @@ pub struct OwnedProcess {
     pub handle: ProcessHandle,
     pub pid: Option<u32>,
     pub capture: bool,
-    private: bool,
-    releasing: AtomicBool,
-    release_completion: Mutex<Option<ProcessRelease>>,
-    bridged: AtomicBool,
-    stdout: tokio::sync::Mutex<RawPipe>,
-    stderr: tokio::sync::Mutex<RawPipe>,
-    status: Mutex<SessionProcessStatus>,
+    pub(super) private: bool,
+    pub(super) releasing: AtomicBool,
+    pub(super) release_completion: Mutex<Option<ProcessRelease>>,
+    pub(super) bridged: AtomicBool,
+    pub(super) stdout: tokio::sync::Mutex<RawPipe>,
+    pub(super) stderr: tokio::sync::Mutex<RawPipe>,
+    pub(super) status: Mutex<SessionProcessStatus>,
 }
 
 // Waiters share the Host acknowledgment. A closed pending channel means runtime
 // shutdown dropped the worker, so another runtime may retry the owned process.
-struct ProcessRelease {
-    completion: tokio::sync::watch::Receiver<Option<Result<(), ToolDiagnostic>>>,
+pub(super) struct ProcessRelease {
+    pub(super) completion: tokio::sync::watch::Receiver<Option<Result<(), ToolDiagnostic>>>,
 }
-struct ProcessReleaseAttempt {
-    process: Arc<OwnedProcess>,
-    completion: tokio::sync::watch::Sender<Option<Result<(), ToolDiagnostic>>>,
+pub(super) struct ProcessReleaseAttempt {
+    pub(super) process: Arc<OwnedProcess>,
+    pub(super) completion: tokio::sync::watch::Sender<Option<Result<(), ToolDiagnostic>>>,
 }
 impl Drop for ProcessReleaseAttempt {
     fn drop(&mut self) {
@@ -67,25 +64,25 @@ impl Drop for ProcessReleaseAttempt {
     }
 }
 
-struct Contents {
-    entries: BTreeMap<ProcessId, Arc<OwnedProcess>>,
-    children: BTreeMap<String, Arc<ProcessRegistry>>,
-    sessions: BTreeMap<String, SessionBudget>,
+pub(super) struct Contents {
+    pub(super) entries: BTreeMap<ProcessId, Arc<OwnedProcess>>,
+    pub(super) children: BTreeMap<String, Arc<ProcessRegistry>>,
+    pub(super) sessions: BTreeMap<String, SessionBudget>,
 }
 // One slot follows an admission through publication and cleanup. It is refunded
 // only after Host acknowledgement, never while an owned handle is releasing.
-struct SessionBudget {
-    max_processes: usize,
-    sealed: bool,
-    occupied: usize,
-    workers: usize,
-    stopping: CancellationToken,
+pub(super) struct SessionBudget {
+    pub(super) max_processes: usize,
+    pub(super) sealed: bool,
+    pub(super) occupied: usize,
+    pub(super) workers: usize,
+    pub(super) stopping: CancellationToken,
     close_gate: Arc<tokio::sync::Mutex<()>>,
 }
 #[derive(Clone)]
-struct PendingProcess {
-    handle: ProcessHandle,
-    session: String,
+pub(super) struct PendingProcess {
+    pub(super) handle: ProcessHandle,
+    pub(super) session: String,
 }
 // Completed outcomes remain stable; closed pending attempts can retry on a new runtime.
 struct ProcessClose {
@@ -93,23 +90,22 @@ struct ProcessClose {
 }
 
 pub struct ProcessRegistry {
-    owner: String,
-    host: Option<Arc<dyn Host>>,
-    limits: Limits,
-    sealed: AtomicBool,
-    reserved: AtomicUsize,
-    contents: Mutex<Contents>,
-    changed: Arc<Notify>,
-    generation: AtomicU64,
-    self_ref: Weak<ProcessRegistry>,
-    parent: Mutex<Option<Weak<ProcessRegistry>>>,
-    stopping: CancellationToken,
-    pending: Mutex<BTreeMap<u64, PendingProcess>>,
+    pub(super) owner: String,
+    pub(super) host: Option<Arc<dyn Host>>,
+    pub(super) limits: Limits,
+    pub(super) sealed: AtomicBool,
+    pub(super) reserved: AtomicUsize,
+    pub(super) contents: Mutex<Contents>,
+    pub(super) changed: Arc<Notify>,
+    pub(super) generation: AtomicU64,
+    pub(super) self_ref: Weak<ProcessRegistry>,
+    pub(super) parent: Mutex<Option<Weak<ProcessRegistry>>>,
+    pub(super) stopping: CancellationToken,
+    pub(super) pending: Mutex<BTreeMap<u64, PendingProcess>>,
     close_gate: tokio::sync::Mutex<()>,
     close_result: Mutex<Option<ProcessClose>>,
-    cleanup_failed: AtomicBool,
+    pub(super) cleanup_failed: AtomicBool,
 }
-include!("source_registry.rs");
 
 impl ProcessRegistry {
     pub fn new(owner: String, host: Option<Arc<dyn Host>>, limits: Limits) -> Arc<Self> {
@@ -186,7 +182,7 @@ impl ProcessRegistry {
         drop(contents);
         self.signal();
     }
-    fn refund_session(&self, session_id: &str) {
+    pub(super) fn refund_session(&self, session_id: &str) {
         let mut contents = self.contents.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(budget) = contents.sessions.get_mut(session_id) {
             debug_assert!(budget.occupied > 0, "process slot refunded once");
@@ -343,7 +339,7 @@ impl ProcessRegistry {
     pub fn detached(limits: Limits) -> Arc<Self> {
         Self::new("detached".into(), None, limits)
     }
-    fn signal(&self) {
+    pub(super) fn signal(&self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
         self.changed.notify_waiters();
     }
@@ -467,7 +463,7 @@ impl ProcessRegistry {
         loop {
             let result = receiver.borrow().clone();
             if let Some(result) = result {
-                return result.map_err(Error::Diagnostic);
+                return result.map_err(Error::diagnostic);
             }
             receiver.changed().await.map_err(|_| Error::Closed)?;
         }
@@ -583,200 +579,14 @@ impl ProcessRegistry {
             }
         })
     }
-    fn context(&self, cancellation: CancellationToken) -> OpContext {
+    pub(super) fn context(&self, cancellation: CancellationToken) -> OpContext {
         OpContext {
             cancel: cancellation,
             principal: self.owner.clone(),
             ..OpContext::default()
         }
     }
-    async fn status(
-        &self,
-        host: &Arc<dyn Host>,
-        handle: ProcessHandle,
-        capture: bool,
-    ) -> Result<SessionProcessStatus, Error> {
-        let ctx = self.context(CancellationToken::new());
-        let process = ProcessApi::status(host.as_ref(), &ctx, handle)
-            .await
-            .map_err(host_error)?;
-        let (state, exit_code) = match process.state {
-            ProcessState::Running => (SessionProcessState::Running, None),
-            ProcessState::Failed { reason } => (SessionProcessState::Failed { reason }, None),
-            ProcessState::Exited { status } => {
-                let state = if status.signal == Some(Signal::Kill) {
-                    SessionProcessState::Killed
-                } else if let Some(code) = status.code {
-                    if code == 0 {
-                        SessionProcessState::Exited { code }
-                    } else {
-                        SessionProcessState::Failed {
-                            reason: format!("process exited with code {code}"),
-                        }
-                    }
-                } else {
-                    SessionProcessState::Failed {
-                        reason: format!("process exited with signal {:?}", status.signal),
-                    }
-                };
-                (state, status.code)
-            }
-        };
-        let capture = if capture {
-            ShellApi::capture_status(host.as_ref(), &ctx, handle)
-                .await
-                .map_err(host_error)?
-        } else {
-            let consumed = self.local().into_iter().find(|process| process.handle == handle).is_some_and(|process| {
-                let stdout = process.stdout.try_lock();
-                let stderr = process.stderr.try_lock();
-                matches!((stdout, stderr), (Ok(stdout), Ok(stderr)) if stdout.eof && stderr.eof && stdout.pending.is_empty() && stderr.pending.is_empty())
-            });
-            ShellCaptureStatus {
-                closed: consumed && !matches!(state, SessionProcessState::Running),
-                cursor: ShellPosition::default(),
-                stdout_bytes: 0,
-                stderr_bytes: 0,
-                truncated: false,
-            }
-        };
-        Ok(SessionProcessStatus {
-            pid: process.pid,
-            state,
-            exit_code,
-            closed: capture.closed,
-            cursor: capture.cursor,
-            stdout_bytes: capture.stdout_bytes,
-            stderr_bytes: capture.stderr_bytes,
-            truncated: capture.truncated,
-            elapsed_s: process.elapsed_s,
-        })
-    }
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Launch observation keeps immutable provenance, Host admission and pending cleanup ownership explicit"
-    )]
-    async fn observe_launch(
-        &self,
-        session_id: &str,
-        agent: &str,
-        host: &Arc<dyn Host>,
-        tool: &str,
-        call_id: &str,
-        request: Launch,
-        cancellation: CancellationToken,
-        pending: &mut Option<ProcessHandle>,
-        launch_handle: &Mutex<Option<ProcessHandle>>,
-        redaction: super::super::InvocationRedaction,
-    ) -> Result<ProcessHandle, Error> {
-        let admission_token = CancellationToken::new();
-        let session_stopping = self
-            .contents
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .sessions
-            .get(session_id)
-            .ok_or(Error::Closed)?
-            .stopping
-            .clone();
-        let ctx = self.context(admission_token.clone());
-        let capture = matches!(&request, Launch::Shell(_));
-        let private = matches!(&request, Launch::PrivateShell(_));
-        let spawn = async {
-            match request {
-                Launch::Shell(mut request) => {
-                    request.output_bytes =
-                        request.output_bytes.min(self.limits.output_buffer_bytes);
-                    ShellApi::launch(host.as_ref(), &ctx, request).await
-                }
-                Launch::PrivateShell(request) => {
-                    ShellApi::launch_private(host.as_ref(), &ctx, request).await
-                }
-                Launch::Process(spec) => ProcessApi::spawn(host.as_ref(), &ctx, spec).await,
-            }
-        };
-        tokio::pin!(spawn);
-        let handle = tokio::select! {
-            biased;
-            _ = self.stopping.cancelled() => { admission_token.cancel(); spawn.await },
-            _ = session_stopping.cancelled() => { admission_token.cancel(); spawn.await },
-            _ = cancellation.cancelled() => { admission_token.cancel(); spawn.await },
-            result = &mut spawn => result,
-        }
-        .map_err(|error| redacted_host_error(error, &redaction))?;
-        *pending = Some(handle);
-        *launch_handle.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
-        self.pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                handle.0.0,
-                PendingProcess {
-                    handle,
-                    session: session_id.into(),
-                },
-            );
-        if self.stopping.is_cancelled()
-            || session_stopping.is_cancelled()
-            || cancellation.is_cancelled()
-        {
-            return Err(Error::Cancelled);
-        }
-        // Subscribe before the first status so completion cannot fall between them.
-        let changes = ProcessApi::watch(host.as_ref(), handle)
-            .map_err(|error| redacted_host_error(error, &redaction))?;
-        let status = redact_process_status(self.status(host, handle, capture).await?, &redaction);
-        let id = ProcessId(handle.0.0);
-        let process = Arc::new(OwnedProcess {
-            redaction,
-            process_id: id,
-            tool_name: tool.into(),
-            session_id: session_id.into(),
-            agent: agent.into(),
-            call_id: call_id.into(),
-            registered_at_unix_ms: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis()
-                .try_into()
-                .unwrap_or(u64::MAX),
-            handle,
-            pid: status.pid,
-            capture,
-            private,
-            releasing: AtomicBool::new(false),
-            release_completion: Mutex::new(None),
-            bridged: AtomicBool::new(false),
-            stdout: Default::default(),
-            stderr: Default::default(),
-            status: Mutex::new(status),
-        });
-        {
-            let mut contents = self.contents.lock().unwrap_or_else(|e| e.into_inner());
-            if self.sealed.load(Ordering::Acquire)
-                || contents
-                    .sessions
-                    .get(session_id)
-                    .is_none_or(|budget| budget.sealed)
-                || cancellation.is_cancelled()
-            {
-                return Err(Error::Cancelled);
-            }
-            if contents.entries.contains_key(&id) {
-                return Err(Error::tool("duplicate Host process identity"));
-            }
-            contents.entries.insert(id, process.clone());
-            self.pending
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&handle.0.0);
-            pending.take();
-        }
-        self.watch(process, changes);
-        self.signal();
-        Ok(handle)
-    }
-    fn local(&self) -> Vec<Arc<OwnedProcess>> {
+    pub(super) fn local(&self) -> Vec<Arc<OwnedProcess>> {
         self.contents
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -794,13 +604,13 @@ impl ProcessRegistry {
             .cloned()
             .collect()
     }
-    fn owners(&self, owners: &mut BTreeSet<String>) -> bool {
+    pub(super) fn owners(&self, owners: &mut BTreeSet<String>) -> bool {
         if !owners.insert(self.owner.clone()) {
             return false;
         }
         self.descendants().iter().all(|child| child.owners(owners))
     }
-    fn hierarchy_root(&self) -> Arc<Self> {
+    pub(super) fn hierarchy_root(&self) -> Arc<Self> {
         let mut root = self
             .self_ref
             .upgrade()
@@ -818,7 +628,7 @@ impl ProcessRegistry {
             }
         }
     }
-    fn candidates(&self) -> Vec<(Arc<ProcessRegistry>, Arc<OwnedProcess>)> {
+    pub(super) fn candidates(&self) -> Vec<(Arc<ProcessRegistry>, Arc<OwnedProcess>)> {
         let mut all = Vec::new();
         if let Some(owner) = self.self_ref.upgrade() {
             for process in self.local() {
@@ -830,7 +640,7 @@ impl ProcessRegistry {
         }
         all
     }
-    fn update(&self, process: &OwnedProcess, status: SessionProcessStatus) {
+    pub(super) fn update(&self, process: &OwnedProcess, status: SessionProcessStatus) {
         let status = redact_process_status(status, &process.redaction);
         let changed = {
             let mut previous = process.status.lock().unwrap_or_else(|e| e.into_inner());
@@ -890,7 +700,7 @@ impl ProcessRegistry {
             }
         }
     }
-    fn release_detached(&self, host: Arc<dyn Host>, handle: ProcessHandle, session: String) {
+    pub(super) fn release_detached(&self, host: Arc<dyn Host>, handle: ProcessHandle, session: String) {
         // Caller reserves cleanup before removing the entry. Keep a retryable
         // handle even if no runtime exists or shutdown drops an unpolled worker.
         self.pending
@@ -956,966 +766,6 @@ impl ProcessRegistry {
             });
         }
     }
-    fn watch(&self, process: Arc<OwnedProcess>, mut changes: tokio::sync::watch::Receiver<u64>) {
-        let weak = self.self_ref.clone();
-        let Some(host) = self.host.clone() else {
-            return;
-        };
-        let stopping = self.stopping.clone();
-        let span = tracing::info_span!("process", tool_name = %process.tool_name, session_id = %process.session_id, process_id = process.process_id.0, pid = process.pid);
-        tokio::spawn(
-            async move {
-                loop {
-                    let Some(registry) = weak.upgrade() else {
-                        break;
-                    };
-                    if registry.sealed.load(Ordering::Acquire)
-                        || !registry
-                            .local()
-                            .iter()
-                            .any(|entry| Arc::ptr_eq(entry, &process))
-                    {
-                        break;
-                    }
-                    if let Ok(status) = registry
-                        .status(&host, process.handle, process.capture)
-                        .await
-                    {
-                        registry.update(&process, status);
-                    }
-                    drop(registry);
-                    tokio::select! {
-                        biased;
-                        _ = stopping.cancelled() => break,
-                        result = changes.changed() => if result.is_err() { break; },
-                    }
-                }
-            }
-            .instrument(span),
-        );
-    }
-}
-/// Until a process receipt is accepted, cancellation/abort still owns cleanup.
-struct LaunchReceipt {
-    owner: Arc<ProcessRegistry>,
-    handle: Option<ProcessHandle>,
-}
-impl LaunchReceipt {
-    fn accept(mut self) -> ProcessHandle {
-        self.handle.take().expect("receipt accepts once")
-    }
-}
-impl Drop for LaunchReceipt {
-    fn drop(&mut self) {
-        if let Some(handle) = self.handle.take() {
-            self.owner.abandon_process(handle);
-        }
-    }
-}
-struct Admission {
-    owner: Arc<ProcessRegistry>,
-    refund: Option<String>,
-    worker_session: Option<String>,
-    launch_handle: Option<Arc<Mutex<Option<ProcessHandle>>>>,
-}
-impl Drop for Admission {
-    fn drop(&mut self) {
-        if let Some(session) = &self.refund {
-            let handle = self
-                .launch_handle
-                .as_ref()
-                .and_then(|handle| *handle.lock().unwrap_or_else(|e| e.into_inner()));
-            let retained = handle.is_some_and(|handle| {
-                let pending = self
-                    .owner
-                    .pending
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .contains_key(&handle.0.0);
-                pending || self.owner.owned_process(session, handle).is_some()
-            });
-            if !retained {
-                self.owner.refund_session(session);
-            }
-        }
-        if let Some(session) = &self.worker_session
-            && let Some(budget) = self
-                .owner
-                .contents
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .sessions
-                .get_mut(session)
-        {
-            budget.workers -= 1;
-        }
-        self.owner.reserved.fetch_sub(1, Ordering::AcqRel);
-        self.owner.signal();
-    }
-}
-
-#[async_trait]
-impl ProcessControl for ProcessRegistry {
-    fn session_id(&self) -> &str {
-        &self.owner
-    }
-    fn wakeup(&self) -> Arc<Notify> {
-        self.changed.clone()
-    }
-    fn generation(&self) -> u64 {
-        self.generation.load(Ordering::Acquire)
-    }
-    fn has_running(&self) -> bool {
-        self.has_running_scoped(None, true)
-    }
-    fn has_unclosed(&self) -> bool {
-        self.has_unclosed_scoped(None, true)
-    }
-    fn projection(&self) -> Option<Value> {
-        self.projection_scoped(None, true)
-    }
-    fn register_child(&self, child: Arc<ProcessRegistry>) -> Result<(), Error> {
-        let _hierarchy = HIERARCHY.lock().unwrap_or_else(|e| e.into_inner());
-        if self.sealed.load(Ordering::Acquire) || child.sealed.load(Ordering::Acquire) {
-            return Err(Error::Closed);
-        }
-        if child.limits.output_buffer_bytes > self.limits.output_buffer_bytes {
-            return Err(Error::config(
-                "child process capture budget exceeds parent capture budget",
-            ));
-        }
-        if child
-            .parent
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some()
-        {
-            return Err(Error::config("child process registry already has a parent"));
-        }
-        let root = self.hierarchy_root();
-        if root.sealed.load(Ordering::Acquire) {
-            return Err(Error::Closed);
-        }
-        let mut existing = BTreeSet::new();
-        let mut incoming = BTreeSet::new();
-        if !root.owners(&mut existing)
-            || !child.owners(&mut incoming)
-            || !existing.is_disjoint(&incoming)
-        {
-            return Err(Error::config(
-                "child process ownership must be acyclic with distinct session ids",
-            ));
-        }
-        let mut contents = self.contents.lock().unwrap_or_else(|e| e.into_inner());
-        if self.sealed.load(Ordering::Acquire) {
-            return Err(Error::Closed);
-        }
-        *child.parent.lock().unwrap_or_else(|e| e.into_inner()) = Some(self.self_ref.clone());
-        let mut observed_generation = child.generation();
-        let child_wakeup = child.wakeup();
-        let child_ref = Arc::downgrade(&child);
-        contents.children.insert(child.owner.clone(), child);
-        drop(contents);
-        self.signal();
-        let parent_ref = self.self_ref.clone();
-        tokio::spawn(async move {
-            loop {
-                let next = child_wakeup.notified();
-                tokio::pin!(next);
-                next.as_mut().enable();
-                let Some(child) = child_ref.upgrade() else {
-                    break;
-                };
-                let current_generation = child.generation();
-                drop(child);
-                if current_generation == observed_generation {
-                    next.await;
-                }
-                if let Some(child) = child_ref.upgrade() {
-                    observed_generation = child.generation();
-                }
-                let Some(parent) = parent_ref.upgrade() else {
-                    break;
-                };
-                parent.signal();
-                if parent.sealed.load(Ordering::Acquire) {
-                    break;
-                }
-            }
-        });
-        Ok(())
-    }
-    fn registry(&self) -> Arc<ProcessRegistry> {
-        self.self_ref
-            .upgrade()
-            .expect("a live registry has an Arc owner")
-    }
-    fn for_invocation(
-        &self,
-        redaction: super::super::InvocationRedaction,
-    ) -> Option<Arc<dyn ProcessControl>> {
-        let mut scoped = ScopedProcessControl::new(
-            self.registry(),
-            self.owner.clone(),
-            self.owner.clone(),
-            true,
-        );
-        scoped.redaction = redaction;
-        Some(Arc::new(scoped))
-    }
-    fn scoped(&self, session_id: String, agent: String, is_main: bool) -> Arc<dyn ProcessControl> {
-        let root = self
-            .self_ref
-            .upgrade()
-            .expect("a live registry has an Arc owner");
-        Arc::new(ScopedProcessControl::new(root, session_id, agent, is_main))
-    }
-    async fn launch_shell(
-        &self,
-        tool: &str,
-        call_id: &str,
-        request: ShellRequest,
-        cancellation: CancellationToken,
-    ) -> Result<ProcessHandle, Error> {
-        self.launch_scoped(
-            &self.owner,
-            &self.owner,
-            tool,
-            call_id,
-            Launch::Shell(request),
-            cancellation,
-            super::super::InvocationRedaction::default(),
-        )
-        .await
-    }
-    async fn launch_private_shell(
-        &self,
-        tool: &str,
-        call_id: &str,
-        request: PrivateShellRequest,
-        cancellation: CancellationToken,
-    ) -> Result<ProcessHandle, Error> {
-        self.launch_scoped(
-            &self.owner,
-            &self.owner,
-            tool,
-            call_id,
-            Launch::PrivateShell(request),
-            cancellation,
-            Default::default(),
-        )
-        .await
-    }
-    async fn launch_process(
-        &self,
-        tool: &str,
-        call_id: &str,
-        spec: ProcessSpec,
-        cancellation: CancellationToken,
-    ) -> Result<ProcessHandle, Error> {
-        self.launch_scoped(
-            &self.owner,
-            &self.owner,
-            tool,
-            call_id,
-            Launch::Process(spec),
-            cancellation,
-            super::super::InvocationRedaction::default(),
-        )
-        .await
-    }
-    fn owns_process(&self, handle: ProcessHandle) -> bool {
-        self.owned_process(&self.owner, handle)
-            .is_some_and(|process| !process.private)
-    }
-    fn process_pid(&self, handle: ProcessHandle) -> Option<Option<u32>> {
-        self.owned_process(&self.owner, handle)
-            .filter(|process| !process.private)
-            .map(|process| process.pid)
-    }
-    async fn release_process(
-        &self,
-        handle: ProcessHandle,
-        cancellation: CancellationToken,
-    ) -> Result<(), Error> {
-        self.release_process_scoped(&self.owner, handle, cancellation)
-            .await
-    }
-    async fn read_process_pipe(
-        &self,
-        handle: ProcessHandle,
-        stderr: bool,
-        max: usize,
-        cancellation: CancellationToken,
-    ) -> Result<Option<Vec<u8>>, Error> {
-        if self
-            .owned_process(&self.owner, handle)
-            .is_some_and(|process| process.private)
-        {
-            return Err(Error::denied("private process pipe is not accessible"));
-        }
-        self.read_pipe_scoped(&self.owner, handle, stderr, max, cancellation)
-            .await
-            .map(|chunk| chunk.map(|chunk| chunk.to_vec()))
-    }
-}
-
-impl ProcessRegistry {
-    pub fn has_running(&self) -> bool {
-        self.has_running_scoped(None, true)
-    }
-
-    pub fn has_unclosed(&self) -> bool {
-        self.has_unclosed_scoped(None, true)
-    }
-
-    pub(crate) fn has_running_scoped(&self, target_session: Option<&str>, is_main: bool) -> bool {
-        if is_main {
-            self.candidates().iter().any(|(_, j)| {
-                j.status
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .status_projection()
-                    .is_pending()
-            })
-        } else {
-            let session = target_session.unwrap_or(&self.owner);
-            self.candidates().iter().any(|(_, j)| {
-                j.session_id == session
-                    && j.status
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .status_projection()
-                        .is_pending()
-            })
-        }
-    }
-
-    pub(crate) fn has_unclosed_scoped(&self, target_session: Option<&str>, is_main: bool) -> bool {
-        if is_main {
-            self.candidates().iter().any(|(_, j)| {
-                !j.status
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .status_projection()
-                    .output_closed
-            })
-        } else {
-            let session = target_session.unwrap_or(&self.owner);
-            self.candidates().iter().any(|(_, j)| {
-                j.session_id == session
-                    && !j
-                        .status
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .status_projection()
-                        .output_closed
-            })
-        }
-    }
-
-    pub(crate) fn projection_scoped(
-        &self,
-        caller_session: Option<&str>,
-        is_main: bool,
-    ) -> Option<Value> {
-        let mut values = serde_json::Map::new();
-        for (_owner, process) in self.candidates() {
-            if process.private {
-                continue;
-            }
-            if !is_main
-                && let Some(target) = caller_session
-                && process.session_id != target
-            {
-                continue;
-            }
-            let status = process
-                .status
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            let mut value = serde_json::to_value(status).unwrap_or(Value::Null);
-            if let Some(obj) = value.as_object_mut() {
-                obj.insert("tool_name".into(), json!(process.tool_name));
-                obj.insert("session_id".into(), json!(process.session_id));
-                obj.insert("agent".into(), json!(process.agent));
-                obj.insert("process_id".into(), json!(process.process_id));
-                obj.insert("call_id".into(), json!(process.call_id));
-                obj.insert(
-                    "registered_at_unix_ms".into(),
-                    json!(process.registered_at_unix_ms),
-                );
-            }
-            let key = if is_main && process.session_id != self.owner {
-                format!("{}/{}", process.session_id, process.process_id.0)
-            } else {
-                process.process_id.0.to_string()
-            };
-            values.insert(key, value);
-        }
-        if values.is_empty() {
-            None
-        } else {
-            Some(Value::Object(values))
-        }
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Process launch retains distinct Session, Agent, invocation, cancellation and redaction owners"
-    )]
-    async fn launch_scoped(
-        &self,
-        session_id: &str,
-        agent: &str,
-        tool: &str,
-        call_id: &str,
-        request: Launch,
-        cancellation: CancellationToken,
-        redaction: super::super::InvocationRedaction,
-    ) -> Result<ProcessHandle, Error> {
-        let host = self
-            .host
-            .clone()
-            .ok_or_else(|| Error::tool("Host process capability is unavailable"))?;
-        let session_stopping = {
-            let mut contents = self.contents.lock().unwrap_or_else(|e| e.into_inner());
-            if self.sealed.load(Ordering::Acquire) {
-                return Err(Error::Closed);
-            }
-            let budget = contents
-                .sessions
-                .get_mut(session_id)
-                .ok_or_else(|| Error::denied("unregistered process Session"))?;
-            if budget.sealed {
-                return Err(Error::Closed);
-            }
-            if budget.occupied >= budget.max_processes {
-                return Err(Error::tool(
-                    "process capacity reached; drain completed processes before starting another",
-                ));
-            }
-            budget.occupied += 1;
-            budget.workers += 1;
-            self.reserved.fetch_add(1, Ordering::AcqRel);
-            budget.stopping.clone()
-        };
-        let owner = self.registry();
-        let launch_handle = Arc::new(Mutex::new(None));
-        let mut admission = Admission {
-            owner: owner.clone(),
-            refund: Some(session_id.into()),
-            worker_session: Some(session_id.into()),
-            launch_handle: Some(launch_handle.clone()),
-        };
-        let token = cancellation.child_token();
-        let _cancel = crate::utils::cancel::CancelOnDrop(token.clone());
-        let (tool, call_id, session_id, agent) = (
-            tool.to_owned(),
-            call_id.to_owned(),
-            session_id.to_owned(),
-            agent.to_owned(),
-        );
-        let (sender, receiver) = oneshot::channel();
-        tokio::spawn(async move {
-            let mut pending = None;
-            let observed = AssertUnwindSafe(owner.observe_launch(
-                &session_id,
-                &agent,
-                &host,
-                &tool,
-                &call_id,
-                request,
-                token.clone(),
-                &mut pending,
-                &launch_handle,
-                redaction.clone(),
-            ))
-            .catch_unwind()
-            .await;
-            let mut result =
-                observed.unwrap_or_else(|_| Err(Error::tool("process launch worker panicked")));
-            if let Some(handle) = pending {
-                if release_handle(&host, handle).await {
-                    owner
-                        .pending
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&handle.0.0);
-                } else {
-                    owner.cleanup_failed.store(true, Ordering::Release);
-                    admission.refund = None; // unresolved handle retains this Session's slot
-                    result = Err(Error::tool("process startup containment cleanup failed"));
-                }
-            }
-            // The receipt owns cleanup even after send succeeds: aborting before
-            // the receiver observes it drops the guard inside the channel.
-            if result.is_ok() {
-                admission.refund = None; // published ownership now carries the slot
-            }
-            let result = result
-                .map_err(|error| redaction.redact_error(error))
-                .map(|handle| LaunchReceipt {
-                    owner: owner.clone(),
-                    handle: Some(handle),
-                });
-            drop(admission);
-            let _ = sender.send(result);
-        });
-        let receipt = receiver
-            .await
-            .map_err(|_| Error::tool("process launch worker ended before returning a result"))??;
-        // A scoped close may finish after publication while this caller has not
-        // polled its receipt. Never return the handle already released by close.
-        if cancellation.is_cancelled()
-            || self.stopping.is_cancelled()
-            || session_stopping.is_cancelled()
-        {
-            return Err(Error::Cancelled);
-        }
-        Ok(receipt.accept())
-    }
-    fn abandon_process(&self, handle: ProcessHandle) {
-        let removed = {
-            let mut contents = self.contents.lock().unwrap_or_else(|e| e.into_inner());
-            let removed = contents.entries.remove(&ProcessId(handle.0.0));
-            if let Some(process) = &removed {
-                contents
-                    .sessions
-                    .get_mut(&process.session_id)
-                    .expect("owned process has a registered Session")
-                    .workers += 1;
-                self.reserved.fetch_add(1, Ordering::AcqRel);
-            }
-            removed
-        };
-        if let Some(process) = removed {
-            if let Some(host) = &self.host {
-                self.release_detached(host.clone(), handle, process.session_id.clone());
-            }
-            self.signal();
-        }
-    }
-    fn owned_process(&self, session: &str, handle: ProcessHandle) -> Option<Arc<OwnedProcess>> {
-        self.local()
-            .into_iter()
-            .find(|process| process.handle == handle && process.session_id == session)
-    }
-    async fn release_process_scoped(
-        &self,
-        session: &str,
-        handle: ProcessHandle,
-        cancellation: CancellationToken,
-    ) -> Result<(), Error> {
-        if cancellation.is_cancelled() {
-            return Err(Error::Cancelled);
-        }
-        let owner = self.registry();
-        let host = self
-            .host
-            .clone()
-            .ok_or_else(|| Error::tool("Host process capability is unavailable"))?;
-        let mut receiver = {
-            let mut contents = self.contents.lock().unwrap_or_else(|e| e.into_inner());
-            // Sealing prevents admission, while existing owners can still release.
-            let process = contents
-                .entries
-                .get(&ProcessId(handle.0.0))
-                .filter(|process| process.session_id == session)
-                .ok_or_else(|| Error::denied("process belongs to another Session"))?
-                .clone();
-            let mut previous = process
-                .release_completion
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            if let Some(previous) = previous.as_ref()
-                && previous.completion.borrow().is_none()
-                && previous.completion.has_changed().is_ok()
-            {
-                previous.completion.clone()
-            } else {
-                let (sender, receiver) = tokio::sync::watch::channel(None);
-                *previous = Some(ProcessRelease {
-                    completion: receiver.clone(),
-                });
-                process.releasing.store(true, Ordering::Release);
-                self.reserved.fetch_add(1, Ordering::AcqRel);
-                contents
-                    .sessions
-                    .get_mut(session)
-                    .expect("owned process has a registered Session")
-                    .workers += 1;
-                let admission = Admission {
-                    owner: owner.clone(),
-                    refund: None,
-                    worker_session: Some(session.into()),
-                    launch_handle: None,
-                };
-                let attempt = ProcessReleaseAttempt {
-                    process: process.clone(),
-                    completion: sender,
-                };
-                tokio::spawn(async move {
-                    // Neither waiter cancellation nor timeout can erase this owner.
-                    // Both guards are captured before spawn, including never-polled work.
-                    let ctx = owner.context(CancellationToken::new());
-                    let released =
-                        AssertUnwindSafe(ProcessApi::release(host.as_ref(), &ctx, handle))
-                            .catch_unwind()
-                            .await;
-                    let result = match released {
-                        Ok(Ok(())) => {
-                            let removed = owner
-                                .contents
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .entries
-                                .remove(&ProcessId(handle.0.0));
-                            if let Some(process) = removed {
-                                owner.refund_session(&process.session_id);
-                            }
-                            owner.signal();
-                            Ok(())
-                        }
-                        Ok(Err(error)) => {
-                            Err(redacted_host_error(error, &attempt.process.redaction)
-                                .tool_diagnostic())
-                        }
-                        Err(_) => {
-                            Err(Error::tool("process release worker panicked").tool_diagnostic())
-                        }
-                    };
-                    let result = result.map_err(|diagnostic| {
-                        attempt.process.redaction.redact_diagnostic(diagnostic)
-                    });
-                    if result.is_err() {
-                        owner.cleanup_failed.store(true, Ordering::Release);
-                    }
-                    let completion = attempt.completion.clone();
-                    drop(attempt);
-                    drop(admission);
-                    completion.send_replace(Some(result));
-                });
-                receiver
-            }
-        };
-        loop {
-            if let Some(result) = receiver.borrow_and_update().clone() {
-                return result.map_err(Error::Diagnostic);
-            }
-            receiver.changed().await.map_err(|_| {
-                Error::tool("process release worker ended before returning a result")
-            })?;
-        }
-    }
-    async fn read_pipe_scoped(
-        &self,
-        session: &str,
-        handle: ProcessHandle,
-        stderr: bool,
-        max: usize,
-        cancellation: CancellationToken,
-    ) -> Result<Option<Bytes>, Error> {
-        let process = self
-            .owned_process(session, handle)
-            .ok_or_else(|| Error::denied("process belongs to another Session"))?;
-        if process.capture {
-            return Err(host_error(HostError::new(
-                ErrorCategory::Conflict,
-                "shell capture owns process pipes",
-            )));
-        }
-        if max == 0 || max > self.limits.max_tool_output_bytes.min(65_536) {
-            return Err(Error::tool("process pipe read byte budget exceeded"));
-        }
-        let pipe = if stderr {
-            &process.stderr
-        } else {
-            &process.stdout
-        };
-        let mut pipe = tokio::select! { biased; _ = cancellation.cancelled() => return Err(Error::Cancelled), pipe = pipe.lock() => pipe };
-        if !pipe.acquired {
-            let host = self
-                .host
-                .as_ref()
-                .ok_or_else(|| Error::tool("Host process capability is unavailable"))?;
-            pipe.stream = Some(
-                if stderr {
-                    ProcessApi::stderr(host.as_ref(), handle)
-                } else {
-                    ProcessApi::stdout(host.as_ref(), handle)
-                }
-                .map_err(host_error)?,
-            );
-            pipe.acquired = true;
-        }
-        while pipe.pending.is_empty() && !pipe.eof {
-            let stream = pipe
-                .stream
-                .as_mut()
-                .expect("acquired pipe has a stream until EOF");
-            let next = tokio::select! { biased; _ = cancellation.cancelled() => return Err(Error::Cancelled), next = stream.next() => next };
-            match next {
-                Some(Ok(bytes)) => pipe.pending = bytes,
-                Some(Err(error)) => return Err(host_error(error)),
-                None => {
-                    pipe.eof = true;
-                    pipe.stream = None;
-                }
-            }
-        }
-        let output = if pipe.pending.is_empty() {
-            None
-        } else {
-            let count = max.min(pipe.pending.len());
-            Some(pipe.pending.split_to(count))
-        };
-        drop(pipe);
-        // Never await after consuming bytes: an aborted caller must not lose a
-        // chunk between extraction from retained pending bytes and its receipt.
-        if output.is_none()
-            && let Some(host) = &self.host
-            && let Ok(status) = self.status(host, handle, false).await
-        {
-            self.update(&process, status);
-        }
-        Ok(output)
-    }
-}
-
-#[derive(Clone)]
-pub struct ScopedProcessControl {
-    redaction: super::super::InvocationRedaction,
-    registry: Arc<ProcessRegistry>,
-    session_id: String,
-    agent: Arc<Mutex<String>>,
-    is_main: bool,
-}
-
-impl ScopedProcessControl {
-    pub fn new(
-        registry: Arc<ProcessRegistry>,
-        session_id: String,
-        agent: String,
-        is_main: bool,
-    ) -> Self {
-        Self {
-            redaction: super::super::InvocationRedaction::default(),
-            registry,
-            session_id,
-            agent: Arc::new(Mutex::new(agent)),
-            is_main,
-        }
-    }
-    pub fn set_agent(&self, agent: String) {
-        *self.agent.lock().unwrap_or_else(|e| e.into_inner()) = agent;
-    }
-}
-
-#[async_trait]
-impl ProcessControl for ScopedProcessControl {
-    fn session_id(&self) -> &str {
-        &self.session_id
-    }
-    fn wakeup(&self) -> Arc<Notify> {
-        self.registry.wakeup()
-    }
-    fn generation(&self) -> u64 {
-        self.registry.generation()
-    }
-    fn has_running(&self) -> bool {
-        self.registry
-            .has_running_scoped(Some(&self.session_id), self.is_main)
-    }
-    fn has_unclosed(&self) -> bool {
-        self.registry
-            .has_unclosed_scoped(Some(&self.session_id), self.is_main)
-    }
-    fn projection(&self) -> Option<Value> {
-        self.registry
-            .projection_scoped(Some(&self.session_id), self.is_main)
-    }
-    fn register_child(&self, child: Arc<ProcessRegistry>) -> Result<(), Error> {
-        self.registry.register_child(child)
-    }
-    fn registry(&self) -> Arc<ProcessRegistry> {
-        self.registry.clone()
-    }
-    fn for_invocation(
-        &self,
-        redaction: super::super::InvocationRedaction,
-    ) -> Option<Arc<dyn ProcessControl>> {
-        let mut scoped = self.clone();
-        scoped.redaction = redaction;
-        Some(Arc::new(scoped))
-    }
-    fn scoped(&self, session_id: String, agent: String, is_main: bool) -> Arc<dyn ProcessControl> {
-        Arc::new(ScopedProcessControl::new(
-            self.registry.clone(),
-            session_id,
-            agent,
-            is_main,
-        ))
-    }
-    async fn launch_shell(
-        &self,
-        tool: &str,
-        call_id: &str,
-        request: ShellRequest,
-        cancellation: CancellationToken,
-    ) -> Result<ProcessHandle, Error> {
-        let agent = self.agent.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        self.registry
-            .launch_scoped(
-                &self.session_id,
-                &agent,
-                tool,
-                call_id,
-                Launch::Shell(request),
-                cancellation,
-                self.redaction.clone(),
-            )
-            .await
-    }
-    async fn launch_private_shell(
-        &self,
-        tool: &str,
-        call_id: &str,
-        request: PrivateShellRequest,
-        cancellation: CancellationToken,
-    ) -> Result<ProcessHandle, Error> {
-        let agent = self
-            .agent
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone();
-        self.registry
-            .launch_scoped(
-                &self.session_id,
-                &agent,
-                tool,
-                call_id,
-                Launch::PrivateShell(request),
-                cancellation,
-                self.redaction.clone(),
-            )
-            .await
-    }
-    async fn launch_process(
-        &self,
-        tool: &str,
-        call_id: &str,
-        spec: ProcessSpec,
-        cancellation: CancellationToken,
-    ) -> Result<ProcessHandle, Error> {
-        let agent = self.agent.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        self.registry
-            .launch_scoped(
-                &self.session_id,
-                &agent,
-                tool,
-                call_id,
-                Launch::Process(spec),
-                cancellation,
-                self.redaction.clone(),
-            )
-            .await
-    }
-    fn owns_process(&self, handle: ProcessHandle) -> bool {
-        self.registry
-            .owned_process(&self.session_id, handle)
-            .is_some_and(|process| !process.private)
-    }
-    fn process_pid(&self, handle: ProcessHandle) -> Option<Option<u32>> {
-        self.registry
-            .owned_process(&self.session_id, handle)
-            .filter(|process| !process.private)
-            .map(|process| process.pid)
-    }
-    async fn release_process(
-        &self,
-        handle: ProcessHandle,
-        cancellation: CancellationToken,
-    ) -> Result<(), Error> {
-        self.registry
-            .release_process_scoped(&self.session_id, handle, cancellation)
-            .await
-    }
-    async fn read_process_pipe(
-        &self,
-        handle: ProcessHandle,
-        stderr: bool,
-        max: usize,
-        cancellation: CancellationToken,
-    ) -> Result<Option<Vec<u8>>, Error> {
-        if self
-            .registry
-            .owned_process(&self.session_id, handle)
-            .is_some_and(|process| process.private)
-        {
-            return Err(Error::denied("private process pipe is not accessible"));
-        }
-        self.registry
-            .read_pipe_scoped(&self.session_id, handle, stderr, max, cancellation)
-            .await
-            .map(|chunk| chunk.map(|chunk| chunk.to_vec()))
-    }
-}
-fn redact_process_status(
-    mut status: SessionProcessStatus,
-    redaction: &super::super::InvocationRedaction,
-) -> SessionProcessStatus {
-    if let SessionProcessState::Failed { reason } = &mut status.state {
-        *reason = redaction.redact_text(reason);
-    }
-    status
-}
-fn redacted_host_error(
-    mut error: HostError,
-    redaction: &super::super::InvocationRedaction,
-) -> Error {
-    let auto_reason = microcrab_protocol::diagnostic::sanitize(&error.message, 2048);
-    let derived = error.public_reason.as_deref() == Some(auto_reason.as_str());
-    error.message = redaction.redact_text(&error.message);
-    error.public_reason = if derived {
-        Some(microcrab_protocol::diagnostic::sanitize(
-            &error.message,
-            2048,
-        ))
-    } else {
-        error
-            .public_reason
-            .map(|reason| redaction.redact_text(&reason))
-    };
-    redaction.redact_error(host_error(error))
-}
-fn host_error(error: HostError) -> Error {
-    Error::from_host_error(ToolError::Host(error))
-}
-enum Launch {
-    Shell(ShellRequest),
-    PrivateShell(PrivateShellRequest),
-    Process(ProcessSpec),
-}
-#[derive(Default)]
-struct RawPipe {
-    stream: Option<BoxStream<Bytes>>,
-    pending: Bytes,
-    acquired: bool,
-    eof: bool,
-}
-async fn release_handle(host: &Arc<dyn Host>, handle: ProcessHandle) -> bool {
-    let ctx = OpContext::default();
-    // Release owns kill/reap and retained-state cleanup by the Host contract.
-    // A preliminary kill failure cannot invalidate its successful acknowledgement.
-    let _ = AssertUnwindSafe(ProcessApi::kill_tree(host.as_ref(), &ctx, handle, true))
-        .catch_unwind()
-        .await;
-    let released = AssertUnwindSafe(ProcessApi::release(host.as_ref(), &ctx, handle))
-        .catch_unwind()
-        .await;
-    matches!(released, Ok(Ok(())))
 }
 impl Drop for ProcessRegistry {
     fn drop(&mut self) {
@@ -1926,6 +776,7 @@ impl Drop for ProcessRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use microcrab_host_api::ShellPosition;
 
     #[test]
     fn process_retention_uses_its_own_cap_and_preserves_open_output() {

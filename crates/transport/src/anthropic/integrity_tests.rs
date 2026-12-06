@@ -6,6 +6,7 @@ fn request() -> Request {
         epoch: 1,
         messages: vec![],
         tools: vec![ToolDefinition {
+            attachment_types: Vec::new(),
             name: "echo".into(),
             description: String::new(),
             parameters: json!({"type":"object"}),
@@ -67,7 +68,39 @@ fn block_lifecycle_rejects_duplicate_unknown_closed_and_late_events() {
 fn fragmented_arguments_reconcile_against_nonempty_initial_input() {
     let mut d = tool(json!({"x":1}));
     push(&mut d,json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"x\":2}"}})).unwrap();
-    assert!(push(&mut d, json!({"type":"content_block_stop","index":0})).is_err());
+    push(&mut d, json!({"type":"content_block_stop","index":0})).unwrap();
+    push(&mut d, json!({"type":"message_stop"})).unwrap();
+    assert!(d.finish(&request()).is_err());
+}
+
+#[test]
+fn terminal_output_limit_takes_precedence_over_partial_tool_json() {
+    let mut d = tool(json!({}));
+    push(
+        &mut d,
+        json!({"type":"content_block_delta","index":0,"delta":
+        {"type":"input_json_delta","partial_json":"{"}}),
+    )
+    .unwrap();
+    push(&mut d, json!({"type":"content_block_stop","index":0})).unwrap();
+    push(
+        &mut d,
+        json!({"type":"message_delta","delta":{"stop_reason":"max_tokens"},
+        "usage":{"output_tokens":100}}),
+    )
+    .unwrap();
+    push(&mut d, json!({"type":"message_stop"})).unwrap();
+    let Error::Provider(error) = d.finish(&request()).unwrap_err() else {
+        panic!("expected provider output limit");
+    };
+    assert_eq!(
+        error.output_limit_details(),
+        Some(crate::OutputLimitFacts {
+            finish_reason: "max_tokens",
+            max_output_tokens: 100,
+            output_tokens: Some(100),
+        })
+    );
 }
 #[test]
 fn inclusive_cache_usage_json_and_fragmented_stream_agree() {

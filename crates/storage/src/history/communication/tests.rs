@@ -159,8 +159,8 @@ fn dialogue_inspection_rejects_conflicting_selected_admission() {
 }
 
 #[test]
-fn dialogue_records_fit_existing_sidecar_budget_at_retained_limits() {
-    use microcrab_session::state::communication::inbox::{MAX_CARRIERS, MAX_RECEIPTS};
+fn dialogue_records_cross_4096_and_4mib_sidecar_ceilings() {
+    const PENDING_FIXTURE_COUNT: usize = 129;
     use sha2::{Digest, Sha256};
     let id = AgentId::try_from("agt_0123456789abcdef".to_owned()).unwrap();
     let identity = "a".repeat(64);
@@ -173,9 +173,10 @@ fn dialogue_records_fit_existing_sidecar_budget_at_retained_limits() {
     );
     let mut pending = Vec::new();
     let mut receipts = Vec::new();
-    for ordinal in 1..=MAX_RECEIPTS {
+    let total_receipts = 7_500usize;
+    for ordinal in 1..=total_receipts {
         let operation = format!("{}{ordinal:04x}", "\"".repeat(124));
-        let queued = ordinal > MAX_RECEIPTS - MAX_CARRIERS;
+        let queued = ordinal > total_receipts - PENDING_FIXTURE_COUNT;
         if queued {
             pending.push(serde_json::json!({
                 "operation_id": operation, "ordinal": ordinal, "body": body,
@@ -198,11 +199,12 @@ fn dialogue_records_fit_existing_sidecar_budget_at_retained_limits() {
         session_id: "session".into(),
         agent_id: id.clone(),
         inbox: serde_json::from_value(serde_json::json!({
-            "revision": MAX_RECEIPTS, "next_ordinal": MAX_RECEIPTS,
+            "revision": total_receipts, "next_ordinal": total_receipts,
             "pending": pending, "receipts": receipts,
         }))
         .unwrap(),
     };
+    assert!(serde_json::to_vec(&stored).unwrap().len() > 4 * 1024 * 1024);
     stored.validate("session", &id).unwrap();
 }
 
@@ -329,4 +331,144 @@ async fn sqlite_dialogue_sidecar_restart_exact_identity_revision_and_no_replay()
     assert!(other.load_communication(&id).await.unwrap().is_none());
     Journal::close(&other).await.unwrap();
     Journal::close(&reopened).await.unwrap();
+}
+
+#[cfg(all(feature = "storage-file", feature = "storage-sqlite"))]
+#[tokio::test]
+async fn inbox_and_dialogue_replies_cross_4096_and_4mib() {
+    use sha2::{Digest, Sha256};
+    let id = AgentId::try_from("agt_0123456789abcdef".to_owned()).unwrap();
+    let payload_body = "m".repeat(512);
+    let speaker_id = format!("speaker-{}", "s".repeat(55));
+    let make_step = |prev: Option<DurableInbox>, ordinal: usize| -> DurableInbox {
+        let op = format!("{}{ordinal:04x}", "r".repeat(124));
+        let carrier: AcceptedCarrier = serde_json::from_value(serde_json::json!({
+            "operation_id": op,
+            "ordinal": ordinal,
+            "body": payload_body,
+            "source": { "external": { "identity": speaker_id } },
+            "speaker": { "identity": speaker_id }
+        }))
+        .unwrap();
+        let digest = format!(
+            "{:x}",
+            Sha256::digest(
+                serde_json::to_vec(&(
+                    &carrier.source,
+                    &carrier.body,
+                    &carrier.correspondent,
+                    &carrier.speaker
+                ))
+                .unwrap()
+            )
+        );
+        let row: microcrab_session::state::communication::inbox::OperationReceipt =
+            serde_json::from_value(serde_json::json!({
+                "receipt": { "operation_id": op, "ordinal": ordinal, "status": "queued" },
+                "digest": digest,
+                "dialogue": {
+                    "canonical_id": format!("{ordinal:08x}-0000-4000-8000-000000000000"),
+                    "alias": format!("{ordinal:08x}"),
+                    "identity": speaker_id,
+                    "incarnation_witness": "a".repeat(64)
+                }
+            }))
+            .unwrap();
+        let mut inbox = prev.unwrap_or(DurableInbox {
+            revision: 0,
+            next_ordinal: 0,
+            pending: Vec::new(),
+            receipts: Vec::new(),
+        });
+        for pending in inbox.pending.drain(..) {
+            if let Some(existing) = inbox
+                .receipts
+                .iter_mut()
+                .find(|r| r.receipt.operation_id == pending.operation_id)
+            {
+                existing.receipt.status = DeliveryStatus::Consumed;
+            }
+        }
+        inbox.revision += 1;
+        inbox.next_ordinal = ordinal as u64;
+        inbox.pending.push(carrier);
+        inbox.receipts.push(row);
+        inbox
+    };
+
+    let mut seed: DurableInbox = {
+        let mut pending = Vec::new();
+        let mut receipts = Vec::new();
+        let sample: AcceptedCarrier = serde_json::from_value(serde_json::json!({
+            "operation_id": "sample",
+            "ordinal": 1,
+            "body": payload_body,
+            "source": { "external": { "identity": speaker_id } },
+            "speaker": { "identity": speaker_id }
+        }))
+        .unwrap();
+        let digest = format!(
+            "{:x}",
+            Sha256::digest(
+                serde_json::to_vec(&(
+                    &sample.source,
+                    &sample.body,
+                    &sample.correspondent,
+                    &sample.speaker
+                ))
+                .unwrap()
+            )
+        );
+        for ordinal in 1..=10_000usize {
+            let op = format!("{}{ordinal:04x}", "r".repeat(124));
+            if ordinal == 10_000 {
+                pending.push(serde_json::json!({
+                    "operation_id": op, "ordinal": ordinal, "body": payload_body,
+                    "source": { "external": { "identity": speaker_id } },
+                    "speaker": { "identity": speaker_id }
+                }));
+            }
+            receipts.push(serde_json::json!({
+                "receipt": { "operation_id": op, "ordinal": ordinal, "status": if ordinal == 10_000 { "queued" } else { "consumed" } },
+                "digest": digest,
+                "dialogue": {
+                    "canonical_id": format!("{ordinal:08x}-0000-4000-8000-000000000000"),
+                    "alias": format!("{ordinal:08x}"),
+                    "identity": speaker_id,
+                    "incarnation_witness": "a".repeat(64)
+                }
+            }));
+        }
+        serde_json::from_value(serde_json::json!({
+            "revision": 1, "next_ordinal": 10_000,
+            "pending": pending, "receipts": receipts
+        }))
+        .unwrap()
+    };
+    let mut sql_seed = seed.clone();
+
+    let dir = std::env::temp_dir().join(format!("microcrab-comm-wal-{}", uuid::Uuid::new_v4()));
+    let (file_journal, _) = CreatorJournal::open(dir.to_str().unwrap(), "session".into(), true, false).await.unwrap();
+    file_journal.commit_communication(&id, seed.clone()).await.unwrap();
+    for ordinal in 10_001..=10_020usize {
+        seed = make_step(Some(seed), ordinal);
+        file_journal.commit_communication(&id, seed.clone()).await.unwrap();
+    }
+    Journal::close(&file_journal).await.unwrap();
+    let (reopened_file, _) = CreatorJournal::open(dir.to_str().unwrap(), "session".into(), true, false).await.unwrap();
+    assert_eq!(reopened_file.load_communication(&id).await.unwrap().as_ref().map(|v| v.receipts.len()), Some(10_020));
+    Journal::close(&reopened_file).await.unwrap();
+
+    let db = std::env::temp_dir().join(format!("microcrab-comm-sql-{}.sqlite", uuid::Uuid::new_v4()));
+    let (sql_journal, _) = CreatorJournal::open_sqlite(&db, "session".into(), false).await.unwrap();
+    sql_journal.commit_communication(&id, sql_seed.clone()).await.unwrap();
+    for ordinal in 10_001..=10_020usize {
+        sql_seed = make_step(Some(sql_seed), ordinal);
+        sql_journal.commit_communication(&id, sql_seed.clone()).await.unwrap();
+    }
+    assert!(serde_json::to_vec(&sql_seed).unwrap().len() > 4 * 1024 * 1024);
+    Journal::close(&sql_journal).await.unwrap();
+    let (reopened_sql, _) = CreatorJournal::open_sqlite(&db, "session".into(), false).await.unwrap();
+    assert_eq!(reopened_sql.load_communication(&id).await.unwrap().as_ref().map(|v| v.receipts.len()), Some(10_020));
+    Journal::close(&reopened_sql).await.unwrap();
 }

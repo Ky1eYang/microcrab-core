@@ -2,7 +2,7 @@
 #![cfg(feature = "wasm")]
 use async_trait::async_trait;
 use microcrab_host_api::ProcessApi;
-use microcrab_host_local::{LocalHost, ShellLimits};
+use microcrab_host_local::{LocalHost, ResourceLimits};
 use microcrab_protocol::{Response, ToolCall};
 use microcrab_session::{
     Auditor, Client, Session, VariableView,
@@ -45,7 +45,7 @@ async fn fixture(root: &tempfile::TempDir, command: &str) -> (Session, Arc<Local
             .expect("parent gate supplies the freshly built universal component"),
     )
     .unwrap();
-    let host = Arc::new(LocalHost::new(root.path(), ShellLimits::default()).unwrap());
+    let host = Arc::new(LocalHost::new(root.path(), ResourceLimits::default()).unwrap());
     let agent = WasmAgent::load(&bytes, WasmLimits::default(), host.clone()).unwrap();
     let shell = if cfg!(windows) { "pwsh" } else { "bash" };
     let runtime = Runtime::new(

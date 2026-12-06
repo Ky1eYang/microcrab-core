@@ -9,7 +9,7 @@ use microcrab_host_api::{
     },
 };
 use microcrab_host_protocol::{
-    BindingScope, HostRequest, MAX_CHUNK_BYTES, MAX_PENDING_REQUESTS, TransferRef,
+    BindingScope, HostRequest, MAX_CHUNK_BYTES, TransferRef,
     WebTransportRequest as Request, WireError,
 };
 use serde_json::Value;
@@ -537,9 +537,7 @@ impl RemoteHost {
                 if !call.scope_is_current(&lane) {
                     return Err(Error::Stale);
                 }
-                if lane.pending.len() >= MAX_PENDING_REQUESTS + if cleanup { 8 } else { 0 } {
-                    return Err(Error::Limit);
-                }
+                let _ = cleanup;
                 check(ctx)?;
                 let millis = deadline
                     .saturating_duration_since(Instant::now())

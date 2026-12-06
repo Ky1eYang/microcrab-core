@@ -86,6 +86,7 @@ struct SelectPoints;
 impl Tool for SelectPoints {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
+            attachment_types: Vec::new(),
             name: "select_points".into(),
             description: "Select explicit cache points".into(),
             parameters: serde_json::json!({"type":"object"}),

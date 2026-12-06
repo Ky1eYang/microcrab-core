@@ -96,7 +96,11 @@ fn bytes_with_invoke_guard(init: &str, guard: &str) -> Vec<u8> {
         (data (i32.const 2048) "missing_feature")
         (data (i32.const 2080) "Host lacks required setup")
         (func (export "realloc") (param i32 i32 i32 i32) (result i32)
-          (local $old i32) global.get $heap local.tee $old
+          (local $old i32)
+          global.get $heap
+          local.get 2 i32.const 1 i32.sub i32.add
+          i32.const 0 local.get 2 i32.sub i32.and
+          local.tee $old
           local.get 3 i32.add global.set $heap local.get $old)
         (func (export "describe") (param i32 i32) (result i32)
           i32.const 0 i32.const 0 i32.store

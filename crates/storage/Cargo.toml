@@ -15,9 +15,12 @@ rusqlite = { version = "0.32.1", optional = true }
 microcrab-permission.workspace = true
 microcrab-protocol.workspace = true
 async-trait.workspace = true
-microcrab-session = { path = "../session" }
+microcrab-session.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
-sha2 = "0.10.9"
+sha2.workspace = true
 tokio.workspace = true
 uuid.workspace = true
+
+[lints]
+workspace = true

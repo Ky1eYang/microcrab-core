@@ -31,6 +31,8 @@ impl SessionInner {
         state.variables.clear_ephemeral();
         state.executions.clear();
         state.tool_tasks = None;
+        state.agent_seed = None;
+        state.travel_failure_barrier = None;
         let recover = Recover {
             state,
             context,

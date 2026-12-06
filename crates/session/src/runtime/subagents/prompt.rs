@@ -19,7 +19,7 @@ impl Definition {
         if self.name.trim().is_empty() {
             return Err(Error::config("functional subagent name must be nonempty"));
         }
-        let rendered = interpolate(markdown, bindings, issuer.max_bytes)?;
+        let rendered = interpolate_literal(markdown, bindings)?;
         if rendered.trim().is_empty() {
             return Err(Error::config("functional prompt must be nonempty"));
         }
@@ -44,17 +44,24 @@ impl Definition {
             source: None,
             parts: vec![InputPart::Text { text }],
         });
-        // Charge the final provider AST, including the trigger and authored headings.
+        // Validate the final provider AST, including inherited carrier structure.
         render_ast(&content)?;
         Ok(content)
     }
 }
 
+/// Check authored template configuration using stand-in bindings.
 pub(super) fn interpolate(
     template: &str,
     bindings: &[(&str, &str)],
     maximum: usize,
 ) -> Result<String, Error> {
+    let rendered = interpolate_literal(template, bindings)?;
+    crate::budget::check(crate::LimitKind::ProviderRequest, rendered.len(), maximum)?;
+    Ok(rendered)
+}
+
+fn interpolate_literal(template: &str, bindings: &[(&str, &str)]) -> Result<String, Error> {
     for (index, (name, _)) in bindings.iter().enumerate() {
         if name.is_empty()
             || !name.bytes().enumerate().all(|(index, byte)| {
@@ -69,23 +76,10 @@ pub(super) fn interpolate(
             ));
         }
     }
-    // A text-only upper bound prevents oversized literal substitution from allocating
-    // beyond the provider budget. Final render_ast still charges exact JSON bytes.
-    let append = |output: &mut String, value: &str| -> Result<(), Error> {
-        let required = output.len().checked_add(value.len()).ok_or_else(|| {
-            crate::budget::reject(
-                crate::LimitKind::Arithmetic,
-                "functional prompt byte overflow",
-            )
-        })?;
-        crate::budget::check(crate::LimitKind::ProviderRequest, required, maximum)?;
-        output.push_str(value);
-        Ok(())
-    };
     let mut output = String::new();
     let mut rest = template;
     while let Some(index) = rest.find(['{', '}', '%', '#']) {
-        append(&mut output, &rest[..index])?;
+        output.push_str(&rest[..index]);
         rest = &rest[index..];
         if let Some(expression) = rest.strip_prefix("{{") {
             let end = expression
@@ -98,7 +92,7 @@ pub(super) fn interpolate(
                 .ok_or_else(|| {
                     Error::config("functional prompt references an undeclared variable")
                 })?;
-            append(&mut output, value)?;
+            output.push_str(value);
             rest = &expression[end + 2..];
         } else {
             if ["{%", "{#", "}}", "%}", "#}"]
@@ -113,10 +107,10 @@ pub(super) fn interpolate(
                 .chars()
                 .next()
                 .expect("rest begins with a matched character");
-            append(&mut output, &rest[..character.len_utf8()])?;
+            output.push_str(&rest[..character.len_utf8()]);
             rest = &rest[character.len_utf8()..];
         }
     }
-    append(&mut output, rest)?;
+    output.push_str(rest);
     Ok(output)
 }

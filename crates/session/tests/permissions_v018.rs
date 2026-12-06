@@ -8,8 +8,8 @@ use microcrab_session::runtime::execution::ToolOutput;
 use microcrab_session::runtime::tool::{DenyAll, Tool, ToolContext};
 use microcrab_session::runtime::{BuiltinTool, Runtime, ToolRegistration, builtin_tools};
 use microcrab_session::{
-    Auditor, Client, DelegateExecutor, DynReference, Error, Reference, ReferenceContent,
-    ReferenceInfo, Session, VariableView,
+    Auditor, Client, DelegateExecutor, DynReference, Error, Reference, ReferenceContent, Session,
+    VariableView,
 };
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -104,6 +104,7 @@ struct Provider {
 impl Tool for Provider {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
+            attachment_types: Vec::new(),
             name: self.name.into(),
             description: "provider fixture".into(),
             parameters: json!({"type":"object"}),
@@ -135,25 +136,32 @@ impl DelegateExecutor for Executor {
     }
 }
 struct Catalog;
+#[async_trait]
 impl Reference for Catalog {
-    type Error = std::io::Error;
     fn kind(&self) -> &str {
         "skills"
     }
-    async fn load(&self) -> Result<(), Self::Error> {
+    fn capabilities(&self) -> microcrab_session::ReferenceCapabilities {
+        microcrab_session::ReferenceCapabilities::read_only()
+    }
+    async fn load(&self, _cancel: CancellationToken) -> Result<(), microcrab_session::ReferenceError> {
         Ok(())
     }
-    fn list(&self) -> Result<Vec<ReferenceInfo>, Self::Error> {
+    fn list(&self) -> Result<Vec<microcrab_session::ReferenceEntry>, microcrab_session::ReferenceError> {
         Ok(vec![])
     }
-    fn read(&self, id: &str) -> Result<Option<ReferenceContent>, Self::Error> {
-        Ok((id == "sample").then(|| ReferenceContent {
-            id: id.into(),
-            body: "actual reference body".into(),
-        }))
+    fn projections(&self) -> Result<microcrab_session::ReferenceProjection, microcrab_session::ReferenceError> {
+        Ok(microcrab_session::ReferenceProjection {
+            exact: Some(json!([{"id":"sample"}])),
+            short_model: None,
+        })
     }
-    fn change(&self) -> Result<Option<Value>, Self::Error> {
-        Ok(Some(json!([{"id":"sample"}])))
+    async fn expand(
+        &self,
+        id: &str,
+        _cancel: CancellationToken,
+    ) -> Result<Option<ReferenceContent>, microcrab_session::ReferenceError> {
+        Ok((id == "sample").then(|| ReferenceContent::text(id, "actual reference body")))
     }
 }
 #[tokio::test]
@@ -161,7 +169,6 @@ async fn native_builtins_override_guest_defaults_but_user_rules_win_and_expand_r
     let model = Arc::new(Model::default());
     let runtime = Runtime::new(builtin_tools().into(), Arc::new(DenyAll)).unwrap();
     let agent = AgentInfo {
-        tool_media_output_bytes: Default::default(),
         name: "custom".into(),
         modes: vec![AgentMode {
             description: String::new(),
@@ -179,9 +186,32 @@ async fn native_builtins_override_guest_defaults_but_user_rules_win_and_expand_r
         .build()
         .unwrap();
     assert!(session.state_view().unwrap().get("permission").is_none());
-    for name in ["delegate", "expand", "sleep"] {
+    for name in ["delegate", "sleep"] {
         assert_eq!(row(&session, name)["action"], "allow");
     }
+    let reference_row = row(&session, "reference");
+    assert_eq!(reference_row["kind"], "conditional");
+    let reference_policy: CompiledToolPolicy = serde_json::from_value(reference_row).unwrap();
+    assert_eq!(
+        evaluate_compiled(&reference_policy, &json!({"action":"expand","id":"sample"})).unwrap(),
+        Action::Allow
+    );
+    assert_eq!(
+        evaluate_compiled(
+            &reference_policy,
+            &json!({"action":"add","content":"inline text"})
+        )
+        .unwrap(),
+        Action::Allow
+    );
+    assert_eq!(
+        evaluate_compiled(
+            &reference_policy,
+            &json!({"action":"add","locator":"https://example.com"})
+        )
+        .unwrap(),
+        Action::Ask
+    );
     let job = row(&session, "job");
     assert_eq!(job["kind"], "conditional");
     let job: CompiledToolPolicy = serde_json::from_value(job).unwrap();
@@ -209,9 +239,13 @@ async fn native_builtins_override_guest_defaults_but_user_rules_win_and_expand_r
             .is_empty(),
         "guest cannot declare defaults for native tool identities"
     );
-    model.call("expand-1", "expand", json!({"reference":"sample"}));
+    model.call(
+        "expand-1",
+        "reference",
+        json!({"action":"expand","id":"sample"}),
+    );
     session.submit("expand installed reference").await.unwrap();
-    assert!(session.messages().iter().any(|item| matches!(item, ContentItem::Tool { call_id, content, .. } if call_id == "expand-1" && content == "actual reference body")));
+    assert!(session.messages().iter().any(|item| matches!(item, ContentItem::Tool { call_id, content, .. } if call_id == "expand-1" && content.contains("actual reference body"))));
     edit(&session, vec![permission("sleep", Action::Deny)]);
     assert_eq!(row(&session, "sleep")["action"], "deny");
     let before = session.permission_controller().snapshot().unwrap();
@@ -275,7 +309,6 @@ async fn opaque_guest_name_uses_declared_mode_grants_and_user_can_override_it() 
     )
     .unwrap();
     let agent = AgentInfo {
-        tool_media_output_bytes: Default::default(),
         name: "coding".into(),
         modes: vec![AgentMode {
             description: String::new(),
@@ -299,7 +332,6 @@ async fn opaque_guest_name_uses_declared_mode_grants_and_user_can_override_it() 
 #[tokio::test]
 async fn eligibility_requires_executor_and_live_authorization_and_uses_declared_mode_order() {
     let catalog = vec![AgentInfo {
-        tool_media_output_bytes: Default::default(),
         name: "worker".into(),
         modes: vec![
             AgentMode {
@@ -547,7 +579,6 @@ async fn native_job_keeps_all_six_actions_allowed_in_every_mode_and_args_overrid
         Runtime::new(builtin_tools().into(), Arc::new(DenyAll)).unwrap(),
     )
     .agent(AgentInfo {
-        tool_media_output_bytes: Default::default(),
         name: "coding".into(),
         modes: ["plan", "build"]
             .into_iter()

@@ -214,14 +214,6 @@ impl Variables {
             ),
         }
     }
-    fn raw_values(&self) -> Value {
-        Value::Object(
-            self.entries
-                .iter()
-                .map(|(key, entry)| (key.clone(), entry.value.clone()))
-                .collect(),
-        )
-    }
     pub fn metadata(&self) -> BTreeMap<String, VariableMetadata> {
         self.entries
             .iter()
@@ -462,10 +454,6 @@ impl Variables {
             Variable::new(&set.name, set.value.clone(), metadata),
         );
         Ok(())
-    }
-    /// This raw capture is used only for admission size accounting, never disclosure.
-    pub(crate) fn admission_value(&self) -> Value {
-        serde_json::json!({"values": self.raw_values(), "metadata": self.metadata()})
     }
     pub(super) fn write_secrets(&mut self, values: &BTreeMap<String, String>) -> Result<(), Error> {
         if !(1..=8).contains(&values.len()) {

@@ -1,4 +1,16 @@
 // Private Host source implementation shares registry ownership and admission checks.
+
+use super::{
+    launch::host_error,
+    registry::ProcessRegistry,
+};
+use crate::Error;
+use microcrab_host_api::{Bytes, Host, OpContext, ProcessApi, ShellApi, process::ProcessHandle};
+use std::{
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
+use tokio_util::sync::CancellationToken;
 impl ProcessRegistry {
     pub(crate) fn attach_private_output(
         self: &Arc<Self>,
@@ -28,6 +40,7 @@ impl ProcessRegistry {
         });
         Ok(controller)
     }
+    #[allow(dead_code)]
     pub(crate) fn output_controller(
         self: &Arc<Self>,
         session: &str,
@@ -49,9 +62,6 @@ impl ProcessRegistry {
             handle,
             captured,
         )))
-    }
-    pub(crate) fn source_output_limit(&self) -> usize {
-        self.limits.output_buffer_bytes
     }
     pub(crate) fn source_host(&self) -> Result<Arc<dyn Host>, Error> {
         self.host
@@ -233,6 +243,70 @@ impl ProcessRegistry {
                 let _ = writer.interrupt(error.tool_diagnostic().summary());
             }
         });
+        Ok(controller)
+    }
+
+    pub(crate) async fn attach_process_job_output(
+        self: &Arc<Self>,
+        session: &str,
+        handle: ProcessHandle,
+        channels: Vec<String>,
+        writer: crate::runtime::execution::OutputWriter,
+        initial_stdout: Vec<u8>,
+        initial_stderr: Vec<u8>,
+        epoch: CancellationToken,
+    ) -> Result<Arc<dyn crate::runtime::execution::ExecutionController>, Error> {
+        if channels.len() != 2 || channels.iter().any(|s| s.is_empty() || s.len() > 64) {
+            return Err(Error::tool(
+                "process source requires two valid channel names",
+            ));
+        }
+        let process = self
+            .owned_process(session, handle)
+            .ok_or_else(|| Error::denied("process belongs to another Session"))?;
+        if process.private || process.capture {
+            return Err(Error::tool("process capture kind mismatch"));
+        }
+        if process.bridged.swap(true, Ordering::AcqRel) {
+            return Err(Error::tool("process output already adopted"));
+        }
+        let mut controller =
+            super::source::ProcessController::new(self.clone(), session.into(), handle, false);
+        controller.report_exit_failure = true;
+        controller.epoch = Some(epoch);
+        *controller
+            .initial_stdout
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = initial_stdout;
+        *controller
+            .initial_stderr
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = initial_stderr;
+        let controller = Arc::new(controller);
+        let worker_controller = controller.clone();
+        let (settled_tx, settled_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let _settled = settled_tx;
+            if let Err(error) =
+                super::source::pump(worker_controller, channels, writer.clone()).await
+            {
+                let _ = writer.interrupt(error.tool_diagnostic().summary());
+            }
+        });
+        if let Ok(host) = self.source_host()
+            && let Ok(status) = ProcessApi::status(
+                host.as_ref(),
+                &self.source_context(CancellationToken::new()),
+                handle,
+            )
+            .await
+            && !matches!(
+                status.state,
+                microcrab_host_api::process::ProcessState::Running
+            )
+        {
+            let _ = tokio::time::timeout(Duration::from_secs(2), settled_rx).await;
+        }
         Ok(controller)
     }
 }

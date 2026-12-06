@@ -4,6 +4,7 @@ mod automatic_recovery;
 mod automatic_recovery_followup;
 mod diagnostics;
 mod failure_causes;
+mod file_read;
 mod glob_ignore;
 mod heartbeat;
 mod mutations;
@@ -945,4 +946,278 @@ async fn remote_fs_api_open_read_close() {
         microcrab_host_api::ErrorCategory::NotFound
     );
     host.detach(1);
+}
+
+#[tokio::test]
+async fn remote_fs_and_net_primitives_dispatch_and_clear_on_detach() {
+    use microcrab_host_api::{
+        Bytes, Datagram, FsApi, NetApi, OpContext,
+        filesystem::{DirEntry, FileKind, ListOptions, OpenOptions},
+    };
+    use microcrab_host_protocol::{FsBytesReply, FsTempReply, NetAcceptReply, NetBytesReply, NetDatagramReply};
+    use std::path::Path;
+    let mut desc = descriptor();
+    desc.supported_primitives.extend(
+        [
+            "filesystem.list",
+            "filesystem.write",
+            "filesystem.fsync",
+            "filesystem.mkdir",
+            "filesystem.rename",
+            "filesystem.remove",
+            "filesystem.create-temp",
+            "filesystem.atomic-write",
+            "net.resolve",
+            "net.connect-tcp",
+            "net.listen-tcp",
+            "net.accept",
+            "net.read",
+            "net.write",
+            "net.close-socket",
+            "net.close-listener",
+            "net.bind-udp",
+            "net.send-to",
+            "net.recv-from",
+            "net.close-udp",
+        ]
+        .into_iter()
+        .map(str::to_owned),
+    );
+    desc.descriptor_digest = microcrab_host_protocol::descriptor_fingerprint(&desc).unwrap();
+    let host = RemoteHost::new(desc).unwrap();
+    let mut receiver = ready(&host, 1).await;
+    let ctx = OpContext::default();
+    let r_host: &RemoteHost = &host;
+
+    // FsApi::list
+    let list_task = tokio::spawn({
+        let host = host.clone();
+        let ctx = ctx.clone();
+        async move { FsApi::list(&*host, &ctx, Path::new("dir"), ListOptions { recursive: true, include_hidden: false, ..Default::default() }).await }
+    });
+    let HostFrame::Request { request_id, operation_id, method: HostRequest::FsList { path, options }, .. } = next_request(&mut receiver).await else {
+        panic!("expected FsList");
+    };
+    assert_eq!(path, "dir");
+    assert!(options.recursive);
+    host.receive(1, HostFrame::Response {
+        request_id,
+        operation_id,
+        result: Ok(serde_json::to_value(vec![DirEntry { name: "a.txt".into(), kind: FileKind::File }]).unwrap()),
+    }).unwrap();
+    assert_eq!(list_task.await.unwrap().unwrap().len(), 1);
+
+    // FsApi::open + read + write + close on remote handle
+    let open_task = tokio::spawn({
+        let host = host.clone();
+        let ctx = ctx.clone();
+        async move {
+            FsApi::open(&*host, &ctx, Path::new("a.txt"), OpenOptions { read: true, write: true, create: true, ..Default::default() }).await
+        }
+    });
+    let HostFrame::Request { request_id, operation_id, method: HostRequest::FsOpen { .. }, .. } = next_request(&mut receiver).await else {
+        panic!("expected FsOpen");
+    };
+    host.receive(1, HostFrame::Response {
+        request_id,
+        operation_id,
+        result: Ok(serde_json::to_value(microcrab_host_api::filesystem::FileHandle(microcrab_host_api::HandleId(41))).unwrap()),
+    }).unwrap();
+    let fh = open_task.await.unwrap().unwrap();
+
+    let read_task = tokio::spawn({
+        let host = host.clone();
+        let ctx = ctx.clone();
+        async move { FsApi::read(&*host, &ctx, fh, 0, 5).await }
+    });
+    let HostFrame::Request { request_id, operation_id, method: HostRequest::FsRead { handle, .. }, .. } = next_request(&mut receiver).await else {
+        panic!("expected FsRead");
+    };
+    assert_eq!(handle, fh);
+    host.receive(1, HostFrame::Response {
+        request_id,
+        operation_id,
+        result: Ok(serde_json::to_value(FsBytesReply { data: b"hello".to_vec() }).unwrap()),
+    }).unwrap();
+    assert_eq!(&read_task.await.unwrap().unwrap()[..], b"hello");
+
+    let temp_task = tokio::spawn({
+        let host = host.clone();
+        let ctx = ctx.clone();
+        async move { FsApi::create_temp(&*host, &ctx, Path::new(".")).await }
+    });
+    let HostFrame::Request { request_id, operation_id, method: HostRequest::FsCreateTemp { .. }, .. } = next_request(&mut receiver).await else {
+        panic!("expected FsCreateTemp");
+    };
+    host.receive(1, HostFrame::Response {
+        request_id,
+        operation_id,
+        result: Ok(serde_json::to_value(FsTempReply {
+            path: ".tmp-1".into(),
+            handle: microcrab_host_api::filesystem::FileHandle(microcrab_host_api::HandleId(42)),
+        }).unwrap()),
+    }).unwrap();
+    assert_eq!(temp_task.await.unwrap().unwrap().0, Path::new(".tmp-1"));
+
+    // NetApi: connect, accept, read, write, udp recv_from
+    let connect_task = tokio::spawn({
+        let host = host.clone();
+        let ctx = ctx.clone();
+        async move { NetApi::connect_tcp(&*host, &ctx, "127.0.0.1:9000".parse().unwrap()).await }
+    });
+    let HostFrame::Request { request_id, operation_id, method: HostRequest::NetConnectTcp { .. }, .. } = next_request(&mut receiver).await else {
+        panic!("expected NetConnectTcp");
+    };
+    host.receive(1, HostFrame::Response {
+        request_id,
+        operation_id,
+        result: Ok(serde_json::to_value(microcrab_host_api::SocketHandle(microcrab_host_api::HandleId(51))).unwrap()),
+    }).unwrap();
+    let sock = connect_task.await.unwrap().unwrap();
+
+    let net_read_task = tokio::spawn({
+        let host = host.clone();
+        let ctx = ctx.clone();
+        async move { NetApi::read(&*host, &ctx, sock, 64).await }
+    });
+    let HostFrame::Request { request_id, operation_id, method: HostRequest::NetRead { socket, .. }, .. } = next_request(&mut receiver).await else {
+        panic!("expected NetRead");
+    };
+    assert_eq!(socket, sock);
+    host.receive(1, HostFrame::Response {
+        request_id,
+        operation_id,
+        result: Ok(serde_json::to_value(NetBytesReply { data: b"pong".to_vec() }).unwrap()),
+    }).unwrap();
+    assert_eq!(&net_read_task.await.unwrap().unwrap()[..], b"pong");
+
+    let udp_task = tokio::spawn({
+        let host = host.clone();
+        let ctx = ctx.clone();
+        async move { NetApi::bind_udp(&*host, &ctx, "127.0.0.1:0".parse().unwrap()).await }
+    });
+    let HostFrame::Request { request_id, operation_id, method: HostRequest::NetBindUdp { .. }, .. } = next_request(&mut receiver).await else {
+        panic!("expected NetBindUdp");
+    };
+    host.receive(1, HostFrame::Response {
+        request_id,
+        operation_id,
+        result: Ok(serde_json::to_value(microcrab_host_api::UdpSocketHandle(microcrab_host_api::HandleId(61))).unwrap()),
+    }).unwrap();
+    let udp = udp_task.await.unwrap().unwrap();
+
+    let recv_task = tokio::spawn({
+        let host = host.clone();
+        let ctx = ctx.clone();
+        async move { NetApi::recv_from(&*host, &ctx, udp, 64).await }
+    });
+    let HostFrame::Request { request_id, operation_id, method: HostRequest::NetRecvFrom { .. }, .. } = next_request(&mut receiver).await else {
+        panic!("expected NetRecvFrom");
+    };
+    let peer: std::net::SocketAddr = "127.0.0.1:4567".parse().unwrap();
+    host.receive(1, HostFrame::Response {
+        request_id,
+        operation_id,
+        result: Ok(serde_json::to_value(NetDatagramReply { addr: peer, data: b"pkt".to_vec() }).unwrap()),
+    }).unwrap();
+    assert_eq!(recv_task.await.unwrap().unwrap(), Datagram { addr: peer, data: Bytes::from_static(b"pkt") });
+
+    // Listen + accept check
+    let _ = NetAcceptReply { handle: sock, peer };
+
+    // Route detach clears remote handles so stale handle use returns NotFound.
+    host.detach(1);
+    assert_eq!(
+        FsApi::read(r_host, &ctx, fh, 0, 1).await.unwrap_err().category,
+        microcrab_host_api::ErrorCategory::NotFound
+    );
+    assert_eq!(
+        NetApi::read(r_host, &ctx, sock, 1).await.unwrap_err().category,
+        microcrab_host_api::ErrorCategory::NotFound
+    );
+}
+
+#[tokio::test]
+async fn remote_fs_list_stream_reads_batches_and_closes_on_early_drop() {
+    use microcrab_host_api::{
+        FsApi, HandleId, OpContext,
+        filesystem::{FileKind, ListBatchEntry, ListOptions, ListStreamBatch},
+        stream::StreamExt,
+    };
+    use std::path::PathBuf;
+
+    let mut desc = descriptor();
+    desc.supported_primitives.push("filesystem.list".into());
+    desc.descriptor_digest = microcrab_host_protocol::descriptor_fingerprint(&desc).unwrap();
+    let host = RemoteHost::new(desc).unwrap();
+    let mut receiver = ready(&host, 1).await;
+    let ctx = OpContext::default();
+
+    let open_task = tokio::spawn({
+        let host = host.clone();
+        let ctx = ctx.clone();
+        async move {
+            FsApi::list_stream(
+                &*host,
+                &ctx,
+                vec![PathBuf::from(".")],
+                ListOptions {
+                    recursive: true,
+                    include_hidden: true,
+                    depth: Some(1),
+                },
+                1,
+            )
+            .await
+        }
+    });
+
+    let HostFrame::Request {
+        request_id,
+        operation_id,
+        method: HostRequest::FsListStreamOpen { paths, options, batch_size },
+        ..
+    } = next_request(&mut receiver).await
+    else {
+        panic!("expected FsListStreamOpen");
+    };
+    assert_eq!(paths, vec![".".to_owned()]);
+    assert_eq!(options.depth, Some(1));
+    assert_eq!(batch_size, 1);
+
+    let stream_handle = HandleId(91);
+    host.receive(
+        1,
+        HostFrame::Response {
+            request_id,
+            operation_id,
+            result: Ok(serde_json::to_value(ListStreamBatch {
+                handle: Some(stream_handle),
+                entries: vec![ListBatchEntry {
+                    root_index: 0,
+                    name: "src".into(),
+                    kind: FileKind::Directory,
+                }],
+                eof: false,
+            })
+            .unwrap()),
+        },
+    )
+    .unwrap();
+
+    let mut stream = open_task.await.unwrap().unwrap();
+    let first_batch = stream.next().await.unwrap().unwrap();
+    assert_eq!(first_batch.len(), 1);
+    assert_eq!(first_batch[0].name, "src");
+
+    // Dropping the stream before eof must emit an FsListStreamClose control frame.
+    drop(stream);
+    let HostFrame::Request {
+        method: HostRequest::FsListStreamClose { handle },
+        ..
+    } = next_request(&mut receiver).await
+    else {
+        panic!("expected FsListStreamClose on early stream drop");
+    };
+    assert_eq!(handle, stream_handle);
 }

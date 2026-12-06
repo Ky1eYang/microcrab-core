@@ -9,28 +9,30 @@
 //! Guest. If an existing interface cannot express a use case, extend a reusable
 //! capability contract instead of adding an Agent-specific exception.
 
-mod authority;
-mod capability;
-mod private_bytes;
-pub use capability::ComponentCapability;
+mod actor;
+mod references;
+mod stream_job;
 #[cfg(test)]
 mod cleanup_tests;
 mod communication;
-mod driver;
 mod epoch;
-mod file_versions;
-mod guest_observation;
-pub(crate) use file_versions::{FileVersionOwner, bind_arguments as bind_file_version_arguments};
+mod framed;
+mod host_fs;
+mod host_net;
+mod host_process;
 mod lifecycle;
+pub(crate) mod mutation_scope;
+pub(crate) mod mutation_travel;
 #[cfg(test)]
 mod media_tests;
+#[cfg(test)]
+mod zig_async_probe_tests;
 pub use lifecycle::AgentLifecycle;
-mod operations;
+pub(crate) use mutation_scope::{MutationOwner, MutationScope};
 mod output;
-mod resources;
+mod script;
 #[cfg(test)]
 pub(crate) mod test_admission;
-mod web_transport;
 pub(crate) use epoch::EpochInstances;
 
 use super::execution::ToolOutput as NativeToolOutput;
@@ -40,7 +42,7 @@ use crate::observation::wasm::{EvidenceBoundary, FailureEvidence, Phase};
 use crate::state::wasm::SessionBinding;
 use crate::utils::cancel::CancelOnDrop;
 use async_trait::async_trait;
-use communication::{TYPED_VARIABLES_INTERFACE, host_info_import};
+use communication::host_info_import;
 use microcrab_agent_types::AgentInfo;
 use microcrab_host_api::Host;
 use microcrab_protocol::ToolDefinition;
@@ -54,16 +56,55 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
-use wasmtime::component::{Component, Linker, types::ComponentItem};
+use wasmtime::component::{Accessor, Component, Linker, TypedFunc, types::ComponentItem};
 use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder, UpdateDeadline};
 
 include!(concat!(env!("OUT_DIR"), "/runtime-bindings.rs"));
-use microcrab_agent_wit::HOST_INTERFACE;
+use microcrab_agent_wit::{
+    HOST_FS_ASYNC_INTERFACE, HOST_FS_INTERFACE, HOST_INFO_INTERFACE, HOST_NET_INTERFACE,
+    HOST_PROCESS_INTERFACE, SESSION_TYPES_INTERFACE,
+};
+
+pub(super) fn run_async<T: Send, F: std::future::Future<Output = T> + Send>(
+    runtime: Option<&tokio::runtime::Handle>,
+    fut: F,
+) -> T {
+    let resolved = runtime
+        .cloned()
+        .or_else(|| tokio::runtime::Handle::try_current().ok());
+    match resolved {
+        Some(handle) => {
+            if tokio::runtime::Handle::try_current().is_err() {
+                handle.block_on(fut)
+            } else if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+                tokio::task::block_in_place(|| handle.block_on(fut))
+            } else {
+                std::thread::scope(|scope| {
+                    scope
+                        .spawn(|| handle.block_on(fut))
+                        .join()
+                        .expect("host worker panicked")
+                })
+            }
+        }
+        None => tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("temp tokio runtime")
+            .block_on(fut),
+    }
+}
+
+pub(super) fn block_on_host<T: Send, F: std::future::Future<Output = T> + Send>(
+    runtime: &tokio::runtime::Handle,
+    fut: F,
+) -> T {
+    run_async(Some(runtime), fut)
+}
 
 /// All budgets are host-owned. Memory is capped across at most one linear memory.
 #[derive(Debug, Clone)]
 pub struct WasmLimits {
-    pub fuel: u64,
     pub memory_bytes: usize,
     pub timeout_ms: u64,
     pub max_input_bytes: usize,
@@ -73,7 +114,6 @@ pub struct WasmLimits {
 impl Default for WasmLimits {
     fn default() -> Self {
         Self {
-            fuel: 10_000_000,
             memory_bytes: 64 * 1024 * 1024,
             timeout_ms: 2_000,
             max_input_bytes: 1024 * 1024,
@@ -84,8 +124,7 @@ impl Default for WasmLimits {
 }
 impl WasmLimits {
     fn validate(&self) -> Result<(), Error> {
-        if self.fuel == 0
-            || self.memory_bytes == 0
+        if self.memory_bytes == 0
             || self.timeout_ms == 0
             || self.timeout_ms > 60_000
             || self.max_input_bytes == 0
@@ -125,22 +164,107 @@ fn decode_diagnostic(message: &str) -> Option<crate::observation::diagnostics::T
     serde_json::from_str(message.strip_prefix("tool_diagnostic:")?).ok()
 }
 
+#[derive(Clone, Copy)]
+enum AgentAbi {
+    Current,
+    Legacy,
+}
+
+impl AgentAbi {
+    const LEGACY_TYPES: &'static str = "microcrab:session/types@0.5.0";
+    const LEGACY_SESSION: &'static str = "microcrab:session/session@0.5.0";
+    const LEGACY_MUTATION: &'static str = "microcrab:agent/mutation@0.10.0";
+
+    fn types(self) -> &'static str {
+        match self {
+            Self::Current => SESSION_TYPES_INTERFACE,
+            Self::Legacy => Self::LEGACY_TYPES,
+        }
+    }
+
+    fn session(self) -> &'static str {
+        match self {
+            Self::Current => microcrab_agent_wit::SESSION_INTERFACE,
+            Self::Legacy => Self::LEGACY_SESSION,
+        }
+    }
+
+    fn mutation(self) -> &'static str {
+        match self {
+            Self::Current => microcrab_agent_wit::MUTATION_INTERFACE,
+            Self::Legacy => Self::LEGACY_MUTATION,
+        }
+    }
+}
+
+struct GuestBindings {
+    inline: InlineBindings,
+    framed: Option<framed::Invoke>,
+}
+
+enum InlineBindings {
+    Current(Runtime),
+    Legacy {
+        describe: TypedFunc<(), (Result<String, String>,)>,
+        init: TypedFunc<(), (InitResult,)>,
+        invoke: TypedFunc<(String, String), (Result<output::LegacyToolOutput, AbiToolFailure>,)>,
+    },
+}
+
+use microcrab::session0_6_0::types::{ToolFailure as AbiToolFailure, ToolOutput as AbiToolOutput};
+
+impl GuestBindings {
+    fn new(store: &mut Store<RuntimeState>, instance: &wasmtime::component::Instance, abi: AgentAbi, framed_invoke: bool) -> wasmtime::Result<Self> {
+        let inline = match abi {
+            AgentAbi::Current => InlineBindings::Current(Runtime::new(&mut *store, instance)?),
+            AgentAbi::Legacy => InlineBindings::Legacy {
+                describe: instance.get_typed_func(&mut *store, "describe")?,
+                init: instance.get_typed_func(&mut *store, "init")?,
+                invoke: instance.get_typed_func(&mut *store, "invoke")?,
+            },
+        };
+        let framed = framed_invoke.then(|| framed::bind(store, instance)).transpose()?;
+        Ok(Self { inline, framed })
+    }
+
+    async fn call_describe(&self, accessor: &Accessor<RuntimeState>) -> wasmtime::Result<Result<String, String>> {
+        match &self.inline {
+            InlineBindings::Current(bindings) => bindings.call_describe(accessor).await,
+            InlineBindings::Legacy { describe, .. } => describe.call_concurrent(accessor, ()).await.map(|(result,)| result),
+        }
+    }
+
+    async fn call_init(&self, accessor: &Accessor<RuntimeState>) -> wasmtime::Result<InitResult> {
+        match &self.inline {
+            InlineBindings::Current(bindings) => bindings.call_init(accessor).await,
+            InlineBindings::Legacy { init, .. } => init.call_concurrent(accessor, ()).await.map(|(result,)| result),
+        }
+    }
+
+    async fn call_invoke(&self, accessor: &Accessor<RuntimeState>, name: String, arguments: String) -> wasmtime::Result<Result<AbiToolOutput, AbiToolFailure>> {
+        match &self.inline {
+            InlineBindings::Current(bindings) => bindings.call_invoke(accessor, name, arguments).await,
+            InlineBindings::Legacy { invoke, .. } => invoke.call_concurrent(accessor, (name, arguments)).await.map(|(result,)| result.map(Into::into)),
+        }
+    }
+}
+
 struct Compiled {
     engine: Engine,
     component: Component,
+    abi: AgentAbi,
+    framed_invoke: bool,
     limits: WasmLimits,
     host: Option<Arc<dyn Host>>,
     host_info_json: Result<String, String>,
-    file_versions: bool,
-    private_bytes: bool,
-    observes: bool,
+    session_script: bool,
+    script_profile: script::ScriptProfile,
     evidence_component: String,
     // Unique registered component/Host binding; code hashes are descriptive only.
     admission_identity: String,
+    owned_tool_names: std::sync::OnceLock<std::collections::BTreeSet<String>>,
     glob_paths_linked: bool,
-    required_capabilities: Arc<[ComponentCapability]>,
-    web_transport_binding: Option<web_transport::ProjectScope>,
-    scoped_web_transport: bool,
+    mutation_travel: bool,
 }
 
 /// An immutable agent catalog. Cloned tool handles share compiled code and Host;
@@ -149,7 +273,7 @@ pub struct WasmAgent {
     agents: Vec<AgentInfo>,
     modes: Vec<String>,
     tools: Vec<Arc<dyn Tool>>,
-    required_capabilities: Arc<[ComponentCapability]>,
+    mutation_travel: bool,
 }
 impl WasmAgent {
     /// Load administrator-provisioned bytes and discover the catalog without
@@ -158,13 +282,12 @@ impl WasmAgent {
     pub fn load(bytes: &[u8], limits: WasmLimits, host: Arc<dyn Host>) -> Result<Self, Error> {
         load_agent(bytes, limits, host)
     }
-    /// Requirements come from exact versioned WIT imports, not descriptor
-    /// metadata or the bound Host's ability to satisfy them. Check each
-    /// requirement against the authorized Project/Host before offering or
-    /// selecting this component.
-    pub fn required_capabilities(&self) -> &[ComponentCapability] {
-        &self.required_capabilities
+    /// The component exports the versioned mutation travel interface.
+    /// File recovery still requires authorized evidence for the exact invocation.
+    pub fn supports_mutation_travel(&self) -> bool {
+        self.mutation_travel
     }
+
     pub fn agents(&self) -> &[AgentInfo] {
         &self.agents
     }
@@ -179,8 +302,6 @@ impl WasmAgent {
 struct WasmTool {
     compiled: Arc<Compiled>,
     definition: ToolDefinition,
-    media_output_bytes: usize,
-    bindings: authority::ToolBindings,
 }
 
 struct CachedComponent {
@@ -196,7 +317,8 @@ fn get_or_compile_component(bytes: &[u8]) -> Result<(Engine, Component), Error> 
         let mut config = Config::new();
         config
             .wasm_component_model(true)
-            .consume_fuel(true)
+            .wasm_component_model_async(true)
+            .wasm_component_model_async_stackful(true)
             .epoch_interruption(true);
         Engine::new(&config).expect("valid wasmtime config")
     });
@@ -251,85 +373,72 @@ fn load_agent(bytes: &[u8], limits: WasmLimits, host: Arc<dyn Host>) -> Result<W
     let evidence_component = crate::observation::wasm::digest(bytes);
     let (engine, component) = get_or_compile_component(bytes)?;
     let component_type = component.component_type();
-    if !component_type
-        .exports(&engine)
-        .any(|(name, _)| name == "describe")
-    {
-        return Err(Error::wasm("the current agent describe export is required"));
+    match component_type.get_export(&engine, "describe").map(|item| item.ty) {
+        Some(ComponentItem::ComponentFunc(func))
+            if !func.async_() && func.params().len() == 0 && func.results().len() == 1 => {}
+        _ => {
+            return Err(Error::wasm(
+                "unsupported Agent ABI: required zero-argument describe export (0.11.0)",
+            ));
+        }
     }
-    if !component_type
-        .exports(&engine)
-        .any(|(name, _)| name == "init")
-    {
-        return Err(Error::wasm(
-            "unsupported Agent ABI: required init export is absent (expected 0.9.0)",
-        ));
+    match component_type.get_export(&engine, "init").map(|item| item.ty) {
+        Some(ComponentItem::ComponentFunc(func))
+            if func.async_() && func.params().len() == 0 && func.results().len() == 1 => {}
+        _ => {
+            return Err(Error::wasm(
+                "unsupported Agent ABI: required async init export is absent (expected 0.11.0)",
+            ));
+        }
     }
-    let required_capabilities: Arc<[ComponentCapability]> =
-        ComponentCapability::discover(&component_type, &engine)?.into();
-    let scoped_web_transport = component_type
-        .imports(&engine)
-        .any(|(name, _)| name == web_transport::SCOPED_INTERFACE);
+    match component_type.get_export(&engine, "invoke").map(|item| item.ty) {
+        Some(ComponentItem::ComponentFunc(func))
+            if func.async_() && func.params().len() == 2 && func.results().len() == 1 => {}
+        _ => {
+            return Err(Error::wasm(
+                "unsupported Agent ABI: required async invoke export is absent (expected 0.11.0)",
+            ));
+        }
+    }
+    let abi = if component_type.imports(&engine).any(|(name, _)| name == AgentAbi::LEGACY_TYPES) {
+        AgentAbi::Legacy
+    } else {
+        AgentAbi::Current
+    };
+    let framed_invoke = framed::discover(&component_type, &engine)?;
+    let mutation_travel = mutation_travel::discover(&component_type, &engine, abi.mutation())?;
     let mut capabilities = Vec::new();
     let mut linked_operations = HashSet::new();
-    let mut current_execution = false;
-    let mut file_versions = false;
-    let mut private_shell_linked = false;
+    let mut host_info_linked = false;
+    let mut has_process02 = false;
     let mut glob_paths_linked = false;
-    let tool_capabilities = host.tool_capabilities();
     for (name, import) in component_type.imports(&engine) {
-        if name == web_transport::SCOPED_INTERFACE || ComponentCapability::for_import(name).is_some() {
+        if name == microcrab_agent_wit::TOOL_CONTENT_INTERFACE && framed_invoke {
             continue;
         }
-        if name == microcrab_agent_wit::EXECUTION_INTERFACE {
-            current_execution = true;
-            if let ComponentItem::ComponentInstance(interface) = &import.ty {
-                private_shell_linked = interface.exports(&engine).any(|(name, export)| {
-                    name == "launch-private-shell"
-                        && matches!(export.ty, ComponentItem::ComponentFunc(_))
-                });
-            }
-        } else if name.starts_with("microcrab:agent/") && name != HOST_INTERFACE {
+        if name == HOST_INFO_INTERFACE {
+            host_info_linked = true;
+        } else if name.starts_with("microcrab:agent/") {
             return Err(Error::wasm(
-                "unsupported Agent ABI: new execution requires 0.9.0; historical Component pins must be migrated explicitly",
+                "unsupported Agent ABI: execution requires 0.11.0; historical Component pins must be migrated explicitly",
             ));
         }
         let owner = match name {
-            file_versions::INTERFACE => {
-                file_versions = true;
-                if let ComponentItem::ComponentInstance(interface) = &import.ty {
-                    for (function, export) in interface.exports(&engine) {
-                        if matches!(export.ty, ComponentItem::ComponentFunc(_)) {
-                            linked_operations.insert(format!("file_versions.{function}"));
-                        }
-                    }
-                }
-                None
+            HOST_INFO_INTERFACE | "microcrab:host/types@0.2.0" => None,
+            name if name == abi.types() => None,
+            HOST_PROCESS_INTERFACE => {
+                has_process02 = true;
+                Some("process02")
             }
-            "tool-output" | "tool-failure" | "driver-step" | "init-result" | "init-error"
+            HOST_FS_INTERFACE => Some("fs02"),
+            HOST_FS_ASYNC_INTERFACE => Some("fs_async02"),
+            HOST_NET_INTERFACE => Some("net02"),
+            "tool-output" | "tool-failure" | "init-result" | "init-error"
                 if matches!(&import.ty, ComponentItem::Type(_)) =>
             {
                 None
             }
-            "buffer" if matches!(&import.ty, ComponentItem::Resource(_)) => None,
-            private_bytes::INTERFACE if private_bytes::valid_import(&import.ty, &engine) => None,
-            guest_observation::INTERFACE | guest_observation::BROWSER_INTERFACE
-                if guest_observation::valid_import(name, &import.ty, &engine) => None,
-            HOST_INTERFACE
-            | TYPED_VARIABLES_INTERFACE
-            | "microcrab:host/types@0.1.0"
-            | "microcrab:host/tool-types@0.1.0"
-            | "microcrab:host/cache-points@0.1.0"
-            | microcrab_agent_wit::EXECUTION_INTERFACE => None,
-            "microcrab:host/text-read@0.1.0" => Some("read"),
-            "microcrab:host/file-mutation@0.1.0" => Some("file_mutation"),
-            "microcrab:host/text-write@0.1.0" => Some("write"),
-            "microcrab:host/glob@0.1.0" | "microcrab:host/glob-ignore@0.1.0" => Some("glob"),
-            "microcrab:host/grep@0.1.0" => Some("grep"),
-            "microcrab:host/shell@0.1.0" => Some("shell"),
-            "microcrab:host/process@0.1.0" => Some("process"),
-            "microcrab:host/filesystem@0.1.0" => Some("filesystem"),
-            "microcrab:host/net@0.1.0" => Some("net"),
+            name if name == abi.session() && script::valid_import(name, &import.ty, &engine) => None,
             _ => {
                 return Err(Error::wasm(
                     "unsupported component import; only current explicitly supported agent/Host/Session interfaces are allowed; WASI is disabled",
@@ -341,90 +450,81 @@ fn load_agent(bytes: &[u8], limits: WasmLimits, host: Arc<dyn Host>) -> Result<W
                 if !matches!(export.ty, ComponentItem::ComponentFunc(_)) {
                     continue;
                 }
-                if owner == "file_mutation" {
-                    if matches!(function, "preflight" | "mutate")
-                        && tool_capabilities.iter().any(|name| name == owner)
+                if owner == "process02" {
+                    let native_function = match function {
+                        "read-stdout" => "stdout",
+                        "read-stderr" => "stderr",
+                        "wait-for-state" => "status",
+                        other => other,
+                    };
+                    let operation = format!("process.{native_function}");
+                    if host.supports(&operation)
+                        && host_process::supported_operation(&operation)
+                        && (function != "wait-for-state" || host.supports("process.watch"))
                     {
-                        linked_operations.insert(format!("{owner}.{function}"));
+                        linked_operations.insert(format!("process.{function}"));
+                        capabilities.push(operation);
                     }
                     continue;
                 }
-                if name == "microcrab:host/glob-ignore@0.1.0"
-                    && function == "glob-with-ignored-paths"
-                {
-                    glob_paths_linked = true;
-                }
-                if matches!(owner, "read" | "write" | "glob" | "grep") {
-                    if (function == owner
-                        || (owner == "glob"
-                            && matches!(function, "glob-from-state" | "glob-with-ignored-paths")))
-                        && tool_capabilities.iter().any(|name| name == owner)
-                    {
-                        capabilities.push(owner.to_owned());
+                if owner == "fs02" || owner == "fs_async02" {
+                    let operation = format!("filesystem.{function}");
+                    let supported = if owner == "fs_async02" {
+                        host_fs::supported_async_operation(&operation)
+                    } else {
+                        host_fs::supported_operation(&operation)
+                    };
+                    if host.supports(&operation) && supported {
+                        if function == "list" {
+                            glob_paths_linked = true;
+                        }
+                        let prefix = if owner == "fs_async02" { "fs-async" } else { "fs" };
+                        linked_operations.insert(format!("{prefix}.{function}"));
+                        capabilities.push("fs".into());
+                        capabilities.push(operation);
                     }
                     continue;
                 }
-                // WIT exposes bounded byte reads while native Process owns streams.
-                // Bounded wait-for-state is a Runtime observation over native status.
-                let native_function = match (owner, function) {
-                    ("process", "read-stdout") => "stdout".to_owned(),
-                    ("process", "read-stderr") => "stderr".to_owned(),
-                    ("process", "wait-for-state") => "status".to_owned(),
-                    _ => function.to_owned(),
-                };
-                let operation = format!("{owner}.{native_function}");
-                if host.supports(&operation)
-                    && resources::supported_operation(&operation)
-                    && (function != "wait-for-state" || host.supports("process.watch"))
-                {
-                    linked_operations.insert(format!("{owner}.{function}"));
-                    capabilities.push(operation);
+                if owner == "net02" {
+                    let operation = format!("net.{function}");
+                    let backend_operation = if function == "wait-for-receive-timeout" {
+                        "net.read"
+                    } else {
+                        operation.as_str()
+                    };
+                    if host.supports(backend_operation) && host_net::supported_operation(&operation) {
+                        linked_operations.insert(format!("net.{function}"));
+                        capabilities.push("net".into());
+                        capabilities.push(operation);
+                    }
+                    continue;
                 }
             }
         }
     }
-    if !current_execution {
+    if !host_info_linked {
         return Err(Error::wasm(
-            "unsupported Agent ABI: missing 0.9.0 execution interface; historical Component pins must be migrated explicitly",
+            "unsupported Agent ABI: missing 0.2.0 host-info interface; historical Component pins must be migrated explicitly",
         ));
     }
-    if private_shell_linked && resources::private_shell_supported(host.as_ref()) {
-        capabilities.push("shell.launch-private".into());
-    }
-    if linked_operations.contains("shell.launch")
-        && (linked_operations.contains("shell.read") || linked_operations.contains("shell.drain"))
-    {
-        capabilities.push("shell".into());
-    }
-    if linked_operations.contains("process.wait-for-state") {
-        capabilities.push("process".into());
-    }
-    if linked_operations.contains("file_mutation.preflight")
-        && linked_operations.contains("file_mutation.mutate")
-    {
-        capabilities.push("file_mutation".into());
-    }
-    if file_versions && host.file_version_authority().is_some() {
-        capabilities.push(file_versions::CAPABILITY.into());
-        for (function, capability) in [
-            ("read", "read"),
-            ("write", "write"),
-            ("mutate", "file_mutation"),
-        ] {
-            if linked_operations.contains(&format!("file_versions.{function}"))
-                && tool_capabilities.iter().any(|name| name == capability)
-                && (function != "mutate" || linked_operations.contains("file_versions.preflight"))
-            {
-                capabilities.push(capability.into());
-            }
+    if has_process02 {
+        if [
+            "process.spawn",
+            "process.wait-for-state",
+            "process.read-stdout",
+            "process.read-stderr",
+            "process.release",
+        ]
+        .iter()
+        .all(|op| linked_operations.contains(*op))
+        {
+            capabilities.push("process".into());
         }
-    }
-    let web_transport_binding = required_capabilities
-        .contains(&ComponentCapability::WebTransport)
-        .then(|| web_transport::host_binding(host.as_ref()))
-        .flatten();
-    if web_transport_binding.is_some() {
-        capabilities.push(ComponentCapability::WebTransport.name().into());
+        if linked_operations.contains("process.spawn")
+            && host_process::private_process_supported(host.as_ref())
+        {
+            capabilities.push("process.private".into());
+        }
     }
     capabilities.sort_unstable();
     capabilities.dedup();
@@ -473,62 +573,41 @@ fn load_agent(bytes: &[u8], limits: WasmLimits, host: Arc<dyn Host>) -> Result<W
             value.checked_add(1)
         })
         .map_err(|_| Error::wasm("component admission identities exhausted"))?;
-    let private_bytes = component_type.imports(&engine).any(|(name, _)| name == private_bytes::INTERFACE);
-    let observes = component_type.imports(&engine).any(|(name, _)| {
-        matches!(name, guest_observation::INTERFACE | guest_observation::BROWSER_INTERFACE)
-    });
-    if observes {
-        guest_observation::prepare_sink();
-    }
+    let session_script = component_type
+        .imports(&engine)
+        .any(|(name, _)| name == abi.session());
+    let script_profile = script::ScriptProfile::Standard;
     let compiled = Arc::new(Compiled {
         engine,
         component,
+        abi,
+        framed_invoke,
         limits,
         host: Some(host),
         host_info_json,
-        file_versions,
-        private_bytes,
-        observes,
+        session_script,
+        script_profile,
         evidence_component,
         admission_identity: format!("wasm-instance:{admission_id}"),
+        owned_tool_names: std::sync::OnceLock::new(),
         glob_paths_linked,
-        required_capabilities: required_capabilities.clone(),
-        web_transport_binding,
-        scoped_web_transport,
+        mutation_travel,
     });
     let catalog = compiled.discover()?;
     compiled
         .host_info_json
         .as_ref()
         .map_err(|error| Error::Wasm(error.clone().into()))?;
-    let raw_agents: Vec<Value> = serde_json::from_str(&catalog)?;
-    let mut agents = Vec::with_capacity(raw_agents.len());
-    let mut tool_bindings = HashMap::new();
-    for mut raw in raw_agents {
-        let declarations = raw.as_object_mut().and_then(|object| object.remove("tool_bindings"));
-        let agent: AgentInfo = serde_json::from_value(raw)?;
-        let declarations: HashMap<String, authority::ToolBindings> = declarations.map(serde_json::from_value).transpose()?.unwrap_or_default();
-        for (name, bindings) in declarations {
-            if !agent.tools.iter().any(|tool| tool.name == name) {
-                return Err(Error::wasm("capability bindings require a tool declared by the same agent"));
-            }
-            if matches!(bindings.web, Some(authority::WebBinding::Open { handoff: true, .. }))
-                && !compiled.scoped_web_transport
-            {
-                return Err(Error::wasm("connection handoff requires scoped Web Transport"));
-            }
-            if bindings.web.is_some() && !compiled.has_capability(ComponentCapability::WebTransport)
-                || bindings.private_bytes.is_some() && !compiled.private_bytes
-            {
-                return Err(Error::wasm("tool capability bindings require the matching import"));
-            }
-            bindings.validate()?;
-            if tool_bindings.insert(name, bindings).is_some() {
-                return Err(Error::wasm("duplicate tool capability bindings"));
-            }
+    let agents: Vec<AgentInfo> = match abi {
+        AgentAbi::Current => serde_json::from_str(&catalog)?,
+        AgentAbi::Legacy => {
+            let mut rows: Vec<serde_json::Map<String, Value>> = serde_json::from_str(&catalog)?;
+            rows.iter_mut().for_each(|row| {
+                row.remove("tool_media_output_bytes");
+            });
+            serde_json::from_value(serde_json::to_value(rows)?)?
         }
-        agents.push(agent);
-    }
+    };
     validate_agents(&agents)?;
     let definitions: Vec<ToolDefinition> = agents
         .iter()
@@ -559,6 +638,11 @@ fn load_agent(bytes: &[u8], limits: WasmLimits, host: Arc<dyn Host>) -> Result<W
         {
             return Err(Error::wasm("invalid or duplicate catalog tool name"));
         }
+    }
+    let _ = compiled
+        .owned_tool_names
+        .set(names.into_iter().collect());
+    for definition in &definitions {
         if definition.parameters.get("type").and_then(Value::as_str) != Some("object") {
             return Err(Error::wasm("tool parameters must declare type object"));
         }
@@ -577,12 +661,6 @@ fn load_agent(bytes: &[u8], limits: WasmLimits, host: Arc<dyn Host>) -> Result<W
         .map(|definition| {
             Arc::new(WasmTool {
                 compiled: compiled.clone(),
-                media_output_bytes: agents
-                    .iter()
-                    .find_map(|agent| agent.tool_media_output_bytes.get(&definition.name))
-                    .copied()
-                    .unwrap_or(0),
-                bindings: tool_bindings.remove(&definition.name).unwrap_or_default(),
                 definition,
             }) as Arc<dyn Tool>
         })
@@ -591,7 +669,7 @@ fn load_agent(bytes: &[u8], limits: WasmLimits, host: Arc<dyn Host>) -> Result<W
         agents,
         modes,
         tools,
-        required_capabilities,
+        mutation_travel,
     })
 }
 
@@ -612,23 +690,8 @@ fn validate_agents(agents: &[AgentInfo]) -> Result<(), Error> {
         if !valid_name(&agent.name) || !names.insert(&agent.name) {
             return Err(Error::wasm("invalid or duplicate agent name"));
         }
-        if agent.tools.len() > 128 || agent.tool_media_output_bytes.len() > 128 {
-            return Err(Error::wasm(
-                "agent tool/output declaration count exceeds128",
-            ));
-        }
-        for (tool, bytes) in &agent.tool_media_output_bytes {
-            if *bytes == 0
-                || *bytes > crate::admission::image::MAX_IMAGE_BYTES
-                || !agent
-                    .tools
-                    .iter()
-                    .any(|definition| &definition.name == tool)
-            {
-                return Err(Error::wasm(
-                    "invalid tool media output declaration: expected a known tool and1..=20MiB",
-                ));
-            }
+        if agent.tools.len() > 128 {
+            return Err(Error::wasm("agent tool declaration count exceeds 128"));
         }
         let mut modes = HashSet::new();
         if agent.modes.is_empty()
@@ -690,10 +753,12 @@ struct RuntimeState {
     binding: Option<SessionBinding>,
     tool_context: Option<ToolContext>,
     operation_scope: Option<(String, Value)>,
-    // Present only during the admitted invoke export, never init, describe or drive.
-    web: Option<web_transport::Invocation>,
-    private_bytes: Option<private_bytes::Ingress>,
-    guest_observation: Option<(Arc<guest_observation::Scope>, Phase)>,
+    references: Option<references::Ingress>,
+    framed_content: Option<framed::Content>,
+    mutation_scope: Option<MutationScope>,
+    script_profile: script::ScriptProfile,
+    init_owned_tools: std::collections::BTreeSet<String>,
+    init_excluded_tools: Vec<String>,
     // Handles minted by the current authorized process execution only.
     borrowed_processes: HashSet<u64>,
     // Normalized creation metadata follows handles for cleanup/output transfer.
@@ -701,6 +766,7 @@ struct RuntimeState {
     admitted_process_scope: Option<(Vec<String>, Value)>,
     process_launch_uncertain: bool,
     process_grants: HashMap<u64, (Vec<String>, Value)>,
+    private_process_grants: HashMap<u64, String>,
     // Root confinement is authoritative even when guest code catches its ABI error.
     confinement_diagnostic: Option<crate::observation::diagnostics::ToolDiagnostic>,
     operation_cancelled: bool,
@@ -709,53 +775,111 @@ struct RuntimeState {
     known_write_committed: bool,
     host_info_json: Result<String, String>,
     runtime: Option<tokio::runtime::Handle>,
+    runtime_persistent: Option<tokio::runtime::Handle>,
+    idle_background: bool,
     cancellation: CancellationToken,
-    // Only drive may finish typed cancellation and canonical post-return. Host
-    // imports retain the original token; epoch invalidation and CPU bounds stay hard.
-    cooperative_driver_cancellation: bool,
     epoch_cancellation: CancellationToken,
     deadline: Instant,
     max_input_bytes: usize,
     max_output_bytes: usize,
-    max_media_output_bytes: usize,
-    // Shared invocation bounds permit pagination and conditional-write edits.
+    // Shared invocation bounds permit pagination and file handle ops.
     // Discovery and instantiation have no operation context or allowance.
-    outputs: HashMap<u32, output::Entry>,
-    file_reads: resources::files::Reads,
-    next_output: u32,
+    fs_handles: host_fs::FsHandles,
+    net_sockets: HashMap<u64, Arc<host_net::NetSocketScope>>,
+    invocation_net_sockets: Vec<u64>,
+    net_listeners: HashMap<u64, Arc<host_net::NetSocketScope>>,
+    invocation_net_listeners: Vec<u64>,
+    net_udp_sockets: HashMap<u64, Arc<host_net::NetSocketScope>>,
+    invocation_net_udp_sockets: Vec<u64>,
+    active_stream_cancels: Vec<CancellationToken>,
     operation_calls_remaining: u8,
     input_bytes_remaining: usize,
     output_bytes_remaining: usize,
-    // Ordinary controlled writes receive one before/after pair; whole-call
-    // mutation preflight reserves up to the collector's 128 bounded points.
-    cache_points_remaining: u8,
-    patch_plan: Option<Vec<Value>>,
-    patch_receipts: Vec<Value>,
-    patch_version_refs: Vec<Option<(String, String, String)>>,
+}
+
+impl Drop for RuntimeState {
+    fn drop(&mut self) {
+        for cancel in self.active_stream_cancels.drain(..) {
+            cancel.cancel();
+        }
+        let remaining_sockets: Vec<(u64, Arc<host_net::NetSocketScope>)> =
+            self.net_sockets.drain().collect();
+        let remaining_listeners: Vec<(u64, Arc<host_net::NetSocketScope>)> =
+            self.net_listeners.drain().collect();
+        let remaining_udp: Vec<(u64, Arc<host_net::NetSocketScope>)> =
+            self.net_udp_sockets.drain().collect();
+        for (_, scope) in remaining_sockets
+            .iter()
+            .chain(remaining_listeners.iter())
+            .chain(remaining_udp.iter())
+        {
+            scope.cancel.cancel();
+        }
+        let runtime = self
+            .runtime_persistent
+            .clone()
+            .or_else(|| self.runtime.clone());
+        if let Some(runtime) = runtime
+            && (!remaining_sockets.is_empty()
+                || !remaining_listeners.is_empty()
+                || !remaining_udp.is_empty())
+        {
+            runtime.spawn(async move {
+                for (id, scope) in remaining_sockets {
+                    let handle =
+                        microcrab_host_api::net::SocketHandle(microcrab_host_api::HandleId(id));
+                    let ctx = microcrab_host_api::OpContext {
+                        deadline: None,
+                        cancel: CancellationToken::new(),
+                        trace_id: scope.trace_id.clone(),
+                        principal: scope.principal.clone(),
+                    };
+                    let _ = scope.backend.close_socket(&ctx, handle).await;
+                }
+                for (id, scope) in remaining_listeners {
+                    let handle =
+                        microcrab_host_api::net::ListenerHandle(microcrab_host_api::HandleId(id));
+                    let ctx = microcrab_host_api::OpContext {
+                        deadline: None,
+                        cancel: CancellationToken::new(),
+                        trace_id: scope.trace_id.clone(),
+                        principal: scope.principal.clone(),
+                    };
+                    let _ = scope.backend.close_listener(&ctx, handle).await;
+                }
+                for (id, scope) in remaining_udp {
+                    let handle =
+                        microcrab_host_api::net::UdpSocketHandle(microcrab_host_api::HandleId(id));
+                    let ctx = microcrab_host_api::OpContext {
+                        deadline: None,
+                        cancel: CancellationToken::new(),
+                        trace_id: scope.trace_id.clone(),
+                        principal: scope.principal.clone(),
+                    };
+                    let _ = scope.backend.close_udp(&ctx, handle).await;
+                }
+            });
+        }
+    }
 }
 
 impl RuntimeState {
     fn has_mutation_outcome(&self) -> bool {
-        self.patch_receipts.iter().any(|receipt| {
-            matches!(
-                receipt["status"].as_str(),
-                Some("committed" | "uncertain" | "failed")
-            )
-        })
+        self.known_write_committed
     }
     fn confinement_failure(&self) -> Option<Error> {
         let mut diagnostic = self.confinement_diagnostic.clone()?;
         if self.known_write_committed {
             diagnostic.effects = crate::observation::diagnostics::EffectKnowledge::Committed;
         }
-        Some(Error::Diagnostic(diagnostic))
+        Some(Error::diagnostic(diagnostic))
     }
 }
 
 struct Instance {
-    init_ready: bool,
     store: Store<RuntimeState>,
-    bindings: Runtime,
+    component_instance: wasmtime::component::Instance,
+    bindings: GuestBindings,
     poisoned: bool,
     failure_evidence: Option<FailureEvidence>,
     recovery_cleanup: Option<RecoveryCleanup>,
@@ -763,9 +887,27 @@ struct Instance {
 
 /// Exact scope abandoned by an established trap. The Execution Registry and
 /// Process Registry retain cleanup authority if this bounded join fails.
+struct ExecutionCleanup {
+    registry: std::sync::Weak<crate::runtime::execution::ExecutionRegistry>,
+    id: crate::runtime::execution::ExecutionId,
+}
+
+impl ExecutionCleanup {
+    fn capture(context: &ToolContext) -> Option<Self> {
+        Some(Self {
+            registry: std::sync::Weak::clone(&Arc::downgrade(&context.state.executions())),
+            id: context.execution_id?,
+        })
+    }
+
+    async fn acknowledge(&self) -> Result<(), Error> {
+        let registry = self.registry.upgrade().ok_or(Error::Closed)?;
+        registry.cleanup_controller(self.id).await
+    }
+}
+
 struct RecoveryCleanup {
-    runtime: tokio::runtime::Handle,
-    execution: driver::Cleanup,
+    execution: ExecutionCleanup,
     processes: Arc<dyn super::execution::process::ProcessControl>,
     handles: Vec<u64>,
     process_launch_uncertain: bool,
@@ -777,17 +919,22 @@ impl RecoveryCleanup {
     fn capture(state: &RuntimeState) -> Option<Self> {
         let context = state.tool_context.as_ref()?;
         Some(Self {
-            runtime: state.runtime.clone()?,
-            execution: driver::Cleanup::capture(context)?,
+            execution: ExecutionCleanup::capture(context)?,
             processes: context.processes.clone(),
-            handles: state.process_grants.keys().filter(|id| !state.borrowed_processes.contains(id)).copied().collect(),
+            handles: state
+                .process_grants
+                .keys()
+                .filter(|id| !state.borrowed_processes.contains(id))
+                .chain(state.private_process_grants.keys())
+                .copied()
+                .collect(),
             process_launch_uncertain: state.process_launch_uncertain,
             redaction: context.redaction_handle(),
             timeout: Duration::from_millis(context.state.snapshot().limits.lifecycle_timeout_ms),
         })
     }
 
-    async fn acknowledge(&self, web: &web_transport::SlotOwner, drivers: &[Arc<driver::Cleanup>], epoch_ended: &CancellationToken) -> bool {
+    async fn acknowledge(&self, epoch_ended: &CancellationToken) -> bool {
         tokio::select! {
             biased;
             _ = epoch_ended.cancelled() => false,
@@ -796,9 +943,11 @@ impl RecoveryCleanup {
                     let mut acknowledged = true;
                     for &id in &self.handles {
                         let handle = microcrab_host_api::process::ProcessHandle(microcrab_host_api::HandleId(id));
-                        if self.processes.owns_process(handle)
+                        if (self.processes.owns_process(handle)
+                            || self.processes.owns_private_process(handle))
                             && let Err(error) = self.processes.release_process(handle, CancellationToken::new()).await
-                            && self.processes.owns_process(handle)
+                            && (self.processes.owns_process(handle)
+                                || self.processes.owns_private_process(handle))
                         {
                             report_untransferred_process_cleanup_failure(&error, &self.redaction);
                             acknowledged = false;
@@ -806,12 +955,8 @@ impl RecoveryCleanup {
                     }
                     acknowledged
                 };
-                let executions = async {
-                    futures_util::future::join_all(std::iter::once(&self.execution).chain(drivers.iter().map(Arc::as_ref)).map(driver::Cleanup::acknowledge))
-                        .await.into_iter().all(|result| result.is_ok())
-                };
-                let (web, processes, executions) = tokio::join!(web.acknowledge_retirement(), processes, executions);
-                web.is_ok() && processes && executions && !self.process_launch_uncertain
+                let (processes, execution) = tokio::join!(processes, self.execution.acknowledge());
+                processes && execution.is_ok() && !self.process_launch_uncertain
             }) => result.unwrap_or(false),
         }
     }
@@ -825,16 +970,288 @@ fn report_untransferred_process_cleanup_failure(
     tracing::warn!(reason = %reason, "Untransferred WASM process cleanup failed");
 }
 
+fn clear_foreground_state(state: &mut RuntimeState) {
+    state.framed_content = None;
+    state.fs_handles.detach();
+    let orphaned_sockets: Vec<(u64, Arc<host_net::NetSocketScope>)> = state
+        .invocation_net_sockets
+        .drain(..)
+        .filter_map(|id| state.net_sockets.remove(&id).map(|scope| (id, scope)))
+        .collect();
+    let orphaned_listeners: Vec<(u64, Arc<host_net::NetSocketScope>)> = state
+        .invocation_net_listeners
+        .drain(..)
+        .filter_map(|id| state.net_listeners.remove(&id).map(|scope| (id, scope)))
+        .collect();
+    let orphaned_udp: Vec<(u64, Arc<host_net::NetSocketScope>)> = state
+        .invocation_net_udp_sockets
+        .drain(..)
+        .filter_map(|id| state.net_udp_sockets.remove(&id).map(|scope| (id, scope)))
+        .collect();
+    for (_, scope) in orphaned_sockets
+        .iter()
+        .chain(orphaned_listeners.iter())
+        .chain(orphaned_udp.iter())
+    {
+        scope.cancel.cancel();
+    }
+    if let Some(runtime) = state
+        .runtime_persistent
+        .clone()
+        .or_else(|| state.runtime.clone())
+        && (!orphaned_sockets.is_empty()
+            || !orphaned_listeners.is_empty()
+            || !orphaned_udp.is_empty())
+    {
+        runtime.spawn(async move {
+            for (id, scope) in orphaned_sockets {
+                let handle =
+                    microcrab_host_api::net::SocketHandle(microcrab_host_api::HandleId(id));
+                let ctx = microcrab_host_api::OpContext {
+                    deadline: None,
+                    cancel: CancellationToken::new(),
+                    trace_id: scope.trace_id.clone(),
+                    principal: scope.principal.clone(),
+                };
+                let _ = scope.backend.close_socket(&ctx, handle).await;
+            }
+            for (id, scope) in orphaned_listeners {
+                let handle =
+                    microcrab_host_api::net::ListenerHandle(microcrab_host_api::HandleId(id));
+                let ctx = microcrab_host_api::OpContext {
+                    deadline: None,
+                    cancel: CancellationToken::new(),
+                    trace_id: scope.trace_id.clone(),
+                    principal: scope.principal.clone(),
+                };
+                let _ = scope.backend.close_listener(&ctx, handle).await;
+            }
+            for (id, scope) in orphaned_udp {
+                let handle =
+                    microcrab_host_api::net::UdpSocketHandle(microcrab_host_api::HandleId(id));
+                let ctx = microcrab_host_api::OpContext {
+                    deadline: None,
+                    cancel: CancellationToken::new(),
+                    trace_id: scope.trace_id.clone(),
+                    principal: scope.principal.clone(),
+                };
+                let _ = scope.backend.close_udp(&ctx, handle).await;
+            }
+        });
+    }
+    state.binding = None;
+    state.tool_context = None;
+    state.operation_scope = None;
+    state.references = None;
+    state.mutation_scope = None;
+    state.init_owned_tools.clear();
+    state.init_excluded_tools.clear();
+    state.process_grants.clear();
+    state.private_process_grants.clear();
+    state.admitted_process_scope = None;
+    state.process_launch_uncertain = false;
+    state.borrowed_processes.clear();
+    state.confinement_diagnostic = None;
+    state.operation_cancelled = false;
+    state.operation_diagnostic = None;
+    state.operation_diagnostic_authoritative = false;
+    state.known_write_committed = false;
+    state.runtime = None;
+    state.operation_calls_remaining = 0;
+    state.input_bytes_remaining = 0;
+    state.output_bytes_remaining = 0;
+    state.cancellation = CancellationToken::new();
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Foreground guest calls carry distinct execution and epoch cancellation plus independently optional Session capabilities"
+)]
+fn prepare_foreground_store(
+    compiled: &Compiled,
+    mut store: wasmtime::StoreContextMut<'_, RuntimeState>,
+    cancellation: CancellationToken,
+    epoch_cancellation: CancellationToken,
+    deadline: Instant,
+    runtime: Option<tokio::runtime::Handle>,
+    binding: Option<SessionBinding>,
+    tool_context: Option<ToolContext>,
+    operation_scope: Option<(String, Value)>,
+) -> Result<(), Error> {
+    {
+        let state = store.data_mut();
+        {
+            let runtime = state.runtime.clone();
+            let mut deadline = state.deadline;
+            let res = state.fs_handles.cleanup(runtime.as_ref(), &mut deadline);
+            state.deadline = deadline;
+            res?;
+        }
+        state.idle_background = false;
+        state.cancellation = cancellation;
+        state.epoch_cancellation = epoch_cancellation;
+        state.deadline = deadline;
+    }
+    store.set_epoch_deadline(1);
+    {
+        let state = store.data_mut();
+        if runtime.is_some() && state.runtime_persistent.is_none() {
+            state.runtime_persistent = runtime.clone();
+        }
+        state.runtime = runtime;
+        state.binding = binding;
+        state.tool_context = tool_context;
+        state.operation_scope = operation_scope;
+        state.references = None;
+        state.mutation_scope = None;
+        state.script_profile = compiled.script_profile;
+        state.init_owned_tools = compiled
+            .owned_tool_names
+            .get()
+            .cloned()
+            .unwrap_or_default();
+        state.init_excluded_tools.clear();
+        state.process_grants.clear();
+        state.private_process_grants.clear();
+        state.admitted_process_scope = None;
+        state.process_launch_uncertain = false;
+        state.borrowed_processes.clear();
+        state.invocation_net_sockets.clear();
+        state.confinement_diagnostic = None;
+        state.operation_cancelled = false;
+        state.operation_diagnostic = None;
+        state.operation_diagnostic_authoritative = false;
+        state.known_write_committed = false;
+        state.operation_calls_remaining = if state.tool_context.is_some() { 240 } else { 0 };
+        state.input_bytes_remaining = compiled.limits.max_input_bytes;
+        state.output_bytes_remaining = compiled.limits.max_output_bytes;
+    }
+    store.set_hostcall_fuel(compiled.limits.max_output_bytes);
+    Ok(())
+}
+
+fn settle_foreground_store<T>(
+    compiled: &Compiled,
+    mut store: wasmtime::StoreContextMut<'_, RuntimeState>,
+    _boundary: &EvidenceBoundary,
+    cancellation: &CancellationToken,
+    epoch_cancellation: &CancellationToken,
+    result: Result<T, Error>,
+    guest_failed: bool,
+) -> (Result<T, Error>, actor::ActorOutcomeMeta) {
+    let mut failure_evidence = result.as_ref().err().and_then(FailureEvidence::from_error);
+    let mut poisoned = failure_evidence.is_some();
+    if failure_evidence.is_some()
+        && store
+            .data()
+            .tool_context
+            .as_ref()
+            .is_some_and(|context| context.subject.is_tool())
+        && let Some(recovery_cleanup) = RecoveryCleanup::capture(store.data())
+    {
+        let settled = if epoch_cancellation.is_cancelled()
+            || (cancellation.is_cancelled() && !store.data().has_mutation_outcome())
+        {
+            Err(Error::Cancelled)
+        } else {
+            result
+        };
+        return (
+            settled,
+            actor::ActorOutcomeMeta {
+                init_ready: false,
+                poisoned: true,
+                failure_evidence,
+                recovery_cleanup: Some(recovery_cleanup),
+            },
+        );
+    }
+
+    let fs_cleanup = {
+        let state = store.data_mut();
+        let runtime = state.runtime.clone();
+        let mut deadline = state.deadline;
+        let res = state.fs_handles.cleanup(runtime.as_ref(), &mut deadline);
+        state.deadline = deadline;
+        res
+    };
+    let processes_cleanup = lifecycle::cleanup_init_processes(store.data_mut());
+    let cleanup = fs_cleanup.and(processes_cleanup);
+    let cleanup_succeeded = cleanup.is_ok();
+    let result = match (result, cleanup) {
+        (_, Err(error)) | (Err(error), Ok(())) => Err(error),
+        (Ok(value), Ok(())) => Ok(value),
+    };
+    failure_evidence = result.as_ref().err().and_then(FailureEvidence::from_error);
+    poisoned |= failure_evidence.is_some() || matches!(&result, Err(Error::Wasm(_)));
+    let meta = actor::ActorOutcomeMeta {
+        init_ready: false,
+        poisoned,
+        failure_evidence,
+        recovery_cleanup: None,
+    };
+
+    if epoch_cancellation.is_cancelled()
+        || (cancellation.is_cancelled() && !store.data().has_mutation_outcome())
+    {
+        return (Err(Error::Cancelled), meta);
+    }
+    let state = store.data();
+    if state.operation_scope.is_some()
+        && state.operation_cancelled
+        && !state.has_mutation_outcome()
+    {
+        return (Err(Error::Cancelled), meta);
+    }
+    if Instant::now() >= state.deadline {
+        use crate::observation::diagnostics::{
+            DiagnosticCode, DiagnosticLayer, DiagnosticPhase, ToolDiagnostic, WasmFailure,
+        };
+        if poisoned && let Err(error) = result {
+            return (Err(error), meta);
+        }
+        let mut diagnostic = ToolDiagnostic::new(
+            DiagnosticCode::Timeout,
+            DiagnosticLayer::Runtime,
+            DiagnosticPhase::GuestExecution,
+        );
+        diagnostic.wasm_failure = Some(WasmFailure::WallDeadline {
+            wall_timeout_ms: Some(compiled.limits.timeout_ms),
+        });
+        diagnostic.effective_timeout_ms = Some(compiled.limits.timeout_ms);
+        return (Err(Error::diagnostic(diagnostic)), meta);
+    }
+    if cleanup_succeeded && let Some(error) = state.confinement_failure() {
+        return (Err(error), meta);
+    }
+    let effective_failure = result.is_err() || guest_failed;
+    if cleanup_succeeded
+        && !(state.has_mutation_outcome() && !effective_failure)
+        && !poisoned
+        && let Some((diagnostic, _)) = &state.operation_diagnostic
+        && (effective_failure
+            || state.operation_diagnostic_authoritative
+            || diagnostic.code == crate::observation::diagnostics::DiagnosticCode::PathOutsideRoot)
+        && (diagnostic.reason.is_some()
+            || diagnostic.code == crate::observation::diagnostics::DiagnosticCode::PathOutsideRoot)
+    {
+        let mut diagnostic = diagnostic.clone();
+        if state.known_write_committed {
+            diagnostic.effects = crate::observation::diagnostics::EffectKnowledge::Committed;
+        }
+        return (Err(Error::diagnostic(diagnostic)), meta);
+    }
+    (result, meta)
+}
+
 /// A cached store must never retain the Session (or its command endpoint) while
 /// idle. This guard also runs if a Host implementation unwinds on the worker.
 struct InvocationScope<'a>(&'a mut Instance);
 impl Drop for InvocationScope<'_> {
     fn drop(&mut self) {
         let state = self.0.store.data_mut();
-        state.outputs.clear();
-        state.file_reads.detach();
-        state.max_media_output_bytes = 0;
-        if self.0.recovery_cleanup.is_none()
+        state.fs_handles.detach();
+            if self.0.recovery_cleanup.is_none()
             && let (Some(runtime), Some(context)) = (&state.runtime, &state.tool_context)
         {
             let processes = context.processes.clone();
@@ -842,6 +1259,7 @@ impl Drop for InvocationScope<'_> {
                 .process_grants
                 .keys()
                 .filter(|id| !state.borrowed_processes.contains(id))
+                .chain(state.private_process_grants.keys())
                 .copied()
                 .collect();
             if !handles.is_empty() {
@@ -851,7 +1269,8 @@ impl Drop for InvocationScope<'_> {
                         let handle = microcrab_host_api::process::ProcessHandle(
                             microcrab_host_api::HandleId(id),
                         );
-                        if processes.owns_process(handle)
+                        if (processes.owns_process(handle)
+                            || processes.owns_private_process(handle))
                             && let Err(error) = processes
                                 .release_process(handle, CancellationToken::new())
                                 .await
@@ -862,35 +1281,7 @@ impl Drop for InvocationScope<'_> {
                 });
             }
         }
-        state.binding = None;
-        if let Some(context) = &state.tool_context {
-            context.release_cache_reservation();
-        }
-        state.tool_context = None;
-        state.operation_scope = None;
-        state.web = None;
-        state.private_bytes = None;
-        state.guest_observation = None;
-        state.process_grants.clear();
-        state.admitted_process_scope = None;
-        state.process_launch_uncertain = false;
-        state.borrowed_processes.clear();
-        state.confinement_diagnostic = None;
-        state.operation_cancelled = false;
-        state.operation_diagnostic = None;
-        state.operation_diagnostic_authoritative = false;
-        state.known_write_committed = false;
-        state.runtime = None;
-        state.operation_calls_remaining = 0;
-        state.input_bytes_remaining = 0;
-        state.output_bytes_remaining = 0;
-        state.cache_points_remaining = 0;
-        state.patch_plan = None;
-        state.patch_receipts.clear();
-        state.patch_version_refs.clear();
-        state.cancellation = CancellationToken::new();
-        state.cooperative_driver_cancellation = false;
-        state.epoch_cancellation = CancellationToken::new();
+        clear_foreground_state(state);
     }
 }
 
@@ -901,15 +1292,7 @@ impl Compiled {
         error: wasmtime::Error,
         phase: Phase,
     ) -> Error {
-        boundary.execution_failure(error, phase, self.limits.fuel, self.limits.timeout_ms)
-    }
-
-    fn has_capability(&self, capability: ComponentCapability) -> bool {
-        self.required_capabilities.contains(&capability)
-    }
-
-    fn observation_scope(&self, phase: Phase, context: Option<&ToolContext>) -> Option<Arc<guest_observation::Scope>> {
-        self.observes.then(|| guest_observation::Scope::new(&self.evidence_component, phase, context)).flatten()
+        boundary.execution_failure(error, phase, self.limits.timeout_ms)
     }
 
     fn discover(&self) -> Result<String, Error> {
@@ -922,10 +1305,13 @@ impl Compiled {
             None,
             None,
             |bindings, store, boundary| {
-                store.data_mut().guest_observation = self.observation_scope(Phase::Describe, None).map(|scope| (scope, Phase::Describe));
-                let result = bindings
-                    .call_describe(store, self.host_info_json.as_deref().unwrap_or_default())
-                    .map_err(|error| self.execution_failure(boundary, error, Phase::Describe))?;
+                let result = run_async(None, async {
+                    store
+                        .run_concurrent(async |accessor| bindings.call_describe(accessor).await)
+                        .await
+                })
+                .and_then(|res| res)
+                .map_err(|error| self.execution_failure(boundary, error, Phase::Describe))?;
                 let bytes = match &result {
                     Ok(value) | Err(value) => value.len(),
                 };
@@ -948,6 +1334,21 @@ impl Compiled {
         cancellation: CancellationToken,
         epoch_cancellation: CancellationToken,
         deadline: Instant,
+        runtime: Option<&tokio::runtime::Handle>,
+        boundary: &crate::observation::wasm::EvidenceBoundary,
+    ) -> Result<Instance, Error> {
+        run_async(
+            runtime,
+            self.instantiate_async(cancellation, epoch_cancellation, deadline, runtime, boundary),
+        )
+    }
+
+    async fn instantiate_async(
+        &self,
+        cancellation: CancellationToken,
+        epoch_cancellation: CancellationToken,
+        deadline: Instant,
+        runtime: Option<&tokio::runtime::Handle>,
         boundary: &crate::observation::wasm::EvidenceBoundary,
     ) -> Result<Instance, Error> {
         let mut store = Store::new(
@@ -955,81 +1356,81 @@ impl Compiled {
             RuntimeState {
                 limits: StoreLimitsBuilder::new()
                     .memory_size(self.limits.memory_bytes)
-                    .memories(1)
+                    .memories(4)
                     .table_elements(4096)
-                    .tables(4)
-                    .instances(16)
+                    .tables(16)
+                    .instances(32)
                     .build(),
                 host: self.host.clone(),
-                outputs: HashMap::new(),
-                file_reads: Default::default(),
-                next_output: 1,
+                fs_handles: Default::default(),
                 binding: None,
                 tool_context: None,
                 operation_scope: None,
-                web: None,
-                private_bytes: None,
-                guest_observation: self.observation_scope(Phase::Instantiate, None).map(|scope| (scope, Phase::Instantiate)),
+                references: None,
+                framed_content: None,
+                mutation_scope: None,
+                script_profile: self.script_profile,
+                init_owned_tools: Default::default(),
+                init_excluded_tools: Vec::new(),
                 borrowed_processes: HashSet::new(),
                 admitted_process_scope: None,
                 process_launch_uncertain: false,
                 process_grants: HashMap::new(),
+                private_process_grants: HashMap::new(),
                 confinement_diagnostic: None,
                 operation_cancelled: false,
                 operation_diagnostic: None,
                 operation_diagnostic_authoritative: false,
                 known_write_committed: false,
                 host_info_json: self.host_info_json.clone(),
-                runtime: None,
+                runtime: runtime.cloned(),
+                runtime_persistent: runtime.cloned(),
+                idle_background: false,
                 cancellation,
-                cooperative_driver_cancellation: false,
                 epoch_cancellation,
                 deadline,
                 max_input_bytes: self.limits.max_input_bytes,
                 max_output_bytes: self.limits.max_output_bytes,
-                max_media_output_bytes: 0,
                 operation_calls_remaining: 0,
                 input_bytes_remaining: 0,
                 output_bytes_remaining: 0,
-                cache_points_remaining: 0,
-                patch_plan: None,
-                patch_receipts: Vec::new(),
-                patch_version_refs: Vec::new(),
+                net_sockets: HashMap::new(),
+                invocation_net_sockets: Vec::new(),
+                net_listeners: HashMap::new(),
+                invocation_net_listeners: Vec::new(),
+                net_udp_sockets: HashMap::new(),
+                invocation_net_udp_sockets: Vec::new(),
+                active_stream_cancels: Vec::new(),
             },
         );
         store.limiter(|state| &mut state.limits);
-        self.reset_budgets(&mut store, boundary)?;
+        // Bound canonical ABI allocations before Host validation.
+        store.set_hostcall_fuel(self.limits.max_output_bytes);
+        store.set_epoch_deadline(1);
         // The callback outlives each invocation. Read the current call's state,
         // never capture the first call's deadline or cancellation token.
         store.epoch_deadline_callback(|context| {
             let state = context.data();
             if state.epoch_cancellation.is_cancelled()
-                || (state.cancellation.is_cancelled() && !state.cooperative_driver_cancellation)
+                || (!state.idle_background && state.cancellation.is_cancelled())
             {
                 Err(crate::observation::wasm::Stop::Cancelled.into())
-            } else if Instant::now() >= state.deadline {
+            } else if !state.idle_background && Instant::now() >= state.deadline {
                 Err(crate::observation::wasm::Stop::Deadline.into())
             } else {
                 Ok(UpdateDeadline::Continue(1))
             }
         });
         let mut linker = Linker::new(&self.engine);
-        if self.observes {
-            guest_observation::link(&mut linker).map_err(|error| boundary.failure(error, Phase::Instantiate))?;
+        if self.framed_invoke {
+            framed::link(&mut linker).map_err(|error| boundary.failure(error, Phase::Instantiate))?;
+        }
+        if self.session_script {
+            script::link(&mut linker, self.abi.session()).map_err(|error| boundary.failure(error, Phase::Instantiate))?;
         }
         if self.host.is_some() {
             linker
-                .instance("microcrab:host/types@0.1.0")
-                .map_err(|error| {
-                    boundary.failure(error, crate::observation::wasm::Phase::Instantiate)
-                })?;
-            linker
-                .instance("microcrab:host/tool-types@0.1.0")
-                .map_err(|error| {
-                    boundary.failure(error, crate::observation::wasm::Phase::Instantiate)
-                })?;
-            linker
-                .instance(HOST_INTERFACE)
+                .instance(HOST_INFO_INTERFACE)
                 .map_err(|error| {
                     boundary.failure(error, crate::observation::wasm::Phase::Instantiate)
                 })?
@@ -1037,145 +1438,33 @@ impl Compiled {
                 .map_err(|error| {
                     boundary.failure(error, crate::observation::wasm::Phase::Instantiate)
                 })?;
-            private_bytes::link(&mut linker).map_err(|error| {
-                boundary.failure(error, Phase::Instantiate)
-            })?;
-            communication::add_typed_to_linker(&mut linker).map_err(|error| {
+            host_process::add_to_linker(&mut linker).map_err(|error| {
                 boundary.failure(error, crate::observation::wasm::Phase::Instantiate)
             })?;
-            linker
-                .instance("microcrab:host/text-read@0.1.0")
-                .map_err(|error| {
-                    boundary.failure(error, crate::observation::wasm::Phase::Instantiate)
-                })?
-                .func_wrap("read", operations::read)
-                .map_err(|error| {
-                    boundary.failure(error, crate::observation::wasm::Phase::Instantiate)
-                })?;
-            linker
-                .instance("microcrab:host/cache-points@0.1.0")
-                .map_err(|error| {
-                    boundary.failure(error, crate::observation::wasm::Phase::Instantiate)
-                })?
-                .func_wrap("capture", operations::capture)
-                .map_err(|error| {
-                    boundary.failure(error, crate::observation::wasm::Phase::Instantiate)
-                })?;
-            linker
-                .instance("microcrab:host/text-write@0.1.0")
-                .map_err(|error| {
-                    boundary.failure(error, crate::observation::wasm::Phase::Instantiate)
-                })?
-                .func_wrap("write", operations::write)
-                .map_err(|error| {
-                    boundary.failure(error, crate::observation::wasm::Phase::Instantiate)
-                })?;
-            linker
-                .instance("microcrab:host/glob@0.1.0")
-                .map_err(|error| {
-                    boundary.failure(error, crate::observation::wasm::Phase::Instantiate)
-                })?
-                .func_wrap("glob", operations::glob)
-                .map_err(|error| {
-                    boundary.failure(error, crate::observation::wasm::Phase::Instantiate)
-                })?;
-            {
-                let mut interface = linker
-                    .instance("microcrab:host/glob-ignore@0.1.0")
-                    .map_err(|error| {
-                        boundary.failure(error, crate::observation::wasm::Phase::Instantiate)
-                    })?;
-                interface
-                    .func_wrap("snapshot", operations::glob_ignore_snapshot)
-                    .map_err(|error| {
-                        boundary.failure(error, crate::observation::wasm::Phase::Instantiate)
-                    })?;
-                interface
-                    .func_wrap("glob-from-state", operations::glob_from_state)
-                    .map_err(|error| {
-                        boundary.failure(error, crate::observation::wasm::Phase::Instantiate)
-                    })?;
-                interface
-                    .func_wrap("glob-ignored-paths", operations::glob_ignored_paths)
-                    .map_err(|error| {
-                        boundary.failure(error, crate::observation::wasm::Phase::Instantiate)
-                    })?;
-                interface
-                    .func_wrap(
-                        "glob-with-ignored-paths",
-                        operations::glob_with_ignored_paths,
-                    )
-                    .map_err(|error| {
-                        boundary.failure(error, crate::observation::wasm::Phase::Instantiate)
-                    })?;
-            }
-            linker
-                .instance("microcrab:host/grep@0.1.0")
-                .map_err(|error| {
-                    boundary.failure(error, crate::observation::wasm::Phase::Instantiate)
-                })?
-                .func_wrap("grep", operations::grep)
-                .map_err(|error| {
-                    boundary.failure(error, crate::observation::wasm::Phase::Instantiate)
-                })?;
-            {
-                let mut interface = linker
-                    .instance("microcrab:host/file-mutation@0.1.0")
-                    .map_err(|error| {
-                        boundary.failure(error, crate::observation::wasm::Phase::Instantiate)
-                    })?;
-                interface
-                    .func_wrap("preflight", operations::mutations::preflight)
-                    .map_err(|error| {
-                        boundary.failure(error, crate::observation::wasm::Phase::Instantiate)
-                    })?;
-                interface
-                    .func_wrap("mutate", operations::mutations::mutate)
-                    .map_err(|error| {
-                        boundary.failure(error, crate::observation::wasm::Phase::Instantiate)
-                    })?;
-            }
-            if self.has_capability(ComponentCapability::WebTransport) {
-                web_transport::link(&mut linker, self.scoped_web_transport).map_err(|error| {
-                    boundary.failure(error, crate::observation::wasm::Phase::Instantiate)
-                })?;
-            }
-            file_versions::link(&mut linker).map_err(|error| {
+            host_fs::add_to_linker(&mut linker).map_err(|error| {
                 boundary.failure(error, crate::observation::wasm::Phase::Instantiate)
             })?;
-            // Generated linker helpers install common type identities as well as
-            // resource functions; valid unsupported operations return typed errors.
-            resources::add_to_linker(&mut linker).map_err(|error| {
+            host_fs::add_async_to_linker(&mut linker).map_err(|error| {
                 boundary.failure(error, crate::observation::wasm::Phase::Instantiate)
             })?;
-            output::add_to_linker(&mut linker).map_err(|error| {
+            host_net::add_to_linker(&mut linker).map_err(|error| {
                 boundary.failure(error, crate::observation::wasm::Phase::Instantiate)
             })?;
         }
-        let bindings = Runtime::instantiate(&mut store, &self.component, &linker)
+        let component_instance = linker
+            .instantiate_async(&mut store, &self.component)
+            .await
             .map_err(|error| self.execution_failure(boundary, error, Phase::Instantiate))?;
-        store.data_mut().guest_observation = None;
+        let bindings = GuestBindings::new(&mut store, &component_instance, self.abi, self.framed_invoke)
+            .map_err(|error| self.execution_failure(boundary, error, Phase::Instantiate))?;
         Ok(Instance {
-            init_ready: false,
             store,
+            component_instance,
             bindings,
             poisoned: false,
             failure_evidence: None,
             recovery_cleanup: None,
         })
-    }
-
-    fn reset_budgets(
-        &self,
-        store: &mut Store<RuntimeState>,
-        boundary: &crate::observation::wasm::EvidenceBoundary,
-    ) -> Result<(), Error> {
-        store
-            .set_fuel(self.limits.fuel)
-            .map_err(|error| boundary.failure(error, crate::observation::wasm::Phase::Budget))?;
-        store.set_hostcall_fuel(self.limits.max_output_bytes);
-        store.set_epoch_deadline(1);
-        Ok(())
     }
 
     #[expect(
@@ -1192,8 +1481,38 @@ impl Compiled {
         tool_context: Option<ToolContext>,
         operation_scope: Option<(String, Value)>,
         call: impl FnOnce(
-            &Runtime,
+            &GuestBindings,
             &mut Store<RuntimeState>,
+            &crate::observation::wasm::EvidenceBoundary,
+        ) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        self.run_with_instance(
+            cached,
+            cancellation,
+            epoch_cancellation,
+            runtime,
+            binding,
+            tool_context,
+            operation_scope,
+            |instance, boundary| call(&instance.bindings, &mut instance.store, boundary),
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Guest calls carry distinct execution and epoch cancellation plus independently optional Session capabilities"
+    )]
+    fn run_with_instance<T>(
+        &self,
+        cached: &mut Option<Instance>,
+        cancellation: CancellationToken,
+        epoch_cancellation: CancellationToken,
+        runtime: Option<tokio::runtime::Handle>,
+        binding: Option<SessionBinding>,
+        tool_context: Option<ToolContext>,
+        operation_scope: Option<(String, Value)>,
+        call: impl FnOnce(
+            &mut Instance,
             &crate::observation::wasm::EvidenceBoundary,
         ) -> Result<T, Error>,
     ) -> Result<T, Error> {
@@ -1212,12 +1531,12 @@ impl Compiled {
         let deadline = Instant::now() + Duration::from_millis(self.limits.timeout_ms);
         // No ticker is retained while a store is idle.
         let _ticker = EpochTicker::start(self.engine.clone())?;
-        let fresh = cached.is_none();
-        if fresh {
+        if cached.is_none() {
             *cached = Some(self.instantiate(
                 cancellation.clone(),
                 epoch_cancellation.clone(),
                 deadline,
+                runtime.as_ref(),
                 &boundary,
             )?);
         }
@@ -1226,20 +1545,17 @@ impl Compiled {
             .expect("successful initialization installs an instance");
         let scope = InvocationScope(instance);
         let state = scope.0.store.data_mut();
-        // Failed read-handle cleanup remains owned by the retained instance. No
-        // new guest work may replace that owner until cleanup is acknowledged.
-        resources::files::cleanup(state)?;
+        {
+            let runtime = state.runtime.clone();
+            let mut deadline = state.deadline;
+            let res = state.fs_handles.cleanup(runtime.as_ref(), &mut deadline);
+            state.deadline = deadline;
+            res?;
+        }
         state.cancellation = cancellation.clone();
-        state.cooperative_driver_cancellation = false;
         state.epoch_cancellation = epoch_cancellation.clone();
         state.deadline = deadline;
-        // A fresh store was budgeted before initialization. Do not grant its
-        // first invocation a second allowance; later calls receive a fresh one.
-        if !fresh && let Err(error) = self.reset_budgets(&mut scope.0.store, &boundary) {
-            scope.0.poisoned = true;
-            scope.0.failure_evidence = FailureEvidence::from_error(&error);
-            return Err(error);
-        }
+        scope.0.store.set_epoch_deadline(1);
         // Component instantiation stays capability-free; explicit init receives its own admitted scope.
         let state = scope.0.store.data_mut();
         state.runtime = runtime;
@@ -1247,6 +1563,7 @@ impl Compiled {
         state.tool_context = tool_context;
         state.operation_scope = operation_scope;
         state.process_grants.clear();
+        state.private_process_grants.clear();
         state.admitted_process_scope = None;
         state.process_launch_uncertain = false;
         state.borrowed_processes.clear();
@@ -1255,21 +1572,16 @@ impl Compiled {
         state.operation_diagnostic = None;
         state.operation_diagnostic_authoritative = false;
         state.known_write_committed = false;
-        state.file_reads.reset();
         state.operation_calls_remaining = if state.tool_context.is_some() { 240 } else { 0 };
         state.input_bytes_remaining = self.limits.max_input_bytes;
         state.output_bytes_remaining = self.limits.max_output_bytes;
-        state.cache_points_remaining = if state.tool_context.is_some() { 2 } else { 0 };
-        state.patch_plan = None;
-        state.patch_receipts.clear();
-        state.patch_version_refs.clear();
         scope
             .0
             .store
             .set_hostcall_fuel(self.limits.max_output_bytes);
         // Wasmtime 47 TypedFunc::call (used by bindgen) automatically runs
         // canonical post-return before returning the owned result to the host.
-        let result = call(&scope.0.bindings, &mut scope.0.store, &boundary);
+        let result = call(scope.0, &boundary);
         scope.0.failure_evidence = result.as_ref().err().and_then(FailureEvidence::from_error);
         if scope.0.failure_evidence.is_some() {
             scope.0.poisoned = true;
@@ -1289,9 +1601,16 @@ impl Compiled {
             }
         }
         // Cleanup is independent of caller cancellation and must settle before ready.
-        let files_cleanup = resources::files::cleanup(scope.0.store.data_mut());
+        let fs_cleanup = {
+            let state = scope.0.store.data_mut();
+            let runtime = state.runtime.clone();
+            let mut deadline = state.deadline;
+            let res = state.fs_handles.cleanup(runtime.as_ref(), &mut deadline);
+            state.deadline = deadline;
+            res
+        };
         let processes_cleanup = lifecycle::cleanup_init_processes(scope.0.store.data_mut());
-        let cleanup = files_cleanup.and(processes_cleanup);
+        let cleanup = fs_cleanup.and(processes_cleanup);
         let cleanup_succeeded = cleanup.is_ok();
         let result = match (result, cleanup) {
             (_, Err(error)) | (Err(error), Ok(())) => Err(error),
@@ -1317,9 +1636,8 @@ impl Compiled {
             use crate::observation::diagnostics::{
                 DiagnosticCode, DiagnosticLayer, DiagnosticPhase, ToolDiagnostic, WasmFailure,
             };
-            // Keep evidence from a real engine failure, including OutOfFuel if
-            // it won the race. If the post-call wall check alone expired, say
-            // so without inventing a trap or poisoning the retained instance.
+            // Keep evidence from a real engine failure. A deadline detected
+            // after a successful engine return leaves the instance reusable.
             if scope.0.poisoned && let Err(error) = result {
                 return Err(error);
             }
@@ -1332,7 +1650,7 @@ impl Compiled {
                 wall_timeout_ms: Some(self.limits.timeout_ms),
             });
             diagnostic.effective_timeout_ms = Some(self.limits.timeout_ms);
-            return Err(Error::Diagnostic(diagnostic));
+            return Err(Error::diagnostic(diagnostic));
         }
         if cleanup_succeeded && let Some(error) = state.confinement_failure() {
             return Err(error);
@@ -1358,10 +1676,7 @@ impl Compiled {
             if state.known_write_committed {
                 diagnostic.effects = crate::observation::diagnostics::EffectKnowledge::Committed;
             }
-            return Err(Error::Diagnostic(diagnostic));
-        }
-        if result.is_ok() {
-            web_transport::finish_invocation(scope.0.store.data_mut());
+            return Err(Error::diagnostic(diagnostic));
         }
         result
     }
@@ -1402,42 +1717,8 @@ impl Drop for EpochTicker {
 
 #[async_trait]
 impl Tool for WasmTool {
-    fn media_output_bytes(&self) -> usize {
-        self.media_output_bytes
-    }
-    fn uses_literal_sources(&self) -> bool {
-        matches!(self.bindings.web, Some(authority::WebBinding::Open { .. }))
-    }
-    fn secret_delivery(&self) -> super::tool::SecretDelivery {
-        if self.uses_literal_sources() {
-            // The exact endpoint is the authority and audit record; never
-            // interpolate a secret into it.
-            super::tool::SecretDelivery::ForwardPlaceholders
-        } else {
-            super::tool::SecretDelivery::Resolve
-        }
-    }
-    fn permission_defaults(&self) -> Vec<crate::policy::Permission> {
-        if self.uses_literal_sources() {
-            vec![crate::policy::Permission {
-                agent: None,
-                mode: None,
-                tool: Some(crate::policy::Matcher::Exact(self.definition.name.clone())),
-                args: vec![],
-                action: crate::policy::Action::Ask,
-            }]
-        } else {
-            vec![]
-        }
-    }
     fn definition(&self) -> ToolDefinition {
         self.definition.clone()
-    }
-    fn file_version_host(&self) -> Option<&dyn Host> {
-        self.compiled
-            .file_versions
-            .then(|| self.compiled.host.as_deref())
-            .flatten()
     }
     fn component_identity(&self) -> Option<&str> {
         Some(&self.compiled.admission_identity)
@@ -1506,35 +1787,35 @@ impl WasmTool {
         if !arguments.is_object() {
             return Err(Error::Tool("WASM arguments must be an object".into()));
         }
-        let arguments = if let Some(expected) = invocation.file_version_policy_arguments.as_deref()
-        {
-            // Revalidate scope and canonical versions on the actual dispatch copy.
-            // Secret expansion may affect content, but may not substitute path/version.
-            let host = self
-                .compiled
-                .host
-                .as_deref()
-                .ok_or_else(|| Error::tool("Host unavailable"))?;
-            file_versions::dispatch_arguments(host, &invocation, &arguments, expected).await?
-        } else {
-            arguments
-        };
-        let effective_arguments = arguments.clone();
         let arguments = serde_json::to_string(&arguments)?;
+        let argument_limit = if self.compiled.framed_invoke {
+            self.compiled.limits.memory_bytes
+        } else {
+            self.compiled.limits.max_input_bytes
+        };
         crate::budget::check(
             crate::LimitKind::ToolArguments,
             arguments.len(),
-            self.compiled.limits.max_input_bytes,
+            argument_limit,
         )
         .map_err(|error| match error {
-            Error::Limit(limit) => Error::Limit(limit.with_label("WASM argument bytes")),
+            Error::Limit(limit) => {
+                Error::Limit(limit.with_label("WASM argument bytes").before_effects())
+            }
             error => error,
         })?;
         let compiled = self.compiled.clone();
         let name = self.definition.name.clone();
-        let media_output_bytes = self.media_output_bytes;
+        struct InvokeCancelGuard(Option<CancellationToken>);
+        impl Drop for InvokeCancelGuard {
+            fn drop(&mut self) {
+                if let Some(token) = self.0.take() {
+                    token.cancel();
+                }
+            }
+        }
         let cancellation = invocation.cancellation.child_token();
-        let guard = CancelOnDrop(cancellation.clone());
+        let mut guard = InvokeCancelGuard(Some(cancellation.clone()));
         let runtime = tokio::runtime::Handle::current();
         let slot = instances.slot(&compiled)?;
         // In-flight waiters on the old generation keep that identity. Only a
@@ -1571,133 +1852,175 @@ impl WasmTool {
         if !lease.ready() {
             return Err(Error::Lifecycle("Agent initialization has not settled for this retained instance; initialize it with an explicit AgentInit scope or use Session".into()));
         }
-        let web = if let Some(web_authority) = &self.bindings.web {
-            if binding.is_none() {
-                return Err(Error::denied("web transport requires an attached Session"));
-            }
-            Some(web_transport::Invocation::new(
-                slot.web.clone(),
-                compiled.web_transport_binding.clone(),
-                compiled.admission_identity.clone(),
-                &invocation,
-                &effective_arguments,
-                web_authority,
-            )?.with_scoped_transport(compiled.scoped_web_transport))
+        let ingress = if compiled.session_script {
+            Some(references::Ingress::new(&invocation, &cancellation).await?)
         } else {
             None
         };
-        self.bindings.bind_exact(&invocation, &effective_arguments)?;
-        let ingress = self.bindings.private_bytes.as_ref().map(|pointer| {
-            let name = pointer.bind(&invocation, &effective_arguments)?;
-            private_bytes::Ingress::new(&invocation, name)
-        }).transpose()?;
-        let observation = compiled.observation_scope(Phase::Invoke, Some(&invocation));
-        let start_after_adoption = invocation.state.is_attached();
-        let driver_scope = driver::Scope::capture(&invocation, observation.clone());
-        let registration = driver_scope.registration();
-        let driver_slot = slot.clone();
-        let driver_compiled = compiled.clone();
-        let dispatch = tracing::dispatcher::get_default(Clone::clone);
-        let result = tokio::task::spawn_blocking(move || {
-            tracing::dispatcher::with_default(&dispatch, || {
-                let epoch_cancellation = slot.cancellation.clone();
-                let run = |cached: &mut Option<Instance>| {
-                    let commit_context = ingress.as_ref().map(|_| invocation.clone());
-                    let mut staged_bytes = None;
-                    let prepared = compiled.run(
-                        cached,
-                        cancellation.clone(),
-                        epoch_cancellation.clone(),
-                        Some(runtime.clone()),
-                        binding,
-                        Some(invocation),
-                        Some((name.clone(), effective_arguments)),
-                        |bindings, store, boundary| {
-                            store.data_mut().guest_observation = observation.map(|scope| (scope, Phase::Invoke));
-                            store.data_mut().private_bytes = ingress;
-                            store.data_mut().web = web.map(|mut invocation| {
-                                invocation.enter();
-                                invocation
-                            });
-                            store.data_mut().max_media_output_bytes = media_output_bytes;
-                            let media_limit = store
-                                .data()
-                                .tool_context
-                                .as_ref()
-                                .map_or(0, |context| {
-                                    context.state.snapshot().limits.max_tool_image_bytes
-                                })
-                                .min(media_output_bytes);
-                            store.set_hostcall_fuel(
-                                compiled.limits.max_output_bytes.saturating_add(media_limit),
+        let mutation_scope = if compiled.mutation_travel
+            && let Some(owner) = invocation.state.mutation_owner()
+            && owner.supports_mutations()
+            && let Some(host) = compiled.host.clone()
+            && let Some(host_authority) = host.file_version_authority()
+        {
+            let (base_ref, invocation_id) = {
+                let ledger_guard = owner.lock_ledger().await?;
+                let snapshot = invocation.state.snapshot();
+                let inv = crate::runtime::journal::MutationInvocation {
+                    epoch_id: snapshot.epoch_id,
+                    turn_id: invocation.turn_id.unwrap_or(snapshot.turn_id.unwrap_or(0)),
+                    round_id: invocation.round_id.unwrap_or(snapshot.round_id.unwrap_or(0)),
+                    call_id: invocation.call_id.clone(),
+                    tool_name: name.clone(),
+                };
+                (ledger_guard.ledger().controlled_state_ref.clone(), inv)
+            };
+            let base_state = owner.read_controlled_state(base_ref.as_ref()).await?;
+            Some(MutationScope::for_invoke(
+                owner,
+                host,
+                invocation_id,
+                compiled.evidence_component.clone(),
+                host_authority,
+                base_state,
+                base_ref,
+                arguments.len(),
+            ))
+        } else {
+            None
+        };
+        let mutation = mutation_scope.map(|scope| (scope, arguments.clone()));
+        let invoke_scope = mutation.as_ref().map(|(scope, _)| scope.clone());
+        let result = slot
+            .run_actor(lease, &runtime, |actor, epoch_cancellation| {
+                let cancellation = cancellation.clone();
+                let invocation = invocation.clone();
+                let runtime = runtime.clone();
+                let ingress = ingress.clone();
+                Box::pin(async move {
+                    let reply = actor
+                        .invoke(
+                            name,
+                            arguments,
+                            cancellation.clone(),
+                            binding,
+                            invocation.clone(),
+                            ingress.clone(),
+                            invoke_scope,
+                            runtime,
+                        )
+                        .await;
+                    let reply = match reply {
+                        Ok(reply) => reply,
+                        Err(err) => {
+                            let failure_evidence = FailureEvidence::from_error(&err);
+                            return (
+                                Err(err),
+                                actor::ActorOutcomeMeta {
+                                    init_ready: false,
+                                    poisoned: true,
+                                    failure_evidence,
+                                    recovery_cleanup: None,
+                                },
                             );
-                            let value = bindings
-                                .call_invoke(
-                                    &mut *store,
-                                    compiled.host_info_json.as_deref().unwrap_or_default(),
-                                    &name,
-                                    &arguments,
-                                )
-                                .map_err(|error| {
-                                    compiled.execution_failure(boundary, error, Phase::Invoke)
-                                })?;
-                            let mut prepared = output::lift(store.data_mut(), value)?;
-                            let success = match &prepared.outcome {
-                                NativeToolOutput::Final(output) => output.failure.is_none(),
-                                NativeToolOutput::Buffered(_) => true,
-                            };
-                            if let Some(web_transport) = &mut store.data_mut().web {
-                                if success && web_transport.requires_handoff() {
-                                    let source = prepared.driver.as_mut().ok_or_else(|| Error::wasm("connection handoff requires an owned guest continuation"))?;
-                                    source.retain_web(web_transport.take_handoff()?);
-                                }
-                                web_transport.guest_returned(success);
-                            }
-                            if success {
-                                staged_bytes = store.data_mut().private_bytes.as_mut().and_then(private_bytes::Ingress::take);
-                            }
-                            Ok(prepared)
-                        },
-                    )?;
-                    if let Some(staged) = staged_bytes {
-                        let context = commit_context.as_ref().ok_or_else(|| Error::denied("private Bytes admission missing"))?;
-                        let commit_cancel = cancellation.child_token();
-                        runtime.block_on(async {
-                            let commit = staged.commit(context, &commit_cancel);
+                        }
+                    };
+                    let actor::InvokeReply { result, meta } = reply;
+                    let committed = match result {
+                        Ok((outcome, Some(staged))) => {
+                            let commit_cancel = cancellation.child_token();
+                            let commit = staged.commit(&invocation, &commit_cancel);
                             tokio::pin!(commit);
-                            tokio::select! { biased;
+                            let commit_res = tokio::select! {
+                                biased;
                                 _ = epoch_cancellation.cancelled() => {
                                     commit_cancel.cancel();
                                     commit.await
                                 }
-                                result = &mut commit => result,
-                            }
-                        })?;
-                    }
-                    if prepared.driver.is_some() && let Some(registration) = registration.as_ref() {
-                        slot.track_driver(registration);
-                    }
-                    Ok(prepared)
-                };
-                slot.run(lease, run)
+                                res = &mut commit => res,
+                            };
+                            commit_res.map(|_| outcome)
+                        }
+                        Ok((outcome, None)) => Ok(outcome),
+                        Err(err) => Err(err),
+                    };
+                    (committed, meta)
+                })
             })
-        })
-        .await
-        .map_err(|_| Error::wasm("WASM worker failed"))?;
-        drop(guard);
-        let mut prepared = result?;
-        if let Some(source) = prepared.driver {
-            let NativeToolOutput::Buffered(output) = &mut prepared.outcome else {
-                return Err(Error::wasm("guest continuation requires an owned buffered output"));
-            };
-            let start = move || driver::start(driver_compiled, driver_slot, driver_scope, source);
-            if start_after_adoption {
-                output.start_on_adoption(start);
-            } else {
-                // Detached embedders own the returned buffer directly.
-                start();
-            }
+            .await;
+        if result.is_ok() {
+            guard.0 = None;
         }
-        Ok(prepared.outcome)
+        drop(guard);
+        if let Some((scope, invoke_arguments)) = mutation {
+            let (guest_returned_cleanly, result_json) = match &result {
+                Ok(NativeToolOutput::Final(final_out)) => (true, final_out.content.clone()),
+                Ok(NativeToolOutput::Buffered(_)) => (true, String::new()),
+                Err(_) => (false, String::new()),
+            };
+            scope
+                .finish_invoke(guest_returned_cleanly, invoke_arguments, result_json)
+                .await?;
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use serde_json::json;
+
+    pub(in crate::runtime::wasm) fn runtime_state(invoked: bool) -> RuntimeState {
+        let mut snapshot = crate::SessionState::new(crate::Limits::default());
+        snapshot.epoch_id = 7;
+        snapshot.turn_id = Some(8);
+        snapshot.round_id = Some(9);
+        let mut invocation = ToolContext::detached(snapshot, Default::default());
+        invocation.call_id = "host-call".into();
+        crate::runtime::wasm::test_admission::admit(&mut invocation, None);
+        RuntimeState {
+            limits: wasmtime::StoreLimitsBuilder::new().build(),
+            host: None,
+            fs_handles: Default::default(),
+            borrowed_processes: Default::default(),
+            admitted_process_scope: None,
+            process_launch_uncertain: false,
+            process_grants: Default::default(),
+            private_process_grants: Default::default(),
+            binding: None,
+            tool_context: invoked.then_some(invocation),
+            operation_scope: invoked.then(|| ("read".into(), json!({"path": "allowed"}))),
+            references: None,
+                framed_content: None,
+            mutation_scope: None,
+            script_profile: crate::runtime::wasm::script::ScriptProfile::Standard,
+            init_owned_tools: Default::default(),
+            init_excluded_tools: Vec::new(),
+            confinement_diagnostic: None,
+            operation_cancelled: false,
+            operation_diagnostic: None,
+            operation_diagnostic_authoritative: false,
+            known_write_committed: false,
+            host_info_json: Err("unavailable".into()),
+            runtime: None,
+            runtime_persistent: None,
+            idle_background: false,
+            cancellation: Default::default(),
+            net_sockets: Default::default(),
+            invocation_net_sockets: Vec::new(),
+            net_listeners: Default::default(),
+            invocation_net_listeners: Vec::new(),
+            net_udp_sockets: Default::default(),
+            invocation_net_udp_sockets: Vec::new(),
+            active_stream_cancels: Vec::new(),
+            epoch_cancellation: Default::default(),
+            deadline: Instant::now() + std::time::Duration::from_secs(10),
+            max_input_bytes: 1024,
+            max_output_bytes: 1024,
+            operation_calls_remaining: if invoked { 16 } else { 0 },
+            input_bytes_remaining: 1024,
+            output_bytes_remaining: 1024,
+        }
     }
 }

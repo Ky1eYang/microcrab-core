@@ -1,28 +1,14 @@
-//! Ordinary-file path admission shared by typed reads, writes and searches.
-//! Like shell admission, this does not confine unrelated external OS writers.
+//! Ordinary-file path admission and Shell cwd validation.
+//! Access control relies on OS user/ACL permissions; LocalHost enforces only
+//! universal syntax, Windows device/ADS safety, symlink non-traversal, and
+//! relative non-symlink Shell working directories.
 use microcrab_host_api::ToolError;
 use std::{
     fs,
     path::{Component, Path, PathBuf},
 };
 
-/// Scope is frozen at construction; private registrations can only grow.
-#[derive(Default)]
-pub(crate) struct Policy {
-    pub(crate) unrestricted: bool,
-    pub(crate) private: std::collections::BTreeSet<PathBuf>,
-}
-impl Policy {
-    pub(crate) fn new(unrestricted: bool) -> Self {
-        Self {
-            unrestricted,
-            ..Self::default()
-        }
-    }
-}
-
-// This stable Host-authored fact participates in the descriptor fingerprint.
-pub(crate) use microcrab_host_api::UNRESTRICTED_FILESYSTEM_DESCRIPTION as UNRESTRICTED_DESCRIPTION;
+pub(crate) use microcrab_host_api::UNRESTRICTED_FILESYSTEM_DESCRIPTION as DESCRIPTION;
 
 pub(crate) fn returned<'a>(root: &Path, path: &'a Path) -> &'a Path {
     path.strip_prefix(root).unwrap_or(path)
@@ -46,9 +32,9 @@ pub(crate) fn returned_text(root: &Path, path: &Path) -> Result<String, ToolErro
 }
 
 /// Admit components before parent traversal: link/../file and NUL/../file
-/// cannot erase safety violations. Reuse canonical confined resolution against
-/// the volume/share root rather than replacing it with lexical prefix checks.
-fn resolve_unrestricted(root: &Path, requested: &Path) -> Result<PathBuf, ToolError> {
+/// cannot erase safety violations. Resolves relative paths from `root` and
+/// absolute paths from their volume/share root without blocking OS-permitted locations.
+pub(crate) fn admit(root: &Path, requested: &Path) -> Result<PathBuf, ToolError> {
     let text = requested
         .to_str()
         .ok_or_else(|| ToolError::invalid_request("path must be Unicode"))?;
@@ -78,73 +64,63 @@ fn resolve_unrestricted(root: &Path, requested: &Path) -> Result<PathBuf, ToolEr
         anchor.push(std::path::MAIN_SEPARATOR_STR);
         fs::canonicalize(anchor)?
     } else {
-        resolve(root, Path::new("."))?
+        resolve_within(root, Path::new("."))?
     };
     let anchor: PathBuf = path
         .components()
         .take_while(|part| matches!(part, Component::Prefix(_) | Component::RootDir))
         .collect();
     let anchor = fs::canonicalize(anchor)?;
+    let anchor_meta = fs::symlink_metadata(&anchor)?;
+    if !anchor_meta.is_dir() {
+        return Err(ToolError::invalid_request(
+            "workspace root is not a directory",
+        ));
+    }
+    if reparse(&anchor_meta) {
+        return Err(ToolError::invalid_request(
+            "workspace root is a disallowed symlink or reparse point",
+        ));
+    }
     for component in components {
         match component {
             Component::CurDir => {}
             Component::ParentDir => {
-                if !path.pop() {
+                if path == anchor || !path.pop() {
                     return Err(ToolError::PathOutsideRoot);
                 }
             }
             Component::Normal(name) => {
                 validate_name(name)?;
-                path = resolve(&anchor, &path.join(name))?;
+                path.push(name);
+                match fs::symlink_metadata(&path) {
+                    Ok(metadata) => {
+                        if reparse(&metadata) {
+                            return Err(microcrab_host_api::HostError::known(
+                                microcrab_host_api::ErrorCategory::Permission,
+                                "target path contains a disallowed symlink or reparse point",
+                            )
+                            .into());
+                        }
+                        let canonical = fs::canonicalize(&path)?;
+                        if !canonical.starts_with(&anchor) {
+                            return Err(ToolError::PathOutsideRoot);
+                        }
+                        path = canonical;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
             }
             _ => return Err(ToolError::invalid_request("unsupported file path")),
         }
     }
-    resolve(&anchor, &path)
+    Ok(path)
 }
 
-pub(crate) fn reparse(metadata: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        metadata.file_attributes() & 0x400 != 0
-    }
-    #[cfg(not(windows))]
-    {
-        metadata.file_type().is_symlink()
-    }
-}
-
-/// Reject portable device aliases and Windows ADS even when executing on Unix.
-pub(crate) fn resolve(root: &Path, requested: &Path) -> Result<PathBuf, ToolError> {
-    let text = requested
-        .to_str()
-        .ok_or_else(|| ToolError::invalid_request("path must be Unicode"))?;
-    if text.is_empty() || text.len() > 32_768 || text.contains('\0') || text.starts_with(r"\\.\") {
-        return Err(ToolError::invalid_request("unsupported file path"));
-    }
-    #[cfg(windows)]
-    let ordinary_root = {
-        let root_text = root.to_string_lossy();
-        if let Some(unc) = root_text.strip_prefix(r"\\?\UNC\") {
-            PathBuf::from(format!(r"\\{}", unc))
-        } else if let Some(path) = root_text.strip_prefix(r"\\?\") {
-            PathBuf::from(path)
-        } else {
-            root.to_path_buf()
-        }
-    };
-    let relative = if requested.is_absolute() {
-        #[cfg(windows)]
-        let relative = requested
-            .strip_prefix(root)
-            .or_else(|_| requested.strip_prefix(&ordinary_root));
-        #[cfg(not(windows))]
-        let relative = requested.strip_prefix(root);
-        relative.map_err(|_| ToolError::PathOutsideRoot)?
-    } else {
-        requested
-    };
+/// Shell/Command working directory must be relative to `root` (or omitted) and
+/// must never traverse `..` outside `root` or cross any symlink/reparse point.
+pub(crate) fn admit_shell_cwd(root: &Path, requested: Option<&Path>) -> Result<PathBuf, ToolError> {
     let root_meta = fs::symlink_metadata(root)?;
     if !root_meta.is_dir() {
         return Err(ToolError::invalid_request(
@@ -161,7 +137,128 @@ pub(crate) fn resolve(root: &Path, requested: &Path) -> Result<PathBuf, ToolErro
             "workspace root is not canonical",
         ));
     }
+    let Some(requested) = requested else {
+        return Ok(root.to_path_buf());
+    };
+    let text = requested
+        .to_str()
+        .ok_or_else(|| ToolError::invalid_request("cwd must be Unicode"))?;
+    if text.is_empty() || text.len() > 32_768 || text.contains('\0') || text.starts_with(r"\\.\") {
+        return Err(ToolError::invalid_request("unsupported shell cwd"));
+    }
+    if requested.is_absolute() {
+        return Err(ToolError::CwdOutsideRoot);
+    }
     let mut path = root.to_path_buf();
+    let mut depth: usize = 0;
+    for component in requested.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if depth == 0 {
+                    return Err(ToolError::CwdOutsideRoot);
+                }
+                path.pop();
+                depth -= 1;
+            }
+            Component::Normal(name) => {
+                validate_name(name)?;
+                path.push(name);
+                let metadata = fs::symlink_metadata(&path)?;
+                if reparse(&metadata) {
+                    return Err(microcrab_host_api::HostError::known(
+                        microcrab_host_api::ErrorCategory::Permission,
+                        "shell working directory contains a disallowed symlink or reparse point",
+                    )
+                    .into());
+                }
+                let canonical = fs::canonicalize(&path)?;
+                if !canonical.starts_with(root) {
+                    return Err(ToolError::CwdOutsideRoot);
+                }
+                path = canonical;
+                depth += 1;
+            }
+            Component::Prefix(_) | Component::RootDir => return Err(ToolError::CwdOutsideRoot),
+        }
+    }
+    let final_meta = fs::symlink_metadata(&path)?;
+    if reparse(&final_meta) {
+        return Err(microcrab_host_api::HostError::known(
+            microcrab_host_api::ErrorCategory::Permission,
+            "shell working directory contains a disallowed symlink or reparse point",
+        )
+        .into());
+    }
+    if !final_meta.is_dir() {
+        return Err(microcrab_host_api::HostError::known(
+            microcrab_host_api::ErrorCategory::Conflict,
+            "cwd must be a directory",
+        )
+        .into());
+    }
+    Ok(path)
+}
+
+pub(crate) fn reparse(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
+
+/// Resolve `requested` strictly within `anchor` without following symlinks/reparse points.
+pub(crate) fn resolve_within(anchor: &Path, requested: &Path) -> Result<PathBuf, ToolError> {
+    let text = requested
+        .to_str()
+        .ok_or_else(|| ToolError::invalid_request("path must be Unicode"))?;
+    if text.is_empty() || text.len() > 32_768 || text.contains('\0') || text.starts_with(r"\\.\") {
+        return Err(ToolError::invalid_request("unsupported file path"));
+    }
+    #[cfg(windows)]
+    let ordinary_anchor = {
+        let anchor_text = anchor.to_string_lossy();
+        if let Some(unc) = anchor_text.strip_prefix(r"\\?\UNC\") {
+            PathBuf::from(format!(r"\\{}", unc))
+        } else if let Some(path) = anchor_text.strip_prefix(r"\\?\") {
+            PathBuf::from(path)
+        } else {
+            anchor.to_path_buf()
+        }
+    };
+    let relative = if requested.is_absolute() {
+        #[cfg(windows)]
+        let relative = requested
+            .strip_prefix(anchor)
+            .or_else(|_| requested.strip_prefix(&ordinary_anchor));
+        #[cfg(not(windows))]
+        let relative = requested.strip_prefix(anchor);
+        relative.map_err(|_| ToolError::PathOutsideRoot)?
+    } else {
+        requested
+    };
+    let anchor_meta = fs::symlink_metadata(anchor)?;
+    if !anchor_meta.is_dir() {
+        return Err(ToolError::invalid_request(
+            "workspace root is not a directory",
+        ));
+    }
+    if reparse(&anchor_meta) {
+        return Err(ToolError::invalid_request(
+            "workspace root is a disallowed symlink or reparse point",
+        ));
+    }
+    if fs::canonicalize(anchor)? != anchor {
+        return Err(ToolError::invalid_request(
+            "workspace root is not canonical",
+        ));
+    }
+    let mut path = anchor.to_path_buf();
     for component in relative.components() {
         let name = match component {
             Component::CurDir => continue,
@@ -180,7 +277,7 @@ pub(crate) fn resolve(root: &Path, requested: &Path) -> Result<PathBuf, ToolErro
                     .into());
                 }
                 let canonical = fs::canonicalize(&path)?;
-                if !canonical.starts_with(root) {
+                if !canonical.starts_with(anchor) {
                     return Err(ToolError::PathOutsideRoot);
                 }
                 path = canonical;
@@ -202,76 +299,17 @@ fn validate_name(name: &std::ffi::OsStr) -> Result<(), ToolError> {
     Ok(())
 }
 
-pub(crate) fn within(path: &Path, prefix: &Path) -> bool {
-    #[cfg(windows)]
-    {
-        Path::new(&path.to_string_lossy().to_lowercase())
-            .starts_with(Path::new(&prefix.to_string_lossy().to_lowercase()))
-    }
-    #[cfg(not(windows))]
-    {
-        path.starts_with(prefix)
-    }
-}
-
-pub(crate) fn protected(path: &Path, paths: &crate::paths::Policy) -> bool {
-    (paths.unrestricted
-        && path.components().any(|part| {
-            [".microcrab", ".micro-crab"].iter().any(|name| {
-                part.as_os_str()
-                    .to_string_lossy()
-                    .eq_ignore_ascii_case(name)
-            })
-        }))
-        || paths.private.iter().any(|prefix| within(path, prefix))
-}
-
-/// Protection is a Host admission rule. Its caller holds the registration read
-/// lock until IO finishes, so policy cannot change under an admitted operation.
-pub(crate) fn admit(
-    root: &Path,
-    requested: &Path,
-    paths: &crate::paths::Policy,
-) -> Result<PathBuf, ToolError> {
-    let path = if paths.unrestricted {
-        resolve_unrestricted(root, requested)?
-    } else {
-        resolve(root, requested)?
-    };
-    if protected(&path, paths) {
-        return Err(microcrab_host_api::HostError::known(
-            microcrab_host_api::ErrorCategory::Permission,
-            "target path is protected by Host private-directory policy",
-        )
-        .into());
-    }
-    Ok(path)
-}
-
 /// Admit a directory entry for metadata-only link enumeration. Its parent still
 /// uses ordinary admission; the final node is never canonicalized or followed.
-/// The caller holds the same private-policy read lock as ordinary filesystem IO.
-pub(crate) fn admit_link_node(
-    root: &Path,
-    requested: &Path,
-    paths: &crate::paths::Policy,
-) -> Result<PathBuf, ToolError> {
+pub(crate) fn admit_link_node(root: &Path, requested: &Path) -> Result<PathBuf, ToolError> {
     if requested.as_os_str().len() > 32_768 {
         return Err(ToolError::invalid_request("unsupported file path"));
     }
     let parent = requested.parent().ok_or(ToolError::PathOutsideRoot)?;
-    let parent = admit(root, parent, paths)?;
+    let parent = admit(root, parent)?;
     let name = requested.file_name().ok_or(ToolError::PathOutsideRoot)?;
     validate_name(name)?;
-    let path = parent.join(name);
-    if protected(&path, paths) {
-        return Err(microcrab_host_api::HostError::known(
-            microcrab_host_api::ErrorCategory::Permission,
-            "target path is protected by Host private-directory policy",
-        )
-        .into());
-    }
-    Ok(path)
+    Ok(parent.join(name))
 }
 
 /// Only symbolic links and junctions are link nodes. Other Windows reparse
@@ -341,7 +379,7 @@ pub(crate) fn cancelled(token: &tokio_util::sync::CancellationToken) -> Result<(
 mod tests {
     use super::*;
     #[test]
-    fn invalid_root_protected_path_and_escape_remain_distinct() {
+    fn invalid_root_device_and_shell_cwd_rules_remain_distinct() {
         let root = tempfile::tempdir().unwrap();
         let root = root.path().canonicalize().unwrap();
         fs::write(
@@ -349,28 +387,28 @@ mod tests {
             "body must not enter diagnostics",
         )
         .unwrap();
-        let error = resolve(&root.join("not-directory"), Path::new("child")).unwrap_err();
+        let error = resolve_within(&root.join("not-directory"), Path::new("child")).unwrap_err();
         assert_eq!(
             error.public_reason(),
             Some("workspace root is not a directory")
         );
-        assert!(matches!(
-            resolve(&root, Path::new("../outside")),
-            Err(ToolError::PathOutsideRoot)
-        ));
-        let protected = Policy {
-            private: [root.join("private")].into_iter().collect(),
-            ..Policy::default()
-        };
-        let error = admit(&root, Path::new("private/missing"), &protected).unwrap_err();
+        // .microcrab is no longer hardcoded as protected by LocalHost.
+        fs::create_dir_all(root.join(".microcrab")).unwrap();
         assert_eq!(
-            error.public_reason(),
-            Some("target path is protected by Host private-directory policy")
+            admit(&root, Path::new(".microcrab/file")).unwrap(),
+            root.join(".microcrab").join("file")
         );
-        assert!(
-            !error
-                .to_string()
-                .contains("body must not enter diagnostics")
-        );
+        // Shell cwd rejects absolute paths and parent traversal outside root.
+        assert!(matches!(
+            admit_shell_cwd(&root, Some(Path::new("../outside"))),
+            Err(ToolError::CwdOutsideRoot)
+        ));
+        assert!(matches!(
+            admit_shell_cwd(&root, Some(&root)),
+            Err(ToolError::CwdOutsideRoot)
+        ));
+        // Ordinary files may resolve outside root when OS permits.
+        let outside = admit(&root, Path::new("../outside")).unwrap();
+        assert_eq!(outside, root.parent().unwrap().join("outside"));
     }
 }

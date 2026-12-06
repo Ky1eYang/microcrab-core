@@ -1,22 +1,25 @@
 //! Shared snapshots, queued custom writes, and atomic Session hook commits.
-mod bytes;
+mod projection;
+mod references;
 mod secrets;
-pub(crate) use bytes::RedirectDestination;
-pub use bytes::{
-    BytesVariableAvailability, BytesVariableKind, BytesVariableLifecycle, BytesVariableMetadata,
-    BytesWriteReceipt, PreparedBytesWrite,
-};
+pub(crate) use projection::projection_error;
+use projection::authorized_delegatable_agents;
+#[cfg(test)]
+use projection::current_view;
+use references::{capture_reference_projections, reject_owned_keys};
 pub use secrets::PreparedSecretWrite;
 #[cfg(test)]
 mod tests;
 use super::endpoint::VariableEndpoint;
-use super::reference::{self, ListedReference, ReferenceContent, References};
+#[cfg(test)]
+use super::reference::References;
 use super::{Limits, SessionState, Variables};
 use crate::admission::variables::is_reserved_key;
 pub(crate) use crate::admission::variables::{validate_change, validate_custom_key};
 use crate::boundary::Boundary;
+use crate::utils::lock::lock_unpoisoned;
 use crate::{Error, VariablesChange};
-use microcrab_protocol::{VariableMetadata, VariableRole};
+use microcrab_protocol::VariableRole;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -44,8 +47,6 @@ pub struct VariableInspection {
     pub values: Value,
     pub metadata: Value,
     pub descriptors: BTreeMap<String, VariableDescriptor>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub bytes: BTreeMap<String, BytesVariableMetadata>,
     pub witness: VariableWitness,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,76 +58,80 @@ pub struct VariableCommit {
 
 #[derive(Clone)]
 pub struct State {
-    inner: Arc<Mutex<LiveState>>,
-    writer: Writer,
-    actor: VariableRole,
+    pub(super) inner: Arc<Mutex<LiveState>>,
+    pub(super) writer: Writer,
+    pub(super) actor: VariableRole,
     // Independent of LiveState so registry callbacks never reenter its lock.
-    notice_inbox: Arc<Mutex<Weak<crate::admission::inbox::Inbox>>>,
+    pub(super) notice_inbox: Arc<Mutex<Weak<crate::admission::inbox::Inbox>>>,
     messaging: Arc<Mutex<Option<Weak<dyn crate::runtime::messaging::AgentPeer>>>>,
+    control: Arc<Mutex<Option<Weak<dyn crate::runtime::tool::switch_mode::SessionControl>>>>,
+    delegate: Arc<Mutex<Option<Weak<dyn crate::runtime::tool::delegate::DelegateExecutor>>>>,
 }
 #[derive(Clone)]
-enum Writer {
+pub(super) enum Writer {
     Detached,
     Session(Weak<VariableEndpoint>),
 }
+#[derive(Clone, Default)]
+pub(super) struct ReferenceState {
+    pub(super) installed: bool,
+    pub(super) revision: u64,
+    pub(super) loaded: bool,
+    pub(super) dynamic_mounts_applied: bool,
+    pub(super) default_writable: Option<String>,
+    /// Last projection returned by each reference kind. Not a custom variable.
+    pub(super) projection: Vec<(String, super::reference::ReferenceProjection)>,
+}
 #[derive(Clone)]
-struct LiveState {
-    snapshot: SessionState,
-    bytes: bytes::ByteVariables,
-    image_host: Option<Arc<dyn microcrab_host_api::Host>>,
+pub(super) struct AgentCapabilities {
+    pub(super) catalog: Vec<microcrab_agent_types::AgentInfo>,
+    pub(super) agent: Option<microcrab_agent_types::AgentInfo>,
+    pub(super) is_main: bool,
+    pub(super) delegate_available: bool,
+    pub(super) switch_mode_available: bool,
+}
+impl Default for AgentCapabilities {
+    fn default() -> Self {
+        Self {
+            catalog: Vec::new(),
+            agent: None,
+            is_main: true,
+            delegate_available: false,
+            switch_mode_available: false,
+        }
+    }
+}
+#[derive(Clone)]
+pub(super) struct LiveState {
+    pub(super) snapshot: SessionState,
+    pub(super) host: Option<Arc<dyn microcrab_host_api::Host>>,
     #[cfg(feature = "wasm")]
-    file_versions: Option<Arc<crate::runtime::wasm::FileVersionOwner>>,
-    short_model_refs: bool,
+    mutation_owner: Option<Arc<crate::runtime::wasm::MutationOwner>>,
+    pub(super) short_model_refs: bool,
     /// Live-owner commit counter, separate from frozen Recover serialization.
-    variables_revision: u64,
-    runtime_instance_id: String,
+    pub(super) variables_revision: u64,
+    pub(super) runtime_instance_id: String,
     processes: Arc<dyn crate::runtime::execution::process::ProcessControl>,
-    executions: Arc<crate::runtime::execution::ExecutionRegistry>,
-    permission: Option<crate::policy::PermissionObservation>,
-    permission_model_names: Option<Arc<std::collections::BTreeSet<String>>>,
-    builtins: Map<String, Value>,
-    references_installed: bool,
-    references_revision: u64,
-    references_loaded: bool,
-    catalog: Vec<microcrab_agent_types::AgentInfo>,
-    agent: Option<microcrab_agent_types::AgentInfo>,
-    is_main: bool,
-    delegate_available: bool,
-    switch_mode_available: bool,
-    active_correspondents: std::collections::BTreeSet<crate::state::communication::AgentId>,
+    pub(super) executions: Arc<crate::runtime::execution::ExecutionRegistry>,
+    pub(super) permission: Option<crate::policy::PermissionObservation>,
+    pub(super) permission_model_names: Option<Arc<std::collections::BTreeSet<String>>>,
+    pub(super) builtins: Map<String, Value>,
+    pub(super) references: ReferenceState,
+    pub(super) capabilities: AgentCapabilities,
+    pub(super) active_correspondents: std::collections::BTreeSet<crate::state::communication::AgentId>,
     cache_points: Arc<crate::runtime::cache::Collector>,
     /// Live epoch resources: shared by handles of this Session, never serialized.
     #[cfg(feature = "wasm")]
     wasm: Arc<crate::runtime::wasm::EpochInstances>,
-    /// Last projection returned by each reference kind. Not a custom variable.
-    reference_projection: Vec<(String, super::reference::ReferenceProjection)>,
-}
-fn inspection_metadata(live: &LiveState) -> Result<Value, Error> {
-    let mut metadata = live.snapshot.variables.metadata();
-    // Historical custom metadata must not describe the live framework object.
-    metadata.remove(crate::admission::variables::EXECUTION_CAPACITY_KEY);
-    metadata.remove("permission");
-    for name in ["agent_init", "agent_initialization_pending"] {
-        metadata.insert(
-            name.into(),
-            VariableMetadata {
-                visibility: microcrab_protocol::VariableVisibility::Invisible,
-                persistence: microcrab_protocol::VariablePersistence::Persisted,
-                owner: VariableRole::Runtime,
-                editors: vec![VariableRole::Runtime],
-            },
-        );
-    }
-    serde_json::to_value(metadata).map_err(Error::from)
 }
 impl LiveState {
-    fn witness(&self) -> VariableWitness {
+    pub(super) fn witness(&self) -> VariableWitness {
         VariableWitness {
             runtime_instance_id: self.runtime_instance_id.clone(),
             variables_revision: self.variables_revision.to_string(),
         }
     }
-    fn with_all_variables(mut self) -> Self {
+    pub(super) fn with_all_variables(mut self) -> Self {
         // This detached capture is only an explicit owner projection.
         self.snapshot.variables.expose_for_inspection();
         self.builtins
@@ -162,31 +167,25 @@ impl State {
                 permission: None,
                 permission_model_names: None,
                 snapshot,
-                bytes: Default::default(),
-                image_host: None,
+                host: None,
                 #[cfg(feature = "wasm")]
-                file_versions: None,
+                mutation_owner: None,
                 short_model_refs: false,
                 variables_revision: 0,
                 runtime_instance_id: uuid::Uuid::new_v4().to_string(),
                 builtins: Map::new(),
-                references_installed: false,
-                references_revision: 0,
-                references_loaded: false,
-                catalog: Vec::new(),
-                agent: None,
-                is_main: true,
-                delegate_available: false,
-                switch_mode_available: false,
+                references: ReferenceState::default(),
+                capabilities: AgentCapabilities::default(),
                 active_correspondents: Default::default(),
                 cache_points: Arc::new(crate::runtime::cache::Collector::default()),
                 #[cfg(feature = "wasm")]
                 wasm: Arc::new(crate::runtime::wasm::EpochInstances::default()),
-                reference_projection: Default::default(),
             })),
             writer: Writer::Detached,
             actor: VariableRole::Client,
             messaging: Default::default(),
+            control: Default::default(),
+            delegate: Default::default(),
             notice_inbox: Arc::new(Mutex::new(Weak::new())),
         }
     }
@@ -199,24 +198,26 @@ impl State {
             writer: Writer::Detached,
             actor: self.actor,
             messaging: Default::default(),
+            control: Default::default(),
+            delegate: Default::default(),
             notice_inbox: Arc::new(Mutex::new(Weak::new())),
         }
     }
 
     #[cfg(feature = "wasm")]
-    pub(crate) fn install_file_versions(&self, owner: Arc<crate::runtime::wasm::FileVersionOwner>) {
+    pub(crate) fn install_mutation_owner(&self, owner: Arc<crate::runtime::wasm::MutationOwner>) {
         self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .file_versions = Some(owner);
+            .mutation_owner = Some(owner);
     }
 
     #[cfg(feature = "wasm")]
-    pub(crate) fn file_versions(&self) -> Option<Arc<crate::runtime::wasm::FileVersionOwner>> {
+    pub(crate) fn mutation_owner(&self) -> Option<Arc<crate::runtime::wasm::MutationOwner>> {
         self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .file_versions
+            .mutation_owner
             .clone()
     }
 
@@ -234,16 +235,14 @@ impl State {
             .short_model_refs
     }
 
-    pub(crate) fn install_image_host(&self, host: Option<Arc<dyn microcrab_host_api::Host>>) {
-        self.inner
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .image_host = host;
+    pub(crate) fn install_host(&self, host: Option<Arc<dyn microcrab_host_api::Host>>) {
+        lock_unpoisoned(&self.inner).host = host;
     }
 
     pub(crate) fn install_inbox(&self, inbox: Weak<crate::admission::inbox::Inbox>) {
-        *self.notice_inbox.lock().unwrap_or_else(|e| e.into_inner()) = inbox;
+        *lock_unpoisoned(&self.notice_inbox) = inbox;
     }
+
     /// Framework-only port. No execution producer is classified here: registry
     /// visibility is not evidence that the invocation result was delivered.
     /// This port only locks the independent weak-inbox binding and the inbox;
@@ -310,6 +309,8 @@ impl State {
             writer: Writer::Detached,
             actor: self.actor,
             messaging: self.messaging.clone(),
+            control: self.control.clone(),
+            delegate: self.delegate.clone(),
             notice_inbox: self.notice_inbox.clone(),
         };
         let endpoint = VariableEndpoint::new(detached, closed, faulted);
@@ -318,6 +319,8 @@ impl State {
             writer: Writer::Session(Arc::downgrade(&endpoint)),
             actor: self.actor,
             messaging: self.messaging.clone(),
+            control: self.control.clone(),
+            delegate: self.delegate.clone(),
             notice_inbox: self.notice_inbox.clone(),
         };
         (attached, endpoint)
@@ -361,65 +364,39 @@ impl State {
             .and_then(Weak::upgrade)
             .ok_or_else(|| Error::denied("Session communication endpoint is unavailable"))
     }
-    pub(crate) fn install_references(&self, references: References) -> Result<(), Error> {
-        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if state.references_installed {
-            return Err(Error::config("references are already installed"));
-        }
-        let revision = state.references_revision.checked_add(1).ok_or_else(|| {
-            crate::budget::reject(
-                crate::LimitKind::Arithmetic,
-                "reference generation overflow",
-            )
-        })?;
-        state.snapshot.references = references;
-        state.references_revision = revision;
-        state.references_installed = true;
-        Ok(())
-    }
-
-    /// Initial delegation/recovery installs only the immutable selected material.
-    pub(crate) fn install_focused_references(
+    pub(crate) fn install_builtin_controls(
         &self,
-        snapshots: Vec<super::reference::focus::FocusSnapshot>,
-    ) -> Result<(), Error> {
-        super::reference::focus::validate_snapshots(&snapshots)?;
-        let references = References::new(vec![super::reference::DynReference::new(
-            super::reference::focus::FocusedReferences(snapshots),
-        )?])?;
-        let mut state = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-        references.validate_variables(&state.snapshot.variables)?;
-        state.snapshot.references = references;
-        state.reference_projection.clear();
-        state.references_loaded = false;
-        state.references_revision = state.references_revision.checked_add(1).ok_or_else(|| {
-            crate::budget::reject(
-                crate::LimitKind::Arithmetic,
-                "reference generation overflow",
-            )
-        })?;
-        state.catalog.clear();
-        Ok(())
-    }
-    /// Load every installed kind. The state lock is not held across the await.
-    pub(crate) async fn load_references(&self) -> Result<(), Error> {
-        let references = self.snapshot().references.clone();
-        for reference in references.iter() {
-            reference.load().await?;
-        }
-        self.inner
+        control: Weak<dyn crate::runtime::tool::switch_mode::SessionControl>,
+    ) {
+        *self
+            .control
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .references_loaded = true;
-        Ok(())
+            .unwrap_or_else(|error| error.into_inner()) = Some(control);
     }
-
-    pub fn list_references(&self) -> Result<Vec<ListedReference>, Error> {
-        reference::list_all(&self.snapshot().references)
+    pub(crate) fn builtin_control(
+        &self,
+    ) -> Option<Arc<dyn crate::runtime::tool::switch_mode::SessionControl>> {
+        self.control
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .and_then(Weak::upgrade)
     }
-
-    pub fn read_reference(&self, id: &str) -> Result<ReferenceContent, Error> {
-        reference::read_id(&self.snapshot().references, id)
+    pub(crate) fn install_delegate_executor(
+        &self,
+        executor: Weak<dyn crate::runtime::tool::delegate::DelegateExecutor>,
+    ) {
+        *self
+            .delegate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(executor);
+    }
+    pub(crate) fn delegate_executor(
+        &self,
+    ) -> Option<Arc<dyn crate::runtime::tool::delegate::DelegateExecutor>> {
+        lock_unpoisoned(&self.delegate)
+            .as_ref()
+            .and_then(Weak::upgrade)
     }
 
     /// Replace counters and variables while the caller holds the variable fence.
@@ -429,7 +406,7 @@ impl State {
         // Even a same-number recovery starts a new instance generation.
         self.end_wasm_epoch();
         self.cache_points().clear();
-        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = lock_unpoisoned(&self.inner);
         snapshot.references = state.snapshot.references.clone();
         // Frozen Recover values retain their encoding for hash validation; newly
         // active state and future checkpoints use the current limit vocabulary.
@@ -448,10 +425,10 @@ impl State {
             state.variables_revision = 0;
         }
         state.snapshot = snapshot;
-        state.bytes.clear();
         state.builtins.clear();
-        state.reference_projection.clear();
-        state.references_loaded = false;
+        state.references.projection.clear();
+        state.references.loaded = false;
+        state.references.dynamic_mounts_applied = false;
     }
     /// Only numeric facts are read here: do not clone payloads or invoke
     /// execution-source capability callbacks under the observation fence.
@@ -490,11 +467,12 @@ impl State {
 
     /// Issuer mode and its literal instructions, observed under one State lock.
     pub(crate) fn selected_mode_instructions(&self) -> (String, String) {
-        let live = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        let live = lock_unpoisoned(&self.inner);
         let Some(mode) = &live.snapshot.selected_mode else {
             return (String::new(), String::new());
         };
         let prompt = live
+            .capabilities
             .agent
             .as_ref()
             .and_then(|agent| agent.modes.iter().find(|metadata| metadata.name == *mode));
@@ -576,45 +554,42 @@ impl State {
     /// Immutable selected Agent metadata; mode names and instructions are derived
     /// from the same selected_mode observation, including after restore.
     pub(crate) fn install_agent_metadata(&self, agent: Option<microcrab_agent_types::AgentInfo>) {
-        self.inner
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .agent = agent;
+        lock_unpoisoned(&self.inner).capabilities.agent = agent;
     }
     pub(crate) fn install_catalog(
         &self,
         catalog: Vec<microcrab_agent_types::AgentInfo>,
         is_main: bool,
     ) {
-        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        state.catalog = catalog;
-        state.is_main = is_main;
+        let mut state = lock_unpoisoned(&self.inner);
+        state.capabilities.catalog = catalog;
+        state.capabilities.is_main = is_main;
     }
     pub(crate) fn resolve_delegate(
         &self,
         target: &str,
         mode: Option<&str>,
     ) -> Result<(String, String), Error> {
-        let live = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-        if !live.is_main || !live.delegate_available {
+        let live = lock_unpoisoned(&self.inner);
+        if !live.capabilities.is_main || !live.capabilities.delegate_available {
             return Err(Error::tool(
                 "delegate executor unavailable for this Session",
             ));
         }
         crate::runtime::tool::delegate::select_child(
-            &live.catalog,
+            &live.capabilities.catalog,
             live.snapshot.selected_mode.as_deref(),
             target,
             mode,
         )?;
         let eligible = authorized_delegatable_agents(
-            &live.catalog,
+            &live.capabilities.catalog,
             live.snapshot.selected_mode.as_deref(),
             true,
             live.permission.as_ref(),
         )
         .map_err(projection_error)?;
-        let mut catalog = live.catalog.clone();
+        let mut catalog = live.capabilities.catalog.clone();
         catalog.retain_mut(|agent| {
             if let Some(descriptor) = eligible
                 .iter()
@@ -631,7 +606,11 @@ impl State {
                 false
             }
         });
-        if live.catalog.iter().any(|agent| agent.name == target)
+        if live
+            .capabilities
+            .catalog
+            .iter()
+            .any(|agent| agent.name == target)
             && !catalog.iter().any(|agent| agent.name == target)
         {
             return Err(Error::denied(
@@ -657,124 +636,19 @@ impl State {
         Ok((agent.name, mode))
     }
     pub(crate) fn install_delegate_availability(&self, available: bool) {
-        self.inner
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .delegate_available = available;
+        lock_unpoisoned(&self.inner).capabilities.delegate_available = available;
     }
     pub(crate) fn install_switch_mode_availability(&self, available: bool) {
-        self.inner
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+        lock_unpoisoned(&self.inner)
+            .capabilities
             .switch_mode_available = available;
-    }
-    /// Public read-only facts use the same derivation as model State. Handles and
-    /// custom-variable mutation remain separate from this ephemeral view.
-    pub fn view(&self) -> Result<Value, Error> {
-        current_view(false, || {
-            self.inner
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .clone()
-        })
-    }
-    /// Explicit owner inspection includes all custom values; automatic projections stay visible-only.
-    pub fn view_all(&self) -> Result<Value, Error> {
-        current_view(false, || {
-            self.inner
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .clone()
-                .with_all_variables()
-        })
-    }
-
-    /// One live capture binds every displayed fact to the same custom revision.
-    pub fn inspection(&self) -> Result<VariableInspection, Error> {
-        let live = self
-            .inner
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone();
-        let values = current_projection(&live.clone().with_all_variables(), false)
-            .map_err(projection_error)?;
-        let metadata = inspection_metadata(&live)?;
-        let custom = live.snapshot.variables.metadata();
-        let mut descriptors = BTreeMap::new();
-        if let Some(values) = values.as_object() {
-            for name in values.keys() {
-                let descriptor = if let Some(metadata) = custom
-                    .get(name)
-                    .filter(|_| !is_reserved_key(name) && !live.snapshot.references.owns(name))
-                {
-                    let owner = metadata.owner == VariableRole::Client;
-                    let secret =
-                        metadata.visibility == microcrab_protocol::VariableVisibility::Secret;
-                    let editable =
-                        !secret && (owner || metadata.editors.contains(&VariableRole::Client));
-                    VariableDescriptor {
-                        kind: "custom".into(),
-                        editable,
-                        owner_editable: owner && !secret,
-                        deletable: owner,
-                        reason: if secret {
-                            Some("Secret values are write-only".into())
-                        } else if editable {
-                            None
-                        } else {
-                            Some("Client is not an editor of this variable".into())
-                        },
-                    }
-                } else {
-                    let reference = live.snapshot.references.owns(name);
-                    VariableDescriptor {
-                        kind: if reference { "reference" } else { "framework" }.into(),
-                        editable: false,
-                        owner_editable: false,
-                        deletable: false,
-                        reason: Some(
-                            if reference {
-                                "Reference facts are read-only"
-                            } else {
-                                "Framework facts are read-only"
-                            }
-                            .into(),
-                        ),
-                    }
-                };
-                descriptors.insert(name.clone(), descriptor);
-            }
-        }
-        Ok(VariableInspection {
-            values,
-            metadata,
-            descriptors,
-            bytes: if self.actor == VariableRole::Client {
-                live.bytes.metadata()
-            } else {
-                BTreeMap::new()
-            },
-            witness: live.witness(),
-        })
     }
     /// Safe durable projection; authority digests must use the original input.
     pub fn receipt_change(&self, change: &VariablesChange) -> VariablesChange {
-        self.inner
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
+        lock_unpoisoned(&self.inner)
             .snapshot
             .variables
             .receipt_change(change)
-    }
-
-    /// Attributes are a separate pure map and never wrap returned values.
-    pub fn variable_metadata(&self) -> Result<Value, Error> {
-        let live = self
-            .inner
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone();
-        inspection_metadata(&live)
     }
 
     pub fn processes(&self) -> Arc<dyn crate::runtime::execution::process::ProcessControl> {
@@ -824,9 +698,8 @@ impl State {
     pub(crate) fn clear_ephemeral_variables(&self) {
         let mut live = self.inner.lock().unwrap_or_else(|error| error.into_inner());
         live.snapshot.variables.clear_ephemeral();
-        live.bytes.clear();
     }
-    pub(super) fn wasm_extract(&self, key: &str) -> Result<Option<Value>, Error> {
+    pub(crate) fn wasm_extract(&self, key: &str) -> Result<Option<Value>, Error> {
         let Writer::Session(owner) = &self.writer else {
             return Err(Error::Closed);
         };
@@ -937,23 +810,8 @@ impl State {
             return Err(Error::VariableConflict);
         }
         reject_owned_keys(&state.snapshot.references, &change)?;
-        if change
-            .set
-            .keys()
-            .chain(&change.remove)
-            .chain(change.scoped_set.iter().map(|entry| &entry.name))
-            .any(|name| state.bytes.owns(name))
-        {
-            return Err(Error::VariableForbidden(
-                "Bytes variables require the typed Client endpoint".into(),
-            ));
-        }
         let mut variables = state.snapshot.variables.clone();
         variables.change(&change, actor)?;
-        crate::admission::variables::admit(
-            &variables.admission_value(),
-            state.snapshot.limits.max_context_bytes,
-        )?;
         let changed = variables != state.snapshot.variables;
         if changed {
             state.variables_revision =
@@ -975,20 +833,12 @@ impl State {
     /// Context validation and reference callbacks already finished on the preview;
     /// a concurrent mode/configuration change rejects this candidate before commit.
     pub(crate) fn commit_input(&self, original: &State, candidate: &State) -> bool {
-        let original = original
-            .inner
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone();
-        let candidate = candidate
-            .inner
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone();
-        let mut live = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        let original = lock_unpoisoned(&original.inner).clone();
+        let candidate = lock_unpoisoned(&candidate.inner).clone();
+        let mut live = lock_unpoisoned(&self.inner);
         if live.runtime_instance_id != original.runtime_instance_id
             || live.variables_revision != original.variables_revision
-            || live.references_revision != original.references_revision
+            || live.references.revision != original.references.revision
             || live.active_correspondents != original.active_correspondents
             || live.snapshot.communication != original.snapshot.communication
             || live.snapshot.dialogue_turn != original.snapshot.dialogue_turn
@@ -998,7 +848,7 @@ impl State {
             || live.snapshot.last_turn_id != original.snapshot.last_turn_id
             || live.snapshot.limits != original.snapshot.limits
             || live.short_model_refs != original.short_model_refs
-            || live.reference_projection != original.reference_projection
+            || live.references.projection != original.references.projection
         {
             return false;
         }
@@ -1011,124 +861,19 @@ impl State {
         live.snapshot.round_id = candidate.snapshot.round_id;
         live.snapshot.last_turn_id = candidate.snapshot.last_turn_id;
         live.builtins = candidate.builtins;
-        live.reference_projection = candidate.reference_projection;
+        live.references.projection = candidate.references.projection;
         true
     }
 
     pub(crate) fn update(&self, change: impl FnOnce(&mut SessionState)) {
-        change(
-            &mut self
-                .inner
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .snapshot,
-        );
+        change(&mut lock_unpoisoned(&self.inner).snapshot);
     }
     pub(crate) fn refresh(&self, event: Boundary) -> Result<(), Error> {
         // Closing an unstarted Session or a failed initialization still refreshes
         // termination, but must not call a projection that requires load first.
-        let read_references = event != Boundary::SessionTerminated
-            || self
-                .inner
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .references_loaded;
+        let read_references =
+            event != Boundary::SessionTerminated || lock_unpoisoned(&self.inner).references.loaded;
         self.refresh_inner(event, read_references)
-    }
-
-    /// Replace one preloaded kind at an idle Session configuration boundary.
-    /// The caller owns foreground and the variable fence. User reference code
-    /// runs before the State lock; validation failure preserves both wiring and
-    /// the committed projection, and never changes historical Context frames.
-    pub(crate) fn replace_reference(
-        &self,
-        reference: super::reference::DynReference,
-    ) -> Result<(), Error> {
-        validate_custom_key(reference.kind())?;
-        let projection = reference.projections()?;
-        let original = self
-            .inner
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone();
-        let mut candidate = original.clone();
-        let mut references: Vec<_> = original.snapshot.references.iter().cloned().collect();
-        if let Some(existing) = references
-            .iter_mut()
-            .find(|existing| existing.kind() == reference.kind())
-        {
-            *existing = reference.clone();
-        } else {
-            references.push(reference.clone());
-        }
-        candidate.snapshot.references = References::new(references)?;
-        if original.bytes.owns(reference.kind()) {
-            return Err(Error::config(
-                "reference kind conflicts with a live Bytes variable",
-            ));
-        }
-        candidate
-            .snapshot
-            .references
-            .validate_variables(&candidate.snapshot.variables)?;
-        let previous = candidate
-            .reference_projection
-            .iter()
-            .position(|(kind, _)| kind == reference.kind());
-        match (
-            previous,
-            projection.exact.is_some() || projection.short_model.is_some(),
-        ) {
-            (Some(index), true) => candidate.reference_projection[index].1 = projection,
-            (Some(index), false) => {
-                candidate.reference_projection.remove(index);
-            }
-            (None, true) => candidate
-                .reference_projection
-                .push((reference.kind().to_owned(), projection)),
-            (None, false) => {}
-        }
-        let values = current_projection(&candidate, true).map_err(projection_error)?;
-        crate::admission::Admission::serialized(
-            crate::admission::AdmissionSource::StateDelivery,
-            crate::LimitKind::ContextBytes,
-            &values,
-            candidate.snapshot.limits.max_context_bytes,
-        )?;
-        let mut live = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-        if live.runtime_instance_id != original.runtime_instance_id
-            || live.variables_revision != original.variables_revision
-            || live.references_revision != original.references_revision
-            || live.short_model_refs != original.short_model_refs
-            || live.reference_projection != original.reference_projection
-            || live.active_correspondents != original.active_correspondents
-            || live.snapshot.communication != original.snapshot.communication
-            || live.snapshot.selected_mode != original.snapshot.selected_mode
-        {
-            return Err(Error::config(
-                "State changed while replacing references; retry at an idle boundary",
-            ));
-        }
-        let revision = live.references_revision.checked_add(1).ok_or_else(|| {
-            crate::budget::reject(
-                crate::LimitKind::Arithmetic,
-                "reference generation overflow",
-            )
-        })?;
-        live.snapshot.references = candidate.snapshot.references;
-        live.references_revision = revision;
-        live.reference_projection = candidate.reference_projection;
-        Ok(())
-    }
-
-    pub(crate) fn refresh_reference_projection(&self) -> Result<(), Error> {
-        let references = self.snapshot().references.clone();
-        let projection = capture_reference_projections(&references)?;
-        self.inner
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .reference_projection = projection;
-        Ok(())
     }
 
     /// Refresh framework counters for validation without running reference code.
@@ -1150,7 +895,7 @@ impl State {
         } else {
             None
         };
-        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = lock_unpoisoned(&self.inner);
         // This string is a State projection, not part of the shared lifecycle enum.
         let boundary = match event {
             Boundary::SessionCreated => "session_created",
@@ -1172,313 +917,14 @@ impl State {
             .builtins
             .insert("time".into(), json!({"unix_millis":timestamp}));
         if let Some(projection) = projection {
-            state.reference_projection = projection;
+            state.references.projection = projection;
         }
         Ok(())
     }
-    /// Capture current facts at the legal model boundary. This does not mutate
-    /// already admitted Context frames or an in-flight provider request.
-    pub(crate) fn model_projection_attempt(&self) -> Result<Value, crate::policy::PermissionError> {
-        let live = self
-            .inner
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone();
-        current_projection(&live, true)
-    }
-
-    pub(crate) fn model_variables(&self) -> Result<Value, Error> {
-        current_view(true, || {
-            self.inner
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .clone()
-        })
-    }
 
     fn reject_reference_keys(&self, change: &VariablesChange) -> Result<(), Error> {
-        let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let state = lock_unpoisoned(&self.inner);
         reject_owned_keys(&state.snapshot.references, change)
-    }
-}
-
-fn capture_reference_projections(
-    references: &References,
-) -> Result<Vec<(String, super::reference::ReferenceProjection)>, Error> {
-    references
-        .iter()
-        .filter_map(|reference| match reference.projections() {
-            Ok(projection) if projection.exact.is_none() && projection.short_model.is_none() => {
-                None
-            }
-            Ok(projection) => Some(Ok((reference.kind().to_owned(), projection))),
-            Err(error) => Some(Err(error)),
-        })
-        .collect()
-}
-
-fn reject_owned_keys(references: &References, change: &VariablesChange) -> Result<(), Error> {
-    for key in change
-        .set
-        .keys()
-        .chain(change.remove.iter())
-        .chain(change.scoped_set.iter().map(|entry| &entry.name))
-    {
-        if references.owns(key) {
-            return Err(Error::config_with_private(
-                "reference kind is not a custom variable",
-                format!("reference kind `{key}` is not a custom variable"),
-            ));
-        }
-    }
-    Ok(())
-}
-/// One current projection serves both public readers and model admission.
-/// Reference callbacks run only in refresh; readers reuse their committed JSON.
-// Keep transient policy races typed until the bounded reader has retried a fresh
-// State capture. Invalid configuration and persistence uncertainty never retry.
-pub(crate) fn projection_error(error: crate::policy::PermissionError) -> Error {
-    match error {
-        crate::policy::PermissionError::StalePolicy => Error::StateObservationConflict,
-        error => Error::config_with_private(error.public_reason(), error.to_string()),
-    }
-}
-fn current_view(model: bool, mut capture: impl FnMut() -> LiveState) -> Result<Value, Error> {
-    for _ in 0..3 {
-        match current_projection(&capture(), model) {
-            Ok(value) => return Ok(value),
-            Err(crate::policy::PermissionError::StalePolicy) => continue,
-            Err(error) => return Err(projection_error(error)),
-        }
-    }
-    Err(Error::StateObservationConflict)
-}
-fn current_projection(
-    live: &LiveState,
-    model: bool,
-) -> Result<Value, crate::policy::PermissionError> {
-    let witness = live
-        .permission
-        .as_ref()
-        .map(|permission| {
-            permission.capture_witness(
-                live.agent
-                    .as_ref()
-                    .zip(live.snapshot.selected_mode.as_deref())
-                    .map(|(agent, mode)| (agent.name.as_str(), mode)),
-            )
-        })
-        .transpose()?;
-    let Value::Object(mut values) = live.snapshot.variables.as_value() else {
-        unreachable!("Variables is an object")
-    };
-    // Initialization evidence belongs to Session, never the model-facing variable map.
-    // Explicit owner captures add its authoritative values through builtins below.
-    for key in ["agent_init", "agent_initialization_pending"] {
-        values.remove(key);
-    }
-    values.extend(live.builtins.clone());
-    let short_model = model && live.short_model_refs;
-    values.extend(
-        live.reference_projection
-            .iter()
-            .filter_map(|(kind, projection)| {
-                projection
-                    .value(short_model)
-                    .map(|value| (kind.clone(), value.clone()))
-            }),
-    );
-    for key in ["tool_tasks", "jobs", "subagents"] {
-        values.remove(key);
-    }
-    let (executions, capacity) = live.executions.model_observation();
-    if executions.is_empty() {
-        values.remove("executions");
-    } else {
-        let rows = if short_model {
-            let metadata: Vec<_> = executions
-                .into_iter()
-                .map(crate::runtime::execution::ModelExecutionMetadata::from)
-                .collect();
-            json!(metadata)
-        } else {
-            json!(executions)
-        };
-        values.insert("executions".into(), rows);
-    }
-    values.insert(
-        crate::admission::variables::EXECUTION_CAPACITY_KEY.into(),
-        json!(capacity),
-    );
-    // Do not let a legacy custom variable with this name stand in for a live hint.
-    values.remove("switchable_modes");
-    if let Some(mode) = &live.snapshot.selected_mode {
-        values.insert("mode".into(), json!(mode));
-        if let Some((agent, metadata)) = live.agent.as_ref().and_then(|agent| {
-            agent
-                .modes
-                .iter()
-                .find(|candidate| candidate.name == *mode)
-                .map(|metadata| (agent, metadata))
-        }) {
-            values.insert("mode_prompt".into(), json!(metadata.prompt));
-            if live.switch_mode_available {
-                // Discovery is role/catalog eligibility, not permission to switch.
-                let targets = agent
-                    .modes
-                    .iter()
-                    .filter(|target| {
-                        target.name != *mode
-                            && crate::session::mode_role_eligible(live.is_main, target.role)
-                    })
-                    .map(|target| target.name.as_str())
-                    .collect::<Vec<_>>();
-                if !targets.is_empty() {
-                    values.insert("switchable_modes".into(), json!(targets));
-                }
-            }
-        } else {
-            values.remove("mode_prompt");
-        }
-    } else {
-        values.remove("mode");
-        values.remove("mode_prompt");
-    }
-    // Never expose the model hint (or a legacy value with the same key) in
-    // generic State reads. Keeping this key reserved is independent of visibility.
-    values.remove("permission");
-    if model && let Some(permission) = &live.permission {
-        values.insert(
-            "permission".into(),
-            permission.project(live.permission_model_names.as_deref())?,
-        );
-    }
-    let eligible = authorized_delegatable_agents(
-        &live.catalog,
-        live.snapshot.selected_mode.as_deref(),
-        live.is_main && live.delegate_available,
-        live.permission.as_ref(),
-    )?;
-    if eligible.is_empty() {
-        values.remove("delegatable_agents");
-    } else {
-        values.insert("delegatable_agents".into(), json!(eligible));
-    }
-    // Counters and variable commits can advance between lifecycle refreshes.
-    let session = values.entry("session").or_insert_with(|| json!({}));
-    let session = session
-        .as_object_mut()
-        .expect("framework session facts are an object");
-    session.insert("epoch".into(), json!(live.snapshot.epoch_id));
-    session.insert("turn".into(), json!(live.snapshot.turn_id));
-    session.insert("round".into(), json!(live.snapshot.round_id));
-    session.insert("variables_revision".into(), json!(live.variables_revision));
-    if let Some(kind) = &live.snapshot.session_kind {
-        session.insert("kind".into(), json!(kind));
-    } else {
-        session.remove("kind");
-    }
-    if let Some(communication) = &live.snapshot.communication {
-        session.insert("agent_id".into(), json!(communication.identity.agent_id));
-        session.insert("depth".into(), json!(communication.identity.depth));
-        session.insert(
-            "interaction".into(),
-            json!(communication.identity.interaction),
-        );
-        let mut correspondents = communication
-            .correspondents
-            .iter()
-            .filter(|row| live.active_correspondents.contains(&row.agent_id))
-            .cloned()
-            .collect::<Vec<_>>();
-        let mut speakers = communication.external_speakers.clone();
-        for carrier in &communication.inbox.pending {
-            if let Some(row) = &carrier.correspondent
-                && !correspondents
-                    .iter()
-                    .any(|prior| prior.agent_id == row.agent_id)
-            {
-                correspondents.push(row.clone());
-            }
-            if let Some(row) = &carrier.speaker
-                && !speakers.iter().any(|prior| prior.identity == row.identity)
-            {
-                speakers.push(row.clone());
-            }
-        }
-        values.insert("correspondents".into(), json!(correspondents));
-        values.insert("external_speakers".into(), json!(speakers));
-    }
-    if let Some(witness) = witness {
-        witness()?;
-    }
-    Ok(Value::Object(values))
-}
-
-#[derive(serde::Serialize, Clone, Debug, PartialEq)]
-pub(crate) struct DelegatableAgentDescriptor {
-    pub name: String,
-    pub description: String,
-    pub modes: Vec<DelegatableModeDescriptor>,
-}
-#[derive(serde::Serialize, Clone, Debug, PartialEq)]
-pub(crate) struct DelegatableModeDescriptor {
-    pub name: String,
-    pub description: String,
-}
-
-fn authorized_delegatable_agents(
-    catalog: &[microcrab_agent_types::AgentInfo],
-    caller_mode: Option<&str>,
-    available: bool,
-    permission: Option<&crate::policy::PermissionObservation>,
-) -> Result<Vec<DelegatableAgentDescriptor>, crate::policy::PermissionError> {
-    if !available {
-        return Ok(Vec::new());
-    }
-    let Some(permission) = permission else {
-        return Ok(Vec::new());
-    };
-    let mut eligible = Vec::new();
-    for agent in catalog {
-        let mut modes = Vec::new();
-        for mode in crate::runtime::tool::delegate::eligible_modes(agent, caller_mode) {
-            let (action, _) = permission.delegate_policy(&agent.name, &mode)?;
-            if action == crate::policy::Action::Deny {
-                continue;
-            }
-            let description = agent
-                .modes
-                .iter()
-                .find(|candidate| candidate.name == mode)
-                .map(|metadata| metadata.description.clone())
-                .unwrap_or_default();
-            modes.push(DelegatableModeDescriptor {
-                name: mode,
-                description,
-            });
-        }
-        if !modes.is_empty() {
-            eligible.push(DelegatableAgentDescriptor {
-                name: agent.name.clone(),
-                description: agent
-                    .variables
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .unwrap_or(&agent.name)
-                    .to_owned(),
-                modes,
-            });
-        }
-    }
-    Ok(eligible)
-}
-impl microcrab_auditor::VariableView for State {
-    fn get(&self, name: &str) -> Option<Value> {
-        self.wasm_extract(name).ok().flatten()
-    }
-    fn get_all(&self, name: &str) -> Option<Value> {
-        self.view_all().ok()?.get(name).cloned()
     }
 }
 

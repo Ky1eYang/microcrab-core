@@ -7,10 +7,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 /// Stage an owned world and its canonical WIT dependencies into OUT_DIR.
-/// The Session runtime world shares the root package with the variables interface.
-pub fn stage(manifest: &Path, world: &str, runtime: bool) -> io::Result<PathBuf> {
-    // Crates may have their own AGENTS.md; instruction scope is not a source
-    // root marker. Locate the two canonical packages needed by every world.
+pub fn stage(manifest: &Path, world: &str, _runtime: bool) -> io::Result<PathBuf> {
     let root = manifest
         .ancestors()
         .find(|path| {
@@ -22,37 +19,25 @@ pub fn stage(manifest: &Path, world: &str, runtime: bool) -> io::Result<PathBuf>
         std::env::var_os("OUT_DIR")
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "OUT_DIR"))?,
     )
-    // Use a fresh staging layout so reused OUT_DIRs cannot carry forward
-    // removed dependency packages that WIT tooling would still discover.
-    .join("wit-session-abi");
+    // Keep the additive framed interfaces beside the unchanged Agent package.
+    .join("wit-agent-0.11.1");
     copy(&manifest.join("wit").join(world), &out.join("world.wit"))?;
     copy(
         &root.join("crates/agent/wit/wit/agent.wit"),
         &out.join("deps/agent/agent.wit"),
     )?;
     copy(
+        &root.join("crates/agent/wit/framed/agent.wit"),
+        &out.join("deps/agent-framed/agent.wit"),
+    )?;
+    copy(
         &root.join("crates/host/wit/host.wit"),
         &out.join("deps/host/host.wit"),
     )?;
-    let variables = if runtime {
-        out.join("scoped-variables.wit")
-    } else {
-        out.join("deps/session/scoped-variables.wit")
-    };
     copy(
-        &root.join("crates/session/wit/scoped-variables.wit"),
-        &variables,
+        &root.join("crates/session/wit/session.wit"),
+        &out.join("deps/session-api/session.wit"),
     )?;
-    if runtime {
-        copy(
-            &root.join("crates/session/wit/file-versions.wit"),
-            &out.join("file-versions.wit"),
-        )?;
-        copy(
-            &root.join("crates/session/wit/observation.wit"),
-            &out.join("deps/session-observation/observation.wit"),
-        )?;
-    }
     Ok(out)
 }
 
@@ -63,7 +48,6 @@ fn copy(source: &Path, destination: &Path) -> io::Result<()> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "WIT destination parent"))?;
     fs::create_dir_all(parent)?;
     let content = fs::read(source)?;
-    // Avoid touching staged files when their canonical contents are unchanged.
     if fs::read(destination).ok().as_deref() != Some(content.as_slice()) {
         fs::write(destination, content)?;
     }

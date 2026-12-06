@@ -1,0 +1,44 @@
+package microcrab:agent@0.11.1;
+
+/// Carries bytes for one admitted foreground invocation.
+interface tool-content {
+  use microcrab:session/types@0.6.0.{attachment-type};
+
+  resource invocation;
+
+  enum transfer-error { unavailable, invalid, limit, cancelled }
+
+  record attachment {
+    attachment-type: attachment-type,
+    media-type: string,
+  }
+
+  variant result-piece {
+    text(list<u8>),
+    begin-attachment(attachment),
+    attachment-bytes(list<u8>),
+    end-attachment,
+  }
+
+  /// Pull consecutive argument bytes. A request must allow at least one byte.
+  /// An empty reply marks EOF. The maximum frame size is 64 KiB.
+  read-arguments: func(call: borrow<invocation>, max-bytes: u32) -> result<list<u8>, transfer-error>;
+
+  /// Push consecutive result bytes in frames of at most 64 KiB. Text precedes
+  /// attachments, and exactly one attachment can be open at a time. Returning
+  /// from invoke-framed with a final completion seals the result.
+  write-result: func(call: borrow<invocation>, piece: result-piece) -> result<_, transfer-error>;
+}
+
+interface framed-invoke {
+  use tool-content.{invocation};
+  use microcrab:session/types@0.6.0.{tool-failure, process-job, stream-job};
+
+  variant completion {
+    final(option<tool-failure>),
+    process-job(process-job),
+    stream-job(stream-job),
+  }
+
+  invoke-framed: async func(name: string, call: borrow<invocation>) -> result<completion, tool-failure>;
+}

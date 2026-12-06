@@ -1,7 +1,10 @@
 //! Workspace task entry; child commands inherit the supported Rust toolchain.
+#![forbid(unsafe_code)]
 mod artifact_kind;
+mod build_auxiliary;
 mod build_wasm;
 mod check_session;
+mod compose;
 mod workspace;
 use std::{error::Error, process::ExitCode};
 
@@ -18,11 +21,13 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
         Some("build-wasm") => build_wasm::run(args),
+        Some("build-auxiliary") => build_auxiliary::run(args),
         Some("check-session") => check_session::run(args),
         Some("--help" | "-h") | None => {
             check_session::help();
             println!();
             build_wasm::help();
+            println!("cargo xtask build-auxiliary <net-transport|process|fs-lister> OUTPUT_DIR");
             Ok(())
         }
         Some(other) => Err(format!("unknown task {other:?}; use cargo xtask --help").into()),

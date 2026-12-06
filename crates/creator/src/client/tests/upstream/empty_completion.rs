@@ -291,11 +291,11 @@ async fn incomplete_or_refused_json_never_acquires_empty_completion_facts() {
 }
 
 #[tokio::test]
-async fn explicit_output_limit_empty_completion_has_length_not_inferred_stop() {
-    for protocol in [
-        Protocol::OpenaiCompatible,
-        Protocol::Anthropic,
-        Protocol::Google,
+async fn explicit_output_limit_uses_provider_finish_reason() {
+    for (protocol, finish_reason) in [
+        (Protocol::OpenaiCompatible, "length"),
+        (Protocol::Anthropic, "max_tokens"),
+        (Protocol::Google, "MAX_TOKENS"),
     ] {
         let mut body = json_completion(protocol, true);
         match protocol {
@@ -305,18 +305,22 @@ async fn explicit_output_limit_empty_completion_has_length_not_inferred_stop() {
             _ => unreachable!("tested protocols"),
         }
         let (endpoint, worker) = response_server(wire_json(&body)).await;
-        assert_empty(
-            protocol_client(endpoint, protocol)
-                .complete(
-                    &request(),
-                    &NoopAuditor,
-                    &EmptyVariableView,
-                    CancellationToken::new(),
-                )
-                .await,
-            true,
-            EmptyCompletionFinish::Length,
-        );
+        let request = request();
+        let error = protocol_client(endpoint, protocol)
+            .complete(
+                &request,
+                &NoopAuditor,
+                &EmptyVariableView,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        let Error::Provider(cause) = error else {
+            panic!("expected a provider output limit: {error:?}");
+        };
+        let limit = cause.output_limit_details().expect("provider limit facts");
+        assert_eq!(limit.finish_reason, finish_reason);
+        assert_eq!(limit.max_output_tokens, request.max_output_tokens);
         worker.await.unwrap();
     }
 }

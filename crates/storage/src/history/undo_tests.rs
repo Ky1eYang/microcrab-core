@@ -194,6 +194,66 @@ async fn targeted_undo_sqlite_skips_round_checkpoints_and_redoes_one_step() {
     exact_boundary(journal).await;
 }
 
+#[cfg(feature = "storage-file")]
+#[tokio::test]
+async fn undo_input_crosses_internal_checkpoints_over_legacy_hydration_budget() {
+    use microcrab_session::{NavigationBoundary, context::system::PromptConfig};
+    let root = std::env::temp_dir().join(format!("microcrab-input-undo-{}", uuid::Uuid::new_v4()));
+    let (journal, _) =
+        CreatorJournal::open(root.to_str().unwrap(), "input-undo".into(), true, false)
+            .await
+            .unwrap();
+    let mut context =
+        Context::new("system".into(), vec![], Limits::default().max_context_bytes).unwrap();
+    journal
+        .commit_boundary(recover(&context), NavigationBoundary::InterTurn)
+        .await
+        .unwrap();
+    let before = journal.cursor().await.unwrap();
+    context
+        .admit_user("restore this input", &json!({}))
+        .unwrap();
+    let index = context.items().len() - 1;
+    let input = context.items()[index].clone();
+    let internal_checkpoints = 34;
+    let large_response = "x".repeat(2 * 1024 * 1024);
+    context
+        .append_response(&microcrab_session::protocol::Response {
+            content: large_response,
+            tool_calls: vec![],
+            usage: Default::default(),
+            provider_metadata: None,
+        })
+        .unwrap();
+    for index in 0..internal_checkpoints {
+        let mut checkpoint = recover(&context);
+        checkpoint.prompt_config = Some(PromptConfig {
+            client_prompt: format!("checkpoint {index}"),
+            ..PromptConfig::default()
+        });
+        journal
+            .commit_boundary(checkpoint, NavigationBoundary::Internal)
+            .await
+            .unwrap();
+    }
+    journal
+        .commit_boundary(recover(&context), NavigationBoundary::InterTurn)
+        .await
+        .unwrap();
+    let head = journal.cursor().await.unwrap();
+    assert!(journal.history_available().await.unwrap().undo);
+    let selected = journal
+        .prepare_undo_input_from_context(head.clone(), &context.snapshot().unwrap(), index, &input)
+        .await
+        .unwrap();
+    assert_eq!(journal.cursor().await.as_ref(), Some(&head));
+    assert!(selected.context.items.is_empty());
+    journal.recovered(selected).await.unwrap();
+    assert_eq!(journal.cursor().await.as_ref(), Some(&before));
+    journal.close().await.unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[tokio::test]
 async fn missing_exact_boundary_does_not_remove_earlier_input_or_stage_travel() {
     let (journal, _) = CreatorJournal::open("unused-memory", "input-undo".into(), false, false)
@@ -254,8 +314,9 @@ async fn legacy_commit(journal: &CreatorJournal, recover: Recover) {
         )
         .await
         .unwrap();
-    journal.selection.lock().await.head = Some(cursor.clone());
-    journal.acknowledge(&cursor);
+    let mut selection = journal.selection.lock().await;
+    selection.head = Some(cursor.clone());
+    journal.acknowledge(&cursor, &selection.lineage);
 }
 
 async fn semantic_boundary(journal: CreatorJournal) {
@@ -263,6 +324,7 @@ async fn semantic_boundary(journal: CreatorJournal) {
         AssistantProviderMetadata, Response, ToolCall, ToolCallProviderMetadata, ToolDefinition,
     };
     let tool = ToolDefinition {
+        attachment_types: Vec::new(),
         name: "lookup".into(),
         description: "lookup".into(),
         parameters: json!({"type":"object"}),

@@ -1,7 +1,7 @@
 //! Initial shell output must fit the tool budget without losing retained bytes.
 use crate::execution_fixture;
 use execution_fixture::{Fixture, channel, id};
-use microcrab_host_local::{LocalHost, ShellLimits};
+use microcrab_host_local::{LocalHost, ResourceLimits};
 use microcrab_session::{
     Limits,
     runtime::execution::{ExecutionId, ExecutionStatus, OutputPage},
@@ -24,7 +24,7 @@ fn large_output() -> &'static str {
 #[tokio::test]
 async fn quick_large_terminal_output_yields_bounded_receipt_and_retains_complete_capture() {
     let root = tempfile::tempdir().unwrap();
-    let host = Arc::new(LocalHost::new(root.path(), ShellLimits::default()).unwrap());
+    let host = Arc::new(LocalHost::new(root.path(), ResourceLimits::default()).unwrap());
     let maximum = 1024;
     let fixture = Fixture::new(
         "large-quick-output",
@@ -79,7 +79,7 @@ async fn quick_large_terminal_output_yields_bounded_receipt_and_retains_complete
 #[tokio::test]
 async fn stdin_held_process_survives_observation_and_has_no_execution_deadline() {
     let root = tempfile::tempdir().unwrap();
-    let host = Arc::new(LocalHost::new(root.path(), ShellLimits::default()).unwrap());
+    let host = Arc::new(LocalHost::new(root.path(), ResourceLimits::default()).unwrap());
     let fixture = Fixture::new(
         "no-execution-deadline",
         host,
@@ -149,7 +149,7 @@ mod maintained_guests {
         )
         .unwrap();
         let root = tempfile::tempdir().unwrap();
-        let host = Arc::new(LocalHost::new(root.path(), ShellLimits::default()).unwrap());
+        let host = Arc::new(LocalHost::new(root.path(), ResourceLimits::default()).unwrap());
         let agent = WasmAgent::load(&bytes, WasmLimits::default(), host.clone()).unwrap();
         let shell = if cfg!(windows) { "pwsh" } else { "bash" };
         let runtime = Runtime::new(
@@ -266,7 +266,7 @@ mod maintained_guests {
         let artifact =
             std::fs::read(std::env::var_os("MICROCRAB_UNIVERSAL_WASM").unwrap()).unwrap();
         let root = tempfile::tempdir().unwrap();
-        let host = Arc::new(LocalHost::new(root.path(), ShellLimits::default()).unwrap());
+        let host = Arc::new(LocalHost::new(root.path(), ResourceLimits::default()).unwrap());
         let agent = WasmAgent::load(&artifact, WasmLimits::default(), host.clone()).unwrap();
         let shell = if cfg!(windows) { "pwsh" } else { "bash" };
         let command = if cfg!(windows) {
@@ -373,8 +373,340 @@ mod maintained_guests {
     }
 
     #[tokio::test]
-    #[ignore = "parent gate sets current MICROCRAB_CODING_WASM component path"]
+    #[ignore = "parent gate sets current MICROCRAB_UNIVERSAL_WASM component path"]
     async fn maintained_coding_guest_preserves_retained_terminal_receipt_fields() {
         retained_terminal_guest_receipt("MICROCRAB_CODING_WASM").await;
+    }
+
+    #[tokio::test]
+    #[ignore = "parent gate sets current MICROCRAB_UNIVERSAL_WASM component path"]
+    async fn maintained_universal_inline_json_and_interactive_job_and_cancel_reuses_instance() {
+        verify_maintained_inline_json_and_job_lifecycle(
+            "MICROCRAB_UNIVERSAL_WASM",
+            "execute",
+            "universal-full-lifecycle",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "parent gate sets current MICROCRAB_CODING_WASM component path"]
+    async fn maintained_coding_inline_json_and_interactive_job_and_cancel_reuses_instance() {
+        verify_maintained_inline_json_and_job_lifecycle(
+            "MICROCRAB_CODING_WASM",
+            "build",
+            "coding-full-lifecycle",
+        )
+        .await;
+    }
+
+    async fn verify_maintained_inline_json_and_job_lifecycle(
+        environment: &str,
+        mode: &str,
+        session_id: &str,
+    ) {
+        use microcrab_session::runtime::BuiltinTool;
+        use std::collections::VecDeque;
+
+        struct QueueModel(Mutex<VecDeque<ToolCall>>);
+        #[async_trait]
+        impl Client for QueueModel {
+            async fn complete(
+                &self,
+                _: &Content,
+                _: &dyn Auditor,
+                _: &dyn VariableView,
+                _: CancellationToken,
+            ) -> Result<Response, microcrab_transport::Error> {
+                Ok(Response {
+                    provider_metadata: None,
+                    content: "done".into(),
+                    tool_calls: self.0.lock().unwrap().pop_front().into_iter().collect(),
+                    usage: Default::default(),
+                })
+            }
+        }
+
+        let bytes = std::fs::read(
+            std::env::var_os(environment)
+                .unwrap_or_else(|| panic!("set current {environment} component path")),
+        )
+        .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let host = Arc::new(LocalHost::new(root.path(), ResourceLimits::default()).unwrap());
+        let agent = WasmAgent::load(&bytes, WasmLimits::default(), host.clone()).unwrap();
+        let shell = if cfg!(windows) { "pwsh" } else { "bash" };
+        let mut registrations: Vec<_> = agent
+            .tools()
+            .into_iter()
+            .map(ToolRegistration::Wasm)
+            .collect();
+        registrations.push(ToolRegistration::Builtin(BuiltinTool::Job));
+        let runtime = Runtime::new(
+            registrations,
+            Arc::new(AllowTools::new([shell, "job"])),
+        )
+        .unwrap();
+        let queue = Arc::new(QueueModel(Mutex::new(VecDeque::new())));
+        let session = Session::builder_arc(queue.clone(), runtime)
+            .session_id(session_id)
+            .host(host)
+            .agent(agent.agents()[0].clone())
+            .permissions(PermissionConfig {
+                initialization: Action::Allow,
+                overrides: vec![
+                    Permission {
+                        agent: None,
+                        mode: None,
+                        tool: Some(Matcher::Exact(shell.into())),
+                        args: vec![],
+                        action: Action::Allow,
+                    },
+                    Permission {
+                        agent: None,
+                        mode: None,
+                        tool: Some(Matcher::Exact("job".into())),
+                        args: vec![],
+                        action: Action::Allow,
+                    },
+                ],
+                ..PermissionConfig::default()
+            })
+            .build()
+            .unwrap();
+        session.select_mode(mode).await.unwrap();
+
+        let run_call = |call: ToolCall, prompt: &'static str| {
+            let queue = queue.clone();
+            let session = &session;
+            let cid = call.id.clone();
+            async move {
+                queue.0.lock().unwrap().push_back(call);
+                tokio::time::timeout(Duration::from_secs(15), session.submit(prompt))
+                    .await
+                    .expect("tool call must settle")
+                    .unwrap();
+                session
+                    .messages()
+                    .into_iter()
+                    .rev()
+                    .find_map(|item| match item {
+                        ContentItem::Tool { call_id, content, .. } if call_id == cid => Some(content),
+                        _ => None,
+                    })
+                    .expect("missing tool result in session messages")
+            }
+        };
+
+        // 1. Short command (<= 64 bytes) returns inline Final JSON without creating an execution job.
+        let short_cmd = if cfg!(windows) {
+            "[Console]::Out.Write('short_ok'); [Console]::Error.Write('e')"
+        } else {
+            "printf 'short_ok'; printf 'e' >&2"
+        };
+        let short_out = run_call(
+            ToolCall {
+                provider_metadata: None,
+                id: "short-inline".into(),
+                name: shell.into(),
+                arguments: json!({"command": short_cmd, "yield_ms": 5000}),
+            },
+            "run short",
+        )
+        .await;
+        let short_json: Value = serde_json::from_str(&short_out).unwrap();
+        assert_eq!(short_json["stdout"], "short_ok");
+        assert_eq!(short_json["stderr"], "e");
+        assert_eq!(short_json["exit_code"], 0);
+        assert!(short_json.get("execution_id").is_none());
+
+        // Checkpoint after turn 1 for ordinary conversation Undo/Redo test below.
+        let snap_after_short = session.checkpoint_navigation().await.unwrap();
+
+        // 2. Interactive ProcessJob driven through Job status / write / wait / read / release.
+        let interactive_cmd = if cfg!(windows) {
+            "$line = [Console]::ReadLine(); [Console]::Out.Write(\"GOT:$line\")"
+        } else {
+            "IFS= read -r line; printf 'GOT:%s' \"$line\""
+        };
+        let job_out = run_call(
+            ToolCall {
+                provider_metadata: None,
+                id: "interactive-start".into(),
+                name: shell.into(),
+                arguments: json!({"command": interactive_cmd, "yield_ms": 25}),
+            },
+            "start interactive",
+        )
+        .await;
+        let receipt: Value = serde_json::from_str(&job_out).unwrap();
+        assert_eq!(receipt["status"], "running");
+        let job_handle = receipt["id"].as_str().unwrap().to_owned();
+
+        let status_out = run_call(
+            ToolCall {
+                provider_metadata: None,
+                id: "interactive-status".into(),
+                name: "job".into(),
+                arguments: json!({"id": job_handle, "action": "status"}),
+            },
+            "check status",
+        )
+        .await;
+        assert_eq!(
+            serde_json::from_str::<Value>(&status_out).unwrap()["status"],
+            "running"
+        );
+
+        let _ = run_call(
+            ToolCall {
+                provider_metadata: None,
+                id: "interactive-write".into(),
+                name: "job".into(),
+                arguments: json!({
+                    "id": job_handle,
+                    "action": "write",
+                    "args": {"data": "hello_job\n", "eof": true}
+                }),
+            },
+            "write stdin",
+        )
+        .await;
+
+        let mut wait_revision: Option<u64> = None;
+        let waited = loop {
+            let mut wait_args = json!({"id": job_handle, "action": "wait"});
+            if let Some(rev) = wait_revision {
+                wait_args["args"] = json!({"revision": rev});
+            }
+            let wait_out = run_call(
+                ToolCall {
+                    provider_metadata: None,
+                    id: format!("interactive-wait-{}", wait_revision.unwrap_or(0)),
+                    name: "job".into(),
+                    arguments: wait_args,
+                },
+                "wait interactive",
+            )
+            .await;
+            let waited: Value = serde_json::from_str(&wait_out).unwrap();
+            if waited["execution"]["status"] != "running" {
+                break waited;
+            }
+            wait_revision = waited["revision"].as_u64();
+            assert!(wait_revision.is_some(), "expected revision while running: {waited}");
+        };
+        assert_eq!(waited["execution"]["status"], "succeeded");
+
+        let read_out = run_call(
+            ToolCall {
+                provider_metadata: None,
+                id: "interactive-read".into(),
+                name: "job".into(),
+                arguments: json!({"id": job_handle, "action": "read"}),
+            },
+            "read output",
+        )
+        .await;
+        let read_page: OutputPage = serde_json::from_str(&read_out).unwrap();
+        assert_eq!(channel(&read_page, "stdout"), "GOT:hello_job");
+
+        let rel_out = run_call(
+            ToolCall {
+                provider_metadata: None,
+                id: "interactive-release".into(),
+                name: "job".into(),
+                arguments: json!({"id": job_handle, "action": "release"}),
+            },
+            "release job",
+        )
+        .await;
+        assert_eq!(
+            serde_json::from_str::<Value>(&rel_out).unwrap()["output_availability"],
+            "released"
+        );
+
+        // 3. Mid-job cancellation of ProcessJob leaves the retained guest instance reusable.
+        let sleep_cmd = if cfg!(windows) {
+            "Start-Sleep -Seconds 30"
+        } else {
+            "sleep 30"
+        };
+        let sleep_out = run_call(
+            ToolCall {
+                provider_metadata: None,
+                id: "cancel-start".into(),
+                name: shell.into(),
+                arguments: json!({"command": sleep_cmd, "yield_ms": 25}),
+            },
+            "start sleep",
+        )
+        .await;
+        let sleep_receipt: Value = serde_json::from_str(&sleep_out).unwrap();
+        let sleep_handle = sleep_receipt["id"].as_str().unwrap().to_owned();
+        let _ = run_call(
+            ToolCall {
+                provider_metadata: None,
+                id: "cancel-job".into(),
+                name: "job".into(),
+                arguments: json!({"id": sleep_handle, "action": "cancel"}),
+            },
+            "cancel job",
+        )
+        .await;
+        let sleep_id = ExecutionId(sleep_receipt["execution_id"].as_u64().unwrap());
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if !session.executions().get(sleep_id).unwrap().status.is_pending() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let rel_cancel_out = run_call(
+            ToolCall {
+                provider_metadata: None,
+                id: "release-cancelled".into(),
+                name: "job".into(),
+                arguments: json!({"id": sleep_handle, "action": "release"}),
+            },
+            "release cancelled job",
+        )
+        .await;
+        assert_eq!(
+            serde_json::from_str::<Value>(&rel_cancel_out).unwrap()["output_availability"],
+            "released"
+        );
+
+        // Next same-epoch call must succeed cleanly on the retained instance.
+        let after_cmd = if cfg!(windows) {
+            "[Console]::Out.Write('after_cancel_ok')"
+        } else {
+            "printf 'after_cancel_ok'"
+        };
+        let after_out = run_call(
+            ToolCall {
+                provider_metadata: None,
+                id: "after-cancel".into(),
+                name: shell.into(),
+                arguments: json!({"command": after_cmd, "yield_ms": 5000}),
+            },
+            "run after cancel",
+        )
+        .await;
+        let after_json: Value = serde_json::from_str(&after_out).unwrap();
+        assert_eq!(after_json["stdout"], "after_cancel_ok");
+
+        // 4. Ordinary conversation Undo/Redo on Universal Session.
+        let snap_after_cancel = session.checkpoint_navigation().await.unwrap();
+        let full_count = session.messages().len();
+        session.recover(snap_after_short).await.unwrap();
+        assert!(session.messages().len() < full_count);
+        session.recover(snap_after_cancel).await.unwrap();
+        assert_eq!(session.messages().len(), full_count);
+
+        session.close().await.unwrap();
     }
 }

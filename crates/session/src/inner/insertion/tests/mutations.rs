@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::Semaphore;
 
 #[test]
-fn pending_cas_budget_order_normalization_and_incarnation_are_atomic() {
+fn pending_cas_preserves_large_input_order_and_incarnation() {
     let port = crate::admission::inbox::Inbox::default();
     let token = port.state.lock().unwrap().snapshot().inbox_id;
     assert_ne!(
@@ -44,18 +44,13 @@ fn pending_cas_budget_order_normalization_and_incarnation_are_atomic() {
         inbox.remove(&token, first.id, 0),
         Err(Error::PendingInput(Rejection::RevisionConflict))
     ));
+    let large = SessionInput::text("x".repeat(1024 * 1024 + 1));
+    let expanded = inbox
+        .update(&token, first.id, 1, Some(large.clone()), None)
+        .unwrap();
+    assert_eq!(expanded.input, large);
+    assert_eq!(expanded.revision, 2);
     let before = serde_json::to_value(inbox.snapshot()).unwrap();
-    assert!(
-        inbox
-            .update(
-                &token,
-                first.id,
-                1,
-                Some(SessionInput::text("x".repeat(1024 * 1024))),
-                None
-            )
-            .is_err()
-    );
     let mut invalid = SessionInput::text("invalid variables");
     invalid
         .variables
@@ -63,21 +58,21 @@ fn pending_cas_budget_order_normalization_and_incarnation_are_atomic() {
         .insert("session".into(), serde_json::json!({}));
     assert!(
         inbox
-            .update(&token, first.id, 1, Some(invalid), None)
+            .update(&token, first.id, expanded.revision, Some(invalid), None)
             .is_err()
     );
     assert_eq!(serde_json::to_value(inbox.snapshot()).unwrap(), before);
     assert!(matches!(
-        inbox.remove("stale-incarnation", first.id, 1),
+        inbox.remove("stale-incarnation", first.id, expanded.revision),
         Err(Error::PendingInput(Rejection::InboxChanged))
     ));
     let noop = inbox
-        .update(&token, first.id, 1, None, Some(Mode::Queue))
+        .update(&token, first.id, expanded.revision, None, Some(Mode::Queue))
         .unwrap();
-    assert_eq!(noop.revision, 2);
+    assert_eq!(noop.revision, expanded.revision + 1);
     inbox.active = true;
     let steer = inbox
-        .update(&token, first.id, 2, None, Some(Mode::Steer))
+        .update(&token, first.id, noop.revision, None, Some(Mode::Steer))
         .unwrap();
     assert_eq!(steer.mode, Mode::Steer);
     inbox.end_turn(false);
@@ -88,7 +83,7 @@ fn pending_cas_budget_order_normalization_and_incarnation_are_atomic() {
     ));
     let bytes = inbox.snapshot().used_bytes;
     let removed = inbox.remove(&token, first.id, steer.revision + 1).unwrap();
-    assert_eq!(removed.input, SessionInput::text("edited"));
+    assert_eq!(removed.input, large);
     assert!(inbox.snapshot().used_bytes < bytes);
     assert_eq!(inbox.snapshot().items[0].id, second);
 }
@@ -259,7 +254,7 @@ async fn next_turn_and_step_claim_before_host_io_reject_stale_edits_and_release_
 }
 
 #[test]
-fn shared_inbox_admission_rejects_before_identity_or_retention_mutation() {
+fn invalid_variable_writes_leave_inbox_identity_and_retention_unchanged() {
     let mut inbox = crate::admission::inbox::InboxState::default();
     let before = serde_json::to_value(inbox.snapshot()).unwrap();
     let mut invalid = SessionInput::text("invalid custom write");
@@ -268,14 +263,10 @@ fn shared_inbox_admission_rejects_before_identity_or_retention_mutation() {
         .set
         .insert("session".into(), serde_json::json!(1));
     assert!(inbox.enqueue(invalid, false).is_err());
-    let error = inbox
-        .enqueue(SessionInput::text("x".repeat(1024 * 1024)), false)
-        .unwrap_err();
-    let Error::Limit(limit) = error else {
-        panic!("expected inbox retention limit")
-    };
-    assert_eq!(limit.kind, crate::LimitKind::InboxBytes);
-    assert!(!limit.is_pre_effect());
+    let mut overlapping = SessionInput::text("overlapping custom write");
+    overlapping.variables.set.insert("custom".into(), serde_json::json!(1));
+    overlapping.variables.remove.push("custom".into());
+    assert!(inbox.enqueue(overlapping, false).is_err());
     assert_eq!(serde_json::to_value(inbox.snapshot()).unwrap(), before);
     inbox.enqueue("first accepted".into(), false).unwrap();
     assert_eq!(inbox.snapshot().items[0].id, 1);

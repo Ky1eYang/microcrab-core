@@ -12,24 +12,27 @@ storage-sqlite = ["microcrab-storage/storage-sqlite"]
 
 [dependencies]
 async-trait.workspace = true
-futures-util.workspace = true
 serde.workspace = true
-serde_json = { workspace = true, features = ["preserve_order"] }
+serde_json = { workspace = true, features = ["float_roundtrip", "preserve_order", "unbounded_depth"] }
+tempfile = "3"
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 uuid.workspace = true
-microcrab-session = { path = "../session" }
-microcrab-storage = { path = "../storage", default-features = false }
+microcrab-session = { workspace = true, features = ["wasm"] }
+microcrab-storage.workspace = true
 microcrab-protocol.workspace = true
 microcrab-permission.workspace = true
 microcrab-host-api.workspace = true
 microcrab-agent-types.workspace = true
 microcrab-auditor.workspace = true
 microcrab-transport.workspace = true
-sha2 = "0.10.9"
+sha2.workspace = true
 
 [dev-dependencies]
+futures-util.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 microcrab-host-local.workspace = true
-tempfile = "3"
+
+[lints]
+workspace = true

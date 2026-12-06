@@ -1,15 +1,16 @@
 //! Filesystem primitives. Paths belong to the executing backend's namespace.
-use crate::types::{ErrorCategory, HandleId, HostError, OpContext, Result};
+use crate::types::{BoxStream, ErrorCategory, HandleId, HostError, OpContext, Result};
 use async_trait::async_trait;
 use bytes::Bytes;
+use futures_util::stream;
 use std::{
     path::{Path, PathBuf},
     time::SystemTime,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct FileHandle(pub HandleId);
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct OpenOptions {
     pub read: bool,
     pub write: bool,
@@ -18,7 +19,7 @@ pub struct OpenOptions {
     pub append: bool,
     pub exclusive: bool,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum FileKind {
     File,
     Directory,
@@ -31,19 +32,56 @@ pub struct FileMeta {
     pub size: u64,
     pub modified: Option<SystemTime>,
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DirEntry {
     pub name: String,
     pub kind: FileKind,
 }
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ListOptions {
     pub recursive: bool,
     pub include_hidden: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depth: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ListBatchEntry {
+    pub root_index: u32,
+    pub name: String,
+    pub kind: FileKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ListStreamBatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<HandleId>,
+    pub entries: Vec<ListBatchEntry>,
+    pub eof: bool,
 }
 
 #[async_trait]
 pub trait FsApi: Send + Sync {
+    /// Whether this Host supports bounded ordinary-file delivery. Availability
+    /// grants no path authority.
+    fn supports_file_read(&self) -> bool {
+        false
+    }
+
+    /// Open one ordinary file under the Host's existing path policy and deliver
+    /// it through EOF in bounded chunks. The destination owns publication and
+    /// may receive a prefix on error. Completion confirms source retirement.
+    /// Dropping the call requests cancellation, and the Host owns cleanup.
+    async fn read_file_into(
+        &self,
+        ctx: &OpContext,
+        _path: &Path,
+        _output: &mut (dyn tokio::io::AsyncWrite + Unpin + Send),
+    ) -> Result<()> {
+        ctx.check()?;
+        Err(HostError::unsupported_known("filesystem.read-file-into"))
+    }
+
     async fn stat(&self, _ctx: &OpContext, _path: &Path) -> Result<FileMeta> {
         Err(HostError::unsupported_known("filesystem.stat"))
     }
@@ -54,6 +92,35 @@ pub trait FsApi: Send + Sync {
         _options: ListOptions,
     ) -> Result<Vec<DirEntry>> {
         Err(HostError::unsupported_known("filesystem.list"))
+    }
+    async fn list_stream(
+        &self,
+        ctx: &OpContext,
+        paths: Vec<PathBuf>,
+        options: ListOptions,
+        batch_size: usize,
+    ) -> Result<BoxStream<Vec<ListBatchEntry>>> {
+        ctx.check()?;
+        let batch_size = batch_size.clamp(1, 512);
+        let mut all = Vec::new();
+        for (idx, path) in paths.into_iter().enumerate() {
+            ctx.check()?;
+            let root_index = u32::try_from(idx).map_err(|_| {
+                HostError::known(ErrorCategory::Io, "too many list_stream roots")
+            })?;
+            for entry in self.list(ctx, &path, options).await? {
+                all.push(ListBatchEntry {
+                    root_index,
+                    name: entry.name,
+                    kind: entry.kind,
+                });
+            }
+        }
+        let chunks: Vec<Result<Vec<ListBatchEntry>>> = all
+            .chunks(batch_size)
+            .map(|chunk| Ok(chunk.to_vec()))
+            .collect();
+        Ok(Box::pin(stream::iter(chunks)))
     }
     /// Open handles inherit context cancellation; the backend closes them even if
     /// an owning operation future is dropped. Owner/kind/liveness are validated.

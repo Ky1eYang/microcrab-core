@@ -2,7 +2,7 @@
 use super::{ToolContext, ToolOutput};
 use crate::Error;
 use crate::policy::Permission;
-use crate::state::communication::{AgentId, reply::MAX_CHUNK_BYTES, turn::AdmittedDialogueTurn};
+use crate::state::communication::{AgentId, turn::AdmittedDialogueTurn};
 use async_trait::async_trait;
 use microcrab_protocol::{ToolCall, ToolDefinition};
 use serde::Deserialize;
@@ -41,12 +41,6 @@ impl DialogueReplyRequest {
                 "reply requires the exact eight-digit lowercase dialogue id and nonblank message",
             ));
         }
-        crate::budget::check(
-            crate::LimitKind::DialogueReplyBytes,
-            result.message.len(),
-            MAX_CHUNK_BYTES,
-        )
-        .map_err(|error| invalid_arguments(&error.to_string()))?;
         Ok(result)
     }
 }
@@ -63,13 +57,13 @@ fn invalid_arguments(reason: &str) -> Error {
     );
     diagnostic.reason = Some(SafeDiagnosticReason::new(reason));
     diagnostic.effects = EffectKnowledge::NotStarted;
-    Error::Diagnostic(diagnostic)
+    Error::diagnostic(diagnostic)
 }
 
-/// Bounded append coordinates, passed to the pure formatter for preflight.
+/// Exact append coordinates, passed to the pure formatter for preflight.
 pub struct DialogueReplyPosition {
     dialogue_id: String,
-    chunk_index: u32,
+    chunk_index: u64,
     is_final: bool,
 }
 
@@ -90,7 +84,7 @@ impl DialogueReplyPosition {
     pub fn dialogue_id(&self) -> &str {
         &self.dialogue_id
     }
-    pub fn chunk_index(&self) -> u32 {
+    pub fn chunk_index(&self) -> u64 {
         self.chunk_index
     }
     pub fn is_final(&self) -> bool {
@@ -280,7 +274,7 @@ impl DialogueReplyInvocation {
     pub(crate) fn prepare_receipt(
         &self,
         dialogue_id: String,
-        chunk_index: u32,
+        chunk_index: u64,
         is_final: bool,
         limit: usize,
     ) -> Result<(DialogueReplyPosition, String), Error> {

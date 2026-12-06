@@ -1,11 +1,13 @@
 //! Read-only projections of the verified durable audit chain.
-use super::recorder::{FORMAT, canonical, error, hash, json_error, valid_hash};
+use super::recorder::{
+    FORMAT, canonical, error, hash, io_error, json_error, storage_error, valid_hash,
+};
 use microcrab_auditor::AuditorError;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
-    io::{BufRead, BufReader, Read},
+    io::{BufRead, BufReader, ErrorKind},
     sync::Arc,
 };
 
@@ -459,7 +461,7 @@ pub fn query_attempt_metadata(
     query_mode(&directory.into(), selector, false, true, None)
 }
 /// Main-attempt metadata from the immutable selected request ancestry only.
-/// The ordinary scan, ancestry and response limits apply; no provider bodies escape.
+/// This projection retains its selection and ancestry budgets and omits provider bodies.
 pub fn query_selected_attempt_metadata(
     directory: impl Into<microcrab_storage::audit::AuditSource>,
     request_head: &str,
@@ -608,7 +610,7 @@ fn query_mode(
             && selector.history_head.is_none()
             && selector.tool_call_id.is_none()
     });
-    let file = directory.reader().map_err(|err| error(err.to_string()))?;
+    let file = directory.reader().map_err(storage_error)?;
     let Some(file) = file else {
         return Ok(AuditQueryResult {
             status: AuditStatus::Missing,
@@ -646,20 +648,18 @@ fn query_mode(
     let mut legacy = LegacyLifecycle::default();
     loop {
         let mut bytes = vec![];
-        reader
-            .by_ref()
-            .take(64 * 1024 * 1024 + 1)
-            .read_until(b'\n', &mut bytes)
-            .map_err(|_| error("audit read failed"))?;
-        if bytes.is_empty() {
-            break;
-        }
-        if bytes.len() > 64 * 1024 * 1024 {
-            return Err(error("audit record budget exceeded"));
-        }
-        if !bytes.ends_with(b"\n") {
-            incomplete_tail = true;
-            break;
+        match reader.read_until(b'\n', &mut bytes) {
+            Ok(0) => break,
+            Ok(_) if bytes.ends_with(b"\n") => {}
+            Ok(_) => {
+                incomplete_tail = true;
+                break;
+            }
+            Err(source) if source.kind() == ErrorKind::UnexpectedEof => {
+                incomplete_tail = true;
+                break;
+            }
+            Err(source) => return Err(io_error(source)),
         }
         let mut row: Value =
             serde_json::from_slice(&bytes).map_err(|_| error("invalid audit JSON"))?;
@@ -821,7 +821,7 @@ fn query_mode(
     }) = selected_branch
     {
         if let Some(ancestry) = history_ancestry {
-            if ancestry.len() > 4096 || ancestry.first().map(String::as_str) != history_head {
+            if ancestry.first().map(String::as_str) != history_head {
                 return Err(error("invalid selected Journal ancestry"));
             }
             for head in ancestry {
@@ -850,9 +850,6 @@ fn query_mode(
                 // A duplicate root is not an ambiguous provider invocation.
                 if !branch_requests.insert(id.clone()) {
                     break;
-                }
-                if branch_requests.len() > 4096 {
-                    return Err(error("selected audit ancestry budget exceeded"));
                 }
                 let Some(data) = index.get(id.as_str()) else {
                     selected_ancestry_complete = false;
@@ -1006,7 +1003,7 @@ fn query_mode(
         let mut next = selector.request_hash.clone();
         let mut visited = HashSet::new();
         while let Some(id) = next {
-            if !visited.insert(id.clone()) || visited.len() > 4096 {
+            if !visited.insert(id.clone()) {
                 return Err(error("audit ancestry budget exceeded"));
             }
             let measured = completed
@@ -1026,9 +1023,6 @@ fn query_mode(
     }
     let mut attempts = vec![];
     let mut timeline = vec![];
-    let mut response_bytes = serde_json::to_vec(&stages)
-        .map_err(|_| error("audit stages serialization failed"))?
-        .len();
     if internal {
         for (id, number, data) in &effective {
             if (selected_branch.is_some() && !branch_requests.contains(id))
@@ -1040,11 +1034,6 @@ fn query_mode(
                     .is_some_and(|head| data["history_head"].as_str() != Some(head.as_str()))
             {
                 continue;
-            }
-            if timeline.len() >= 256 {
-                return Err(error(
-                    "audit timeline budget exceeded; select an exact history head",
-                ));
             }
             let (started_at_ms, ended_at_ms) = timing.get(id).copied().unwrap_or_default();
             let row = AuditTimeline {
@@ -1063,14 +1052,8 @@ fn query_mode(
                     .then_some("cancelled"),
                 history_head: text(data, "history_head"),
             };
-            response_bytes += serde_json::to_vec(&row)
-                .map_err(|_| error("audit timeline serialization failed"))?
-                .len();
             timeline.push(row);
         }
-    }
-    if response_bytes > 32 * 1024 * 1024 {
-        return Err(error("audit response budget exceeded"));
     }
     for (id, number, data) in &effective {
         if (selected_branch.is_some()
@@ -1189,27 +1172,6 @@ fn query_mode(
             .flatten()
             .filter(|ids| ids.is_array())
             .cloned();
-        response_bytes += wire.as_ref().map_or(0, String::len)
-            + current.as_ref().map_or(0, String::len)
-            + baseline.as_ref().map_or(0, String::len)
-            + delta.as_ref().map_or(0, String::len)
-            + tools.as_ref().map_or(0, |v| v.to_string().len())
-            + frozen_tools.as_ref().map_or(0, |v| v.to_string().len())
-            + protected_tool_call_ids
-                .as_ref()
-                .map_or(0, |v| v.to_string().len());
-        if response_bytes > 32 * 1024 * 1024
-            || attempts.len()
-                >= if selected_branch.is_some_and(|branch| branch.display_turns.is_some()) {
-                    4096
-                } else {
-                    256
-                }
-        {
-            return Err(error(
-                "audit response budget exceeded; select immutable request identity",
-            ));
-        }
         let terminal = completed.get(id);
         // Detail uses the terminal already bound to this attempt and filtered by
         // the same selectors and ancestry as the sent request. No summaries or
@@ -1242,22 +1204,6 @@ fn query_mode(
         let baseline_usage = base.and_then(|id| completed.get(id)).and_then(persisted_usage)
             .or_else(|| if parent.is_none() { Some(serde_json::json!({"input_tokens":0,"cache_read_tokens":0,"cache_write_tokens":0,"output_tokens":0,"total_tokens":0})) } else { None });
         let token_delta = token_delta(usage.as_ref(), baseline_usage.as_ref());
-        // Charge the JSON-escaped response evidence to the existing detail cap.
-        response_bytes += serde_json::to_vec(&(
-            &response,
-            response_raw,
-            response_complete,
-            response_status,
-            response_content_type,
-            &usage,
-            &baseline_usage,
-            &token_delta,
-        ))
-        .map_err(|_| error("audit response evidence serialization failed"))?
-        .len();
-        if response_bytes > 32 * 1024 * 1024 {
-            return Err(error("audit response budget exceeded"));
-        }
         attempts.push(AuditAttempt {
             request_hash: id.clone(),
             sequence: *number,
@@ -1374,11 +1320,13 @@ fn query_mode(
     })
 }
 
+type LegacyTerminal = (u64, u64, u64, Option<u64>, Option<u64>, &'static str);
+
 #[derive(Default)]
 struct LegacyLifecycle {
     different_authority: bool,
     prepared: Option<(u64, u64, u64, Option<u64>)>,
-    terminal: Option<(u64, u64, u64, Option<u64>, Option<u64>, &'static str)>,
+    terminal: Option<LegacyTerminal>,
 }
 impl LegacyLifecycle {
     fn observe(&mut self, sequence: u64, data: &Value, record: &Value, selector: &AuditQuery) {

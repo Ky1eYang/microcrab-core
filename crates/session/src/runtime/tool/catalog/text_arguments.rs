@@ -51,7 +51,9 @@ fn walk(
                 _ => None,
             },
             Some("integer") => serde_json::from_str::<Value>(text).ok().filter(|v| {
-                (v.as_i64().is_some() || v.as_u64().is_some()) && v.to_string() == text
+                let is_int = v.as_i64().is_some() || v.as_u64().is_some();
+                let rendered = v.to_string();
+                is_int && rendered == text
             }),
             _ => None,
         };

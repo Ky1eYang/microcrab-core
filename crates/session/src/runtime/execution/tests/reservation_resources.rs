@@ -28,7 +28,7 @@ async fn reserved_execution_cannot_replace_primary_buffer_or_cleanup_receipts() 
                 }
                 "cleanup" => {
                     let (_, receipt) = watch::channel(Some(Ok(())));
-                    entry.cleanup = Some(receipt);
+                    entry.cleanup = Some(CleanupAttempts::new(receipt));
                 }
                 _ => unreachable!(),
             }
@@ -59,6 +59,53 @@ async fn reserved_execution_cannot_replace_primary_buffer_or_cleanup_receipts() 
         registry.close().await.unwrap();
     }
 }
+#[tokio::test]
+async fn missing_worker_completion_carries_no_cleanup_witness() {
+    let registry = ExecutionRegistry::new(Limits::default());
+    let mut handle = registry
+        .start(row(), CancellationToken::new(), |_| async {
+            Ok(ToolOutput::text("must not run"))
+        })
+        .unwrap();
+    let worker = registry.state.lock().unwrap().entries
+        .get_mut(&handle.id).unwrap().worker.take().unwrap();
+    worker.abort();
+    assert!(worker.await.unwrap_err().is_cancelled());
+    let (result, cleanup_unacknowledged) = handle.wait_output().await;
+    assert!(matches!(result, Err(Error::Closed)));
+    assert_eq!(cleanup_unacknowledged, None);
+    handle.detach();
+    registry.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn lost_cleanup_ack_is_observed_without_releasing_again() {
+    let registry = ExecutionRegistry::new(Limits::default());
+    let controller_token = CancellationToken::new();
+    let owner = Arc::new(super::super::CancellationController::new(controller_token.clone()));
+    let (sender, receiver) = watch::channel(None);
+    let worker_registry = registry.clone();
+    let mut handle = registry
+        .start(row(), CancellationToken::new(), move |progress| async move {
+            progress.retain_cleanup(owner)?;
+            worker_registry.state.lock().unwrap().entries
+                .get_mut(&progress.execution_id()).unwrap().cleanup = Some(CleanupAttempts::new(receiver));
+            drop(sender);
+            Err(Error::tool("tool returned an ordinary error"))
+        })
+        .unwrap();
+    handle.activate().unwrap();
+    let (result, cleanup_unacknowledged) = handle.wait_output().await;
+    assert!(matches!(result, Err(Error::Tool(_))));
+    assert_eq!(cleanup_unacknowledged, Some(true));
+    assert_eq!(registry.get(handle.id).unwrap().status, ExecutionStatus::Interrupted);
+    assert!(!controller_token.is_cancelled());
+    registry.release(handle.id, CancellationToken::new()).await.unwrap();
+    assert!(controller_token.is_cancelled());
+    handle.detach();
+    registry.close().await.unwrap();
+}
+
 #[tokio::test]
 async fn reserved_execution_transfers_subordinate_cleanup_without_replacing_it() {
     let registry = ExecutionRegistry::new(Limits::default());

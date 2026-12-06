@@ -10,6 +10,7 @@ pub struct Sleep;
 impl Sleep {
     pub fn definition() -> ToolDefinition {
         ToolDefinition {
+            attachment_types: Vec::new(),
             name: "sleep".into(),
             description: "Wait asynchronously and interruptibly for a duration or another execution's change, without consuming output. Returns success, cancelled, elapsed_ms and reason. Prefer job wait for a particular execution.".into(),
             parameters: json!({

@@ -1,5 +1,5 @@
 use super::*;
-use microcrab_host_api::{ErrorCategory, FailureReason, HostError};
+use microcrab_host_api::{ErrorCategory, ErrorReason, HostError};
 use microcrab_host_protocol::{ErrorCode, HostCause, WireError};
 
 #[test]
@@ -27,7 +27,7 @@ fn wire_causes_keep_closed_distinctions_and_sanitize_concrete_details() {
         assert_eq!(result.public_reason(), expected.as_deref());
         let reason = result.public_reason().unwrap();
         assert!(!reason.contains("[redacted]]"));
-        let repeated = FailureReason::from(reason);
+        let repeated = ErrorReason::from(reason);
         assert_eq!(repeated.public_reason(), Some(reason));
         assert!(!format!("{result:?}").contains("private-host-secret"));
     }
@@ -104,7 +104,7 @@ fn native_conversion_keeps_all_closed_distinctions_and_opaque_reasons() {
         let result = error.into_host_error();
         assert_eq!(result.public_reason, expected);
     }
-    let opaque = ToolError::Worker(FailureReason::from("private-host-secret"));
+    let opaque = ToolError::Worker(ErrorReason::from("private-host-secret"));
     assert_eq!(
         opaque.into_host_error().public_reason.as_deref(),
         Some("private-host-secret")

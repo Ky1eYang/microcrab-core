@@ -27,6 +27,9 @@ mod process_shell;
 mod runtime;
 #[path = "shell_initial_output.rs"]
 mod shell_initial_output;
+#[cfg(feature = "wasm")]
+#[path = "stream_job_session.rs"]
+mod stream_job_session;
 #[path = "tool_argument_rewrite.rs"]
 mod tool_argument_rewrite;
 #[path = "variable_injection.rs"]

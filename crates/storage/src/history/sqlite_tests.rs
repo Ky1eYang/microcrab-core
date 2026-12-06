@@ -3,6 +3,112 @@ use microcrab_session::{Limits, SessionState, context::Context};
 use serde_json::json;
 
 #[tokio::test]
+#[ignore = "requires an isolated SQLite and WAL copy and its Session identity"]
+async fn protected_copy_cold_head() {
+    use sha2::{Digest, Sha256};
+    use std::path::Path;
+
+    fn hash(path: &Path) -> std::io::Result<[u8; 32]> {
+        let mut digest = Sha256::new();
+        std::io::copy(&mut std::fs::File::open(path)?, &mut digest)?;
+        Ok(digest.finalize().into())
+    }
+
+    let database = std::env::var_os("MICROCRAB_CASE_DATABASE")
+        .map(std::path::PathBuf::from)
+        .expect("set the isolated copy path");
+    let target = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(3)
+        .expect("storage belongs to the project workspace")
+        .join("target")
+        .canonicalize()
+        .expect("resolve the project output directory");
+    let database = database.canonicalize().expect("resolve the isolated copy");
+    let relative = database.strip_prefix(&target).expect("copy must be under target");
+    let case = relative.components().next().and_then(|part| part.as_os_str().to_str());
+    assert!(case.is_some_and(|name| name.starts_with("v0420-saved-session-")));
+    assert!(database.file_name().is_some_and(|name| name == "storage.sqlite"));
+    let wal = database.with_extension("sqlite-wal");
+    assert!(wal.is_file());
+    assert!(wal.canonicalize().is_ok_and(|path| path == wal));
+    let shm = database.with_extension("sqlite-shm");
+    if std::fs::symlink_metadata(&shm).is_ok() {
+        assert!(shm.canonicalize().is_ok_and(|path| path == shm));
+    }
+
+    let session = std::env::var("MICROCRAB_CASE_SESSION").expect("set the selected Session");
+    let fingerprints = || (hash(&database).ok(), hash(&wal).ok());
+    let before = fingerprints();
+    assert!(before.0.is_some() && before.1.is_some());
+    let first = SqliteJournal::inspect_head(&database, session.clone()).await;
+    let second = SqliteJournal::inspect_head(&database, session.clone()).await;
+    assert!(fingerprints() == before, "SQLite or WAL bytes changed");
+    let first = first.ok().flatten().expect("first verified head unavailable");
+    let second = second.ok().flatten().expect("second verified head unavailable");
+    assert!(first.cursor.session_id == session);
+    assert!(first.checkpoint.session_id == session);
+    assert!(first.cursor == second.cursor && first.parent == second.parent);
+    assert!(canonical_bytes(&first.checkpoint).ok().zip(canonical_bytes(&second.checkpoint).ok())
+        .is_some_and(|(first, second)| first == second));
+
+    match (std::env::var("MICROCRAB_CASE_CHECKPOINT"), std::env::var("MICROCRAB_CASE_EPOCH")) {
+        (Ok(checkpoint), Ok(epoch)) => {
+            assert!(first.cursor.checkpoint_id == checkpoint, "independent checkpoint differs");
+            assert!(epoch.parse().ok() == Some(first.cursor.epoch), "independent epoch differs");
+        }
+        (Err(std::env::VarError::NotPresent), Err(std::env::VarError::NotPresent)) => {}
+        _ => panic!("supply both independent cursor fields together"),
+    }
+}
+
+#[tokio::test]
+async fn sqlite_checkpoint_frames_reopen_at_a_lower_cap_and_detect_missing_rows() {
+    let directory = root();
+    let path = directory.join("store.sqlite");
+    let legacy_path = directory.join("legacy.sqlite");
+    let mut body = checkpoint(0, "first");
+    body.session_id = format!("session{}", "\u{1}".repeat(800));
+    body.recover.context.system = "Large checkpoint 🦀\n".repeat(2048);
+    let session = body.session_id.clone();
+    let expected = canonical_bytes(&body).unwrap();
+    let legacy = SqliteJournal::open(&legacy_path, session.clone()).await.unwrap();
+    let options = JournalOptions { max_frame_bytes: 4096 };
+    let journal = SqliteJournal::open_with_options(&path, session.clone(), options).await.unwrap();
+    let cursor = legacy.commit(None, body.clone()).await.unwrap();
+    assert_eq!(journal.commit(None, body).await.unwrap(), cursor);
+    legacy.close().await.unwrap();
+    journal.close().await.unwrap();
+    for path in [&path, &legacy_path] {
+        let history = SqliteJournal::open_with_options(path, session.clone(), JournalOptions { max_frame_bytes: 1024 }).await.unwrap();
+        let restored = history.restore(RestoreTarget::Head).await.unwrap();
+        assert_eq!(restored.cursor, cursor);
+        assert_eq!(canonical_bytes(&restored.checkpoint).unwrap(), expected);
+        history.close().await.unwrap();
+    }
+
+    let connection = rusqlite::Connection::open(&path).unwrap();
+    for kind in ["node", "cursor", "payload"] {
+        let (count, largest): (i64, usize) = connection.query_row(
+            "SELECT count(*), max(length(body)) FROM journal_record_fragments WHERE session_id=?1 AND kind=?2",
+            rusqlite::params![session, kind],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert!(count > 1, "{kind}");
+        assert!(largest <= options.max_frame_bytes, "{kind}");
+    }
+    let changed = connection.execute(
+        "DELETE FROM journal_record_fragments WHERE session_id=?1 AND kind='payload' AND ordinal=1",
+        [&session],
+    ).unwrap();
+    assert_eq!(changed, 1);
+    drop(connection);
+    assert!(SqliteJournal::open(&path, session.clone()).await.is_err());
+    assert_eq!(SqliteJournal::inspect_cursor(&path, session).await.unwrap(), Some(cursor));
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
 async fn sqlite_request_heads_retain_compaction_epochs_and_exclude_siblings() {
     let directory = root();
     let path = directory.join("store.sqlite");
@@ -140,12 +246,19 @@ async fn sqlite_ancestry_inspection_is_read_only_and_rejects_missing_or_foreign_
         vec![b.checkpoint_id.clone(), a.checkpoint_id.clone()]
     );
     // A valid own node can still reference a retained node from another Session.
+    use super::incremental::Checkpoint;
     let mut foreign = checkpoint(0, "foreign");
     foreign.session_id = "foreign-session".into();
-    let foreign = HistoryNode::new(None, foreign);
-    let foreign_id = foreign.id().unwrap();
-    let child = HistoryNode::new(Some(foreign_id.clone()), checkpoint(0, "foreign-parent"));
+    let (node, _) = Checkpoint::encode(None, &foreign).unwrap();
+    let foreign_id = node.id().unwrap();
+    let foreign_cursor = node.cursor(foreign_id.clone());
+    let (child, _) = Checkpoint::encode(
+        Some((&foreign_cursor, &foreign, node.replay())),
+        &checkpoint(0, "foreign-parent"),
+    )
+    .unwrap();
     let child_id = child.id().unwrap();
+    let foreign = node;
     let connection = rusqlite::Connection::open(&database).unwrap();
     for (id, node) in [(&foreign_id, &foreign), (&child_id, &child)] {
         connection
@@ -171,43 +284,27 @@ async fn sqlite_ancestry_inspection_is_read_only_and_rejects_missing_or_foreign_
             .await
             .is_err()
     );
-    assert_eq!(
-        journal.restore(RestoreTarget::Head).await.unwrap().cursor,
-        b
-    );
+    assert!(journal.restore(RestoreTarget::Head).await.is_err());
     journal.close().await.unwrap();
 }
 
 #[tokio::test]
-async fn sqlite_nodes_match_memory_hashes_and_branch_travel_survives_reopen() {
+async fn sqlite_nodes_match_canonical_hashes_and_branch_travel_survives_reopen() {
     let root = root();
     let database = root.join("store.sqlite");
     let sqlite = SqliteJournal::open(&database, "session-1".into())
         .await
         .unwrap();
-    let memory = MemoryJournal::default();
-    let a = sqlite.commit(None, checkpoint(0, "a")).await.unwrap();
-    assert_eq!(
-        a.checkpoint_id,
-        crate::history::dedup::split_v5(None, &checkpoint(0, "a"))
-            .unwrap()
-            .0
-            .id()
-            .unwrap()
-    );
-    let b = sqlite
-        .commit(Some(a.clone()), checkpoint(1, "b"))
-        .await
-        .unwrap();
-    assert_eq!(
-        b.checkpoint_id,
-        crate::history::dedup::split_v5(Some(a.checkpoint_id.clone()), &checkpoint(1, "b"))
-            .unwrap()
-            .0
-            .id()
-            .unwrap()
-    );
-    let _ = memory;
+    use super::incremental::Checkpoint;
+    let original = checkpoint(0, "a");
+    let (baseline, _) = Checkpoint::encode(None, &original).unwrap();
+    let a = sqlite.commit(None, original.clone()).await.unwrap();
+    assert_eq!(a.checkpoint_id, baseline.id().unwrap());
+    let second = checkpoint(1, "b");
+    let (next_epoch, _) =
+        Checkpoint::encode(Some((&a, &original, baseline.replay())), &second).unwrap();
+    let b = sqlite.commit(Some(a.clone()), second).await.unwrap();
+    assert_eq!(b.checkpoint_id, next_epoch.id().unwrap());
     assert!(
         sqlite
             .commit(Some(a.clone()), checkpoint(2, "stale"))
@@ -494,7 +591,7 @@ async fn sqlite_ancestry_index_survives_cross_session_writes_and_warm_ancestry_i
 }
 
 #[tokio::test]
-async fn sqlite_v5_deduplicates_static_and_item_chunks_across_checkpoints() {
+async fn sqlite_v6_stores_only_an_epoch_baseline_and_small_item_patches() {
     let root = root();
     let path = root.join("store.sqlite");
     let journal = SqliteJournal::open(&path, "session-dedup".into())
@@ -510,9 +607,9 @@ async fn sqlite_v5_deduplicates_static_and_item_chunks_across_checkpoints() {
             envelope: None,
             source: None,
         });
-        let mut env = checkpoint(i as u64, &format!("msg-{i}"));
+        let mut env = checkpoint(0, &format!("msg-{i}"));
         env.session_id = "session-dedup".into();
-        env.recover.context.system = "shared system prompt".into();
+        env.recover.context.system = "shared system prompt ".repeat(1024);
         env.recover.context.items = items.clone();
         prev = Some(journal.commit(prev, env).await.unwrap());
     }
@@ -530,19 +627,16 @@ async fn sqlite_v5_deduplicates_static_and_item_chunks_across_checkpoints() {
         .unwrap();
     assert!(
         max_node_bytes < 2048,
-        "v5 header node should be compact, got {max_node_bytes} bytes"
+        "v6 header node should be compact, got {max_node_bytes} bytes"
     );
-    let blob_count: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM journal_blobs WHERE session_id='session-dedup'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
-    // 1 shared static blob + 1 full 16-item chunk + 20 tail/partial chunks (< 20 * 3 = 60).
+    let (payloads, bytes): (i64, i64) = conn.query_row(
+        "SELECT COUNT(*), SUM(length(body)) FROM journal_blobs WHERE session_id='session-dedup'",
+        [], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    assert_eq!(payloads, 20);
     assert!(
-        blob_count < 45,
-        "expected deduplicated blobs < 45, got {blob_count}"
+        bytes < 80 * 1024,
+        "baseline plus 19 patches consumed {bytes} bytes"
     );
     journal.close().await.unwrap();
 }

@@ -16,6 +16,7 @@ fn pending() -> Context {
     let mut context = Context::new(
         "frozen".into(),
         vec![ToolDefinition {
+            attachment_types: Vec::new(),
             name: "image".into(),
             description: "inspect".into(),
             parameters: serde_json::json!({"type":"object"}),
@@ -81,7 +82,6 @@ fn invalid_tool_media_never_mutates_pending_history_and_restore_rejects_route_hi
                 url: "https://example.invalid/routehint".into(),
             },
         }],
-        vec![image(), image()],
         vec![InputPart::Image {
             source: ImageSource::Data {
                 media_type: "image/png".into(),
@@ -114,26 +114,21 @@ fn invalid_tool_media_never_mutates_pending_history_and_restore_rejects_route_hi
     assert!(Context::from_snapshot(snapshot).is_err());
 }
 #[test]
-fn worst_case_numeric_image_byte_reservation_bounds_exact_tool_item() {
-    for count in [1, 33, 64, 1024] {
-        let item = ContentItem::Tool {
-            call_id: "call".into(),
-            content: String::new(),
-            parts: vec![InputPart::Image {
-                source: ImageSource::Data {
-                    media_type: "image/jpeg".into(),
-                    data: vec![255; count],
-                },
-            }],
-        };
-        let empty = ContentItem::Tool {
-            call_id: "call".into(),
-            content: String::new(),
-            parts: vec![],
-        };
-        let added =
-            serde_json::to_vec(&item).unwrap().len() - serde_json::to_vec(&empty).unwrap().len();
-        assert!(added <= crate::admission::image::tool_context_reservation(count));
-    }
-    assert_eq!(crate::admission::image::tool_context_reservation(0), 0);
+fn mixed_tool_attachments_preserve_exact_payloads_through_reopen() {
+    use microcrab_protocol::AttachmentType;
+    let mut context = pending();
+    let mut parts = vec![image(); 17];
+    parts.extend([
+        (AttachmentType::Audio, "audio/mpeg"),
+        (AttachmentType::Video, "video/mp4"),
+        (AttachmentType::Binary, "application/octet-stream"),
+    ].map(|(attachment_type, media_type)| InputPart::Attachment {
+        attachment_type,
+        media_type: media_type.into(),
+        data: vec![0, 1, 255],
+    }));
+    context.append_tool_result_with_parts("call".into(), "caption".into(), parts.clone()).unwrap();
+    let encoded = serde_json::to_vec(&context.snapshot().unwrap()).unwrap();
+    let restored = Context::from_snapshot(serde_json::from_slice(&encoded).unwrap()).unwrap();
+    assert!(matches!(restored.items().last(), Some(ContentItem::Tool { parts: actual, .. }) if actual == &parts));
 }

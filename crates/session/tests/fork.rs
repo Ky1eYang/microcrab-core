@@ -60,6 +60,7 @@ struct Echo(&'static str);
 impl Tool for Echo {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
+            attachment_types: Vec::new(),
             name: "echo".into(),
             description: self.0.into(),
             parameters: json!({"type":"object","properties":{"value":{"type":"string"}},"required":["value"],"additionalProperties":false}),
@@ -275,7 +276,7 @@ async fn fork_preserves_actual_openai_request_body_with_identical_model_settings
             model: "same-fork-model".into(),
             api_key: None,
             timeout_ms: 5_000,
-            max_response_bytes: 4096,
+            max_request_bytes: None,
         })
         .unwrap();
     for session in [&source, &target] {
@@ -391,7 +392,7 @@ async fn fork_has_an_empty_process_pool_without_stopping_source_process() {
             ShellRequest {
                 command: command.into(),
                 cwd: None,
-                output_bytes: microcrab_host_local::ShellLimits::default().max_output_bytes,
+                output_bytes: microcrab_host_local::ResourceLimits::default().capture_ring_bytes,
             },
             CancellationToken::new(),
         )
@@ -467,32 +468,45 @@ async fn fork_rejects_an_admitted_foreground_turn() {
 }
 
 struct StaticSkills;
+#[async_trait]
 impl microcrab_session::Reference for StaticSkills {
-    type Error = std::convert::Infallible;
     fn kind(&self) -> &str {
         "skills"
     }
-    fn load(&self) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send {
-        std::future::ready(Ok(()))
+    fn capabilities(&self) -> microcrab_session::ReferenceCapabilities {
+        microcrab_session::ReferenceCapabilities::read_only()
     }
-    fn list(&self) -> Result<Vec<microcrab_session::ReferenceInfo>, Self::Error> {
-        Ok(vec![microcrab_session::ReferenceInfo {
+    async fn load(&self, _cancel: CancellationToken) -> Result<(), microcrab_session::ReferenceError> {
+        Ok(())
+    }
+    fn list(&self) -> Result<Vec<microcrab_session::ReferenceEntry>, microcrab_session::ReferenceError> {
+        Ok(vec![microcrab_session::ReferenceEntry {
             id: "skill#fork".into(),
+            node_kind: microcrab_session::ReferenceNodeKind::File,
+            parent_id: None,
             title: "Fork skill".into(),
-            location: "fixture/skill.md".into(),
-            description: "inherited catalog fixture".into(),
+            location: Some("fixture/skill.md".into()),
+            description: Some("inherited catalog fixture".into()),
+            media_type: Some("text/markdown".into()),
+            revision: "rev1".into(),
+            writable: false,
+            metadata: None,
         }])
     }
-    fn read(&self, id: &str) -> Result<Option<microcrab_session::ReferenceContent>, Self::Error> {
-        Ok(
-            (id == "skill#fork").then(|| microcrab_session::ReferenceContent {
-                id: id.into(),
-                body: "Inherited reference body ✓".into(),
-            }),
-        )
+    fn projections(&self) -> Result<microcrab_session::ReferenceProjection, microcrab_session::ReferenceError> {
+        Ok(microcrab_session::ReferenceProjection {
+            exact: Some(json!({"catalog": self.list()?})),
+            short_model: None,
+        })
     }
-    fn change(&self) -> Result<Option<Value>, Self::Error> {
-        Ok(Some(json!({"catalog": self.list()?})))
+    async fn expand(
+        &self,
+        id: &str,
+        _cancel: CancellationToken,
+    ) -> Result<Option<microcrab_session::ReferenceContent>, microcrab_session::ReferenceError> {
+        Ok((id == "skill#fork").then(|| {
+            microcrab_session::ReferenceContent::text(id, "Inherited reference body ✓")
+        }))
     }
 }
 struct ExpandInherited(AtomicUsize);
@@ -512,8 +526,8 @@ impl Client for ExpandInherited {
                 vec![ToolCall {
                     provider_metadata: None,
                     id: "fork-expand".into(),
-                    name: "expand".into(),
-                    arguments: json!({"reference":"skill#fork"}),
+                    name: "reference".into(),
+                    arguments: json!({"action":"expand","id":"skill#fork"}),
                 }]
             } else {
                 vec![]
@@ -527,9 +541,9 @@ async fn fork_without_reference_override_keeps_inherited_ids_expandable() {
     let runtime = || {
         Runtime::new(
             vec![ToolRegistration::Builtin(
-                microcrab_session::runtime::BuiltinTool::Expand,
+                microcrab_session::runtime::BuiltinTool::Reference,
             )],
-            Arc::new(AllowTools::new(["expand"])),
+            Arc::new(AllowTools::new(["reference"])),
         )
         .unwrap()
     };
@@ -557,10 +571,11 @@ async fn fork_without_reference_override_keeps_inherited_ids_expandable() {
     assert_eq!(
         target
             .state_handle()
-            .read_reference("skill#fork")
+            .expand_reference("skill#fork", CancellationToken::new())
+            .await
             .unwrap()
-            .body,
-        "Inherited reference body ✓"
+            .as_text(),
+        Some("Inherited reference body ✓")
     );
     assert_eq!(target.state_handle().list_references().unwrap().len(), 1);
     target.submit("expand the inherited skill").await.unwrap();

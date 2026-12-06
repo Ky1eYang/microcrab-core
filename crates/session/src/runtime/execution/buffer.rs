@@ -68,6 +68,7 @@ impl BufferedOutput {
         self.include_output = include;
         self
     }
+    #[allow(dead_code)]
     pub(crate) fn start_on_adoption(&mut self, start: impl FnOnce() + Send + Sync + 'static) {
         debug_assert!(self.on_adopt.is_none());
         self.on_adopt = Some(Box::new(start));
@@ -173,17 +174,33 @@ impl OutputWriter {
             .interrupt_producer(self.lease.id, self.lease.nonce, message.into(), None)
     }
     #[cfg(feature = "wasm")]
+    #[allow(dead_code)]
     pub(crate) fn interrupt_wasm(&self, error: &Error) -> Result<(), Error> {
-        self.lease.registry.upgrade().ok_or(Error::Closed)?.interrupt_producer(
-            self.lease.id, self.lease.nonce, String::new(), Some(error.tool_diagnostic()),
-        )
-    }
-    pub fn finish(&self, outcome: Result<(), ToolFailure>) -> Result<(), Error> {
         self.lease
             .registry
             .upgrade()
             .ok_or(Error::Closed)?
-            .finish_producer(self.lease.id, self.lease.nonce, outcome)
+            .interrupt_producer(
+                self.lease.id,
+                self.lease.nonce,
+                String::new(),
+                Some(error.tool_diagnostic()),
+            )
+    }
+    pub fn finish(&self, outcome: Result<(), ToolFailure>) -> Result<(), Error> {
+        self.finish_with_diagnostic(outcome, None)
+    }
+
+    pub(crate) fn finish_with_diagnostic(
+        &self,
+        outcome: Result<(), ToolFailure>,
+        diagnostic: Option<crate::observation::diagnostics::ToolDiagnostic>,
+    ) -> Result<(), Error> {
+        self.lease
+            .registry
+            .upgrade()
+            .ok_or(Error::Closed)?
+            .finish_producer(self.lease.id, self.lease.nonce, outcome, diagnostic)
     }
 }
 
@@ -246,7 +263,7 @@ struct PersistedRing {
     withheld_redaction_tail: Option<bool>,
 }
 const MARKER_TAG: u8 = 17;
-const CHUNK_BYTES: usize = 64 * 1024;
+pub(super) const CHUNK_BYTES: usize = 64 * 1024;
 impl Buffer {
     pub fn new(options: OutputOptions, limit: usize) -> Result<Self, Error> {
         if options.channels.len() > 16
@@ -672,9 +689,7 @@ impl Buffer {
         revision: u64,
         content_limit: Option<usize>,
     ) -> Result<OutputPage, Error> {
-        if maximum == 0 || maximum > MAX_PAGE_BYTES {
-            return Err(Error::tool("invalid output response budget"));
-        }
+        validate_page_budget(maximum)?;
         if cursor > self.end {
             return Err(Error::tool("output cursor exceeds produced bytes"));
         }
@@ -683,20 +698,20 @@ impl Buffer {
         if offset < self.content.len() && self.content[offset] & 0xc0 == 0x80 {
             return Err(Error::tool("output cursor must be a UTF-8 boundary"));
         }
-        let mut page = OutputPage {
-            execution_id: id,
-            chunks: Vec::new(),
-            cursor: actual,
-            next_cursor: actual,
-            start_cursor: self.start,
-            end_cursor: self.end,
-            closed: self.closed,
-            revision,
-            private_stdout: self.private_metadata(),
-        };
-        let envelope_size = serialized_size(&page)?;
-        crate::budget::check(crate::LimitKind::ToolOutput, envelope_size, maximum)?;
-        let mut chunks_size = 0usize;
+        let mut page = PageBuilder::new(
+            OutputPage {
+                execution_id: id,
+                chunks: Vec::new(),
+                cursor: actual,
+                next_cursor: actual,
+                start_cursor: self.start,
+                end_cursor: self.end,
+                closed: self.closed,
+                revision,
+                private_stdout: self.private_metadata(),
+            },
+            maximum,
+        )?;
         let mut remaining = content_limit.unwrap_or(usize::MAX);
         while offset < self.content.len() && remaining > 0 {
             let tag = self.tags[offset];
@@ -721,56 +736,96 @@ impl Buffer {
             } else {
                 Some(self.channels[usize::from(tag) - 1].clone())
             };
-            let chunk_cursor = self.start + offset as u64;
-            let mut copied = OutputChunk {
-                channel,
-                content: String::new(),
-                cursor: chunk_cursor,
-                next_cursor: chunk_cursor,
-            };
-            let mut low = 0;
-            let mut high = text.len();
-            while low < high {
-                let probe = (low + high).div_ceil(2);
-                let mut length = probe;
-                while !text.is_char_boundary(length) {
-                    length -= 1;
-                }
-                set_prefix(&mut copied.content, &text[..length]);
-                copied.next_cursor = chunk_cursor + length as u64;
-                let size = envelope_size
-                    .saturating_add(chunks_size)
-                    .saturating_add(usize::from(!page.chunks.is_empty()))
-                    .saturating_add(serialized_size(&copied)?)
-                    .saturating_add(cursor_digits(copied.next_cursor) - cursor_digits(actual));
-                if size <= maximum {
-                    low = probe;
-                } else {
-                    high = probe - 1;
-                }
-            }
-            while !text.is_char_boundary(low) {
-                low -= 1;
-            }
-            if low == 0 {
-                break;
-            }
-            set_prefix(&mut copied.content, &text[..low]);
-            copied.next_cursor = chunk_cursor + low as u64;
-            chunks_size = chunks_size
-                .saturating_add(usize::from(!page.chunks.is_empty()))
-                .saturating_add(serialized_size(&copied)?);
-            page.next_cursor = copied.next_cursor;
-            page.chunks.push(copied);
+            let low = page.push(channel, text)?;
             offset += low;
             remaining -= low;
             if low < text.len() {
                 break;
             }
         }
-        Ok(page)
+        Ok(page.finish())
     }
 }
+
+pub(super) fn validate_page_budget(maximum: usize) -> Result<(), Error> {
+    if maximum == 0 || maximum > MAX_PAGE_BYTES {
+        return Err(Error::tool("invalid output response budget"));
+    }
+    Ok(())
+}
+
+/// Fit chunks into the caller's exact encoded page budget for ring and Final output.
+pub(super) struct PageBuilder {
+    page: OutputPage,
+    maximum: usize,
+    envelope_size: usize,
+    chunks_size: usize,
+}
+
+impl PageBuilder {
+    pub(super) fn new(page: OutputPage, maximum: usize) -> Result<Self, Error> {
+        let envelope_size = serialized_size(&page)?;
+        crate::budget::check(crate::LimitKind::ToolOutput, envelope_size, maximum)?;
+        Ok(Self {
+            page,
+            maximum,
+            envelope_size,
+            chunks_size: 0,
+        })
+    }
+
+    pub(super) fn push(&mut self, channel: Option<String>, text: &str) -> Result<usize, Error> {
+        let cursor = self.page.next_cursor;
+        let mut chunk = OutputChunk {
+            channel,
+            content: String::new(),
+            cursor,
+            next_cursor: cursor,
+        };
+        let separator = usize::from(!self.page.chunks.is_empty());
+        let mut low = 0;
+        let mut high = text.len();
+        while low < high {
+            let probe = (low + high).div_ceil(2);
+            let mut length = probe;
+            while !text.is_char_boundary(length) {
+                length -= 1;
+            }
+            set_prefix(&mut chunk.content, &text[..length]);
+            chunk.next_cursor = cursor + length as u64;
+            let size = self
+                .envelope_size
+                .saturating_add(self.chunks_size)
+                .saturating_add(separator)
+                .saturating_add(serialized_size(&chunk)?)
+                .saturating_add(cursor_digits(chunk.next_cursor) - cursor_digits(self.page.cursor));
+            if size <= self.maximum {
+                low = probe;
+            } else {
+                high = probe - 1;
+            }
+        }
+        while !text.is_char_boundary(low) {
+            low -= 1;
+        }
+        if low != 0 {
+            set_prefix(&mut chunk.content, &text[..low]);
+            chunk.next_cursor = cursor + low as u64;
+            self.chunks_size = self
+                .chunks_size
+                .saturating_add(separator)
+                .saturating_add(serialized_size(&chunk)?);
+            self.page.next_cursor = chunk.next_cursor;
+            self.page.chunks.push(chunk);
+        }
+        Ok(low)
+    }
+
+    pub(super) fn finish(self) -> OutputPage {
+        self.page
+    }
+}
+
 #[cfg(test)]
 #[path = "tests/ring.rs"]
 mod ring_tests;

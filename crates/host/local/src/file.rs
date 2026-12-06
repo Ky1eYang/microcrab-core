@@ -1,4 +1,4 @@
-//! Compatibility byte read, using the same ordinary-file policy as typed reads.
+//! Bounded byte read honoring only caller max_bytes and ordinary-file policy.
 use microcrab_host_api::ToolError;
 use std::{
     io::Read,
@@ -8,7 +8,6 @@ use tokio_util::sync::CancellationToken;
 
 pub(crate) fn read(
     root: &Path,
-    protected: &crate::paths::Policy,
     path: PathBuf,
     max_bytes: usize,
     token: &CancellationToken,
@@ -19,22 +18,22 @@ pub(crate) fn read(
             "file byte budget must be positive",
         ));
     }
-    let path = crate::paths::admit(root, &path, protected)?;
+    let path = crate::paths::admit(root, &path)?;
     let mut file = crate::workspace::open_regular(&path)?;
-    let limit = max_bytes.min(crate::text::HARD_BYTES);
-    if file.metadata()?.len() > limit as u64 {
+    if file.metadata()?.len() > max_bytes as u64 {
         return Err(ToolError::FileLimit);
     }
     let mut bytes = Vec::new();
     let mut buffer = [0u8; 8192];
     loop {
         crate::paths::cancelled(token)?;
-        let count = file.read(&mut buffer[..(limit + 1 - bytes.len()).min(8192)])?;
+        let remaining_plus_one = max_bytes.saturating_sub(bytes.len()).saturating_add(1);
+        let count = file.read(&mut buffer[..remaining_plus_one.min(8192)])?;
         if count == 0 {
             break;
         }
         bytes.extend_from_slice(&buffer[..count]);
-        if bytes.len() > limit {
+        if bytes.len() > max_bytes {
             return Err(ToolError::FileLimit);
         }
     }

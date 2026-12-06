@@ -76,22 +76,19 @@ async fn fixture(
 }
 
 #[tokio::test]
-async fn steady_stream_outlives_the_legacy_deadline_through_retrying_client() {
+async fn steady_stream_outlives_idle_window_through_retrying_client() {
     let (endpoint, calls, server) = fixture(1, true, true).await;
-    // A deliberately different transport config proves the public legacy field
-    // still configures the idle window rather than an outer absolute cap.
     let client = RetryingClient::new(
         OpenAiCompatibleConfig {
             endpoint,
             model: "fixture".into(),
             api_key: None,
-            timeout_ms: 1,
-            max_response_bytes: 4096,
+            timeout_ms: 200,
+            max_request_bytes: None,
         },
         RetryPolicy {
             attempts: 6,
             backoff_ms: 0,
-            deadline_ms: 200,
         },
     )
     .unwrap();

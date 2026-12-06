@@ -12,7 +12,6 @@ use microcrab_host_api::{
 };
 use std::{
     collections::HashMap,
-    path::Path,
     process::Stdio,
     sync::{
         Arc, Mutex,
@@ -23,7 +22,7 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     process::{Child, ChildStderr, ChildStdin, ChildStdout, Command},
-    sync::{OwnedSemaphorePermit, watch},
+    sync::watch,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -180,34 +179,35 @@ impl LocalHost {
                 "process program must be nonempty and arguments must not contain NUL",
             ));
         }
-        if output_bytes.is_some_and(|cap| cap == 0 || cap > self.limits.max_output_bytes) {
-            return Err(conflict(
-                "output_bytes must be positive and within the Host capture budget",
-            ));
+        if output_bytes == Some(0) {
+            return Err(conflict("output_bytes must be positive"));
         }
-        let admission = async {
-            let permit = self.permits.clone().acquire_owned().await.map_err(|e| {
-                HostError::new(ErrorCategory::Io, e.to_string())
-                    .with_public_reason("Host process admission closed")
-            })?;
-            let cwd = tokio::fs::canonicalize(
-                self.root
-                    .join(spec.cwd.as_deref().unwrap_or(Path::new("."))),
-            )
+        let output_bytes = output_bytes.map(|cap| cap.min(self.limits.capture_ring_bytes));
+        while self.monitor.system_memory_pressured(&self.limits) {
+            ctx.run(async {
+                self.monitor.wait_pressure_backoff().await;
+                Ok(())
+            })
             .await?;
-            if !cwd.starts_with(&self.root) {
-                return Err(HostError::known(
-                    ErrorCategory::Permission,
-                    "shell working directory is outside the configured root",
-                ));
-            }
-            if !tokio::fs::metadata(&cwd).await?.is_dir() {
-                return Err(conflict("cwd must be a directory"));
-            }
-            let workspace = self.workspace.read().await;
-            Ok((permit, cwd, workspace))
-        };
-        let (permit, cwd, workspace) = ctx.run(admission).await?;
+        }
+        let root_for_cwd = self.root.clone();
+        let req_cwd = spec.cwd.clone();
+        let cwd = ctx
+            .run(async move {
+                tokio::task::spawn_blocking(move || {
+                    crate::paths::admit_shell_cwd(&root_for_cwd, req_cwd.as_deref())
+                        .map_err(tool_error)
+                })
+                .await
+                .map_err(|error| {
+                    HostError::new(ErrorCategory::Io, error.to_string())
+                        .with_public_reason("Host cwd check failed")
+                })?
+            })
+            .await?;
+        let workspace = ctx
+            .run(async { Ok(self.workspace.read().await) })
+            .await?;
         ctx.check()?;
         self.require_process_execution("process.spawn")
             .map_err(tool_error)?;
@@ -221,7 +221,19 @@ impl LocalHost {
             })
             .map_err(|_| HostError::known(ErrorCategory::Io, "process handle ids exhausted"))?;
         let handle = ProcessHandle(HandleId(id));
-        let mut command = Command::new(&spec.program);
+        let program = if !self.interpreter.as_os_str().is_empty()
+            && !spec.program.contains(['/', '\\'])
+            && self
+                .interpreter
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .is_some_and(|stem| stem.eq_ignore_ascii_case(&spec.program))
+        {
+            self.interpreter.as_os_str()
+        } else {
+            std::ffi::OsStr::new(&spec.program)
+        };
+        let mut command = Command::new(program);
         command
             .args(&spec.args)
             .envs(&spec.env)
@@ -230,7 +242,7 @@ impl LocalHost {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let (mut child, tree) = process::spawn(command).inspect_err(|error| {
+        let (mut child, tree) = process::spawn(command, &self.resource_pool).inspect_err(|error| {
             tracing::error!(
                 operation = "process.spawn", phase = "native_spawn",
                 process_handle = handle.0.0,
@@ -300,7 +312,7 @@ impl LocalHost {
             active: Some(self.jobs.active.clone()),
             finished: false,
         };
-        tokio::spawn(supervise(child, tree, captured, permit, completion));
+        tokio::spawn(supervise(child, tree, captured, completion));
         drop(workspace);
         if let Err(error) = ctx.check() {
             entry.cancel.cancel();
@@ -469,12 +481,9 @@ impl ProcessApi for LocalHost {
     fn shell_spec(&self, command: &str) -> Result<ProcessSpec> {
         self.require_process_execution("process.shell-spec")
             .map_err(tool_error)?;
-        if command.is_empty()
-            || command.len() > self.limits.max_command_bytes
-            || command.contains('\0')
-        {
+        if command.is_empty() || command.contains('\0') {
             return Err(conflict(
-                "shell command must be nonempty, bounded, and without NUL",
+                "shell command must be nonempty and without NUL",
             ));
         }
         #[cfg(windows)]
@@ -632,9 +641,6 @@ impl ShellApi for LocalHost {
         bytes: Vec<u8>,
         eof: bool,
     ) -> Result<()> {
-        if bytes.len() > self.limits.max_command_bytes {
-            return Err(conflict("shell stdin write exceeds Host byte budget"));
-        }
         let entry = self.jobs.get(handle)?;
         if entry
             .data
@@ -688,7 +694,6 @@ async fn supervise(
     mut child: Child,
     tree: process::ProcessTree,
     captured: Option<(ChildStdout, ChildStderr)>,
-    permit: OwnedSemaphorePermit,
     mut completion: Completion,
 ) {
     let entry = completion.entry.clone();
@@ -820,7 +825,6 @@ async fn supervise(
     entry.stdin.lock().await.take();
     drop(child);
     drop(tree);
-    drop(permit);
     tracing::debug!(
         operation = "process.supervise",
         phase = "cleanup_end",

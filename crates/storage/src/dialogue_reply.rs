@@ -47,6 +47,16 @@ impl DialogueReplyScope {
         &self.agent_id
     }
 }
+#[cfg(any(feature = "storage-file", feature = "storage-sqlite"))]
+fn validate_max_frame_bytes(max_frame_bytes: usize) -> Result<(), Error> {
+    if max_frame_bytes < 1024 {
+        return Err(Error::config(
+            "dialogue reply max_frame_bytes must be at least 1024",
+        ));
+    }
+    Ok(())
+}
+
 fn invalid() -> Error {
     Error::protocol("invalid private dialogue reply storage")
 }
@@ -57,7 +67,7 @@ fn uncertain_write(error: Error) -> Error {
     diagnostic.effects =
         microcrab_session::observation::diagnostics::EffectKnowledge::MayHaveOccurred;
     diagnostic.retryable = Some(false);
-    Error::Diagnostic(diagnostic)
+    Error::diagnostic(diagnostic)
 }
 
 #[cfg(all(test, any(feature = "storage-file", feature = "storage-sqlite")))]

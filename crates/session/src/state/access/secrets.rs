@@ -40,13 +40,11 @@ impl PreparedSecretWrite {
         // Shutdown and replacement may invalidate a prepared candidate. An ordinary
         // queued variable write cannot pass the retained fence.
         self.endpoint.ensure_open()?;
-        if live.witness() != self.expected || live.references_revision != self.references_revision {
+        if live.witness() != self.expected
+            || live.references.revision != self.references_revision
+        {
             return Err(Error::VariableConflict);
         }
-        crate::admission::variables::admit(
-            &self.candidate.admission_value(),
-            live.snapshot.limits.max_context_bytes,
-        )?;
         let changed = live.snapshot.variables != self.candidate;
         if changed {
             let next = live.variables_revision.checked_add(1).ok_or_else(|| {
@@ -78,19 +76,13 @@ impl State {
         let endpoint = owner.upgrade().ok_or(Error::Closed)?;
         let fence = endpoint.fence().await?;
         endpoint.ensure_open()?;
-        let (expected, references_revision, mut candidate, references, budget) = {
+        let (expected, references_revision, mut candidate, references) = {
             let live = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-            if values.keys().any(|name| live.bytes.owns(name)) {
-                return Err(Error::VariableForbidden(
-                    "Bytes variables require the typed Client endpoint".into(),
-                ));
-            }
             (
                 live.witness(),
-                live.references_revision,
+                live.references.revision,
                 live.snapshot.variables.clone(),
                 live.snapshot.references.clone(),
-                live.snapshot.limits.max_context_bytes,
             )
         };
         // Reference keys are authoritative even when they satisfy the Secret grammar.
@@ -98,7 +90,6 @@ impl State {
             return Err(Error::config("Secret key is owned by a reference"));
         }
         candidate.write_secrets(&values)?;
-        crate::admission::variables::admit(&candidate.admission_value(), budget)?;
         Ok(PreparedSecretWrite {
             state: self.clone(),
             endpoint,

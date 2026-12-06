@@ -192,7 +192,7 @@ impl SessionInner {
             _ => Err(Error::config("unknown send_message intent")),
         }
     }
-    pub(super) async fn escalate_owned(
+    pub(super) async fn report_owned(
         &self,
         arguments: Value,
         invocation: ToolContext,
@@ -201,11 +201,11 @@ impl SessionInner {
         let parent = identity
             .parent_agent_id
             .as_ref()
-            .ok_or_else(|| Error::denied("root Session has no escalation target"))?;
+            .ok_or_else(|| Error::denied("root Session has no parent to report to"))?;
         let body = arguments
             .get("body")
             .and_then(Value::as_str)
-            .ok_or_else(|| Error::config("escalate requires body"))?
+            .ok_or_else(|| Error::config("report requires body"))?
             .to_owned();
         let directory = self.communication_directory();
         let peer = directory.resolve(&identity.agent_id, parent)?;

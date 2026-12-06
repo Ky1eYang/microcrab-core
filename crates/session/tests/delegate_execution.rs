@@ -3,7 +3,7 @@ use async_trait::async_trait;
 use microcrab_agent_types::{AgentInfo, AgentMode, AgentRole, Variable};
 use microcrab_auditor::Auditor;
 use microcrab_auditor::VariableView;
-use microcrab_host_local::{LocalHost, ShellLimits};
+use microcrab_host_local::{LocalHost, ResourceLimits};
 use microcrab_protocol::{Response, Usage};
 use microcrab_session::context::Content;
 use microcrab_session::runtime::{BuiltinTool, Runtime, ToolRegistration, tool::DenyAll};
@@ -54,7 +54,6 @@ fn test_catalog() -> Vec<AgentInfo> {
 
     vec![
         AgentInfo {
-            tool_media_output_bytes: Default::default(),
             name: "planner".into(),
             modes: vec![
                 AgentMode {
@@ -76,7 +75,6 @@ fn test_catalog() -> Vec<AgentInfo> {
             variables: Variable::default(),
         },
         AgentInfo {
-            tool_media_output_bytes: Default::default(),
             name: "reviewer".into(),
             modes: vec![AgentMode {
                 description: String::new(),
@@ -89,7 +87,6 @@ fn test_catalog() -> Vec<AgentInfo> {
             variables: rev_vars,
         },
         AgentInfo {
-            tool_media_output_bytes: Default::default(),
             name: "execute".into(),
             modes: vec![AgentMode {
                 description: String::new(),
@@ -212,7 +209,7 @@ async fn subagent_roles_are_visible_and_explicit_mode_policy_denies_dispatch() {
 }
 
 fn host(root: &TempDir) -> Arc<LocalHost> {
-    Arc::new(LocalHost::new(root.path(), ShellLimits::default()).unwrap())
+    Arc::new(LocalHost::new(root.path(), ResourceLimits::default()).unwrap())
 }
 
 use crate::execution_fixture;

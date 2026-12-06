@@ -22,6 +22,13 @@ enum Resource {
     Filesystem,
 }
 
+const OUTSIDE_PARENTS: usize = 256;
+const OUTSIDE_FILENAME: &str = "outside.txt";
+
+fn outside_path() -> String {
+    "../".repeat(OUTSIDE_PARENTS) + OUTSIDE_FILENAME
+}
+
 /// Each guest imports only the resource function it exercises. Shared error
 /// identities come from host/types rather than a duplicate private record.
 fn component(resource: Option<Resource>, invoke_probe: &str) -> Vec<u8> {
@@ -39,15 +46,22 @@ fn component(resource: Option<Resource>, invoke_probe: &str) -> Vec<u8> {
         None => "",
         Some(Resource::Net) => {
             r#"
-      (import "microcrab:host/net@0.1.0" (instance $resource
+      (import "microcrab:host/net@0.2.0" (instance $resource
         (alias outer 1 $host_error (type $error))
         (export "host-error" (type $error_public (eq $error)))
-        (export "resolve" (func (param "name" string) (result (result (list string) (error $error_public)))))))
-      (alias export $resource "resolve" (func $operation))"#
+        (alias outer 1 $handle_id (type $hid))
+        (export "handle-id" (type $hid_public (eq $hid)))
+        (type $udp_handle (record (field "id" $hid_public)))
+        (export "udp-socket-handle" (type $udp_handle_public (eq $udp_handle)))
+        (type $socket_addr (record (field "host" string) (field "port" u16)))
+        (export "socket-addr" (type $socket_addr_public (eq $socket_addr)))
+        (type $bind_udp_ty (func async (param "addr" $socket_addr_public) (result (result $udp_handle_public (error $error_public)))))
+        (export "bind-udp" (func (type $bind_udp_ty)))))
+      (alias export $resource "bind-udp" (func $operation))"#
         }
         Some(Resource::Filesystem) => {
             r#"
-      (import "microcrab:host/filesystem@0.1.0" (instance $resource
+      (import "microcrab:host/fs@0.2.0" (instance $resource
         (alias outer 1 $host_error (type $error))
         (export "host-error" (type $error_public (eq $error)))
         (type $kind (enum "file" "directory" "symlink" "other"))
@@ -60,30 +74,38 @@ fn component(resource: Option<Resource>, invoke_probe: &str) -> Vec<u8> {
     };
     let resource_imports = if resource.is_some() {
         format!(
-            r#"(import "microcrab:host/types@0.1.0" (instance $types
+            r#"(import "microcrab:host/types@0.2.0" (instance $types
+        (type $hid u64)
+        (export "handle-id" (type $hid_public (eq $hid)))
         (type $category (enum "not-found" "permission" "timeout" "cancelled" "conflict" "unsupported" "io"))
         (export "error-category" (type $category_public (eq $category)))
         (type $error (record (field "category" $category_public) (field "retryable" bool) (field "message" string)))
         (export "host-error" (type $error_public (eq $error)))))
+      (alias export $types "handle-id" (type $handle_id))
       (alias export $types "host-error" (type $host_error))
       {resource_interface}"#
         )
     } else {
         String::new()
     };
-    let (lower_operation, core_import, core_export) = if resource.is_some() {
-        (
+    let (lower_operation, core_import, core_export) = match resource {
+        Some(Resource::Net) => (
+            r#"(core func $lower_operation (canon lower (func $operation)
+        (memory (core memory $memory "memory")) (realloc (core func $memory "realloc"))))"#,
+            r#"(import "host" "operation" (func $operation (param i32 i32 i32 i32)))"#,
+            r#"(export "operation" (func $lower_operation))"#,
+        ),
+        Some(Resource::Filesystem) => (
             r#"(core func $lower_operation (canon lower (func $operation)
         (memory (core memory $memory "memory")) (realloc (core func $memory "realloc"))))"#,
             r#"(import "host" "operation" (func $operation (param i32 i32 i32)))"#,
             r#"(export "operation" (func $lower_operation))"#,
-        )
-    } else {
-        ("", "", "")
+        ),
+        None => ("", "", ""),
     };
     let text = format!(
         r#"(component
-      (import "microcrab:agent/host-info@0.9.0" (instance $host
+      (import "microcrab:host/host-info@0.2.0" (instance $host
         (type $code (enum "absent" "unavailable" "rejected" "cancelled"))
         (export "communication-error-code" (type $code_public (eq $code)))
         (type $error (record (field "code" $code_public) (field "message" string)))
@@ -96,7 +118,10 @@ fn component(resource: Option<Resource>, invoke_probe: &str) -> Vec<u8> {
         (global $heap (mut i32) (i32.const 32768))
         (func (export "realloc") (param i32 i32 i32 i32) (result i32)
           (local $old i32)
-          global.get $heap local.tee $old
+          global.get $heap
+          local.get 2 i32.const 1 i32.sub i32.add
+          i32.const 0 local.get 2 i32.sub i32.and
+          local.tee $old
           local.get 3 i32.add global.set $heap local.get $old))
       (core instance $memory (instantiate $storage))
       (core func $lower_info (canon lower (func $host_info)
@@ -107,10 +132,10 @@ fn component(resource: Option<Resource>, invoke_probe: &str) -> Vec<u8> {
         (import "host" "info" (func $host_info (param i32)))
         {core_import}
         (data (i32.const 1024) "{escaped}")
-        (data (i32.const 4096) "localhost")
+        (data (i32.const 4096) "127.0.0.1")
         (data (i32.const 4128) "allowed.txt")
         (data (i32.const 4160) "other.txt")
-         (data (i32.const 4200) "../outside.txt")
+         (data (i32.const 4200) "{outside_path}")
         (func $info
           i32.const 64 call $host_info
           i32.const 64 i32.load8_u if unreachable end)
@@ -141,6 +166,7 @@ fn component(resource: Option<Resource>, invoke_probe: &str) -> Vec<u8> {
         (canon lift (core func $instance "invoke") (memory (core memory $memory "memory"))
           (realloc (core func $memory "realloc")))))"#,
         catalog_len = catalog.len(),
+        outside_path = outside_path(),
     );
     typed_agent_fixture::component(&text)
 }
@@ -187,16 +213,25 @@ async fn host_info_only_standard_guest_projects_features_without_resource_capabi
 }
 
 #[tokio::test]
-async fn linked_net_resolve_returns_typed_unsupported_and_is_not_advertised() {
+async fn linked_net_bind_udp_returns_typed_unsupported_and_is_not_advertised() {
     let root = tempfile::tempdir().unwrap();
-    let host = Arc::new(LocalHost::new(root.path(), Default::default()).unwrap());
-    // list<string> and host-error align to four bytes: error payload starts at 68.
+    let local = LocalHost::new(root.path(), Default::default()).unwrap();
+    local
+        .set_net_policy(microcrab_host_api::NetPolicy::disabled())
+        .unwrap();
+    let host = Arc::new(local);
+    // udp-socket-handle (u64) aligns payload to 8 bytes: error payload starts at 72.
+    // After verifying the typed Unsupported case, propagate a guest failure so
+    // Runtime's known Unsupported diagnostic surfaces cleanly.
     let probe = r#"
-          i32.const 4096 i32.const 9 i32.const 64 call $operation
+          i32.const 4096 i32.const 9 i32.const 0 i32.const 64 call $operation
           i32.const 64 i32.load8_u i32.const 1 i32.ne if unreachable end
-          i32.const 68 i32.load8_u i32.const 5 i32.ne if unreachable end
-          i32.const 69 i32.load8_u if unreachable end
-          i32.const 76 i32.load i32.eqz if unreachable end"#;
+          i32.const 72 i32.load8_u i32.const 5 i32.ne if unreachable end
+          i32.const 73 i32.load8_u if unreachable end
+          i32.const 80 i32.load i32.eqz if unreachable end
+          i32.const 32 i32.const 1 i32.store
+          i32.const 36 i32.const 76 i32.load i32.store
+          i32.const 40 i32.const 80 i32.load i32.store"#;
     let agent = WasmAgent::load(
         &component(Some(Resource::Net), ""),
         WasmLimits::default(),
@@ -218,8 +253,6 @@ async fn linked_net_resolve_returns_typed_unsupported_and_is_not_advertised() {
         host,
     )
     .unwrap();
-    // The guest checks canonical typed Unsupported. Runtime preserves the known
-    // unsupported mapping as a concrete Host failure when the guest swallows it.
     let error = agent.tools()[0]
         .execute_initialized(json!({}), context())
         .await
@@ -235,7 +268,7 @@ async fn linked_net_resolve_returns_typed_unsupported_and_is_not_advertised() {
     assert_eq!(diagnostic.effects, EffectKnowledge::Unknown);
     assert_eq!(
         diagnostic.summary(),
-        "Host operation unavailable: no scope-preserving Runtime mapping"
+        "host capability is unsupported: net.bind-udp"
     );
     assert_eq!(diagnostic.retryable, Some(false));
 }
@@ -266,7 +299,7 @@ async fn admitted_component_can_stat_an_internal_target_distinct_from_submitted_
             .await
             .unwrap();
         let info: Value = serde_json::from_str(&final_text(output)).unwrap();
-        assert_eq!(info["capabilities"], json!(["filesystem.stat"]));
+        assert_eq!(info["capabilities"], json!(["filesystem.stat", "fs"]));
     }
 }
 
@@ -324,15 +357,18 @@ async fn linked_target_boundary_and_policy_denial_remain_distinct_in_context_and
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("other.txt"), "policy protected").unwrap();
         let host = Arc::new(LocalHost::new(root.path(), Default::default()).unwrap());
-        // Outside-root imports fail structurally; the other case denies the whole tool.
-        // The old ABI represents boundary validation as Conflict, never Permission.
+        // Cross the filesystem anchor, which LocalHost rejects even when it
+        // permits OS-accessible paths outside the workspace. WIT carries Conflict.
         let probe = if outside {
-            "i32.const 4200 i32.const 14 i32.const 64 call $operation\n i32.const 64 i32.load8_u i32.const 1 i32.ne if unreachable end\n i32.const 72 i32.load8_u i32.const 4 i32.ne if unreachable end"
+            format!(
+                "i32.const 4200 i32.const {} i32.const 64 call $operation\n i32.const 64 i32.load8_u i32.const 1 i32.ne if unreachable end\n i32.const 72 i32.load8_u i32.const 4 i32.ne if unreachable end",
+                outside_path().len()
+            )
         } else {
-            "i32.const 4160 i32.const 9 i32.const 64 call $operation\n i32.const 64 i32.load8_u i32.const 1 i32.ne if unreachable end\n i32.const 72 i32.load8_u i32.const 1 i32.ne if unreachable end"
+            String::new()
         };
         let agent = WasmAgent::load(
-            &component(Some(Resource::Filesystem), probe),
+            &component(Some(Resource::Filesystem), &probe),
             WasmLimits::default(),
             host.clone(),
         )

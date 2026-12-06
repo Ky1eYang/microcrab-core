@@ -86,6 +86,7 @@ struct Echo;
 impl Tool for Echo {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
+            attachment_types: Vec::new(),
             name: "echo".into(),
             description: "echo".into(),
             parameters: json!({"type":"object"}),

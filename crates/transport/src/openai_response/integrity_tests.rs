@@ -6,6 +6,7 @@ fn request() -> Request {
         epoch: 1,
         messages: vec![],
         tools: vec![ToolDefinition {
+            attachment_types: Vec::new(),
             name: "echo".into(),
             description: String::new(),
             parameters: json!({"type":"object"}),
@@ -32,6 +33,162 @@ fn completed(d: &mut OpenAiResponsesSseDecoder) {
     )
     .unwrap();
 }
+fn moderation_metadata(sequence_number: u64) -> Value {
+    json!({
+        "type": "response.metadata",
+        "sequence_number": sequence_number,
+        "response_id": "resp_fixture",
+        "metadata": {"openai_chatgpt_moderation_metadata": {"fixture": {"advisory": true}}}
+    })
+}
+
+#[test]
+fn metadata_before_text_done_preserves_streamed_and_completed_text() {
+    let item = json!({
+        "type":"message", "id":"message", "content":[{"type":"output_text","text":"Hello"}]
+    });
+    let frames = [
+        json!({"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"message","content":[]}}),
+        json!({"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"Hello"}),
+        moderation_metadata(2),
+        json!({"type":"response.output_text.done","output_index":0,"content_index":0,"text":"Hello"}),
+        json!({"type":"response.content_part.done","output_index":0,"content_index":0}),
+        json!({"type":"response.output_item.done","output_index":0,"item":item}),
+        json!({"type":"response.completed","response":{"id":"resp_fixture","status":"completed","output":[item],"usage":{"output_tokens":1}}}),
+    ];
+    let wire = frames
+        .iter()
+        .map(|value| {
+            format!(
+                "event: {}\ndata: {value}\n\n",
+                value["type"].as_str().unwrap()
+            )
+        })
+        .collect::<String>();
+    let mut reader = SseFrameReader::default();
+    let mut d = OpenAiResponsesSseDecoder::default();
+    let mut events = Vec::new();
+    for frame in reader.push(wire.as_bytes(), true).unwrap() {
+        events.extend(d.push_frame(frame).unwrap());
+    }
+    assert!(matches!(&events[..], [ModelEvent::TextDelta { text }] if text == "Hello"));
+    let response = d.finish(&request()).unwrap();
+    assert_eq!(response.content, "Hello");
+    assert!(response.tool_calls.is_empty());
+    assert_eq!(response.usage.output_tokens, Some(1));
+    assert!(
+        !serde_json::to_string(&response)
+            .unwrap()
+            .contains("openai_chatgpt_moderation_metadata")
+    );
+}
+
+#[test]
+fn metadata_before_terminal_snapshot_preserves_three_completed_tool_calls() {
+    let mut d = OpenAiResponsesSseDecoder::default();
+    let mut output = Vec::new();
+    for index in 0..3 {
+        let item_id = format!("item_{index}");
+        let call_id = format!("call_{index}");
+        let arguments = json!({"index":index}).to_string();
+        let mut item = json!({"type":"function_call","id":item_id,"call_id":call_id,"name":"echo","arguments":""});
+        push(
+            &mut d,
+            json!({"type":"response.output_item.added","output_index":index,"item":item}),
+        )
+        .unwrap();
+        push(&mut d, json!({"type":"response.function_call_arguments.delta","output_index":index,"item_id":item_id,"delta":arguments})).unwrap();
+        push(&mut d, json!({"type":"response.function_call_arguments.done","output_index":index,"item_id":item_id,"arguments":arguments})).unwrap();
+        item["arguments"] = json!(arguments);
+        push(
+            &mut d,
+            json!({"type":"response.output_item.done","output_index":index,"item":item}),
+        )
+        .unwrap();
+        output.push(item);
+    }
+    let events = d
+        .push_frame(crate::sse::SseFrame {
+            event: None,
+            data: moderation_metadata(12).to_string(),
+        })
+        .unwrap();
+    assert!(events.is_empty());
+    push(&mut d, json!({"type":"response.completed","response":{"id":"resp_fixture","status":"completed","output":output}})).unwrap();
+    let response = d.finish(&request()).unwrap();
+    assert_eq!(response.tool_calls.len(), 3);
+    for (index, call) in response.tool_calls.iter().enumerate() {
+        assert_eq!(call.id, format!("call_{index}"));
+        assert_eq!(call.name, "echo");
+        assert_eq!(call.arguments, json!({"index":index}));
+    }
+}
+
+#[test]
+fn metadata_does_not_supply_terminal_or_tool_completion() {
+    let mut d = OpenAiResponsesSseDecoder::default();
+    push(
+        &mut d,
+        json!({"type":"response.output_text.delta","delta":"partial"}),
+    )
+    .unwrap();
+    push(&mut d, moderation_metadata(1)).unwrap();
+    assert!(
+        d.finish(&request())
+            .unwrap_err()
+            .diagnostic_reason()
+            .contains("before its terminal frame")
+    );
+
+    let mut d = tool("{}");
+    push(&mut d, moderation_metadata(1)).unwrap();
+    completed(&mut d);
+    assert!(
+        d.finish(&request())
+            .unwrap_err()
+            .diagnostic_reason()
+            .contains("before function arguments completion")
+    );
+}
+
+#[test]
+fn malformed_late_and_unknown_metadata_events_are_rejected() {
+    let mut d = OpenAiResponsesSseDecoder::default();
+    for (field, value, expected) in [
+        (
+            "sequence_number",
+            json!(-1),
+            "Responses metadata sequence number missing or invalid",
+        ),
+        (
+            "response_id",
+            json!(""),
+            "Responses metadata response id missing or invalid",
+        ),
+        (
+            "metadata",
+            json!("private-advisory"),
+            "Responses metadata object missing or invalid",
+        ),
+        (
+            "type",
+            json!("response.unrecognized_metadata"),
+            "unsupported Responses stream event",
+        ),
+    ] {
+        let mut frame = moderation_metadata(0);
+        frame[field] = value;
+        let error = push(&mut d, frame).unwrap_err();
+        assert_eq!(error.public_protocol_reason(), Some(expected));
+    }
+    completed(&mut d);
+    let error = push(&mut d, moderation_metadata(1)).unwrap_err();
+    assert_eq!(
+        error.public_protocol_reason(),
+        Some("Responses event received after completion")
+    );
+}
+
 #[test]
 fn empty_terminal_cannot_hide_a_streamed_answer_or_reasoning_mismatch() {
     for kind in [

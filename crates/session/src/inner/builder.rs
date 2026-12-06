@@ -78,18 +78,15 @@ impl SessionInner {
         });
         state.install_processes(process_control);
         #[cfg(feature = "wasm")]
-        if let Some(host) = parts.host.clone() {
-            state.install_file_versions(Arc::new(crate::runtime::wasm::FileVersionOwner::new(
-                parts.journal.clone(),
-                host,
-                parts.session_id.clone(),
-            )));
-        }
+        state.install_mutation_owner(Arc::new(crate::runtime::wasm::MutationOwner::new(
+            parts.journal.clone(),
+            parts.session_id.clone(),
+        )));
         state.set_short_model_refs(crate::runtime::tool::short_model_refs(
             context.frozen_tools(),
         ));
-        if interactive_root {
-            state.install_image_host(parts.host.clone());
+        if interactive_root || parts.kind == crate::SessionKind::Delegated {
+            state.install_host(parts.host.clone());
         }
         state.install_catalog(parts.catalog.clone(), parts.is_main);
         state.install_agent_metadata(parts.agent.clone());
@@ -102,7 +99,10 @@ impl SessionInner {
             parts.kind,
             context.frozen_tools(),
         ));
-        state.install_references(crate::state::reference::References::new(parts.references)?)?;
+        state.install_references_with_default(
+            crate::state::reference::References::new(parts.references)?,
+            parts.default_writable_reference,
+        )?;
         let auditor = Arc::new(crate::observation::hooks::BoundAuditor {
             inner: parts.auditor,
             state: state.clone(),
@@ -206,7 +206,11 @@ impl SessionInner {
         let inner = Arc::new_cyclic(|weak: &std::sync::Weak<Self>| {
             let control: std::sync::Weak<dyn crate::runtime::tool::switch_mode::SessionControl> =
                 weak.clone();
-            parts.runtime.bind_controls(control);
+            parts.runtime.bind_controls(control.clone());
+            state.install_builtin_controls(control);
+            if let Some(executor) = parts.runtime.delegate_executor() {
+                state.install_delegate_executor(Arc::downgrade(&executor));
+            }
             let reply_owner: std::sync::Weak<dyn crate::runtime::tool::DialogueReplyOwner> =
                 weak.clone();
             parts.runtime.bind_dialogue_reply_owner(reply_owner);
@@ -216,16 +220,23 @@ impl SessionInner {
             Self {
                 prompt_config: parts.prompt_config,
                 kind: parts.kind,
-                directory: std::sync::RwLock::new(Arc::new(
-                    crate::runtime::messaging::LineageDirectory::default(),
-                )),
-                communication_transaction: Arc::new(tokio::sync::Mutex::new(())),
-                communication_loaded: AtomicBool::new(false),
-                dialogue_reply_store: tokio::sync::Mutex::new(parts.dialogue_reply_store),
-                durable_carrier_consumption: Mutex::new(Default::default()),
-                recovered_child_reservations: Mutex::new(Default::default()),
+                communication: super::CommunicationChannels {
+                    directory: std::sync::RwLock::new(Arc::new(
+                        crate::runtime::messaging::LineageDirectory::default(),
+                    )),
+                    transaction: Arc::new(tokio::sync::Mutex::new(())),
+                    loaded: AtomicBool::new(false),
+                    dialogue_reply_store: tokio::sync::Mutex::new(parts.dialogue_reply_store),
+                    durable_carrier_consumption: Mutex::new(Default::default()),
+                    recovered_child_reservations: Mutex::new(Default::default()),
+                },
                 one_shot_claimed: AtomicBool::new(false),
-                delegation_completion: Mutex::new(None),
+                delegation: super::DelegationState {
+                    completion: Mutex::new(None),
+                    children: Mutex::new(std::collections::BTreeMap::new()),
+                    closed_children: Mutex::new(std::collections::VecDeque::new()),
+                    parent_relationship: Mutex::new(None),
+                },
                 _notice_sink: notice_sink,
                 observation: crate::observation::activity::ActivityPublisher::default(),
                 inbox,
@@ -235,13 +246,13 @@ impl SessionInner {
                 model_retry_ready: AtomicBool::new(false),
                 replacing: AtomicBool::new(false),
                 replacement: Arc::new(tokio::sync::Mutex::new(())),
-                pending_tools: Mutex::new(None),
-                configured_mode: Mutex::new((0, None)),
-                pending_mode: Mutex::new(None),
-                delegated_children: Mutex::new(std::collections::BTreeMap::new()),
-                closed_children: Mutex::new(std::collections::VecDeque::new()),
-                parent_relationship: Mutex::new(None),
-                applied_tools: std::sync::atomic::AtomicU64::new(0),
+                mode_config: super::ModeConfig {
+                    limits: Mutex::new(configured_limits),
+                    configured_mode: Mutex::new((0, None)),
+                    pending_mode: Mutex::new(None),
+                    pending_tools: Mutex::new(None),
+                    applied_tools: std::sync::atomic::AtomicU64::new(0),
+                },
                 route: parts.route,
                 model_admission: parts.model_admission,
                 client: parts.client,
@@ -253,7 +264,6 @@ impl SessionInner {
                 is_main: parts.is_main,
                 process_parent_session_id,
                 state: state.clone(),
-                configured_limits: Mutex::new(configured_limits),
                 context: Mutex::new(context),
                 live_context_measurement: Mutex::new(None),
                 context_measurement_changes: tokio::sync::watch::channel(()).0,
@@ -267,9 +277,6 @@ impl SessionInner {
                 command_registration_gate: Mutex::new(None),
                 operation: Arc::new(tokio::sync::Mutex::new(())),
                 foreground: Arc::new(tokio::sync::Mutex::new(())),
-                task_persisted_generation: std::sync::atomic::AtomicU64::new(0),
-                selected_checkpoint: Mutex::new(None),
-                navigation_epoch: Mutex::new(None),
                 started: AtomicBool::new(false),
                 closed,
                 faulted,
@@ -277,12 +284,17 @@ impl SessionInner {
                 endpoint,
                 agent: parts.agent,
                 catalog: parts.catalog,
-                continuation: Mutex::new(None),
-                cache_report: Mutex::new(None),
-                restored: AtomicBool::new(false),
+                navigation: super::NavigationTracking {
+                    selected_checkpoint: Mutex::new(None),
+                    epoch: Mutex::new(None),
+                    continuation: Mutex::new(None),
+                    cache_report: Mutex::new(None),
+                    restored: AtomicBool::new(false),
+                    task_persisted_generation: std::sync::atomic::AtomicU64::new(0),
+                    task_persistence_started: AtomicBool::new(false),
+                    task_persistence_cancel,
+                },
                 self_weak: weak.clone(),
-                task_persistence_started: AtomicBool::new(false),
-                task_persistence_cancel,
                 close_result: Mutex::new(None),
             }
         });

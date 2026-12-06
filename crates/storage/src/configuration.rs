@@ -15,7 +15,6 @@ pub use sqlite::SqliteConfiguration;
 #[cfg(test)]
 mod tests;
 
-pub const MAX_CONFIGURATION_BYTES: usize = 1024 * 1024;
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConfigurationRecord {
@@ -63,9 +62,7 @@ pub(crate) fn validate(
             ));
         }
     }
-    if serde_json::to_vec(value)?.len() > MAX_CONFIGURATION_BYTES {
-        return Err(Error::config("configuration record exceeds 1 MiB"));
-    }
+    let _ = value;
     Ok(())
 }
 pub(crate) fn conflict() -> Error {

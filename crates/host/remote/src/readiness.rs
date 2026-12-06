@@ -124,7 +124,7 @@ impl Readiness {
                     LocalCode::ProcessCleanupFailed => "process_cleanup_failed",
                     LocalCode::ReconciliationCancelled => "reconciliation_cancelled",
                 };
-                ToolError::Worker(microcrab_host_api::FailureReason::from(format!("Host {code}: {message}")).with_public_reason(match code {
+                ToolError::Worker(microcrab_host_api::ErrorReason::from(format!("Host {code}: {message}")).with_public_reason(match code {
                     "reconciliation_timeout" => "Host reconciliation deadline exceeded; original ownership remains fenced",
                     "reconciliation_failed" => "Host reconciliation failed; request was not admitted",
                     "process_cleanup_failed" => "Host process cleanup failed; original ownership remains fenced",

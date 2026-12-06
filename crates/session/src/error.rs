@@ -1,56 +1,5 @@
 //! Explicit failures across session boundaries.
-/// Producer-authored public cause beside a private legacy display message.
-/// Opaque conversions never authorize publication of native or guest text.
-#[derive(Clone, PartialEq, Eq)]
-pub struct ErrorReason {
-    private: String,
-    public: Option<String>,
-}
-impl ErrorReason {
-    pub fn known(reason: &'static str) -> Self {
-        Self::with_private(reason, reason)
-    }
-    pub fn with_private(reason: &str, private: impl Into<String>) -> Self {
-        Self {
-            private: private.into(),
-            public: Some(microcrab_protocol::diagnostic::sanitize(reason, 2048)),
-        }
-    }
-    pub fn public_reason(&self) -> Option<&str> {
-        self.public.as_deref()
-    }
-    pub fn as_str(&self) -> &str {
-        &self.private
-    }
-    pub fn contains(&self, pattern: &str) -> bool {
-        self.private.contains(pattern)
-    }
-}
-impl From<String> for ErrorReason {
-    fn from(private: String) -> Self {
-        Self {
-            public: Some(microcrab_protocol::diagnostic::sanitize(&private, 2048)),
-            private,
-        }
-    }
-}
-impl From<&str> for ErrorReason {
-    fn from(private: &str) -> Self {
-        private.to_owned().into()
-    }
-}
-impl std::fmt::Debug for ErrorReason {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ErrorReason")
-            .field("public", &self.public)
-            .finish_non_exhaustive()
-    }
-}
-impl std::fmt::Display for ErrorReason {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.private)
-    }
-}
+pub use microcrab_protocol::ErrorReason;
 
 /// Numeric facts from the transport's renewable model inactivity window.
 /// No request, response, credential or provider body is retained here.
@@ -108,7 +57,7 @@ pub enum Error {
     #[error("invalid model response: {0}")]
     Protocol(microcrab_transport::ProtocolError),
     #[error("{0}")]
-    Diagnostic(crate::observation::diagnostics::ToolDiagnostic),
+    Diagnostic(Box<crate::observation::diagnostics::ToolDiagnostic>),
     #[error("{0}")]
     ToolFailure(crate::runtime::execution::ToolFailure),
     #[error("tool error: {0}")]
@@ -194,6 +143,10 @@ impl Error {
             Self::Provider(cause) => cause.public_reason(),
             _ => self.public_protocol_reason(),
         }
+    }
+
+    pub fn diagnostic(diagnostic: crate::observation::diagnostics::ToolDiagnostic) -> Self {
+        Self::Diagnostic(Box::new(diagnostic))
     }
 
     pub fn config(reason: &'static str) -> Self {
@@ -326,7 +279,7 @@ impl Error {
         if let H::Host(source) = &error {
             d.retryable = Some(source.retryable);
         }
-        Self::Diagnostic(d)
+        Self::diagnostic(d)
     }
     pub fn tool_diagnostic(&self) -> crate::observation::diagnostics::ToolDiagnostic {
         crate::observation::diagnostics::project_error(self)
@@ -342,6 +295,13 @@ impl From<microcrab_transport::Error> for Error {
                 None => cause.to_string().into(),
             }),
             TransportError::Cancelled => Self::Cancelled,
+            TransportError::RequestTooLarge { required, budget, sent } => {
+                let limit = crate::LimitError::new(crate::LimitKind::ProviderRequest).bytes(
+                    usize::try_from(required).unwrap_or(usize::MAX),
+                    usize::try_from(budget).unwrap_or(usize::MAX),
+                );
+                Self::Limit(if sent { limit } else { limit.before_effects() })
+            }
             TransportError::Limit(message) => {
                 let kind = match message.as_str() {
                     "provider request byte budget" => crate::LimitKind::ProviderRequest,
@@ -378,6 +338,50 @@ impl From<microcrab_transport::Error> for Error {
                 None => cause.to_string().into(),
             }),
             TransportError::Json(error) => Self::Json(error),
+        }
+    }
+}
+
+impl From<microcrab_host_api::ReferenceError> for Error {
+    fn from(error: microcrab_host_api::ReferenceError) -> Self {
+        use microcrab_host_api::ReferenceErrorKind;
+        match error.kind {
+            ReferenceErrorKind::Cancelled => Self::Cancelled,
+            ReferenceErrorKind::Denied => Self::Denied(error.message.into()),
+            ReferenceErrorKind::Config => Self::Config(error.message.into()),
+            ReferenceErrorKind::Conflict => Self::Protocol(error.message.into()),
+            ReferenceErrorKind::Limit => {
+                if let Some(details) = error.limit_details {
+                    let kind = match details.kind {
+                        "library_storage_bytes" => crate::LimitKind::LibraryStorageBytes,
+                        "library_storage_entries" => crate::LimitKind::LibraryStorageEntries,
+                        "reference_count" => crate::LimitKind::ReferenceCount,
+                        "reference_bytes" => crate::LimitKind::ReferenceBytes,
+                        _ => crate::LimitKind::Other,
+                    };
+                    if details.budget_bytes > 0 {
+                        return crate::budget::check(
+                            kind,
+                            usize::try_from(details.required_bytes).unwrap_or(usize::MAX),
+                            usize::try_from(details.budget_bytes).unwrap_or(usize::MAX),
+                        )
+                        .unwrap_err();
+                    }
+                    if details.budget_count > 0 {
+                        return crate::budget::check(
+                            kind,
+                            usize::try_from(details.required_count).unwrap_or(usize::MAX),
+                            usize::try_from(details.budget_count).unwrap_or(usize::MAX),
+                        )
+                        .unwrap_err();
+                    }
+                    return crate::budget::reject(kind, error.message);
+                }
+                crate::budget::reject(crate::LimitKind::ReferenceBytes, error.message)
+            }
+            ReferenceErrorKind::NotFound
+            | ReferenceErrorKind::Unavailable
+            | ReferenceErrorKind::Failed => Self::Reference(error.message.into()),
         }
     }
 }

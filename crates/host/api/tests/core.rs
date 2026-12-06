@@ -489,7 +489,7 @@ async fn atomic_write_zero_progress_and_failures_cleanup_preserving_primary_erro
 
 #[test]
 fn host_reasons_require_explicit_trust_and_redact_private_debug() {
-    use microcrab_host_api::{FailureReason, ToolError};
+    use microcrab_host_api::{ErrorReason, ToolError};
     for error in [
         ToolError::InvalidRequest("concrete worker failure; token=private-host-secret".into()),
         ToolError::Unsupported("concrete worker failure; token=private-host-secret".into()),
@@ -511,7 +511,7 @@ fn host_reasons_require_explicit_trust_and_redact_private_debug() {
         Some("file byte budget must be positive")
     );
     let worker = ToolError::Worker(
-        FailureReason::from("private-host-secret").with_public_reason("file worker stopped"),
+        ErrorReason::from("private-host-secret").with_public_reason("file worker stopped"),
     );
     assert_eq!(worker.public_reason(), Some("file worker stopped"));
     assert!(!format!("{worker:?}").contains("private-host-secret"));

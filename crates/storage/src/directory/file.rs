@@ -1,19 +1,32 @@
 //! One authoritative file directory with an exclusive writer lock and atomic CAS
 //! publication. A cancelled async waiter does not abandon a blocking disk writer.
-use super::{
-    Directory, MAX_DIRECTORY_BYTES, OperationRecord, RECORD_VERSION, SessionRecord, conflict,
-    identity,
-};
+mod wal;
+use crate::record_frames;
+use super::{Directory, OperationRecord, RECORD_VERSION, SessionRecord, conflict, identity};
 use async_trait::async_trait;
 use microcrab_session::Error;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{File, OpenOptions},
-    io::{Read, Write},
+    io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
+
+#[derive(Clone, Serialize, Deserialize)]
+enum DirectoryWalEntry {
+    Session(SessionRecord),
+    Operation(OperationRecord),
+    Settle {
+        session: SessionRecord,
+        operation: OperationRecord,
+    },
+    Removed {
+        session_id: String,
+        receipt_ids: Vec<String>,
+    },
+}
 
 #[derive(Clone)]
 pub struct FileDirectory {
@@ -24,6 +37,8 @@ struct Records {
     version: u32,
     sessions: BTreeMap<String, SessionRecord>,
     operations: BTreeMap<String, OperationRecord>,
+    sessions_by_owner: BTreeMap<String, BTreeSet<String>>,
+    operations_by_session: BTreeMap<(String, String), BTreeSet<String>>,
     unavailable_sessions: BTreeMap<String, Unavailable>,
     unavailable_operations: BTreeMap<String, Unavailable>,
     frozen_sessions: BTreeMap<String, (Box<serde_json::value::RawValue>, SessionRecord)>,
@@ -35,11 +50,52 @@ impl Default for Records {
             version: RECORD_VERSION,
             sessions: BTreeMap::new(),
             operations: BTreeMap::new(),
+            sessions_by_owner: BTreeMap::new(),
+            operations_by_session: BTreeMap::new(),
             unavailable_sessions: BTreeMap::new(),
             unavailable_operations: BTreeMap::new(),
             frozen_sessions: BTreeMap::new(),
             frozen_operations: BTreeMap::new(),
         }
+    }
+}
+impl Records {
+    fn index_session(&mut self, record: SessionRecord) {
+        self.sessions_by_owner
+            .entry(record.owner.clone())
+            .or_default()
+            .insert(record.id.clone());
+        self.sessions.insert(record.id.clone(), record);
+    }
+    fn index_operation(&mut self, record: OperationRecord) {
+        self.operations_by_session
+            .entry((record.owner.clone(), record.session_id.clone()))
+            .or_default()
+            .insert(record.id.clone());
+        self.operations.insert(record.id.clone(), record);
+    }
+    fn unindex_session(&mut self, id: &str) {
+        if let Some(removed) = self.sessions.remove(id) {
+            if let Some(ids) = self.sessions_by_owner.get_mut(&removed.owner) {
+                ids.remove(id);
+                if ids.is_empty() {
+                    self.sessions_by_owner.remove(&removed.owner);
+                }
+            }
+        }
+        self.frozen_sessions.remove(id);
+    }
+    fn unindex_operation(&mut self, id: &str) {
+        if let Some(removed) = self.operations.remove(id) {
+            let key = (removed.owner, removed.session_id);
+            if let Some(ids) = self.operations_by_session.get_mut(&key) {
+                ids.remove(id);
+                if ids.is_empty() {
+                    self.operations_by_session.remove(&key);
+                }
+            }
+        }
+        self.frozen_operations.remove(id);
     }
 }
 
@@ -105,7 +161,7 @@ impl<'de> Deserialize<'de> for Records {
                     records
                         .frozen_sessions
                         .insert(id.clone(), (raw, record.clone()));
-                    records.sessions.insert(id, record);
+                    records.index_session(record);
                 }
                 Err(error) => {
                     records
@@ -133,7 +189,7 @@ impl<'de> Deserialize<'de> for Records {
                     records
                         .frozen_operations
                         .insert(id.clone(), (raw, record.clone()));
-                    records.operations.insert(id, record);
+                    records.index_operation(record);
                 }
                 Err(error) => {
                     records
@@ -185,10 +241,11 @@ struct State {
     lock: Option<File>,
     records: Records,
     writable: bool,
+    max_frame_bytes: usize,
 }
 impl FileDirectory {
     pub async fn open(root: impl AsRef<Path>) -> Result<Self, Error> {
-        Self::configured(root, None).await
+        Self::configured(root, None, super::default_frame_bytes()).await
     }
     /// The history root is trusted creator configuration, never a client path.
     /// This adds a HEAD precondition; it is not a cross-file atomic transaction.
@@ -196,12 +253,27 @@ impl FileDirectory {
         root: impl AsRef<Path>,
         history_root: impl AsRef<Path>,
     ) -> Result<Self, Error> {
-        Self::configured(root, Some(history_root.as_ref().to_owned())).await
+        Self::open_with_history_and_frame_bytes(root, history_root, super::default_frame_bytes()).await
     }
+
+    pub async fn open_with_history_and_frame_bytes(
+        root: impl AsRef<Path>,
+        history_root: impl AsRef<Path>,
+        max_frame_bytes: usize,
+    ) -> Result<Self, Error> {
+        Self::configured(root, Some(history_root.as_ref().to_owned()), max_frame_bytes).await
+    }
+
+    pub async fn open_with_frame_bytes(root: impl AsRef<Path>, max_frame_bytes: usize) -> Result<Self, Error> {
+        Self::configured(root, None, max_frame_bytes).await
+    }
+
     async fn configured(
         root: impl AsRef<Path>,
         history_root: Option<PathBuf>,
+        max_frame_bytes: usize,
     ) -> Result<Self, Error> {
+        super::validate_frame_bytes(max_frame_bytes)?;
         let root = root.as_ref().to_owned();
         let state = tokio::task::spawn_blocking(move || {
             let history_root = history_root
@@ -224,24 +296,48 @@ impl FileDirectory {
                 )
             })?;
             let path = root.join("directory.json");
-            let records = if path.try_exists()? {
-                let mut bytes = Vec::new();
-                File::open(path)?
-                    .take(MAX_DIRECTORY_BYTES as u64 + 1)
-                    .read_to_end(&mut bytes)?;
-                if bytes.len() > MAX_DIRECTORY_BYTES {
-                    return Err(Error::config("creator directory exceeds byte budget"));
-                }
-                serde_json::from_slice(&bytes)?
-            } else {
-                Records::default()
+            let mut records: Records = match ordinary_record(&path)? {
+                Some(file) => serde_json::from_slice(&record_frames::read(file, usize::MAX)?)?,
+                None => Records::default(),
             };
+            wal::replay(&root.join("directory.wal"), |entry: DirectoryWalEntry| {
+                match entry {
+                    DirectoryWalEntry::Session(record) => {
+                        record.validate()?;
+                        records.index_session(record);
+                    }
+                    DirectoryWalEntry::Operation(record) => {
+                        record.validate()?;
+                        records.index_operation(record);
+                    }
+                    DirectoryWalEntry::Settle { session, operation } => {
+                        session.validate()?;
+                        operation.validate()?;
+                        if operation.owner != session.owner || operation.session_id != session.id {
+                            return Err(conflict());
+                        }
+                        records.index_session(session);
+                        records.index_operation(operation);
+                    }
+                    DirectoryWalEntry::Removed {
+                        session_id,
+                        receipt_ids,
+                    } => {
+                        records.unindex_session(&session_id);
+                        for receipt in receipt_ids {
+                            records.unindex_operation(&receipt);
+                        }
+                    }
+                }
+                Ok(())
+            })?;
             Ok::<_, Error>(State {
                 root,
                 history_root,
                 lock: Some(lock),
                 records,
                 writable: true,
+                max_frame_bytes,
             })
         })
         .await
@@ -282,7 +378,19 @@ struct SelectedFileHead {
     version: u32,
     head: Option<crate::history::JournalCursor>,
     redo: Option<String>,
+    #[serde(default, rename = "last_travel")]
+    _last_travel: Option<crate::history::TravelCommit>,
 }
+
+fn ordinary_record(path: &Path) -> Result<Option<File>, Error> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => Ok(Some(File::open(path)?)),
+        Ok(_) => Err(Error::config("directory record is not an ordinary file")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
 impl State {
     fn fence(&self, expected: &crate::history::JournalCursor) -> Result<(), Error> {
         let root = self
@@ -298,15 +406,12 @@ impl State {
         {
             return Err(conflict());
         }
-        let path = root
-            .join(&expected.session_id)
-            .join("journal")
-            .join("manifest.json");
-        let mut bytes = Vec::new();
-        File::open(path)?.take(16385).read_to_end(&mut bytes)?;
-        if bytes.len() > 16384 {
+        let journal = root.join(&expected.session_id).join("journal");
+        if journal.canonicalize()? != journal {
             return Err(conflict());
         }
+        let manifest = ordinary_record(&journal.join("manifest.json"))?.ok_or_else(conflict)?;
+        let bytes = record_frames::read(manifest, usize::MAX)?;
         let selected: SelectedFileHead = serde_json::from_slice(&bytes)?;
         if selected.version != crate::history::HISTORY_VERSION
             || selected.head.as_ref() != Some(expected)
@@ -318,34 +423,47 @@ impl State {
         }
         Ok(())
     }
-    fn publish(&mut self, next: Records) -> Result<(), Error> {
+    fn append_wal(&mut self, entry: &DirectoryWalEntry) -> Result<(), Error> {
         if !self.writable {
             return Err(Error::Protocol(
                 "creator directory quarantined after publication failure".into(),
             ));
         }
-        let bytes = serde_json::to_vec(&next)?;
-        if bytes.len() > MAX_DIRECTORY_BYTES {
-            return Err(Error::config("creator directory exceeds byte budget"));
+        let result = wal::append(&self.root.join("directory.wal"), entry, self.max_frame_bytes);
+        if result.is_err() {
+            self.writable = false;
+        }
+        result
+    }
+    fn compact_publish(&mut self, next: Records) -> Result<(), Error> {
+        if !self.writable {
+            return Err(Error::Protocol(
+                "creator directory quarantined after publication failure".into(),
+            ));
+        }
+        let mut bytes = serde_json::to_vec(&next)?;
+        if bytes.len() > self.max_frame_bytes {
+            let mut framed = Vec::new();
+            record_frames::write(&mut framed, &bytes, self.max_frame_bytes)?;
+            bytes = framed;
         }
         let path = self.root.join(format!(".tmp-{}", uuid::Uuid::new_v4()));
-        let result = (|| {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            drop(file);
-            std::fs::rename(&path, self.root.join("directory.json"))?;
-            #[cfg(unix)]
-            File::open(&self.root)?.sync_all()?;
-            Ok::<_, Error>(())
-        })();
+        let result = crate::fs_atomic::write_atomic(
+            &self.root.join("directory.json"),
+            path,
+            &bytes,
+            false,
+            true,
+            || {},
+        );
         if result.is_err() {
             self.writable = false;
         }
         result?;
+        let wal_path = self.root.join("directory.wal");
+        if wal_path.try_exists()? {
+            let _ = std::fs::remove_file(&wal_path);
+        }
         self.records = next;
         Ok(())
     }
@@ -376,9 +494,11 @@ impl Directory for FileDirectory {
         self.run(move |state| {
             let mut entries: Vec<_> = state
                 .records
-                .sessions
-                .values()
-                .filter(|record| record.owner == owner)
+                .sessions_by_owner
+                .get(&owner)
+                .into_iter()
+                .flat_map(|ids| ids.iter())
+                .filter_map(|id| state.records.sessions.get(id))
                 .cloned()
                 .map(|record| super::SessionEntry::Available { record })
                 .collect();
@@ -452,9 +572,11 @@ impl Directory for FileDirectory {
             }
             Ok(state
                 .records
-                .sessions
-                .values()
-                .filter(|record| record.owner == owner)
+                .sessions_by_owner
+                .get(&owner)
+                .into_iter()
+                .flat_map(|ids| ids.iter())
+                .filter_map(|id| state.records.sessions.get(id))
                 .cloned()
                 .collect())
         })
@@ -469,9 +591,14 @@ impl Directory for FileDirectory {
             {
                 return Err(conflict());
             }
-            let mut next = state.records.clone();
-            next.sessions.insert(record.id.clone(), record.clone());
-            state.publish(next)?;
+            if !state.root.join("directory.json").try_exists()? {
+                let mut next = state.records.clone();
+                next.index_session(record.clone());
+                state.compact_publish(next)?;
+            } else {
+                state.append_wal(&DirectoryWalEntry::Session(record.clone()))?;
+                state.records.index_session(record.clone());
+            }
             Ok(record)
         })
         .await
@@ -491,9 +618,8 @@ impl Directory for FileDirectory {
                 .get(&record.id)
                 .ok_or_else(conflict)?
                 .replacement(&owner, expected_revision, &record)?;
-            let mut next = state.records.clone();
-            next.sessions.insert(record.id.clone(), record.clone());
-            state.publish(next)?;
+            state.append_wal(&DirectoryWalEntry::Session(record.clone()))?;
+            state.records.index_session(record.clone());
             Ok(record)
         })
         .await
@@ -544,9 +670,11 @@ impl Directory for FileDirectory {
             }
             Ok(state
                 .records
-                .operations
-                .values()
-                .filter(|record| record.owner == owner && record.session_id == session_id)
+                .operations_by_session
+                .get(&(owner, session_id))
+                .into_iter()
+                .flat_map(|ids| ids.iter())
+                .filter_map(|id| state.records.operations.get(id))
                 .cloned()
                 .collect())
         })
@@ -569,9 +697,8 @@ impl Directory for FileDirectory {
             {
                 return Err(conflict());
             }
-            let mut next = state.records.clone();
-            next.operations.insert(record.id.clone(), record.clone());
-            state.publish(next)?;
+            state.append_wal(&DirectoryWalEntry::Operation(record.clone()))?;
+            state.records.index_operation(record.clone());
             Ok(record)
         })
         .await
@@ -591,9 +718,8 @@ impl Directory for FileDirectory {
                 .get(&record.id)
                 .ok_or_else(conflict)?
                 .replacement(&owner, expected_revision, &record)?;
-            let mut next = state.records.clone();
-            next.operations.insert(record.id.clone(), record.clone());
-            state.publish(next)?;
+            state.append_wal(&DirectoryWalEntry::Operation(record.clone()))?;
+            state.records.index_operation(record.clone());
             Ok(record)
         })
         .await
@@ -622,14 +748,12 @@ impl Directory for FileDirectory {
             if let Some(cursor) = &settlement.journal_cursor {
                 state.fence(cursor)?;
             }
-            let mut next = state.records.clone();
-            next.sessions
-                .insert(settlement.session.id.clone(), settlement.session.clone());
-            next.operations.insert(
-                settlement.operation.id.clone(),
-                settlement.operation.clone(),
-            );
-            state.publish(next)?;
+            state.append_wal(&DirectoryWalEntry::Settle {
+                session: settlement.session.clone(),
+                operation: settlement.operation.clone(),
+            })?;
+            state.records.index_session(settlement.session.clone());
+            state.records.index_operation(settlement.operation.clone());
             Ok((settlement.session, settlement.operation))
         })
         .await
@@ -647,17 +771,19 @@ impl Directory for FileDirectory {
             // Receipts reference their session, so both leave in one publication.
             let receipts: Vec<String> = state
                 .records
-                .operations
-                .values()
-                .filter(|record| record.owner == owner && record.session_id == id)
-                .map(|record| record.id.clone())
+                .operations_by_session
+                .get(&(owner.clone(), id.clone()))
+                .into_iter()
+                .flat_map(|ids| ids.iter().cloned())
                 .collect();
+            state.append_wal(&DirectoryWalEntry::Removed {
+                session_id: id.clone(),
+                receipt_ids: receipts.clone(),
+            })?;
             let mut next = state.records.clone();
-            next.sessions.remove(&id);
-            next.frozen_sessions.remove(&id);
+            next.unindex_session(&id);
             for receipt in &receipts {
-                next.operations.remove(receipt);
-                next.frozen_operations.remove(receipt);
+                next.unindex_operation(receipt);
             }
             // Invalid bodies still belong to deletion when both independently
             // extracted identity fields match. Never infer missing ownership.
@@ -667,7 +793,7 @@ impl Directory for FileDirectory {
                     || record.session_id.as_deref() != Some(id.as_str())
             });
             let removed = receipts.len() + unavailable_before - next.unavailable_operations.len();
-            state.publish(next)?;
+            state.compact_publish(next)?;
             Ok(removed)
         })
         .await

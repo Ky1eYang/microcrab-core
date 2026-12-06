@@ -18,7 +18,7 @@ fn sender() -> UserSource {
 }
 
 #[test]
-fn important_is_bounded_counted_and_frozen_with_the_exact_user_for_recovery() {
+fn important_is_counted_and_frozen_with_the_exact_user_for_recovery() {
     let mut ctx = context();
     let state = state();
     ctx.admit_user("earlier", &state).unwrap();
@@ -60,17 +60,15 @@ fn important_is_bounded_counted_and_frozen_with_the_exact_user_for_recovery() {
     without_notice_frame.items.remove(earlier.items.len());
     assert!(without_notice_frame.validate().is_err());
     let mut tight = Context::new("frozen".into(), vec![], 512).unwrap();
-    let before = serde_json::to_vec(&tight.snapshot().unwrap()).unwrap();
-    // Raw structured bytes can fit, but the escaped wire notice cannot.
+    // Raw structured bytes fit. The expanded wire body reaches Transport intact.
     let notice = ImportantInput::new("&".repeat(100)).unwrap();
-    assert!(matches!(
-        tight.admit_user_with_important("input".into(), &json!({}), Some(notice)),
-        Err(Error::Limit(_))
-    ));
-    assert_eq!(
-        serde_json::to_vec(&tight.snapshot().unwrap()).unwrap(),
-        before
-    );
+    tight
+        .admit_user_with_important("input".into(), &json!({}), Some(notice))
+        .unwrap();
+    let expanded = microcrab_transport::render_ast(&tight.content(1).unwrap()).unwrap();
+    let bytes = serde_json::to_string(&expanded).unwrap();
+    assert!(bytes.len() > 512);
+    assert!(bytes.contains(&"&amp;".repeat(100)));
 }
 
 #[test]
@@ -184,7 +182,7 @@ fn carrier_run_is_one_atomic_frame_with_repeated_identities() {
 }
 
 #[test]
-fn invalid_or_over_budget_carrier_run_preserves_entire_context() {
+fn invalid_carrier_run_preserves_entire_context_and_large_valid_run_is_admitted() {
     let mut context = context();
     context.admit_user("initial", &state()).unwrap();
     let frozen = serde_json::to_vec(&context.snapshot().unwrap()).unwrap();
@@ -222,28 +220,31 @@ fn invalid_or_over_budget_carrier_run_preserves_entire_context() {
             )
             .is_err()
     );
-    assert!(
-        context
-            .admit_carriers(
-                vec![
-                    (
-                        SessionInput::text("valid first"),
-                        sender(),
-                        CarrierEnvelopeVersion::V1
-                    ),
-                    (
-                        SessionInput::text("x".repeat(20000)),
-                        sender(),
-                        CarrierEnvelopeVersion::V1
-                    ),
-                ],
-                &state()
-            )
-            .is_err()
-    );
     assert_eq!(
         serde_json::to_vec(&context.snapshot().unwrap()).unwrap(),
         frozen
+    );
+    let body = "x".repeat(20_000);
+    context
+        .admit_carriers(
+            vec![
+                (
+                    SessionInput::text("valid first"),
+                    sender(),
+                    CarrierEnvelopeVersion::V1,
+                ),
+                (
+                    SessionInput::text(body.clone()),
+                    sender(),
+                    CarrierEnvelopeVersion::V1,
+                ),
+            ],
+            &state(),
+        )
+        .unwrap();
+    assert!(
+        matches!(context.items().last(), Some(ContentItem::User { parts, source: Some(source), .. })
+        if source == &sender() && parts == &[InputPart::Text { text: body }])
     );
 }
 

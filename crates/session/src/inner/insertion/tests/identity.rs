@@ -65,15 +65,15 @@ type BoundaryLog = Vec<(InputAdmissionBoundary, Vec<crate::InputPart>)>;
 struct EmbeddingDecision {
     prepared: Mutex<BoundaryLog>,
     committed: Arc<Mutex<BoundaryLog>>,
-    reject_budget: bool,
+    large_notice: bool,
 }
 
 impl EmbeddingDecision {
-    fn new(reject_budget: bool) -> Arc<Self> {
+    fn new(large_notice: bool) -> Arc<Self> {
         Arc::new(Self {
             prepared: Mutex::new(vec![]),
             committed: Arc::new(Mutex::new(vec![])),
-            reject_budget,
+            large_notice,
         })
     }
 }
@@ -93,7 +93,7 @@ impl InputAdmissionResolver for EmbeddingDecision {
             "trusted_boundary_test".into(),
             serde_json::json!(format!("{boundary:?}")),
         );
-        let notice = if self.reject_budget {
+        let notice = if self.large_notice {
             "&".repeat(ImportantInput::MAX_BYTES)
         } else {
             format!("trusted {boundary:?}")
@@ -174,7 +174,7 @@ async fn important_resolves_only_after_validation_and_is_not_readmitted_on_retry
 }
 
 #[tokio::test]
-async fn important_rejected_by_context_budget_never_commits_or_dispatches() {
+async fn rendered_notice_larger_than_the_legacy_wire_budget_commits_once() {
     let client = Arc::new(IdentityClient::default());
     let session = Session::builder_arc(
         client.clone(),
@@ -196,16 +196,21 @@ async fn important_rejected_by_context_budget_never_commits_or_dispatches() {
         )
         .await
         .unwrap();
-    let mut limited = false;
     while let Some(event) = stream.recv().await {
-        limited |= matches!(event, Err(crate::Error::Limit(_)));
+        event.unwrap();
     }
     drop(settlement);
-    assert!(limited);
     assert_eq!(resolver.prepared.lock().unwrap().len(), 1);
-    assert!(resolver.committed.lock().unwrap().is_empty());
-    assert!(client.requests.lock().unwrap().is_empty());
-    assert!(session.context_snapshot().unwrap().items.is_empty());
+    assert_eq!(resolver.committed.lock().unwrap().len(), 1);
+    {
+        let requests = client.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let wire = microcrab_transport::render_ast(&requests[0]).unwrap();
+        let wire = serde_json::to_string(&wire).unwrap();
+        assert!(wire.contains(&"&amp;".repeat(ImportantInput::MAX_BYTES)));
+        assert!(wire.len() > 16384);
+    }
+    assert!(!session.is_faulted());
     session.close().await.unwrap();
 }
 

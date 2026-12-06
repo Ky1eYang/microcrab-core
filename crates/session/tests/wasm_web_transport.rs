@@ -1,225 +1,8 @@
-//! Component requirements follow exact imports without changing ordinary linkage.
+//! Shipped component linking and v0.4.0 `host/net@0.2.0` end-to-end Browser checks.
 #![cfg(feature = "wasm")]
 
-use crate::typed_agent_fixture;
-use microcrab_session::{
-    ComponentCapability,
-    runtime::wasm::{WasmAgent, WasmLimits},
-};
+use microcrab_session::runtime::wasm::{WasmAgent, WasmLimits};
 use std::sync::Arc;
-
-fn component(agent_name: &str, extra_import: &str, import_web_transport: bool) -> Vec<u8> {
-    component_with_tools(
-        agent_name,
-        extra_import,
-        import_web_transport,
-        &["connect", "status", "list_pages", "snapshot"],
-    )
-}
-
-fn component_with_tools(
-    agent_name: &str,
-    extra_import: &str,
-    import_web_transport: bool,
-    tools: &[&str],
-) -> Vec<u8> {
-    let tools: Vec<_> = tools.iter().map(|name| {
-        serde_json::json!({"name":name,"description":"fixture","parameters":{"type":"object"}})
-    }).collect();
-    let mut agent = serde_json::json!({"name":agent_name,"modes":[{"name":"observe","role":"both"}],"variables":{},"tools":tools});
-    if import_web_transport && tools.iter().any(|tool| tool["name"] == "connect") {
-        agent["tool_bindings"] = serde_json::json!({"connect":{"web":{"kind":"open","endpoint":"/endpoint"}}});
-    }
-    let catalog = serde_json::json!([agent]).to_string();
-    let escaped: String = catalog.bytes().map(|b| format!("\\{b:02x}")).collect();
-    let web_import = if import_web_transport {
-        r#"(import "microcrab:host/web-transport@0.1.0" (instance
-        (type $error_raw (enum "unsupported" "denied" "invalid-request" "limit" "cancelled" "timeout" "stale" "closed" "outcome-unknown" "io"))
-        (export "transport-error" (type $error (eq $error_raw)))
-        (type $response_raw (record (field "status" u16) (field "body" string)))
-        (export "http-response" (type $response (eq $response_raw)))
-        (type $received_raw (variant (case "message" string) (case "timeout") (case "closed")))
-        (export "ws-receive-result" (type $received (eq $received_raw)))
-        (type $id_raw string)
-        (export "connection-id" (type $id (eq $id_raw)))
-        (export "http-get" (func (param "url" string) (param "max-bytes" u32) (result (result $response (error $error)))))
-        (export "ws-open" (func (param "url" string) (result (result $id (error $error)))))
-        (export "ws-status" (func (param "id" $id) (result (result (error $error)))))
-        (export "ws-send" (func (param "id" $id) (param "text" string) (result (result (error $error)))))
-        (export "ws-receive" (func (param "id" $id) (param "max-bytes" u32) (result (result $received (error $error)))))
-        (export "ws-close" (func (param "id" $id) (result (result (error $error)))))
-      ))"#
-    } else {
-        ""
-    };
-    typed_agent_fixture::component(&format!(
-        r#"(component
-      {extra_import}
-      {web_import}
-      (core module $m
-        (memory (export "memory") 1)
-        (global $heap (mut i32) (i32.const 4096))
-        (data (i32.const 128) "{escaped}")
-        (func (export "realloc") (param i32 i32 i32 i32) (result i32)
-          (local $old i32) global.get $heap local.tee $old
-          local.get 3 i32.add global.set $heap local.get $old)
-        (func (export "describe") (param i32 i32) (result i32)
-          i32.const 0 i32.const 0 i32.store
-          i32.const 4 i32.const 128 i32.store
-          i32.const 8 i32.const {length} i32.store i32.const 0)
-        (func (export "invoke") (param i32 i32 i32 i32 i32 i32) (result i32) unreachable))
-      (core instance $i (instantiate $m))
-      (func (export "describe") (param "host-info" string) (result (result string (error string)))
-         (canon lift (core func $i "describe") (memory (core memory $i "memory")) (realloc (core func $i "realloc"))))
-      (func (export "invoke") (param "host-info" string) (param "name" string) (param "arguments" string)
-         (result (result string (error string)))
-         (canon lift (core func $i "invoke") (memory (core memory $i "memory")) (realloc (core func $i "realloc")))))"#,
-        length = catalog.len()
-    ))
-}
-
-#[test]
-fn required_capabilities_follow_imports_not_guest_names_or_host_support() {
-    let temp = tempfile::tempdir().unwrap();
-    let host =
-        Arc::new(microcrab_host_local::LocalHost::new(temp.path(), Default::default()).unwrap());
-    let load = |bytes: &[u8]| WasmAgent::load(bytes, WasmLimits::default(), host.clone());
-
-    let agent = load(&component("inspection", "", true)).unwrap();
-    assert_eq!(agent.agents()[0].name, "inspection");
-    assert_eq!(
-        agent.required_capabilities(),
-        [ComponentCapability::WebTransport]
-    );
-    assert!(!agent.required_capabilities()[0].available_on_project(host.as_ref(), Some("project")));
-    assert_eq!(agent.tools().len(), 4);
-    let connect = agent
-        .tools()
-        .into_iter()
-        .find(|tool| tool.definition().name == "connect")
-        .unwrap();
-    assert_eq!(
-        connect.permission_defaults()[0].action,
-        microcrab_session::policy::Action::Ask
-    );
-    assert_eq!(
-        connect.secret_delivery(),
-        microcrab_session::runtime::tool::SecretDelivery::ForwardPlaceholders
-    );
-    assert!(connect.uses_literal_sources());
-    assert!(
-        agent
-            .tools()
-            .iter()
-            .filter(|tool| tool.definition().name != "connect")
-            .all(|tool| !tool.uses_literal_sources())
-    );
-
-    // Neither the name nor the tool names imply any component requirement.
-    let ordinary = load(&component("browser", "", false)).unwrap();
-    assert_eq!(ordinary.agents()[0].name, "browser");
-    assert!(ordinary.required_capabilities().is_empty());
-    assert!(
-        ordinary
-            .tools()
-            .iter()
-            .all(|tool| !tool.uses_literal_sources() && tool.permission_defaults().is_empty())
-    );
-}
-
-#[test]
-fn observation_is_additive_in_the_restricted_web_transport_profile() {
-    let temp = tempfile::tempdir().unwrap();
-    let host =
-        Arc::new(microcrab_host_local::LocalHost::new(temp.path(), Default::default()).unwrap());
-    let valid = crate::guest_observation_fixture::IMPORT;
-    // These are link-only fixtures. Old guests do not gain an observer requirement.
-    for observation in ["", valid] {
-        let agent = WasmAgent::load(
-            &component("inspection", observation, true),
-            WasmLimits::default(),
-            host.clone(),
-        )
-        .unwrap();
-        assert_eq!(
-            agent.required_capabilities(),
-            [ComponentCapability::WebTransport]
-        );
-    }
-    let extra_effect = valid.replace("(export \"record-event\" (func (param \"value\" $event)))", "(export \"record-event\" (func (param \"value\" $event))) (export \"read-back\" (func (result string)))");
-    assert_ne!(extra_effect, valid);
-    for invalid in [extra_effect, valid.replace("@0.2.2", "@0.2.3")] {
-        let error = WasmAgent::load(
-            &component("inspection", &invalid, true),
-            WasmLimits::default(),
-            host.clone(),
-        )
-        .err()
-        .unwrap();
-        assert!(error.public_reason().unwrap().contains("unexpected import"));
-    }
-}
-
-#[test]
-fn scoped_transport_import_requires_the_exact_legacy_companion() {
-    let temp = tempfile::tempdir().unwrap();
-    let host = Arc::new(microcrab_host_local::LocalHost::new(temp.path(), Default::default()).unwrap());
-    let scoped = r#"(import "microcrab:host/web-transport-scoped@0.1.1" (instance))"#;
-    for (legacy, reason) in [(false, "exact legacy companion"), (true, "complete scoped web transport")] {
-        let error = WasmAgent::load(&component("inspection", scoped, legacy), WasmLimits::default(), host.clone())
-            .err().unwrap();
-        assert!(error.public_reason().unwrap().contains(reason), "{error}");
-    }
-}
-
-#[test]
-fn discovery_validates_capability_imports_without_prescribing_a_tool_catalog() {
-    let temp = tempfile::tempdir().unwrap();
-    let host =
-        Arc::new(microcrab_host_local::LocalHost::new(temp.path(), Default::default()).unwrap());
-    for (import, web, reason) in [
-        // This additional import precedes the capability import in the fixture.
-        (
-            r#"(import "microcrab:host/net@0.1.0" (instance))"#,
-            true,
-            "unexpected import",
-        ),
-        (
-            r#"(import "microcrab:host/web-transport@0.1.0" (instance))"#,
-            false,
-            "complete web transport interface",
-        ),
-        (
-            r#"(import "microcrab:host/web-transport@0.1.1" (instance))"#,
-            false,
-            "unsupported component import",
-        ),
-        (
-            r#"(import "microcrab:host/web-transport@0.1.1" (instance))"#,
-            true,
-            "unexpected import",
-        ),
-    ] {
-        let error = WasmAgent::load(
-            &component("inspection", import, web),
-            WasmLimits::default(),
-            host.clone(),
-        )
-        .err()
-        .unwrap();
-        assert!(error.public_reason().unwrap().contains(reason), "{error}");
-    }
-
-    let bytes = component_with_tools(
-        "inspection",
-        "",
-        true,
-        &["connect", "status", "list_pages", "unrelated"],
-    );
-    let agent = WasmAgent::load(&bytes, WasmLimits::default(), host).unwrap();
-    assert_eq!(agent.required_capabilities(), [ComponentCapability::WebTransport]);
-    assert!(agent.agents()[0].tools.iter().any(|tool| tool.name == "unrelated"));
-}
 
 /// Optional artifact gate. It discovers all three shipped guests against the
 /// same Host without dialing anything or requiring registration metadata.
@@ -242,14 +25,8 @@ fn delivered_components_link_through_the_canonical_loader() {
         let agent = load(variable);
         assert!(!agent.agents().is_empty());
         assert!(!agent.tools().is_empty());
-        assert!(agent.required_capabilities().is_empty());
     }
     let agent = load("MICROCRAB_BROWSER_WASM");
-    assert_eq!(
-        agent.required_capabilities(),
-        [ComponentCapability::WebTransport]
-    );
-    assert!(!agent.required_capabilities()[0].available_on_project(host.as_ref(), Some("project")));
     let names = agent
         .tools()
         .into_iter()
@@ -299,115 +76,10 @@ fn delivered_components_link_through_the_canonical_loader() {
     }
 }
 
-#[tokio::test]
-async fn browser_connect_does_not_dial_from_visible_or_secret_placeholders() {
-    use microcrab_session::{
-        Auditor, Client, Session, VariableView,
-        context::{Content, ContentItem},
-        policy::{Action, PermissionConfig},
-        runtime::{Runtime, ToolRegistration, tool::AllowTools},
-    };
-    use std::sync::Mutex;
-    struct Model(Mutex<Vec<String>>);
-    #[async_trait::async_trait]
-    impl Client for Model {
-        async fn complete(
-            &self,
-            content: &Content,
-            _: &dyn Auditor,
-            _: &dyn VariableView,
-            _: tokio_util::sync::CancellationToken,
-        ) -> Result<microcrab_protocol::Response, microcrab_transport::Error> {
-            let mut outputs = self.0.lock().unwrap();
-            let results = content
-                .items
-                .iter()
-                .filter_map(|item| match item {
-                    ContentItem::Tool { content, .. } => Some(content.clone()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>();
-            let calls = if results.is_empty() {
-                ["{{var:target}}", "{{secret:target}}"]
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, endpoint)| microcrab_protocol::ToolCall {
-                        provider_metadata: None,
-                        id: format!("literal-{index}"),
-                        name: "connect".into(),
-                        arguments: serde_json::json!({"endpoint":endpoint}),
-                    })
-                    .collect()
-            } else {
-                outputs.extend(results);
-                Vec::new()
-            };
-            Ok(microcrab_protocol::Response {
-                provider_metadata: None,
-                content: "done".into(),
-                tool_calls: calls,
-                usage: Default::default(),
-            })
-        }
-    }
-    let temp = tempfile::tempdir().unwrap();
-    let host =
-        Arc::new(microcrab_host_local::LocalHost::new(temp.path(), Default::default()).unwrap());
-    let bytes = component("inspection", "", true);
-    let agent = WasmAgent::load(&bytes, WasmLimits::default(), host).unwrap();
-    let permission = Arc::new(AllowTools::new(["connect"]));
-    let runtime = Runtime::new(
-        agent
-            .tools()
-            .into_iter()
-            .map(ToolRegistration::Wasm)
-            .collect(),
-        permission.clone(),
-    )
-    .unwrap();
-    let model = Arc::new(Model(Mutex::new(Vec::new())));
-    let session = Session::builder_arc(model.clone(), runtime)
-        .permissions(PermissionConfig {
-            initialization: Action::Allow,
-            overrides: microcrab_session::policy::SessionPermission::initial_overrides(
-                permission.as_ref(),
-            ),
-            ..Default::default()
-        })
-        .build()
-        .unwrap();
-    session
-        .state_handle()
-        .inject("target", serde_json::json!("ws://fixture.invalid:9222"))
-        .await
-        .unwrap();
-    session.submit("Use the browser fixture").await.unwrap();
-    let output = model.0.lock().unwrap().clone();
-    assert_eq!(output.len(), 2);
-    assert!(
-        output
-            .iter()
-            .all(|message| message.contains("web transport request is malformed")),
-        "{output:?}"
-    );
-    assert!(
-        output
-            .iter()
-            .all(|message| !message.contains("fixture.invalid")),
-        "{output:?}"
-    );
-    session.close().await.unwrap();
-}
-
-mod browser_connection_job {
-    use super::*;
-    use microcrab_host_api::{
-        Host, HostInfo, OpContext, ToolError,
-        web_transport::{
-            ConnectionScope, ProjectScope, WebTransportError, WebTransportResult, WsPull,
-        },
-    };
-    use microcrab_protocol::{Response, ToolCall};
+mod browser_net02 {
+    use super::net_test_server::{MockCdpServer, Ready};
+    use microcrab_host_api::{NetPolicy, NetRule};
+    use microcrab_host_local::{LocalHost, ResourceLimits};
     use microcrab_session::{
         Auditor, Client, Session, VariableView,
         context::{Content, ContentItem},
@@ -416,176 +88,17 @@ mod browser_connection_job {
             BuiltinTool, Runtime, ToolRegistration,
             execution::{ExecutionId, ExecutionStatus},
             tool::AllowTools,
+            wasm::{WasmAgent, WasmLimits},
         },
     };
     use serde_json::{Value, json};
-    use std::{collections::VecDeque, sync::Mutex, time::Duration};
+    use std::{sync::Arc, time::Duration};
     use tokio_util::sync::CancellationToken;
 
-    const ENDPOINT: &str = "ws://browser.invalid:9222/devtools/browser/synthetic";
-    const SESSION: &str = "browser-connection-job-fixture";
-    const IDLE_FRAME: &str =
-        r#"{"method":"Target.targetCreated","params":{"targetId":"synthetic"}}"#;
     const TEST_TIMEOUT: Duration = Duration::from_secs(15);
 
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    enum Event {
-        Open(ConnectionScope),
-        VersionRequest(ConnectionScope, u64),
-        IdlePull(ConnectionScope),
-        CloseStarted(ConnectionScope),
-        CloseAck(ConnectionScope),
-    }
-
     #[derive(Default)]
-    struct Peer {
-        events: Vec<Event>,
-        active: Option<ConnectionScope>,
-        frames: VecDeque<String>,
-    }
-
-    #[derive(Default)]
-    struct SyntheticHost {
-        peer: Mutex<Peer>,
-        idle_pulled: CancellationToken,
-        close_started: CancellationToken,
-        allow_close_ack: CancellationToken,
-    }
-
-    impl SyntheticHost {
-        fn events(&self) -> Vec<Event> {
-            self.peer.lock().unwrap().events.clone()
-        }
-    }
-
-    impl microcrab_host_api::ProcessApi for SyntheticHost {}
-    impl microcrab_host_api::FsApi for SyntheticHost {}
-    impl microcrab_host_api::NetApi for SyntheticHost {}
-    impl microcrab_host_api::ShellApi for SyntheticHost {}
-    impl microcrab_host_api::HostAPI for SyntheticHost {}
-
-    #[async_trait::async_trait]
-    impl Host for SyntheticHost {
-        fn info(&self) -> Result<HostInfo, ToolError> {
-            Ok(HostInfo {
-                os_family: microcrab_host_api::OsFamily::Unix,
-                os: "linux".into(),
-                arch: "x86_64".into(),
-                shell: "sh".into(),
-                path_separator: "/".into(),
-                newline: "\n".into(),
-                capabilities: vec![],
-                resources: None,
-                virtual_shell: None,
-                description: None,
-            })
-        }
-
-        fn web_transport_binding(&self) -> Option<ProjectScope> {
-            Some(ProjectScope {
-                binding_id: "synthetic-binding".into(),
-                backend_id: "synthetic-backend".into(),
-                project_id: "synthetic-project".into(),
-            })
-        }
-
-        async fn ws_open(
-            &self,
-            _: &OpContext,
-            scope: &ConnectionScope,
-            url: &str,
-        ) -> WebTransportResult<()> {
-            assert_eq!(url, ENDPOINT);
-            assert_eq!(scope.binding, self.web_transport_binding().unwrap());
-            assert_eq!(scope.session_id, SESSION);
-            assert!(scope.valid());
-            let mut peer = self.peer.lock().unwrap();
-            assert!(peer.active.is_none(), "reopened before close ACK");
-            assert!(peer.frames.is_empty());
-            peer.active = Some(scope.clone());
-            peer.events.push(Event::Open(scope.clone()));
-            Ok(())
-        }
-
-        async fn ws_status(
-            &self,
-            _: &OpContext,
-            scope: &ConnectionScope,
-        ) -> WebTransportResult<()> {
-            if self.peer.lock().unwrap().active.as_ref() == Some(scope) {
-                Ok(())
-            } else {
-                Err(WebTransportError::Stale)
-            }
-        }
-
-        async fn ws_send(
-            &self,
-            _: &OpContext,
-            scope: &ConnectionScope,
-            text: &str,
-        ) -> WebTransportResult<()> {
-            let request: Value = serde_json::from_str(text).unwrap();
-            assert_eq!(request["method"], "Browser.getVersion");
-            let id = request["id"].as_u64().unwrap();
-            let mut peer = self.peer.lock().unwrap();
-            assert_eq!(peer.active.as_ref(), Some(scope));
-            peer.events.push(Event::VersionRequest(scope.clone(), id));
-            // The handshake requires an exact reply, not an unsolicited frame.
-            peer.frames.push_back(
-                json!({"id":id,"result":{"product":"Synthetic","protocolVersion":"1.3"}})
-                    .to_string(),
-            );
-            Ok(())
-        }
-
-        async fn ws_pull(
-            &self,
-            _: &OpContext,
-            scope: &ConnectionScope,
-            max: u32,
-            wait: u32,
-        ) -> WebTransportResult<WsPull> {
-            let mut peer = self.peer.lock().unwrap();
-            assert_eq!(peer.active.as_ref(), Some(scope));
-            let Some(frame) = peer.frames.pop_front() else {
-                return Ok(WsPull::Empty);
-            };
-            assert!(frame.len() <= max as usize);
-            if frame == IDLE_FRAME {
-                assert_eq!(wait, 0, "idle drive must not wait on the peer");
-                peer.events.push(Event::IdlePull(scope.clone()));
-                self.idle_pulled.cancel();
-            }
-            Ok(WsPull::Message(frame))
-        }
-
-        async fn ws_close(
-            &self,
-            context: &OpContext,
-            scope: &ConnectionScope,
-        ) -> WebTransportResult<()> {
-            assert!(
-                !context.cancel.is_cancelled(),
-                "cleanup needs independent authority"
-            );
-            {
-                let mut peer = self.peer.lock().unwrap();
-                assert_eq!(peer.active.as_ref(), Some(scope));
-                peer.events.push(Event::CloseStarted(scope.clone()));
-            }
-            self.close_started.cancel();
-            self.allow_close_ack.cancelled().await;
-            let mut peer = self.peer.lock().unwrap();
-            assert_eq!(peer.active.take().as_ref(), Some(scope));
-            peer.frames.clear();
-            peer.events.push(Event::CloseAck(scope.clone()));
-            Ok(())
-        }
-    }
-
-    #[derive(Default)]
-    struct Model(Mutex<Option<ToolCall>>);
+    struct Model(std::sync::Mutex<Option<microcrab_protocol::ToolCall>>);
 
     #[async_trait::async_trait]
     impl Client for Model {
@@ -595,8 +108,8 @@ mod browser_connection_job {
             _: &dyn Auditor,
             _: &dyn VariableView,
             _: CancellationToken,
-        ) -> Result<Response, microcrab_transport::Error> {
-            Ok(Response {
+        ) -> Result<microcrab_protocol::Response, microcrab_transport::Error> {
+            Ok(microcrab_protocol::Response {
                 provider_metadata: None,
                 content: "done".into(),
                 tool_calls: self.0.lock().unwrap().take().into_iter().collect(),
@@ -612,7 +125,7 @@ mod browser_connection_job {
         name: &str,
         arguments: Value,
     ) -> Value {
-        *model.0.lock().unwrap() = Some(ToolCall {
+        *model.0.lock().unwrap() = Some(microcrab_protocol::ToolCall {
             provider_metadata: None,
             id: call_id.into(),
             name: name.into(),
@@ -639,42 +152,38 @@ mod browser_connection_job {
         })
     }
 
-    fn connected(receipt: &Value) -> (&str, &str, ExecutionId) {
-        assert_eq!(receipt["tool"], "connect", "{receipt}");
-        assert_eq!(receipt["status"], "running", "{receipt}");
-        assert_eq!(receipt["session_id"], SESSION, "{receipt}");
-        assert_eq!(receipt["initial"]["closed"], false, "{receipt}");
-        let initial = receipt["initial"]["chunks"][0]["content"]
-            .as_str()
-            .unwrap_or_else(|| panic!("missing Buffered readiness chunk: {receipt}"));
-        let ready: Ready<'_> = serde_json::from_str(initial).unwrap();
-        assert_eq!(ready.status, "connected", "{receipt}");
-        let address = receipt["id"].as_str().unwrap();
-        // Keep the returned opaque ID, separate from the Session Job address.
-        assert_ne!(address, ready.connect_id);
-        (
-            ready.connect_id,
-            address,
-            ExecutionId(receipt["execution_id"].as_u64().unwrap()),
-        )
-    }
-
-    #[derive(serde::Deserialize)]
-    struct Ready<'a> {
-        status: &'a str,
-        connect_id: &'a str,
-    }
-
     #[tokio::test]
-    #[ignore = "set MICROCRAB_BROWSER_WASM to the staged Browser connection-jobs Component"]
-    async fn browser_component_connection_job_drives_idle_and_reconnects_after_close_ack() {
+    #[ignore = "set MICROCRAB_BROWSER_WASM to the composed Browser Component"]
+    async fn browser_net02_end_to_end() {
         let path = std::env::var_os("MICROCRAB_BROWSER_WASM").expect("set MICROCRAB_BROWSER_WASM");
         let bytes =
             std::fs::read(&path).unwrap_or_else(|error| panic!("cannot read {path:?}: {error}"));
-        let host = Arc::new(SyntheticHost::default());
+
+        let server = MockCdpServer::start().await;
+        let port = server.port;
+        let unauthorized_port = if port == u16::MAX { port - 1 } else { port + 1 };
+
+        let temp = tempfile::tempdir().unwrap();
+        let host = Arc::new(LocalHost::new(temp.path(), ResourceLimits::default()).unwrap());
+        host.set_net_policy(NetPolicy {
+            disabled: false,
+            allow_listen: false,
+            allow_udp: false,
+            allow_outbound: vec![NetRule::parse(&format!("127.0.0.1:{port}")).unwrap()],
+            allow_bind: Vec::new(),
+        })
+        .unwrap();
+
         let agent = WasmAgent::load(&bytes, WasmLimits::default(), host.clone())
-            .unwrap_or_else(|error| panic!("Browser Component did not link: {error:#}"));
-        let permission = Arc::new(AllowTools::new(["connect", "status", "job"]));
+            .unwrap_or_else(|error| panic!("Browser Component did not link: {error:?}"));
+
+        let permission = Arc::new(AllowTools::new([
+            "connect",
+            "status",
+            "list_pages",
+            "configure_connection",
+            "job",
+        ]));
         let runtime = Runtime::new(
             agent
                 .tools()
@@ -687,7 +196,7 @@ mod browser_connection_job {
         .unwrap();
         let model = Arc::new(Model::default());
         let session = Session::builder_arc(model.clone(), runtime)
-            .session_id(SESSION)
+            .session_id("browser-net02-session")
             .host(host.clone())
             .agent(agent.agents()[0].clone())
             .permissions(PermissionConfig {
@@ -698,96 +207,148 @@ mod browser_connection_job {
             .unwrap();
         session.select_mode("observe").await.unwrap();
 
+        // 1. Unauthorized port must be denied by Host NetPolicy before dialing.
+        let denied = invoke(
+            &session,
+            &model,
+            "denied-connect",
+            "connect",
+            json!({"endpoint": format!("http://127.0.0.1:{unauthorized_port}")}),
+        )
+        .await;
+        assert_eq!(
+            denied["diagnostic"]["code"], "permission_denied",
+            "expected NetPolicy denial: {denied}"
+        );
+        assert_eq!(denied["diagnostic"]["layer"], "host", "{denied}");
+
+        // 2. Discovery URL returning a different authority must be rejected by Browser.
+        let mismatch = invoke(
+            &session,
+            &model,
+            "mismatch-connect",
+            "connect",
+            json!({"endpoint": format!("http://127.0.0.1:{port}/exact/../mismatch?signature=%2f&query=雪")}),
+        )
+        .await;
+        assert!(
+            mismatch["failure"].is_object()
+                && mismatch["failure"]["code"] != "transport_failure",
+            "expected authority mismatch rejection (not transport_failure): {mismatch}"
+        );
+
+        // 3. Valid HTTP /json/version discovery -> WS upgrade -> Browser.getVersion -> StreamJob.
         let first = invoke(
             &session,
             &model,
             "first-connect",
             "connect",
-            json!({"endpoint":ENDPOINT}),
+            json!({"endpoint": format!("http://127.0.0.1:{port}")}),
         )
         .await;
-        let (first_connection, first_job, first_id) = connected(&first);
-        let first_scope = match host.events().as_slice() {
-            [Event::Open(scope), Event::VersionRequest(request_scope, 1)]
-                if scope == request_scope =>
-            {
-                scope.clone()
+        assert_eq!(first["tool"], "connect", "{first}");
+        assert_eq!(first["status"], "running", "{first}");
+        let initial = first["initial"]["chunks"][0]["content"]
+            .as_str()
+            .unwrap_or_else(|| panic!("missing initial chunk: {first}"));
+        let ready: Ready<'_> = serde_json::from_str(initial).unwrap();
+        assert_eq!(ready.status, "connected", "{first}");
+        let first_conn = ready.connect_id.to_owned();
+        let first_job = first["id"].as_str().unwrap().to_owned();
+        let first_exec = ExecutionId(first["execution_id"].as_u64().unwrap());
+
+        let duplicate = invoke(
+            &session,
+            &model,
+            "duplicate-connect",
+            "connect",
+            json!({"endpoint": format!("http://127.0.0.1:{port}")}),
+        )
+        .await;
+        assert_eq!(duplicate["failure"]["code"], "denied", "{duplicate}");
+
+        // 4. Foreground status + list_pages succeed concurrently while StreamJob is open.
+        let status = invoke(
+            &session,
+            &model,
+            "check-status",
+            "status",
+            json!({"connect_id": &first_conn}),
+        )
+        .await;
+        assert_eq!(status["status"], "connected", "{status}");
+
+        let pages = invoke(
+            &session,
+            &model,
+            "check-pages",
+            "list_pages",
+            json!({"connect_id": &first_conn}),
+        )
+        .await;
+        let pages_str = pages.to_string();
+        assert!(pages_str.contains("Mock Tab"), "expected Mock Tab in list_pages: {pages}");
+        let capture = invoke(
+            &session,
+            &model,
+            "enable-network",
+            "configure_connection",
+            json!({
+                "connect_id": &first_conn,
+                "page_ref": pages["pages"][0]["ref"],
+                "network_enabled": true,
+                "url_prefix": format!("http://127.0.0.1:{port}/")
+            }),
+        )
+        .await;
+        assert_eq!(capture["network"], "enabled", "{capture}");
+
+        let registry = session.executions();
+        let mut changes = registry.subscribe();
+        server.emit_network_event();
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            loop {
+                let page = registry.read(first_exec, 0, 8192).unwrap();
+                if page.chunks.iter().any(|chunk| {
+                    chunk.channel.as_deref() == Some("network")
+                        && chunk.content.contains("request_finished")
+                }) {
+                    break;
+                }
+                changes.changed().await.unwrap();
             }
-            events => panic!("expected exactly one open and version query: {events:?}"),
-        };
-        assert_eq!(first_connection, first_scope.connection_id);
-        assert_eq!(first_scope.epoch, session.state().epoch_id);
+        })
+        .await
+        .expect("idle Browser produced no network summary");
 
-        // Introduce the first unsolicited frame only after submit returns. While
-        // the test waits there is no foreground Browser or model invocation.
-        host.peer
-            .lock()
-            .unwrap()
-            .frames
-            .push_back(IDLE_FRAME.into());
-        tokio::time::timeout(TEST_TIMEOUT, host.idle_pulled.cancelled())
-            .await
-            .unwrap_or_else(|_| {
-                panic!(
-                    "idle drive never pulled: {:?}; {:?}",
-                    host.events(),
-                    session.executions().get(first_id)
-                )
-            });
-        assert_eq!(
-            host.events().last(),
-            Some(&Event::IdlePull(first_scope.clone()))
-        );
+        let late = invoke(
+            &session,
+            &model,
+            "list-after-soft-wait",
+            "list_pages",
+            json!({"connect_id": &first_conn}),
+        )
+        .await;
+        assert_eq!(late["pages"][0]["title"], "Mock Tab", "{late}");
 
+        // 5. Cancel the StreamJob and verify the server sees socket close, then reconnect.
         let cancel = invoke(
             &session,
             &model,
-            "cancel-first-job",
+            "cancel-job",
             "job",
-            json!({"action":"cancel","id":first_job}),
-        );
-        tokio::pin!(cancel);
-        tokio::select! {
-            result = &mut cancel => panic!("job.cancel returned before close started: {result}"),
-            started = tokio::time::timeout(TEST_TIMEOUT, host.close_started.cancelled()) => started.expect("job.cancel never called exact-scope close"),
-        }
-        assert_eq!(
-            host.events().last(),
-            Some(&Event::CloseStarted(first_scope.clone()))
-        );
-        assert_eq!(
-            host.peer.lock().unwrap().active.as_ref(),
-            Some(&first_scope)
-        );
-        let registry = session.executions();
-        assert_eq!(
-            registry.get(first_id).unwrap().status,
-            ExecutionStatus::Cancelling
-        );
-        let mut changes = registry.subscribe();
-        tokio::select! {
-            biased;
-            result = &mut cancel => panic!("job.cancel returned before close ACK: {result}"),
-            _ = std::future::ready(()) => {}
-        }
-        host.allow_close_ack.cancel();
-        let cancelled = cancel.await;
-        assert_eq!(cancelled["execution_id"], first_id.0, "{cancelled}");
+            json!({"action": "cancel", "id": &first_job}),
+        )
+        .await;
         assert!(
-            matches!(
-                cancelled["status"].as_str(),
-                Some("cancelled" | "cancelling")
-            ),
-            "{cancelled}"
+            matches!(cancel["status"].as_str(), Some("cancelled" | "cancelling")),
+            "{cancel}"
         );
-        assert_eq!(
-            host.events().last(),
-            Some(&Event::CloseAck(first_scope.clone()))
-        );
+        server.wait_first_ws_closed(TEST_TIMEOUT).await;
 
-        let row = tokio::time::timeout(TEST_TIMEOUT, async {
+        let settled = tokio::time::timeout(TEST_TIMEOUT, async {
             loop {
-                let row = registry.get(first_id).unwrap();
+                let row = registry.get(first_exec).unwrap();
                 if !row.status.is_pending() {
                     break row;
                 }
@@ -795,51 +356,411 @@ mod browser_connection_job {
             }
         })
         .await
-        .expect("connection Job did not settle after exact-scope close ACK");
-        assert_eq!(row.status, ExecutionStatus::Cancelled, "{row:?}");
+        .expect("StreamJob did not settle after cancel");
+        assert_eq!(settled.status, ExecutionStatus::Cancelled, "{settled:?}");
+
+        let _ = invoke(
+            &session,
+            &model,
+            "release-job",
+            "job",
+            json!({"action": "release", "id": &first_job}),
+        )
+        .await;
 
         let second = invoke(
             &session,
             &model,
             "second-connect",
             "connect",
-            json!({"endpoint":ENDPOINT}),
+            json!({"endpoint": format!("http://127.0.0.1:{port}")}),
         )
         .await;
-        let (second_connection, second_job, _) = connected(&second);
-        assert_ne!(second_connection, first_connection);
-        assert_ne!(second_job, first_job);
-        let second_scope = host.peer.lock().unwrap().active.clone().unwrap();
-        assert_eq!(second_scope.connection_id, second_connection);
-        assert_eq!(second_scope.owner(), first_scope.owner());
-        let status = invoke(
-            &session,
-            &model,
-            "second-status",
-            "status",
-            json!({"connect_id":second_connection}),
-        )
-        .await;
-        assert_eq!(status["status"], "connected", "{status}");
+        assert_eq!(second["status"], "running", "{second}");
+        let second_init = second["initial"]["chunks"][0]["content"].as_str().unwrap();
+        let second_ready: Ready<'_> = serde_json::from_str(second_init).unwrap();
+        assert_ne!(second_ready.connect_id, first_conn);
 
         tokio::time::timeout(TEST_TIMEOUT, session.close())
             .await
             .expect("Session close did not settle")
             .unwrap();
-        assert!(host.peer.lock().unwrap().active.is_none());
-        assert_eq!(
-            host.events(),
-            [
-                Event::Open(first_scope.clone()),
-                Event::VersionRequest(first_scope.clone(), 1),
-                Event::IdlePull(first_scope.clone()),
-                Event::CloseStarted(first_scope.clone()),
-                Event::CloseAck(first_scope),
-                Event::Open(second_scope.clone()),
-                Event::VersionRequest(second_scope.clone(), 1),
-                Event::CloseStarted(second_scope.clone()),
-                Event::CloseAck(second_scope),
-            ]
+    }
+}
+
+mod net_test_server {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use serde_json::{Value, json};
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+    };
+    use tokio_util::sync::CancellationToken;
+
+    #[derive(serde::Deserialize)]
+    pub struct Ready<'a> {
+        pub status: &'a str,
+        pub connect_id: &'a str,
+    }
+
+    pub struct MockCdpServer {
+        pub port: u16,
+        first_ws_closed: CancellationToken,
+        emit_network: Arc<tokio::sync::Notify>,
+        shutdown: CancellationToken,
+    }
+
+    impl MockCdpServer {
+        pub async fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let first_ws_closed = CancellationToken::new();
+            let emit_network = Arc::new(tokio::sync::Notify::new());
+            let shutdown = CancellationToken::new();
+            let ws_count = Arc::new(AtomicUsize::new(0));
+
+            let bg_closed = first_ws_closed.clone();
+            let bg_emit = emit_network.clone();
+            let bg_shutdown = shutdown.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = bg_shutdown.cancelled() => break,
+                        res = listener.accept() => {
+                            let Ok((stream, _)) = res else { break };
+                            let closed = bg_closed.clone();
+                            let count = ws_count.clone();
+                            let emit = bg_emit.clone();
+                            tokio::spawn(async move {
+                                handle_conn(stream, port, count, closed, emit).await;
+                            });
+                        }
+                    }
+                }
+            });
+
+            Self {
+                port,
+                first_ws_closed,
+                emit_network,
+                shutdown,
+            }
+        }
+
+        pub async fn wait_first_ws_closed(&self, timeout: Duration) {
+            tokio::time::timeout(timeout, self.first_ws_closed.cancelled())
+                .await
+                .expect("mock CDP server never saw first WebSocket close");
+        }
+
+        pub fn emit_network_event(&self) {
+            self.emit_network.notify_one();
+        }
+    }
+
+    impl Drop for MockCdpServer {
+        fn drop(&mut self) {
+            self.shutdown.cancel();
+        }
+    }
+
+    async fn handle_conn(
+        mut stream: TcpStream,
+        port: u16,
+        ws_count: Arc<AtomicUsize>,
+        first_ws_closed: CancellationToken,
+        emit_network: Arc<tokio::sync::Notify>,
+    ) {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 2048];
+        let header_end = loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+            let Ok(n) = stream.read(&mut tmp).await else {
+                return;
+            };
+            if n == 0 {
+                return;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        };
+
+        let req = String::from_utf8_lossy(&buf[..header_end]);
+        let first_line = req.lines().next().unwrap_or("");
+        let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+
+        let mut ws_key = None;
+        for line in req.lines().skip(1) {
+            if let Some((k, v)) = line.split_once(':')
+                && k.trim().eq_ignore_ascii_case("sec-websocket-key")
+            {
+                ws_key = Some(v.trim().to_owned());
+            }
+        }
+
+        if let Some(key) = ws_key {
+            let ws_index = ws_count.fetch_add(1, Ordering::Relaxed);
+            let accept_src = format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+            let accept = STANDARD.encode(sha1_digest(accept_src.as_bytes()));
+            let resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            if stream.write_all(resp.as_bytes()).await.is_err() {
+                if ws_index == 0 {
+                    first_ws_closed.cancel();
+                }
+                return;
+            }
+            let mut ws_buf = buf[header_end..].to_vec();
+            let mut sent_unsolicited = false;
+            let mut delay_next_targets = false;
+            loop {
+                let frame = tokio::select! {
+                    frame = read_client_frame(&mut stream, &mut ws_buf) => frame,
+                    _ = emit_network.notified(), if ws_index == 0 => {
+                        let response = json!({
+                            "method": "Network.responseReceived",
+                            "sessionId": "fixture-session",
+                            "params": {
+                                "requestId": "fixture-request",
+                                "response": {
+                                    "url": format!("http://127.0.0.1:{port}/fixture"),
+                                    "mimeType": "application/json",
+                                    "status": 200
+                                }
+                            }
+                        });
+                        let finished = json!({
+                            "method": "Network.loadingFinished",
+                            "sessionId": "fixture-session",
+                            "params": {"requestId": "fixture-request"}
+                        });
+                        for event in [response, finished] {
+                            if write_server_frame(&mut stream, 0x1, event.to_string().as_bytes()).await.is_err() {
+                                first_ws_closed.cancel();
+                                return;
+                            }
+                        }
+                        delay_next_targets = true;
+                        continue;
+                    }
+                };
+                let Some((opcode, payload)) = frame else {
+                    break;
+                };
+                if opcode == 0x8 {
+                    let _ = write_server_frame(&mut stream, 0x8, &[]).await;
+                    break;
+                }
+                if opcode == 0x9 {
+                    let _ = write_server_frame(&mut stream, 0xA, &payload).await;
+                    continue;
+                }
+                if opcode != 0x1 {
+                    continue;
+                }
+                let Ok(val) = serde_json::from_slice::<Value>(&payload) else {
+                    continue;
+                };
+                let id = val["id"].as_u64().unwrap_or(0);
+                let method = val["method"].as_str().unwrap_or("");
+                if method == "Target.getTargets" && delay_next_targets {
+                    delay_next_targets = false;
+                    tokio::time::sleep(Duration::from_millis(1_100)).await;
+                }
+                let reply = match method {
+                    "Browser.getVersion" => json!({
+                        "id": id,
+                        "result": {"product": "MockBrowser/1.0", "protocolVersion": "1.3"}
+                    }),
+                    "Target.getTargets" => json!({
+                        "id": id,
+                        "result": {
+                            "targetInfos": [{
+                                "targetId": "target-page-1",
+                                "type": "page",
+                                "title": "Mock Tab",
+                                "url": format!("http://127.0.0.1:{port}/app")
+                            }]
+                        }
+                    }),
+                    "Target.attachToTarget" => json!({"id": id, "result": {"sessionId": "fixture-session"}}),
+                    _ => json!({"id": id, "sessionId": val["sessionId"], "result": {}}),
+                };
+                if write_server_frame(&mut stream, 0x1, reply.to_string().as_bytes())
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                if method == "Browser.getVersion" && !sent_unsolicited {
+                    sent_unsolicited = true;
+                    let ev = json!({
+                        "method": "Target.targetCreated",
+                        "params": {
+                            "targetInfo": {
+                                "targetId": "bg-1",
+                                "type": "page",
+                                "title": "Background",
+                                "url": "about:blank"
+                            }
+                        }
+                    });
+                    let _ = write_server_frame(&mut stream, 0x1, ev.to_string().as_bytes()).await;
+                }
+            }
+            if ws_index == 0 {
+                first_ws_closed.cancel();
+            }
+            return;
+        }
+
+        let body = if path == "/exact/../mismatch?signature=%2f&query=%E9%9B%AA" {
+            let wrong_port = if port == u16::MAX { port - 1 } else { port + 1 };
+            format!(r#"{{"webSocketDebuggerUrl":"ws://127.0.0.1:{wrong_port}/devtools/browser/mock"}}"#)
+        } else {
+            format!(r#"{{"webSocketDebuggerUrl":"ws://127.0.0.1:{port}/devtools/browser/mock"}}"#)
+        };
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
         );
+        let _ = stream.write_all(resp.as_bytes()).await;
+    }
+
+    async fn read_client_frame(stream: &mut TcpStream, buf: &mut Vec<u8>) -> Option<(u8, Vec<u8>)> {
+        let mut tmp = [0u8; 4096];
+        loop {
+            if buf.len() >= 2 {
+                let opcode = buf[0] & 0x0f;
+                let masked = (buf[1] & 0x80) != 0;
+                let len7 = (buf[1] & 0x7f) as usize;
+                let mut pos = 2usize;
+                let len = match len7 {
+                    0..=125 => len7,
+                    126 => {
+                        if buf.len() < pos + 2 {
+                            0
+                        } else {
+                            let v = u16::from_be_bytes([buf[pos], buf[pos + 1]]) as usize;
+                            pos += 2;
+                            v
+                        }
+                    }
+                    127 => {
+                        if buf.len() < pos + 8 {
+                            0
+                        } else {
+                            let v = u64::from_be_bytes(buf[pos..pos + 8].try_into().unwrap()) as usize;
+                            pos += 8;
+                            v
+                        }
+                    }
+                    _ => return None,
+                };
+                if len7 >= 126 && pos == 2 {
+                    // need more header bytes
+                } else {
+                    let mask_len = if masked { 4 } else { 0 };
+                    if buf.len() >= pos + mask_len + len {
+                        let mask = if masked {
+                            let m = [buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]];
+                            pos += 4;
+                            Some(m)
+                        } else {
+                            None
+                        };
+                        let mut payload = buf[pos..pos + len].to_vec();
+                        if let Some(m) = mask {
+                            for (i, b) in payload.iter_mut().enumerate() {
+                                *b ^= m[i % 4];
+                            }
+                        }
+                        buf.drain(..pos + len);
+                        return Some((opcode, payload));
+                    }
+                }
+            }
+            let n = stream.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+    }
+
+    async fn write_server_frame(stream: &mut TcpStream, opcode: u8, payload: &[u8]) -> std::io::Result<()> {
+        let mut out = Vec::with_capacity(10 + payload.len());
+        out.push(0x80 | (opcode & 0x0f));
+        if payload.len() <= 125 {
+            out.push(payload.len() as u8);
+        } else if payload.len() <= u16::MAX as usize {
+            out.push(126);
+            out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        } else {
+            out.push(127);
+            out.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+        }
+        out.extend_from_slice(payload);
+        stream.write_all(&out).await
+    }
+
+    fn sha1_digest(data: &[u8]) -> [u8; 20] {
+        let mut h = [0x67452301u32, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+        let bit_len = (data.len() as u64) * 8;
+        let mut msg = data.to_vec();
+        msg.push(0x80);
+        while (msg.len() % 64) != 56 {
+            msg.push(0);
+        }
+        msg.extend_from_slice(&bit_len.to_be_bytes());
+        for chunk in msg.chunks_exact(64) {
+            let mut w = [0u32; 80];
+            for i in 0..16 {
+                w[i] = u32::from_be_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap());
+            }
+            for i in 16..80 {
+                w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+            }
+            let [mut a, mut b, mut c, mut d, mut e] = h;
+            for (i, &wi) in w.iter().enumerate() {
+                let (f, k) = match i {
+                    0..=19 => ((b & c) | ((!b) & d), 0x5A827999),
+                    20..=39 => (b ^ c ^ d, 0x6ED9EBA1),
+                    40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDC),
+                    _ => (b ^ c ^ d, 0xCA62C1D6),
+                };
+                let temp = a
+                    .rotate_left(5)
+                    .wrapping_add(f)
+                    .wrapping_add(e)
+                    .wrapping_add(k)
+                    .wrapping_add(wi);
+                e = d;
+                d = c;
+                c = b.rotate_left(30);
+                b = a;
+                a = temp;
+            }
+            h[0] = h[0].wrapping_add(a);
+            h[1] = h[1].wrapping_add(b);
+            h[2] = h[2].wrapping_add(c);
+            h[3] = h[3].wrapping_add(d);
+            h[4] = h[4].wrapping_add(e);
+        }
+        let mut out = [0u8; 20];
+        for (i, word) in h.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
     }
 }

@@ -704,6 +704,7 @@ async fn structured_raw_stream_admits_exactly_one_bounded_read_per_consumer_poll
             HostRequest::ProcessStreamRead {
                 handle: actual,
                 stderr: false,
+                offset: Some(0),
                 max_bytes,
             },
         ..

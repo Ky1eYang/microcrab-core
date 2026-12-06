@@ -52,19 +52,39 @@ impl DisplayRecorder {
         committed: DisplayCommitted,
         failed: DisplayFailed,
     ) -> Result<Arc<Self>, Error> {
+        Self::open_with_frame_bytes(
+            source,
+            metadata,
+            committed,
+            failed,
+            microcrab_protocol::application::MAX_FRAME_BYTES,
+        )
+        .await
+    }
+
+    pub async fn open_with_frame_bytes(
+        source: DisplaySource,
+        metadata: DisplayMetadata,
+        committed: DisplayCommitted,
+        failed: DisplayFailed,
+        max_frame_bytes: usize,
+    ) -> Result<Arc<Self>, Error> {
         let (sender, receiver) = mpsc::channel(16);
         let state = Arc::new(Mutex::new(State::default()));
         let writer_state = state.clone();
         let (opened, ready) = oneshot::channel();
         tokio::task::spawn_blocking(move || {
-            let opened_store = source.open().and_then(|mut store| {
-                let sequence = store.revision()?;
-                let graph = source
-                    .graph_at(Some(sequence))?
-                    .ok_or_else(|| Error::audit("display archive disappeared during reopen"))?;
-                let offsets = graph::offsets(&source, sequence)?;
-                Ok((store, sequence, graph, offsets))
-            });
+            let opened_store =
+                source
+                    .open_with_frame_bytes(max_frame_bytes)
+                    .and_then(|mut store| {
+                        let sequence = store.revision()?;
+                        let graph = source.graph_at(Some(sequence))?.ok_or_else(|| {
+                            Error::audit("display archive disappeared during reopen")
+                        })?;
+                        let offsets = graph::offsets(&source, sequence)?;
+                        Ok((store, sequence, graph, offsets))
+                    });
             match opened_store {
                 Ok((store, sequence, graph, offsets)) => {
                     let _ = opened.send(Ok(()));

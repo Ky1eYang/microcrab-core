@@ -1,8 +1,15 @@
-package microcrab:universal@0.1.0;
+package microcrab:universal@0.2.0;
+
 world universal {
-  include microcrab:agent/agent@0.9.0;
-  import microcrab:host/shell@0.1.0;
-  import microcrab:host/process@0.1.0;
-  // For explicit guest use only; the shell does not call this interface.
-  import microcrab:session/variables@0.2.0;
+  include microcrab:agent/agent@0.11.0;
+  import microcrab:agent/tool-content@0.11.1;
+  export microcrab:agent/framed-invoke@0.11.1;
+  import microcrab:process/runner@0.1.0;
+}
+
+world universal-outer {
+  include microcrab:agent/agent@0.11.0;
+  import microcrab:agent/tool-content@0.11.1;
+  export microcrab:agent/framed-invoke@0.11.1;
+  import microcrab:host/process@0.2.0;
 }

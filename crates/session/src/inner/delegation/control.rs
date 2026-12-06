@@ -129,7 +129,7 @@ impl DelegateParent for SessionInner {
         }
         let id = child.process_control().session_id().to_owned();
         let mut children = self
-            .delegated_children
+            .delegation.children
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         self.ensure_open()?;
@@ -141,7 +141,7 @@ impl DelegateParent for SessionInner {
         )?;
         if children.contains_key(&id)
             || self
-                .closed_children
+                .delegation.closed_children
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .iter()
@@ -151,9 +151,38 @@ impl DelegateParent for SessionInner {
                 "prepared child identity is already registered",
             ));
         }
+        child
+            .permission_controller()
+            .bind_project_id(self.permission_controller().project_id().as_deref())
+            .map_err(|e| Error::config_with_private(e.public_reason(), e.to_string()))?;
+        let auto_allow_rules = crate::runtime::tool::delegate::parse_auto_allow(&arguments)?;
+        if !auto_allow_rules.is_empty() {
+            let parent_controller = self.permission_controller();
+            let parent_revision = invocation
+                .admission
+                .as_ref()
+                .map(|a| a.admitted_revision())
+                .unwrap_or_else(|| parent_controller.snapshot().map_or(0, |s| s.revision));
+            let grant = crate::policy::DelegatedGrant {
+                grant_id: uuid::Uuid::new_v4().to_string(),
+                delegate_call_id: invocation.call_id.clone(),
+                child_session_id: id.clone(),
+                target_agent: agent.clone(),
+                target_mode: selected_mode.clone(),
+                project_id: parent_controller.project_id(),
+                parent_controller_id: parent_controller.identity(),
+                parent_revision,
+                rules: auto_allow_rules,
+                revoked: false,
+            };
+            child
+                .permission_controller()
+                .install_delegated_grant(grant)
+                .map_err(|e| Error::config_with_private(e.public_reason(), e.to_string()))?;
+        }
         *child
             .inner
-            .parent_relationship
+            .delegation.parent_relationship
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(crate::DelegationRelationship {
             parent_session_id: self.state.processes().session_id().to_owned(),
@@ -183,12 +212,12 @@ impl DelegateParent for SessionInner {
         result: Result<(), crate::observation::diagnostics::ToolDiagnostic>,
     ) {
         self.remove_child_communication(child_id);
-        self.delegated_children
+        self.delegation.children
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(child_id);
         let mut receipts = self
-            .closed_children
+            .delegation.closed_children
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         receipts.push_back((child_id.to_owned(), target.to_owned(), result));
@@ -228,14 +257,19 @@ impl DelegateParent for SessionInner {
     }
     async fn close_child(&self, child_id: &str, target: &str) -> Result<(), Error> {
         let receipt = self
-            .closed_children
+            .delegation.closed_children
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
             .find(|(id, owner, _)| id == child_id && owner == target)
-            .map(|(_, _, result)| result.clone());
+            .map(|(_, _, result)| {
+                result
+                    .as_ref()
+                    .map(|_| ())
+                    .map_err(|diagnostic| Error::diagnostic(diagnostic.clone()))
+            });
         if let Some(receipt) = receipt {
-            return receipt.map_err(Error::Diagnostic);
+            return receipt;
         }
         let child = self.owned_child(child_id, target)?;
         child.interrupt();
@@ -245,7 +279,7 @@ impl DelegateParent for SessionInner {
         child.inner.publish_retired();
         let completion = child
             .inner
-            .delegation_completion
+            .delegation.completion
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
@@ -253,7 +287,7 @@ impl DelegateParent for SessionInner {
             loop {
                 let outcome = completion.borrow_and_update().clone();
                 if let Some(outcome) = outcome {
-                    return outcome.map_err(Error::Diagnostic);
+                    return outcome.map_err(Error::diagnostic);
                 }
                 completion
                     .changed()
@@ -268,7 +302,7 @@ impl DelegateParent for SessionInner {
 impl SessionInner {
     pub(crate) fn owned_child(&self, id: &str, target: &str) -> Result<crate::Session, Error> {
         let children = self
-            .delegated_children
+            .delegation.children
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let child = children
@@ -283,7 +317,7 @@ impl SessionInner {
     }
     pub(crate) async fn close_owned_children(&self) -> Result<(), Error> {
         let children = self
-            .delegated_children
+            .delegation.children
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .values()

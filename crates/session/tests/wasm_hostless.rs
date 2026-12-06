@@ -167,7 +167,7 @@ fn zero_tools_does_not_remove_agent_mode_name_schema_or_count_validation() {
     bounded[0]["tools"].as_array_mut().unwrap().push(json!({
         "name":"too_many", "description":"", "parameters":{"type":"object"}
     }));
-    rejected(&bounded, "agent tool/output declaration count exceeds128");
+    rejected(&bounded, "agent tool declaration count exceeds 128");
 }
 
 struct ClientTool(Arc<AtomicUsize>);
@@ -175,6 +175,7 @@ struct ClientTool(Arc<AtomicUsize>);
 impl Tool for ClientTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
+            attachment_types: Vec::new(),
             name: "client_echo".into(),
             description: "External client tool".into(),
             parameters: json!({"type":"object", "properties":{}, "additionalProperties":false}),

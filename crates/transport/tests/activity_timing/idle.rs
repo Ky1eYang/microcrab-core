@@ -144,7 +144,8 @@ fn client(
         model: "test".into(),
         api_key: None,
         timeout_ms: idle_ms,
-        max_response_bytes: 65536,
+        max_request_bytes: None,
+        headers: Default::default(),
     })
     .unwrap()
     .with_observer(observer)

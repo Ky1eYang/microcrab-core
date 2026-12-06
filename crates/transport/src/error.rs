@@ -1,29 +1,29 @@
 //! Provider and intervention failures, independent of Session ownership.
 mod provider;
-mod reason;
+pub use microcrab_protocol::ErrorReason;
 pub use provider::ProviderFailure;
-pub use reason::FailureReason;
 
 /// A protocol failure keeps private diagnostics separate from a producer-marked,
 /// bounded sanitized cause. Producers must exclude bodies from descriptions.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ProtocolError {
-    private_reason: String,
-    public_reason: Option<String>,
+    reason: ErrorReason,
     retryable_decode: bool,
 }
 
 impl ProtocolError {
     /// Mark a framework-owned static reason as safe for public diagnostics.
     pub fn known(reason: &'static str) -> Self {
-        Self::with_private_reason(reason, reason.to_owned())
+        Self {
+            reason: ErrorReason::known(reason),
+            retryable_decode: false,
+        }
     }
 
     /// Retain private context while publishing only the safe static cause.
     pub fn with_private_reason(reason: &'static str, private_reason: String) -> Self {
         Self {
-            private_reason,
-            public_reason: Some(microcrab_protocol::diagnostic::sanitize(reason, 2048)),
+            reason: ErrorReason::with_private(reason, private_reason),
             retryable_decode: false,
         }
     }
@@ -32,18 +32,14 @@ impl ProtocolError {
         self.retryable_decode
     }
     pub fn public_reason(&self) -> Option<&str> {
-        self.public_reason.as_deref()
+        self.reason.public_reason()
     }
 }
 
 impl From<String> for ProtocolError {
     fn from(private_reason: String) -> Self {
         Self {
-            public_reason: Some(microcrab_protocol::diagnostic::sanitize(
-                &private_reason,
-                2048,
-            )),
-            private_reason,
+            reason: private_reason.into(),
             retryable_decode: false,
         }
     }
@@ -59,14 +55,14 @@ impl std::fmt::Debug for ProtocolError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("ProtocolError")
-            .field("public_reason", &self.public_reason)
+            .field("public_reason", &self.public_reason())
             .finish_non_exhaustive()
     }
 }
 
 impl std::fmt::Display for ProtocolError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.private_reason)
+        std::fmt::Display::fmt(&self.reason, formatter)
     }
 }
 /// Closed provider finish evidence used only for an empty completed response.
@@ -86,6 +82,14 @@ pub struct EmptyCompletionFacts {
     pub finish: EmptyCompletionFinish,
 }
 
+/// Provider-reported output exhaustion with the budget used by that request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OutputLimitFacts {
+    pub finish_reason: &'static str,
+    pub max_output_tokens: u32,
+    pub output_tokens: Option<u64>,
+}
+
 /// Provider failures preserve their recovery classification while retaining an
 /// optional protocol cause and bounded response facts. Dynamic descriptions use
 /// the canonical sanitizer.
@@ -95,6 +99,7 @@ pub struct ProviderError {
     protocol: Option<ProtocolError>,
     failure: Option<ProviderFailure>,
     empty_completion: Option<EmptyCompletionFacts>,
+    output_limit: Option<OutputLimitFacts>,
     remote_image_fetch_rejected: bool,
 }
 
@@ -105,6 +110,7 @@ impl ProviderError {
             protocol: Some(cause),
             failure: None,
             empty_completion: None,
+            output_limit: None,
             remote_image_fetch_rejected: false,
         }
     }
@@ -115,8 +121,24 @@ impl ProviderError {
             protocol: None,
             failure: None,
             empty_completion: Some(facts),
+            output_limit: None,
             remote_image_fetch_rejected: false,
         }
+    }
+
+    pub fn output_limit(facts: OutputLimitFacts) -> Self {
+        Self {
+            private_reason: "provider reached the model output token limit".into(),
+            protocol: None,
+            failure: None,
+            empty_completion: None,
+            output_limit: Some(facts),
+            remote_image_fetch_rejected: false,
+        }
+    }
+
+    pub fn output_limit_details(&self) -> Option<OutputLimitFacts> {
+        self.output_limit
     }
 
     pub fn empty_completion_details(&self) -> Option<EmptyCompletionFacts> {
@@ -129,6 +151,7 @@ impl ProviderError {
             protocol: None,
             failure: Some(failure),
             empty_completion: None,
+            output_limit: None,
             remote_image_fetch_rejected: false,
         }
     }
@@ -159,6 +182,7 @@ impl From<String> for ProviderError {
             protocol: None,
             failure: None,
             empty_completion: None,
+            output_limit: None,
             remote_image_fetch_rejected: false,
         }
     }
@@ -176,6 +200,7 @@ impl std::fmt::Debug for ProviderError {
             .debug_struct("ProviderError")
             .field("protocol", &self.protocol)
             .field("empty_completion", &self.empty_completion)
+            .field("output_limit", &self.output_limit)
             .finish_non_exhaustive()
     }
 }
@@ -198,17 +223,25 @@ pub struct IdleTimeout {
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("invalid configuration: {0}")]
-    Config(FailureReason),
+    Config(ErrorReason),
     #[error("operation cancelled")]
     Cancelled,
     #[error("execution limit exceeded: {0}")]
     Limit(String),
+    #[error(
+        "request_too_large: provider request body requires {required} bytes, budget is {budget} bytes (sent={sent})"
+    )]
+    RequestTooLarge {
+        required: u64,
+        budget: u64,
+        sent: bool,
+    },
     #[error("provider HTTP status {status}")]
     ProviderStatus { status: u16 },
     #[error("provider transport failed")]
     Transport,
     #[error("provider transport failed: {0}")]
-    TransportFailure(FailureReason),
+    TransportFailure(ErrorReason),
     #[error("provider request timed out")]
     ProviderTimeout,
     #[error("provider network inactivity timed out")]
@@ -220,7 +253,7 @@ pub enum Error {
     #[error("invalid model response: {0}")]
     Protocol(ProtocolError),
     #[error("audit failed: {0}")]
-    Audit(FailureReason),
+    Audit(ErrorReason),
     #[error(transparent)]
     Json(#[from] serde_json::Error),
 }
@@ -232,8 +265,15 @@ impl Error {
             protocol: None,
             failure: None,
             empty_completion: None,
+            output_limit: None,
             remote_image_fetch_rejected: true,
         })
+    }
+
+    pub(crate) fn unsupported_attachment(reason: &'static str) -> Self {
+        let mut cause = ProviderError::protocol(ProtocolError::known(reason));
+        cause.private_reason = "provider route cannot encode attachment before sending".into();
+        Self::Provider(cause)
     }
 
     pub fn is_remote_image_fetch_rejection(&self) -> bool {
@@ -260,13 +300,13 @@ impl Error {
         }
     }
     pub fn config(reason: &'static str) -> Self {
-        Self::Config(FailureReason::known(reason))
+        Self::Config(ErrorReason::known(reason))
     }
     pub fn config_with_private(reason: &'static str, private: impl Into<String>) -> Self {
-        Self::Config(FailureReason::with_private(reason, private))
+        Self::Config(ErrorReason::with_private(reason, private))
     }
     pub fn audit(reason: &'static str) -> Self {
-        Self::Audit(FailureReason::known(reason))
+        Self::Audit(ErrorReason::known(reason))
     }
 
     pub fn public_protocol_reason(&self) -> Option<&str> {

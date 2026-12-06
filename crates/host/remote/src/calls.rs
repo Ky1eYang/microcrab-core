@@ -5,10 +5,15 @@ use microcrab_host_api::{
     ErrorCategory, GlobIgnoreRuleFile, GlobIgnoreSnapshot, GlobOutput, GlobRequest, GrepOutput,
     GrepRequest, HostError, OpContext, ReadOutput, ReadRequest, ResolvedGlobOutput, WriteOutput,
     WriteRequest,
-    filesystem::{FileHandle, FileKind, FileMeta, FsApi, OpenOptions},
+    filesystem::{
+        DirEntry, FileHandle, FileKind, FileMeta, FsApi, ListBatchEntry, ListOptions,
+        ListStreamBatch, OpenOptions,
+    },
     validate_glob_ignore_rules, validate_glob_ignored_paths,
 };
-use microcrab_host_protocol::{ErrorCode, HostRequest, WireError};
+use microcrab_host_protocol::{
+    ErrorCode, FsBytesReply, FsTempReply, HostRequest, MAX_CHUNK_BYTES, WireError,
+};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::{
@@ -166,9 +171,6 @@ impl RemoteHost {
             return Err(unavailable("Host route changed before request admission"));
         }
         let mut requests = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        if requests.len() >= microcrab_host_protocol::MAX_PENDING_REQUESTS + 8 {
-            return Err(unavailable("Host pending request limit reached"));
-        }
         requests.insert(request_id, pending);
         Ok(())
     }
@@ -178,7 +180,7 @@ impl RemoteHost {
         request_id: String,
         pending: Pending,
         frame: HostFrame,
-        control: bool,
+        _control: bool,
     ) -> Result<(), ToolError> {
         let route = self.route.lock().unwrap_or_else(|e| e.into_inner());
         if !route
@@ -191,11 +193,6 @@ impl RemoteHost {
             self.check_ready_admission(pending.generation)?;
         }
         let mut requests = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        if requests.len()
-            >= microcrab_host_protocol::MAX_PENDING_REQUESTS + if control { 8 } else { 0 }
-        {
-            return Err(unavailable("Host pending request limit reached"));
-        }
         requests.insert(request_id, pending);
         // Capacity was reserved without locks. Replacement/reconciliation takes
         // route first, so it cannot interleave this final gate and the send.
@@ -333,7 +330,7 @@ impl RemoteHost {
                 method: method.clone(),
             };
             microcrab_host_protocol::encode_frame(&frame).map_err(|error| {
-                ToolError::OperationLimit(microcrab_host_api::FailureReason::from(error.message)
+                ToolError::OperationLimit(microcrab_host_api::ErrorReason::from(error.message)
                     .with_public_reason("native mutation request exceeds the 128 KiB protobuf frame budget; reduce the whole patch before retrying"))
             })?;
         }
@@ -367,7 +364,7 @@ impl RemoteHost {
                 consumption.insert(operation_id.clone(), key);
             }
         }
-        let stream_read = matches!(&method, HostRequest::ProcessStreamRead { .. });
+        let stream_read = method.is_blocking_read();
         let start = method.is_start();
         if start {
             self.processes
@@ -532,6 +529,13 @@ impl RemoteHost {
             route.last_received = Instant::now();
         }
         match frame {
+            HostFrame::FileReadReply {
+                read_id,
+                lease_generation,
+                reply,
+            } => {
+                return self.receive_file_read_reply(generation, read_id, &lease_generation, reply);
+            }
             HostFrame::Response {
                 request_id,
                 operation_id,
@@ -880,7 +884,7 @@ pub(crate) fn wire_error(error: WireError) -> ToolError {
         ErrorCode::OutcomeUnknown => "Host mutation outcome is unknown; reconcile before further effects; do not replay automatically",
         ErrorCode::BindingMismatch => "Host binding does not match the pinned identity or scope",
     });
-    let message = microcrab_host_api::FailureReason::from(error.message.as_str());
+    let message = microcrab_host_api::ErrorReason::from(error.message.as_str());
     let message = message.public_reason().unwrap_or_default();
     let reason = if message.is_empty() {
         reason.to_owned()
@@ -908,12 +912,12 @@ pub(crate) fn wire_error(error: WireError) -> ToolError {
         ErrorCode::NotFound => ErrorCategory::NotFound,
         ErrorCode::InvalidRequest => {
             return ToolError::InvalidRequest(
-                microcrab_host_api::FailureReason::from(error.message).with_public_reason(&reason),
+                microcrab_host_api::ErrorReason::from(error.message).with_public_reason(&reason),
             );
         }
         ErrorCode::Limit => {
             return ToolError::OperationLimit(
-                microcrab_host_api::FailureReason::from(error.message).with_public_reason(&reason),
+                microcrab_host_api::ErrorReason::from(error.message).with_public_reason(&reason),
             );
         }
         ErrorCode::Io
@@ -1313,6 +1317,25 @@ impl Host for RemoteHost {
 }
 #[async_trait::async_trait]
 impl FsApi for RemoteHost {
+    fn supports_file_read(&self) -> bool {
+        self.supports_native_file_read()
+    }
+
+    async fn read_file_into(
+        &self,
+        ctx: &OpContext,
+        path: &Path,
+        output: &mut (dyn tokio::io::AsyncWrite + Unpin + Send),
+    ) -> Result<(), HostError> {
+        ctx.check()?;
+        self.read_native_file(
+            ctx,
+            path_string(path).map_err(ToolError::into_host_error)?,
+            output,
+        )
+        .await
+    }
+
     async fn stat(
         &self,
         ctx: &OpContext,
@@ -1359,6 +1382,150 @@ impl FsApi for RemoteHost {
             modified,
         })
     }
+
+    async fn list(
+        &self,
+        ctx: &OpContext,
+        path: &Path,
+        options: ListOptions,
+    ) -> Result<Vec<DirEntry>, HostError> {
+        ctx.check()?;
+        if !self.capabilities.supports("filesystem.list") {
+            return Err(HostError::unsupported_known("filesystem.list"));
+        }
+        let request = HostRequest::FsList {
+            path: path_string(path).map_err(ToolError::into_host_error)?,
+            options,
+        };
+        let value = ctx
+            .run(async {
+                self.call(request, ctx.cancel.clone())
+                    .await
+                    .map_err(ToolError::into_host_error)
+            })
+            .await?;
+        payload::decode(value).map_err(ToolError::into_host_error)
+    }
+
+    async fn list_stream(
+        &self,
+        ctx: &OpContext,
+        paths: Vec<PathBuf>,
+        options: ListOptions,
+        batch_size: usize,
+    ) -> Result<microcrab_host_api::BoxStream<Vec<ListBatchEntry>>, HostError> {
+        ctx.check()?;
+        if !self.capabilities.supports("filesystem.list") {
+            return Err(HostError::unsupported_known("filesystem.list"));
+        }
+        let mut encoded_paths = Vec::with_capacity(paths.len());
+        for path in paths {
+            encoded_paths.push(path_string(&path).map_err(ToolError::into_host_error)?);
+        }
+        let effective_batch = u32::try_from(batch_size.clamp(1, 512)).unwrap_or(128);
+        let first_value = ctx
+            .run(async {
+                self.call(
+                    HostRequest::FsListStreamOpen {
+                        paths: encoded_paths,
+                        options,
+                        batch_size: effective_batch,
+                    },
+                    ctx.cancel.clone(),
+                )
+                .await
+                .map_err(ToolError::into_host_error)
+            })
+            .await?;
+        let first: ListStreamBatch = payload::decode(first_value).map_err(ToolError::into_host_error)?;
+        let Some(host) = self.weak_self.upgrade() else {
+            return Err(HostError::known(ErrorCategory::Io, "Host owner unavailable"));
+        };
+        struct ListStreamCloseGuard {
+            host: std::sync::Weak<RemoteHost>,
+            handle: Option<microcrab_host_api::HandleId>,
+        }
+        impl Drop for ListStreamCloseGuard {
+            fn drop(&mut self) {
+                if let Some(handle) = self.handle.take()
+                    && let Some(host) = self.host.upgrade()
+                    && let Ok(rt) = tokio::runtime::Handle::try_current()
+                {
+                    rt.spawn(async move {
+                        let _ = host
+                            .call(
+                                HostRequest::FsListStreamClose { handle },
+                                CancellationToken::new(),
+                            )
+                            .await;
+                    });
+                }
+            }
+        }
+        let guard = ListStreamCloseGuard {
+            host: self.weak_self.clone(),
+            handle: if first.eof { None } else { first.handle },
+        };
+        let initial = (!first.entries.is_empty()).then_some(first.entries);
+        let ctx_owned = ctx.clone();
+        Ok(Box::pin(microcrab_host_api::stream::unfold(
+            (host, ctx_owned, effective_batch, initial, first.eof, guard),
+            |(host, ctx, batch_size, mut pending, done, mut guard)| async move {
+                if let Some(entries) = pending.take() {
+                    return Some((Ok(entries), (host, ctx, batch_size, None, done, guard)));
+                }
+                if done {
+                    return None;
+                }
+                let Some(handle) = guard.handle else {
+                    return None;
+                };
+                let next = ctx
+                    .run(async {
+                        host.call(
+                            HostRequest::FsListStreamRead {
+                                handle,
+                                max_entries: batch_size,
+                            },
+                            ctx.cancel.clone(),
+                        )
+                        .await
+                        .map_err(ToolError::into_host_error)
+                    })
+                    .await;
+                match next {
+                    Ok(value) => match payload::decode::<ListStreamBatch>(value)
+                        .map_err(ToolError::into_host_error)
+                    {
+                        Ok(batch) => {
+                            if batch.eof {
+                                guard.handle = None;
+                            }
+                            if batch.entries.is_empty() && batch.eof {
+                                None
+                            } else {
+                                Some((
+                                    Ok(batch.entries),
+                                    (host, ctx, batch_size, None, batch.eof, guard),
+                                ))
+                            }
+                        }
+                        Err(err) => {
+                            guard.handle = None;
+                            Some((Err(err), (host, ctx, batch_size, None, true, guard)))
+                        }
+                    },
+                    Err(err) => {
+                        if !matches!(err.category, ErrorCategory::Cancelled | ErrorCategory::Timeout) {
+                            guard.handle = None;
+                        }
+                        Some((Err(err), (host, ctx, batch_size, None, true, guard)))
+                    }
+                }
+            },
+        )))
+    }
+
     async fn open(
         &self,
         ctx: &OpContext,
@@ -1369,25 +1536,47 @@ impl FsApi for RemoteHost {
         if !self.capabilities.supports("filesystem.open") {
             return Err(HostError::unsupported_known("filesystem.open"));
         }
-        if !options.read
-            || options.write
-            || options.create
-            || options.truncate
-            || options.append
-            || options.exclusive
-        {
-            return Err(HostError::unsupported_known("filesystem.open.mutable"));
+        if !self.capabilities.supports("filesystem.write") {
+            if !options.read
+                || options.write
+                || options.create
+                || options.truncate
+                || options.append
+                || options.exclusive
+            {
+                return Err(HostError::unsupported_known("filesystem.open.mutable"));
+            }
+            let path_buf = path.to_path_buf();
+            let bytes = ctx
+                .run(async {
+                    self.read_file(path_buf, 20 * 1024 * 1024, ctx.cancel.clone())
+                        .await
+                        .map_err(ToolError::into_host_error)
+                })
+                .await?;
+            return self.files.insert(bytes.into(), ctx.clone());
         }
-        let path_buf = path.to_path_buf();
-        let bytes = ctx
+        let request = HostRequest::FsOpen {
+            path: path_string(path).map_err(ToolError::into_host_error)?,
+            options,
+        };
+        let value = ctx
             .run(async {
-                self.read_file(path_buf, 20 * 1024 * 1024, ctx.cancel.clone())
+                self.call(request, ctx.cancel.clone())
                     .await
                     .map_err(ToolError::into_host_error)
             })
             .await?;
-        self.files.insert(bytes.into(), ctx.clone())
+        let handle: FileHandle = payload::decode(value).map_err(ToolError::into_host_error)?;
+        if let Err(err) = self.files.register_remote(handle, ctx.clone()) {
+            let _ = self
+                .call(HostRequest::FsClose { handle }, CancellationToken::new())
+                .await;
+            return Err(err);
+        }
+        Ok(handle)
     }
+
     async fn read(
         &self,
         ctx: &OpContext,
@@ -1399,12 +1588,247 @@ impl FsApi for RemoteHost {
         if !self.capabilities.supports("filesystem.read") {
             return Err(HostError::unsupported_known("filesystem.read"));
         }
-        self.files.read(ctx, handle, offset, len)
+        if !self.files.has_remote(handle) {
+            return self.files.read(ctx, handle, offset, len);
+        }
+        self.files.check_remote(ctx, handle)?;
+        if len == 0 {
+            return Ok(Bytes::new());
+        }
+        let capped = len.min(32 * 1024) as u32;
+        let value = ctx
+            .run(async {
+                self.call(
+                    HostRequest::FsRead {
+                        handle,
+                        offset,
+                        len: capped,
+                    },
+                    ctx.cancel.clone(),
+                )
+                .await
+                .map_err(ToolError::into_host_error)
+            })
+            .await?;
+        let reply: FsBytesReply = payload::decode(value).map_err(ToolError::into_host_error)?;
+        Ok(Bytes::from(reply.data))
     }
+
+    async fn write(
+        &self,
+        ctx: &OpContext,
+        handle: FileHandle,
+        offset: u64,
+        data: Bytes,
+    ) -> Result<usize, HostError> {
+        ctx.check()?;
+        if !self.capabilities.supports("filesystem.write") {
+            return Err(HostError::unsupported_known("filesystem.write"));
+        }
+        self.files.check_remote(ctx, handle)?;
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let chunk = data.slice(..data.len().min(MAX_CHUNK_BYTES));
+        let value = ctx
+            .run(async {
+                self.call(
+                    HostRequest::FsWrite {
+                        handle,
+                        offset,
+                        data: chunk.to_vec(),
+                    },
+                    ctx.cancel.clone(),
+                )
+                .await
+                .map_err(ToolError::into_host_error)
+            })
+            .await?;
+        let written: u32 = payload::decode(value).map_err(ToolError::into_host_error)?;
+        Ok(written as usize)
+    }
+
+    async fn fsync(&self, ctx: &OpContext, handle: FileHandle) -> Result<(), HostError> {
+        ctx.check()?;
+        if !self.capabilities.supports("filesystem.fsync") {
+            return Err(HostError::unsupported_known("filesystem.fsync"));
+        }
+        self.files.check_remote(ctx, handle)?;
+        ctx.run(async {
+            self.call(HostRequest::FsFsync { handle }, ctx.cancel.clone())
+                .await
+                .map_err(ToolError::into_host_error)
+        })
+        .await?;
+        Ok(())
+    }
+
     async fn close(&self, ctx: &OpContext, handle: FileHandle) -> Result<(), HostError> {
         if !self.capabilities.supports("filesystem.close") {
             return Err(HostError::unsupported_known("filesystem.close"));
         }
-        self.files.close(ctx, handle)
+        if !self.files.has_remote(handle) {
+            return self.files.close(ctx, handle);
+        }
+        self.files.check_remote_principal(ctx, handle)?;
+        self.files.remove_remote(handle);
+        self.call(HostRequest::FsClose { handle }, ctx.cancel.clone())
+            .await
+            .map_err(ToolError::into_host_error)?;
+        Ok(())
+    }
+
+    async fn mkdir(&self, ctx: &OpContext, path: &Path, recursive: bool) -> Result<(), HostError> {
+        ctx.check()?;
+        if !self.capabilities.supports("filesystem.mkdir") {
+            return Err(HostError::unsupported_known("filesystem.mkdir"));
+        }
+        let request = HostRequest::FsMkdir {
+            path: path_string(path).map_err(ToolError::into_host_error)?,
+            recursive,
+        };
+        ctx.run(async {
+            self.call(request, ctx.cancel.clone())
+                .await
+                .map_err(ToolError::into_host_error)
+        })
+        .await?;
+        Ok(())
+    }
+
+    async fn rename(&self, ctx: &OpContext, from: &Path, to: &Path) -> Result<(), HostError> {
+        ctx.check()?;
+        if !self.capabilities.supports("filesystem.rename") {
+            return Err(HostError::unsupported_known("filesystem.rename"));
+        }
+        let request = HostRequest::FsRename {
+            from: path_string(from).map_err(ToolError::into_host_error)?,
+            to: path_string(to).map_err(ToolError::into_host_error)?,
+        };
+        ctx.run(async {
+            self.call(request, ctx.cancel.clone())
+                .await
+                .map_err(ToolError::into_host_error)
+        })
+        .await?;
+        Ok(())
+    }
+
+    async fn remove(&self, ctx: &OpContext, path: &Path, recursive: bool) -> Result<(), HostError> {
+        ctx.check()?;
+        if !self.capabilities.supports("filesystem.remove") {
+            return Err(HostError::unsupported_known("filesystem.remove"));
+        }
+        let request = HostRequest::FsRemove {
+            path: path_string(path).map_err(ToolError::into_host_error)?,
+            recursive,
+        };
+        ctx.run(async {
+            self.call(request, ctx.cancel.clone())
+                .await
+                .map_err(ToolError::into_host_error)
+        })
+        .await?;
+        Ok(())
+    }
+
+    async fn create_temp(
+        &self,
+        ctx: &OpContext,
+        dir: &Path,
+    ) -> Result<(PathBuf, FileHandle), HostError> {
+        ctx.check()?;
+        if !self.capabilities.supports("filesystem.create-temp") {
+            return Err(HostError::unsupported_known("filesystem.create-temp"));
+        }
+        let request = HostRequest::FsCreateTemp {
+            dir: path_string(dir).map_err(ToolError::into_host_error)?,
+        };
+        let value = ctx
+            .run(async {
+                self.call(request, ctx.cancel.clone())
+                    .await
+                    .map_err(ToolError::into_host_error)
+            })
+            .await?;
+        let reply: FsTempReply = payload::decode(value).map_err(ToolError::into_host_error)?;
+        if let Err(err) = self.files.register_remote(reply.handle, ctx.clone()) {
+            let _ = self
+                .call(
+                    HostRequest::FsClose {
+                        handle: reply.handle,
+                    },
+                    CancellationToken::new(),
+                )
+                .await;
+            return Err(err);
+        }
+        Ok((PathBuf::from(reply.path), reply.handle))
+    }
+
+    async fn atomic_write(
+        &self,
+        ctx: &OpContext,
+        path: &Path,
+        data: Bytes,
+    ) -> Result<(), HostError> {
+        ctx.check()?;
+        if !self.capabilities.supports("filesystem.atomic-write") {
+            return Err(HostError::unsupported_known("filesystem.atomic-write"));
+        }
+        if data.len() <= 32 * 1024 {
+            let request = HostRequest::FsAtomicWrite {
+                path: path_string(path).map_err(ToolError::into_host_error)?,
+                data: data.to_vec(),
+            };
+            ctx.run(async {
+                self.call(request, ctx.cancel.clone())
+                    .await
+                    .map_err(ToolError::into_host_error)
+            })
+            .await?;
+            return Ok(());
+        }
+        let dir = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let (temporary, handle) = ctx.run(self.create_temp(ctx, dir)).await?;
+        let mut closed = false;
+        let cleanup_ctx = OpContext {
+            deadline: None,
+            cancel: tokio_util::sync::CancellationToken::new(),
+            ..ctx.clone()
+        };
+        let result = async {
+            let mut offset = 0usize;
+            while offset < data.len() {
+                ctx.check()?;
+                let end = (offset + MAX_CHUNK_BYTES).min(data.len());
+                let written = ctx
+                    .run(FsApi::write(self, ctx, handle, offset as u64, data.slice(offset..end)))
+                    .await?;
+                if written == 0 || written > end - offset {
+                    return Err(HostError::known(
+                        ErrorCategory::Io,
+                        "invalid remote atomic_write progress",
+                    ));
+                }
+                offset += written;
+            }
+            ctx.run(self.fsync(ctx, handle)).await?;
+            self.close(&cleanup_ctx, handle).await?;
+            closed = true;
+            ctx.check()?;
+            self.rename(ctx, &temporary, path).await
+        }
+        .await;
+        if result.is_err() {
+            if !closed {
+                let _ = self.close(&cleanup_ctx, handle).await;
+            }
+            let _ = self.remove(&cleanup_ctx, &temporary, false).await;
+        }
+        result
     }
 }

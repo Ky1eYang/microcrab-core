@@ -1,8 +1,6 @@
 //! Creator-owned store routing. File and SQLite reuse their canonical writer fences.
 use super::{Backend, CreatorJournal, Error};
 pub(super) use microcrab_session::runtime::journal::FileVersions;
-#[cfg(any(feature = "storage-file", feature = "storage-sqlite"))]
-pub(super) use microcrab_session::runtime::journal::MAX_FILE_VERSION_BYTES as MAX_BYTES;
 
 impl CreatorJournal {
     pub(super) async fn read_file_versions(
@@ -82,6 +80,15 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(serde_json::to_value(&reopened).unwrap(), initial());
+        let mut rotated = reopened.header();
+        rotated.revision += 1;
+        rotated.generation += 1;
+        rotated.authority = None;
+        let mut entries = reopened.entries().clone();
+        entries.get_mut("fv_0123456789abcdef").unwrap().path = "different.txt".into();
+        let retargeted = FileVersions::from_parts(rotated, entries);
+        assert!(journal.commit_file_versions("session", retargeted).await.is_err());
+        assert_eq!(journal.load_file_versions("session").await.unwrap().unwrap(), reopened);
         let mut exact_observation = initial();
         exact_observation["revision"] = json!(2);
         exact_observation["entries"]["fv_0123456789abcdef"]["observed"] = json!(true);
@@ -148,5 +155,68 @@ mod tests {
         journal.close().await.unwrap();
         let (journal, _) = open().await.unwrap();
         recover_and_retire(&journal).await;
+    }
+
+    #[cfg(all(feature = "storage-file", feature = "storage-sqlite"))]
+    #[tokio::test]
+    async fn file_versions_cross_4096_entries_and_2mib_on_file_and_sqlite() {
+        let mut entries = serde_json::Map::new();
+        let long_dir = "d/".repeat(200);
+        for index in 0..4_200usize {
+            entries.insert(
+                format!("fv_{index:016x}"),
+                json!({
+                    "generation": 1,
+                    "path": format!("{long_dir}file_{index:04}.txt"),
+                    "version": "f".repeat(64),
+                    "observed": true
+                }),
+            );
+        }
+        let large_v1: FileVersions = serde_json::from_value(json!({
+            "session": "session",
+            "revision": 1,
+            "generation": 1,
+            "salt": "01234567-89ab-4cde-8fab-0123456789ab",
+            "authority": { "host": "host", "epoch": 7 },
+            "entries": entries
+        }))
+        .unwrap();
+        assert!(serde_json::to_vec(&large_v1).unwrap().len() > 2 * 1024 * 1024);
+
+        let dir = std::env::temp_dir().join(format!("microcrab-fv-4096-{}", uuid::Uuid::new_v4()));
+        let (file_journal, _) =
+            CreatorJournal::open(dir.to_str().unwrap(), "session".into(), true, false)
+                .await
+                .unwrap();
+        file_journal.commit_file_versions("session", large_v1.clone()).await.unwrap();
+        let mut val = serde_json::to_value(&large_v1).unwrap();
+        val["revision"] = json!(2);
+        val["entries"]["fv_0000000000002000"] = json!({
+            "generation": 1,
+            "path": "added_after_4096.txt",
+            "version": "e".repeat(64),
+            "observed": true
+        });
+        let large_v2: FileVersions = serde_json::from_value(val).unwrap();
+        file_journal.commit_file_versions("session", large_v2.clone()).await.unwrap();
+        file_journal.close().await.unwrap();
+        let (reopened_file, _) =
+            CreatorJournal::open(dir.to_str().unwrap(), "session".into(), true, false)
+                .await
+                .unwrap();
+        let restored = reopened_file.load_file_versions("session").await.unwrap().unwrap();
+        assert!(restored == large_v2);
+        reopened_file.close().await.unwrap();
+
+        let db = std::env::temp_dir().join(format!("microcrab-fv-4096-{}.sqlite", uuid::Uuid::new_v4()));
+        let (sql_journal, _) = CreatorJournal::open_sqlite(&db, "session".into(), false).await.unwrap();
+        sql_journal.commit_file_versions("session", large_v1).await.unwrap();
+        sql_journal.commit_file_versions("session", large_v2.clone()).await.unwrap();
+        sql_journal.close().await.unwrap();
+        let (reopened_sql, _) = CreatorJournal::open_sqlite(&db, "session".into(), false).await.unwrap();
+        let restored_sql = reopened_sql.load_file_versions("session").await.unwrap().unwrap();
+        assert!(restored_sql == large_v2);
+        reopened_sql.close().await.unwrap();
     }
 }

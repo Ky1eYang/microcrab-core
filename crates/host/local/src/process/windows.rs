@@ -1,7 +1,16 @@
 //! Kill-on-close Windows Job owned by one supervisor; handles never inherit.
+//! Enforces configurable aggregate/per-process CPU rate, logical core affinity,
+//! and Job memory limits across active spawned process trees.
 
 use super::native_failure;
-use std::{io, mem::size_of, ptr::null, time::Instant};
+use crate::resource_policy::{ResourceLimits, ResourceMonitor};
+use std::{
+    io,
+    mem::size_of,
+    ptr::null,
+    sync::{Arc, Mutex, Weak},
+    time::Instant,
+};
 use tokio::process::{Child, Command};
 use windows_sys::Win32::{
     Foundation::{CloseHandle, ERROR_NO_MORE_FILES, HANDLE, INVALID_HANDLE_VALUE},
@@ -10,10 +19,14 @@ use windows_sys::Win32::{
             CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
         },
         JobObjects::{
-            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-            JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-            JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
-            QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
+            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_CPU_RATE_CONTROL_ENABLE,
+            JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP, JOB_OBJECT_LIMIT_AFFINITY,
+            JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_CPU_RATE_CONTROL_INFORMATION,
+            JOBOBJECT_CPU_RATE_CONTROL_INFORMATION_0, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JobObjectBasicAccountingInformation, JobObjectCpuRateControlInformation,
+            JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+            TerminateJobObject,
         },
         Threading::{
             CREATE_NO_WINDOW, CREATE_SUSPENDED, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
@@ -21,9 +34,19 @@ use windows_sys::Win32::{
     },
 };
 
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetCurrentProcess() -> HANDLE;
+    fn GetProcessAffinityMask(
+        process: HANDLE,
+        process_affinity_mask: *mut usize,
+        system_affinity_mask: *mut usize,
+    ) -> i32;
+}
+
 // An owned kernel handle is a value. Integer storage permits moving ownership
 // between executor threads without claiming a borrowed pointer is thread-safe.
-struct OwnedHandle(usize);
+pub(crate) struct OwnedHandle(usize);
 impl OwnedHandle {
     fn new(raw: HANDLE) -> io::Result<Self> {
         if raw.is_null() || raw == INVALID_HANDLE_VALUE {
@@ -50,13 +73,211 @@ impl Drop for OwnedHandle {
     }
 }
 
-pub(crate) struct ProcessTree(OwnedHandle, Option<u32>);
+fn current_affinity_mask() -> usize {
+    let mut process_mask: usize = 0;
+    let mut system_mask: usize = 0;
+    // SAFETY: GetCurrentProcess returns a pseudo-handle valid for the current process,
+    // and both mask pointers point to initialized stack storage.
+    if unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut process_mask, &mut system_mask) }
+        != 0
+        && process_mask != 0
+    {
+        return process_mask;
+    }
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(usize::BITS as usize);
+    if cores >= usize::BITS as usize {
+        usize::MAX
+    } else {
+        (1usize << cores) - 1
+    }
+}
+
+fn select_lowest_cores(mask: usize, count: usize) -> usize {
+    if count == 0 || mask == 0 {
+        return mask;
+    }
+    let mut selected = 0usize;
+    let mut remaining = count;
+    for bit in 0..(usize::BITS as usize) {
+        let candidate = 1usize << bit;
+        if mask & candidate != 0 {
+            selected |= candidate;
+            remaining -= 1;
+            if remaining == 0 {
+                break;
+            }
+        }
+    }
+    if selected == 0 { mask } else { selected }
+}
+
+fn apply_job_limits(
+    job: HANDLE,
+    effective_cpu_percent: Option<u32>,
+    effective_memory_bytes: Option<u64>,
+    affinity_mask: Option<usize>,
+) -> io::Result<()> {
+    let mut extended = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    extended.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if let Some(mask) = affinity_mask {
+        extended.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_AFFINITY;
+        extended.BasicLimitInformation.Affinity = mask;
+    }
+    if let Some(bytes) = effective_memory_bytes {
+        let capped = usize::try_from(bytes).unwrap_or(usize::MAX).max(1);
+        extended.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
+        extended.JobMemoryLimit = capped;
+    }
+    // SAFETY: `extended` is fully initialized and matches JobObjectExtendedLimitInformation.
+    if unsafe {
+        SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            (&extended as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+    } == 0
+    {
+        let error = io::Error::last_os_error();
+        native_failure("process.spawn", "set_job_limits", &error, None);
+        return Err(error);
+    }
+
+    if let Some(cpu_percent) = effective_cpu_percent {
+        let logical_cores = std::thread::available_parallelism()
+            .map(|n| n.get() as u64)
+            .unwrap_or(1)
+            .max(1);
+        // Win32 CpuRate is always scaled across total system logical processors
+        // (1..=10000 => 0.01%..=100% system), independent of affinity masks.
+        let rate = ((u64::from(cpu_percent) * 100) / logical_cores).clamp(1, 10_000) as u32;
+        let cpu_info = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION {
+            ControlFlags: JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
+            Anonymous: JOBOBJECT_CPU_RATE_CONTROL_INFORMATION_0 { CpuRate: rate },
+        };
+        // SAFETY: `cpu_info` is initialized with the exact Win32 CPU rate control layout.
+        if unsafe {
+            SetInformationJobObject(
+                job,
+                JobObjectCpuRateControlInformation,
+                (&cpu_info as *const JOBOBJECT_CPU_RATE_CONTROL_INFORMATION).cast(),
+                size_of::<JOBOBJECT_CPU_RATE_CONTROL_INFORMATION>() as u32,
+            )
+        } == 0
+        {
+            let error = io::Error::last_os_error();
+            native_failure("process.spawn", "set_job_cpu_rate", &error, None);
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+/// Coordinates host-wide aggregate OS limits across active per-tree Job Objects.
+pub(crate) struct HostResourcePool {
+    limits: ResourceLimits,
+    affinity_mask: Option<usize>,
+    active: Mutex<Vec<Weak<OwnedHandle>>>,
+    monitor: Arc<ResourceMonitor>,
+}
+
+impl HostResourcePool {
+    pub(crate) fn new(limits: ResourceLimits, monitor: Arc<ResourceMonitor>) -> Self {
+        let base_mask = current_affinity_mask();
+        let affinity_mask = limits
+            .max_logical_cores
+            .map(|cores| select_lowest_cores(base_mask, cores));
+        Self {
+            limits,
+            affinity_mask,
+            active: Mutex::new(Vec::new()),
+            monitor,
+        }
+    }
+
+    pub(crate) fn effective_budgets(&self, active_count: usize) -> (Option<u32>, Option<u64>) {
+        let count = active_count.max(1);
+        let cpu = match (
+            self.limits.max_cpu_percent,
+            self.limits.per_process_cpu_percent,
+        ) {
+            (Some(agg), Some(per)) => Some((agg / count as u32).max(1).min(per)),
+            (Some(agg), None) => Some((agg / count as u32).max(1)),
+            (None, Some(per)) => Some(per),
+            (None, None) => None,
+        };
+        let memory = match (
+            self.limits.max_memory_bytes,
+            self.limits.per_process_memory_bytes,
+        ) {
+            (Some(agg), Some(per)) => Some((agg / count as u64).max(1).min(per)),
+            (Some(agg), None) => Some((agg / count as u64).max(1)),
+            (None, Some(per)) => Some(per),
+            (None, None) => None,
+        };
+        (cpu, memory)
+    }
+
+    fn register_and_rebalance(&self, job: &Arc<OwnedHandle>) -> io::Result<()> {
+        let live: Vec<Arc<OwnedHandle>> = {
+            let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            active.retain(|weak| weak.strong_count() > 0);
+            active.push(Arc::downgrade(job));
+            active.iter().filter_map(Weak::upgrade).collect()
+        };
+        let (cpu, memory) = self.effective_budgets(live.len());
+        for handle in live {
+            if Arc::ptr_eq(&handle, job) {
+                apply_job_limits(handle.raw(), cpu, memory, self.affinity_mask)?;
+            } else {
+                // Rebalancing existing siblings is best-effort if one is terminating concurrently.
+                let _ = apply_job_limits(handle.raw(), cpu, memory, self.affinity_mask);
+            }
+        }
+        Ok(())
+    }
+
+    fn unregister_and_rebalance(&self) {
+        let live: Vec<Arc<OwnedHandle>> = {
+            let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            active.retain(|weak| weak.strong_count() > 0);
+            active.iter().filter_map(Weak::upgrade).collect()
+        };
+        let (cpu, memory) = self.effective_budgets(live.len());
+        for handle in live {
+            let _ = apply_job_limits(handle.raw(), cpu, memory, self.affinity_mask);
+        }
+        self.monitor.notify_released();
+    }
+}
+
+pub(crate) struct ProcessTree {
+    job: Option<Arc<OwnedHandle>>,
+    pid: Option<u32>,
+    pool: Arc<HostResourcePool>,
+}
+
+impl Drop for ProcessTree {
+    fn drop(&mut self) {
+        // Release our strong reference to the Job handle first, then rebalance siblings.
+        self.job.take();
+        self.pool.unregister_and_rebalance();
+    }
+}
+
 impl ProcessTree {
+    fn raw_job(&self) -> HANDLE {
+        self.job.as_ref().expect("live job handle").raw()
+    }
+
     pub(crate) fn terminate(&self) -> io::Result<()> {
         // SAFETY: the Job handle is valid for the entire call and remains owned.
-        if unsafe { TerminateJobObject(self.0.raw(), 1) } == 0 {
+        if unsafe { TerminateJobObject(self.raw_job(), 1) } == 0 {
             let error = io::Error::last_os_error();
-            native_failure("process.terminate", "terminate_job", &error, self.1);
+            native_failure("process.terminate", "terminate_job", &error, self.pid);
             return Err(error);
         }
         Ok(())
@@ -74,7 +295,7 @@ impl ProcessTree {
                 // initialized buffer exactly matches the selected information class.
                 if unsafe {
                     QueryInformationJobObject(
-                        self.0.raw(),
+                        self.raw_job(),
                         JobObjectBasicAccountingInformation,
                         (&mut accounting as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
                         size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
@@ -83,7 +304,7 @@ impl ProcessTree {
                 } == 0
                 {
                     let error = io::Error::last_os_error();
-                    native_failure("process.cleanup", "query_job_accounting", &error, self.1);
+                    native_failure("process.cleanup", "query_job_accounting", &error, self.pid);
                     return Err(error);
                 }
                 last_active_processes = Some(accounting.ActiveProcesses);
@@ -96,7 +317,7 @@ impl ProcessTree {
         .await
         .map_err(|_| {
             tracing::error!(
-                operation = "process.cleanup", phase = "wait_job_empty", pid = self.1,
+                operation = "process.cleanup", phase = "wait_job_empty", pid = self.pid,
                 error_kind = ?io::ErrorKind::TimedOut,
                 timeout_ms = 2000_u64, elapsed_ms = started.elapsed().as_millis() as u64,
                 last_active_processes,
@@ -110,32 +331,27 @@ impl ProcessTree {
     }
 }
 
-pub(crate) fn spawn(mut command: Command) -> io::Result<(Child, ProcessTree)> {
+pub(crate) fn spawn(
+    mut command: Command,
+    pool: &Arc<HostResourcePool>,
+) -> io::Result<(Child, ProcessTree)> {
     // SAFETY: null security attributes and name create a private non-inherited Job.
-    let job =
+    let job = Arc::new(
         OwnedHandle::new(unsafe { CreateJobObjectW(null(), null()) }).inspect_err(|error| {
             native_failure("process.spawn", "create_job", error, None);
-        })?;
-    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    // SAFETY: the initialized buffer matches the requested information class.
-    if unsafe {
-        SetInformationJobObject(
-            job.raw(),
-            JobObjectExtendedLimitInformation,
-            (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
-            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-        )
-    } == 0
-    {
-        let error = io::Error::last_os_error();
-        native_failure("process.spawn", "set_job_limits", &error, None);
-        return Err(error);
-    }
+        })?,
+    );
+    pool.register_and_rebalance(&job)?;
     command.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
-    let mut child = command.spawn().inspect_err(|error| {
-        native_failure("process.spawn", "spawn_suspended", error, None);
-    })?;
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            native_failure("process.spawn", "spawn_suspended", &error, None);
+            drop(job);
+            pool.unregister_and_rebalance();
+            return Err(error);
+        }
+    };
     let setup = (|| {
         let process = child
             .raw_handle()
@@ -182,12 +398,19 @@ pub(crate) fn spawn(mut command: Command) -> io::Result<(Child, ProcessTree)> {
                 child.id(),
             );
         }
-        // kill_on_drop registers asynchronous reaping; job closure kills any
-        // enrolled descendants even if setup failed after assignment.
+        drop(job);
+        pool.unregister_and_rebalance();
         return Err(error);
     }
     let pid = child.id();
-    Ok((child, ProcessTree(job, pid)))
+    Ok((
+        child,
+        ProcessTree {
+            job: Some(job),
+            pid,
+            pool: Arc::clone(pool),
+        },
+    ))
 }
 
 fn primary_thread(pid: u32) -> io::Result<OwnedHandle> {

@@ -49,6 +49,7 @@ pub enum InboxFailureKind {
         reason: String,
         failure: Option<microcrab_transport::ProviderFailure>,
         empty_completion: Option<microcrab_transport::EmptyCompletionFacts>,
+        output_limit: Option<microcrab_transport::OutputLimitFacts>,
     },
     Protocol(Option<String>),
     Limit(crate::LimitError),
@@ -282,6 +283,7 @@ fn inbox_failure(error: &Error) -> InboxFailureKind {
                 .to_owned(),
             failure: cause.failure_details().cloned(),
             empty_completion: cause.empty_completion_details(),
+            output_limit: cause.output_limit_details(),
         },
         Error::Protocol(cause) => {
             InboxFailureKind::Protocol(cause.public_reason().map(str::to_owned))
@@ -302,7 +304,7 @@ fn inbox_failure(error: &Error) -> InboxFailureKind {
         Error::Reference(cause) => {
             InboxFailureKind::Reference(cause.public_reason().map(str::to_owned))
         }
-        Error::Diagnostic(diagnostic) => InboxFailureKind::Diagnostic(diagnostic.clone()),
+        Error::Diagnostic(diagnostic) => InboxFailureKind::Diagnostic(diagnostic.as_ref().clone()),
         Error::Json(_) => InboxFailureKind::Json(error.tool_diagnostic()),
         Error::Io(source) => InboxFailureKind::Io {
             kind: source.kind(),
@@ -475,7 +477,7 @@ mod tests {
             "shell working directory is outside the configured root",
         ));
         diagnostic.effects = super::super::diagnostics::EffectKnowledge::Committed;
-        match inbox_failure(&Error::Diagnostic(diagnostic.clone())) {
+        match inbox_failure(&Error::diagnostic(diagnostic.clone())) {
             InboxFailureKind::Diagnostic(retained) => assert_eq!(retained, diagnostic),
             other => panic!("structured diagnostic collapsed: {other:?}"),
         }

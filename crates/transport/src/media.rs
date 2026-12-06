@@ -16,7 +16,6 @@ use tokio_util::sync::CancellationToken;
 const MAX_HINTS: usize = 128;
 const MAX_URL_BYTES: usize = 8192;
 const MAX_QUERY_BYTES: usize = 4096;
-const MAX_GRANT_IMAGES: usize = 20;
 
 /// Trusted embedding identity for one exact route/model and authorization domain.
 /// These opaque labels must not contain credentials and are never sent or logged.
@@ -199,20 +198,15 @@ impl MediaProjection {
         if *scope != self.config.scope {
             return Err(Error::config("image hosting route or authority mismatch"));
         }
-        if positions.is_empty() || positions.len() > MAX_GRANT_IMAGES {
+        if positions.is_empty() {
             return Err(Error::config(
-                "image hosting requires 1..=20 explicit tool image positions",
+                "image hosting requires explicit tool image positions",
             ));
         }
-        let mut total = 0usize;
         for position in positions {
-            let (_, data) = position.data_in(content).ok_or_else(|| {
+            position.data_in(content).ok_or_else(|| {
                 Error::config("image hosting position must identify canonical tool image Data")
             })?;
-            total = total.saturating_add(data.len());
-        }
-        if total > content.max_bytes {
-            return Err(Error::Limit("image hosting input byte budget".into()));
         }
         let unique: BTreeSet<_> = positions.iter().copied().collect();
         if unique.len() != positions.len() {

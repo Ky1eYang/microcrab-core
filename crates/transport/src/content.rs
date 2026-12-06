@@ -18,6 +18,7 @@ pub struct Content {
     pub items: Vec<ContentItem>,
     pub tools: Vec<ToolDefinition>,
     pub max_output_tokens: u32,
+    /// Transitional Session field with no effect on provider request size.
     pub max_bytes: usize,
     pub turn_id: Option<u64>,
     pub round: Option<u64>,
@@ -64,26 +65,20 @@ pub enum CarrierEnvelopeVersion {
     ExternalDialogue {
         alias: String,
     },
-    /// Append-only media settlement related to an already admitted tool result.
-    RetainedToolImage {
-        call_id: String,
-    },
 }
 
-/// Bounded literal text in a trusted, frozen envelope. This type is not an
+/// Literal text in a trusted, frozen envelope. This type is not an
 /// `InputPart` and is never accepted from the serialized `SessionInput`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String")]
 pub struct ImportantInput(String);
 
 impl ImportantInput {
+    /// Former byte ceiling, retained for transitional Session fixtures.
     pub const MAX_BYTES: usize = 8192;
 
     pub fn new(text: impl Into<String>) -> Result<Self, Error> {
         let text = text.into();
-        if text.len() > Self::MAX_BYTES {
-            return Err(Error::Limit("important input byte budget".into()));
-        }
         if text.trim().is_empty() || text.contains('\0') {
             return Err(Error::config(
                 "important input must be nonblank and contain no NUL",

@@ -1,5 +1,5 @@
 use super::*;
-use crate::{LocalHost, ShellLimits};
+use crate::{LocalHost, ResourceLimits};
 use microcrab_host_api::{GlobRequest, Host, OpContext};
 
 fn put(root: &Path, path: &str, bytes: impl AsRef<[u8]>) {
@@ -20,7 +20,7 @@ fn request(root: &str, pattern: &str) -> GlobRequest {
 }
 
 fn host(root: &Path) -> LocalHost {
-    LocalHost::new(root, ShellLimits::default()).unwrap()
+    LocalHost::new(root, ResourceLimits::default()).unwrap()
 }
 
 fn rule(path: &str, content: &str) -> GlobIgnoreRuleFile {
@@ -145,43 +145,34 @@ async fn scoped_patterns_and_precedence_filter_before_result_limit() {
 }
 
 #[tokio::test]
-async fn protected_paths_and_links_are_not_observed_even_when_bypassing_rules() {
+async fn links_are_not_followed_when_discovering_ignore_rules() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    put(root, "private/.ignore", "content");
+    put(root, ".microcrab/.ignore", "content");
     put(root, "visible.txt", "file");
     #[cfg(unix)]
     {
-        std::os::unix::fs::symlink(root.join("private"), root.join("alias")).unwrap();
-        std::os::unix::fs::symlink(root.join("private/.ignore"), root.join(".ignore")).unwrap();
+        std::os::unix::fs::symlink(root.join(".microcrab"), root.join("alias")).unwrap();
+        std::os::unix::fs::symlink(root.join(".microcrab/.ignore"), root.join(".ignore")).unwrap();
     }
     let host = host(root);
-    host.protect_workspace_path(root.join("private")).unwrap();
     let ctx = OpContext::default();
-    assert!(
-        host.glob_ignore_snapshot(&ctx)
-            .await
-            .unwrap()
-            .rules
-            .is_empty()
-    );
+    // .microcrab is no longer hardcoded as protected; its own .ignore is discovered,
+    // while symlinked .ignore / alias are never followed.
+    let snapshot = host.glob_ignore_snapshot(&ctx).await.unwrap();
+    assert!(!snapshot.rules.iter().any(|r| r.path == Path::new(".ignore")));
     let mut bypass = request(".", "**");
     bypass.include_ignored = true;
-    assert_eq!(
+    assert!(
         host.glob_with_ignore_rules(&ctx, bypass, vec![rule("../.gitignore", "*")])
             .await
             .unwrap()
-            .entries[0]
-            .path,
-        Path::new("visible.txt")
+            .entries
+            .iter()
+            .any(|e| e.path == Path::new("visible.txt"))
     );
     assert!(
         host.glob_with_ignore_rules(&ctx, request(".", "**"), vec![rule("../.gitignore", "*")])
-            .await
-            .is_err()
-    );
-    assert!(
-        host.glob_with_ignore_rules(&ctx, request(".", "**"), vec![rule("private/.ignore", "*")])
             .await
             .is_err()
     );

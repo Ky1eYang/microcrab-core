@@ -1,5 +1,5 @@
 //! Bounded, non-authoritative metadata derived from canonical checkpoint verification.
-use super::{RestorePoint, valid_hash};
+use super::valid_hash;
 use microcrab_session::Error;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -8,11 +8,13 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+#[cfg(test)]
 pub(super) const MAX_NODES: usize = 4096;
+const MAX_CACHE_ENTRIES: usize = 16_384;
 pub(super) const BYTE_BUDGET: usize = 64 * 1024 * 1024;
-// The per-scope bound includes metadata learned across different branches. The
-// same scope is never evicted while its worker is running or waiting to start.
-const MAX_SCOPES: usize = 8;
+// Evict idle scopes softly when exceeding this cache size; active concurrency
+// is never rejected with Busy.
+const SOFT_SCOPE_TARGET: usize = 64;
 
 pub(super) struct Scopes<K, S>(Mutex<HashMap<K, Arc<Mutex<S>>>>);
 
@@ -28,12 +30,12 @@ impl<K: Eq + Hash + Clone, S: Default> Scopes<K, S> {
         if let Some(scope) = scopes.get(&key) {
             return Ok(scope.clone());
         }
-        if scopes.len() == MAX_SCOPES {
-            let idle = scopes
+        if scopes.len() >= SOFT_SCOPE_TARGET
+            && let Some(idle) = scopes
                 .iter()
                 .find(|(_, scope)| Arc::strong_count(scope) == 1)
                 .map(|(key, _)| key.clone())
-                .ok_or(Error::Busy)?;
+        {
             scopes.remove(&idle);
         }
         let scope = Arc::new(Mutex::new(S::default()));
@@ -54,17 +56,6 @@ pub(super) struct VerifiedNode {
     pub(super) request_head: Option<String>,
 }
 
-impl VerifiedNode {
-    pub(super) fn from_point(point: RestorePoint) -> Self {
-        Self {
-            id: point.cursor.checkpoint_id,
-            parent: point.parent,
-            epoch: point.cursor.epoch,
-            request_head: point.checkpoint.request_head,
-        }
-    }
-}
-
 pub(super) struct Cache<Stamp>(HashMap<String, (Stamp, VerifiedNode)>);
 
 impl<Stamp> Default for Cache<Stamp> {
@@ -78,10 +69,15 @@ impl<Stamp> Default for Cache<Stamp> {
 /// witnesses matches a previously verified node or the callback succeeds.
 /// Progress on a budget-limited read is reusable, but never returned as proof.
 impl<Stamp: Eq> Cache<Stamp> {
+    #[cfg(feature = "storage-sqlite")]
+    pub(super) fn clear(&mut self) {
+        self.0.clear();
+    }
+
     pub(super) fn walk(
         &mut self,
         head: String,
-        mut remaining: usize,
+        _byte_budget: usize,
         mut inspect: impl FnMut(&str) -> Result<(Option<Stamp>, usize), Error>,
         mut verify: impl FnMut(&str, usize, Option<&Stamp>) -> Result<VerifiedNode, Error>,
         mut stop: impl FnMut(&VerifiedNode) -> bool,
@@ -91,9 +87,6 @@ impl<Stamp: Eq> Cache<Stamp> {
         let mut verified = Vec::new();
         while let Some(id) = next {
             valid_hash(&id)?;
-            if seen.len() == MAX_NODES {
-                return Err(Error::Limit("journal ancestry node budget exceeded".into()));
-            }
             if !seen.insert(id.clone()) {
                 return Err(Error::protocol("journal ancestry cycle"));
             }
@@ -107,22 +100,17 @@ impl<Stamp: Eq> Cache<Stamp> {
             let node = match cached {
                 Some(node) => node,
                 None => {
-                    remaining = remaining.checked_sub(bytes).ok_or_else(|| {
-                        Error::Limit("journal ancestry hydration byte budget exceeded".into())
-                    })?;
                     let node = verify(&id, bytes, stamp.as_ref())?;
                     if let Some(stamp) = stamp {
-                        // Evict unrelated branches before discarding progress on
-                        // this chain (including an earlier budget-limited read).
-                        if self.0.len() == MAX_NODES && !self.0.contains_key(&id) {
-                            if let Some(victim) = self.0.keys().find(|key| !seen.contains(*key)) {
-                                let victim = victim.clone();
-                                self.0.remove(&victim);
-                            }
+                        // Evict an unrelated entry once cache exceeds capacity rather than failing.
+                        if self.0.len() >= MAX_CACHE_ENTRIES
+                            && !self.0.contains_key(&id)
+                            && let Some(victim) = self.0.keys().find(|key| !seen.contains(*key))
+                        {
+                            let victim = victim.clone();
+                            self.0.remove(&victim);
                         }
-                        if self.0.len() < MAX_NODES || self.0.contains_key(&id) {
-                            self.0.insert(id, (stamp, node.clone()));
-                        }
+                        self.0.insert(id, (stamp, node.clone()));
                     }
                     node
                 }

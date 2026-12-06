@@ -32,15 +32,15 @@ pub(crate) mod sse;
 
 pub use anthropic::{Anthropic, AnthropicConfig};
 pub use client::{Client, ModelAttempt, ModelEvent, ResponseCompletedAt, ResponseOutcome};
-pub use config::{AuthMode, TransportConfig};
+pub use config::{AuthMode, TransportConfig, apply_custom_headers, parse_custom_headers};
 pub use content::{
     AgentExchange, CarrierEnvelopeVersion, Content, ContentItem, ExchangeIntent, ImportantInput,
     StateFrame, UserSource,
 };
 pub use dispatcher::{TransportClient, create_client};
 pub use error::{
-    EmptyCompletionFacts, EmptyCompletionFinish, Error, IdleTimeout, ProtocolError, ProviderError,
-    ProviderFailure,
+    EmptyCompletionFacts, EmptyCompletionFinish, Error, IdleTimeout, OutputLimitFacts,
+    ProtocolError, ProviderError, ProviderFailure,
 };
 pub use google::{Google, GoogleConfig};
 use microcrab_protocol::{Response, ToolDefinition};
@@ -56,7 +56,7 @@ pub use openai_compatible::{
 pub use openai_response::{OpenAiResponse, OpenAiResponseConfig, OpenAiResponseRequestOptions};
 pub use protocol::Protocol;
 pub use render::render_ast;
-pub use rewrite::{MAX_REQUEST_REWRITE_BYTES, validate_request_rewrite};
+pub use rewrite::validate_request_rewrite;
 use std::collections::HashSet;
 
 #[cfg(test)]

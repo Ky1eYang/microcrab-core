@@ -248,6 +248,11 @@ fn check(sources: &[(String, String)]) -> Vec<String> {
                 _ => {}
             }
         }
+        if has_disallowed_include(source) {
+            errors.push(format!(
+                "{path}: local include!() is disallowed outside OUT_DIR bindings; use explicit Rust modules"
+            ));
+        }
     }
     if guards != [GUARD_OWNER] {
         errors.push(format!("CancelOnDrop must have exactly one definition at {GUARD_OWNER}; found {guards:?}. Reuse crate::utils::cancel::CancelOnDrop."));
@@ -323,6 +328,117 @@ fn points_to_inner(file: &str, path: &[String]) -> bool {
         }
     }
     base.first() == Some(&"inner")
+}
+
+fn has_disallowed_include(source: &str) -> bool {
+    let bytes = source.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        let rest = &bytes[at..];
+        if rest.starts_with(b"//") {
+            at += rest.iter().position(|byte| *byte == b'\n').unwrap_or(rest.len());
+        } else if rest.starts_with(b"/*") {
+            at += 2;
+            let mut depth = 1usize;
+            while at < bytes.len() && depth > 0 {
+                if bytes[at..].starts_with(b"/*") {
+                    depth += 1;
+                    at += 2;
+                } else if bytes[at..].starts_with(b"*/") {
+                    depth -= 1;
+                    at += 2;
+                } else {
+                    at += 1;
+                }
+            }
+        } else if (rest.starts_with(b"br") || rest.starts_with(b"cr"))
+            && rest.get(2).is_some_and(|byte| matches!(byte, b'#' | b'"'))
+        {
+            at += 1;
+        } else if bytes[at] == b'r' && {
+            let mut end = at + 1;
+            while bytes.get(end) == Some(&b'#') {
+                end += 1;
+            }
+            bytes.get(end) == Some(&b'"')
+        } {
+            let mut start = at + 1;
+            while bytes.get(start) == Some(&b'#') {
+                start += 1;
+            }
+            let hashes = start - at - 1;
+            at = start + 1;
+            while at < bytes.len() {
+                if bytes[at] == b'"'
+                    && bytes
+                        .get(at + 1..at + 1 + hashes)
+                        .is_some_and(|tail| tail.iter().all(|byte| *byte == b'#'))
+                {
+                    at += 1 + hashes;
+                    break;
+                }
+                at += 1;
+            }
+        } else if bytes[at] == b'"'
+            || (bytes[at] == b'\'' && {
+                let tail = &source[at + 1..];
+                tail.chars().next().is_some_and(|character| {
+                    bytes.get(at + 1 + character.len_utf8()) == Some(&b'\'')
+                }) || bytes.get(at + 1) == Some(&b'\\')
+            })
+        {
+            let quote = bytes[at];
+            at += 1;
+            while at < bytes.len() {
+                if bytes[at] == b'\\' {
+                    at = (at + 2).min(bytes.len());
+                } else if bytes[at] == quote {
+                    at += 1;
+                    break;
+                } else {
+                    at += 1;
+                }
+            }
+        } else if bytes[at].is_ascii_alphabetic() || bytes[at] == b'_' {
+            let start = at;
+            at += 1;
+            while at < bytes.len() && (bytes[at].is_ascii_alphanumeric() || bytes[at] == b'_') {
+                at += 1;
+            }
+            if &source[start..at] == "include" {
+                let mut cursor = at;
+                while bytes.get(cursor).is_some_and(u8::is_ascii_whitespace) {
+                    cursor += 1;
+                }
+                if bytes.get(cursor) == Some(&b'!') {
+                    cursor += 1;
+                    while bytes.get(cursor).is_some_and(u8::is_ascii_whitespace) {
+                        cursor += 1;
+                    }
+                    if bytes.get(cursor) == Some(&b'(') {
+                        let open = cursor + 1;
+                        let mut depth = 1usize;
+                        cursor = open;
+                        while cursor < bytes.len() && depth > 0 {
+                            match bytes[cursor] {
+                                b'(' => depth += 1,
+                                b')' => depth -= 1,
+                                _ => {}
+                            }
+                            cursor += 1;
+                        }
+                        let body = &source[open..cursor.saturating_sub(1)];
+                        if !body.contains("OUT_DIR") {
+                            return true;
+                        }
+                    }
+                }
+            }
+        } else {
+            at += 1;
+        }
+    }
+    false
 }
 
 // Keep identifiers/punctuation and opaque literal markers, discard literal contents

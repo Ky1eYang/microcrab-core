@@ -1,101 +1,66 @@
 //! Local Host assembly and file/workspace facade. Process execution has one owner.
 //!
-//! Canonical cwd validation is an admission boundary, not an OS filesystem sandbox:
-//! authorized commands retain the embedding user's filesystem and network rights.
+//! Shell `cwd` validation enforces a workspace-relative non-symlink directory;
+//! OS user/ACL permissions and configured `ResourceLimits` govern execution.
 
 use async_trait::async_trait;
 use microcrab_host_api::{Host, HostInfo, OsFamily, ToolError};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, atomic::Ordering};
-use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
-#[derive(Debug, Clone)]
-pub struct ShellLimits {
-    /// Shared Host-wide process permit cap, independent of per-Session quotas.
-    pub max_concurrent: usize,
-    pub max_command_bytes: usize,
-    /// Maximum shared retained UTF-8 capture budget for one shell process.
-    pub max_output_bytes: usize,
-}
-
-impl Default for ShellLimits {
-    fn default() -> Self {
-        Self {
-            max_concurrent: 32,
-            max_command_bytes: 64 * 1024,
-            max_output_bytes: 1024 * 1024,
-        }
-    }
-}
+use crate::resource_policy::{ResourceLimits, ResourceMonitor};
 
 #[derive(Clone)]
 pub struct LocalHost {
     pub(crate) root: PathBuf,
     pub(crate) interpreter: PathBuf,
-    pub(crate) limits: ShellLimits,
-    pub(crate) permits: Arc<Semaphore>,
+    pub(crate) limits: ResourceLimits,
     pub(crate) workspace: Arc<tokio::sync::RwLock<()>>,
     pub(crate) jobs: Arc<crate::jobs::ProcessStore>,
+    pub(crate) resource_pool: Arc<crate::process::HostResourcePool>,
+    pub(crate) monitor: Arc<ResourceMonitor>,
     pub(crate) file_writes: Arc<
         std::sync::Mutex<
             std::collections::HashMap<PathBuf, std::sync::Weak<tokio::sync::Mutex<()>>>,
         >,
     >,
-    pub(crate) protected_paths: Arc<std::sync::RwLock<crate::paths::Policy>>,
     process_execution: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) resources: Arc<crate::resources::HandleTable>,
+    pub(crate) net: Arc<crate::net::NetStore>,
 }
 
 impl LocalHost {
-    pub fn new(root: impl AsRef<Path>, limits: ShellLimits) -> Result<Self, ToolError> {
-        Self::new_with_filesystem_scope(root, limits, false)
+    pub fn new(root: impl AsRef<Path>, limits: ResourceLimits) -> Result<Self, ToolError> {
+        Self::assemble(root, limits, true)
     }
 
     /// Assemble a file-only backend without requiring an installed interpreter.
     /// Process execution remains disabled across every clone.
-    pub fn new_filesystem(root: impl AsRef<Path>, limits: ShellLimits) -> Result<Self, ToolError> {
-        Self::new_filesystem_with_scope(root, limits, false)
-    }
-
-    /// Explicit startup scope; private paths and ordinary-file safety remain enforced.
-    /// Shell and Process authorization are independent of this filesystem scope.
-    pub fn new_with_filesystem_scope(
+    pub fn new_filesystem(
         root: impl AsRef<Path>,
-        limits: ShellLimits,
-        unrestricted_fs: bool,
+        limits: ResourceLimits,
     ) -> Result<Self, ToolError> {
-        Self::assemble(root, limits, true, unrestricted_fs)
-    }
-
-    /// File-only equivalent of `new_with_filesystem_scope`; no interpreter required.
-    pub fn new_filesystem_with_scope(
-        root: impl AsRef<Path>,
-        limits: ShellLimits,
-        unrestricted_fs: bool,
-    ) -> Result<Self, ToolError> {
-        Self::assemble(root, limits, false, unrestricted_fs)
+        Self::assemble(root, limits, false)
     }
 
     fn assemble(
         root: impl AsRef<Path>,
-        limits: ShellLimits,
+        limits: ResourceLimits,
         processes: bool,
-        unrestricted_fs: bool,
     ) -> Result<Self, ToolError> {
-        if limits.max_concurrent == 0
-            || limits.max_concurrent > 1024
-            || limits.max_command_bytes == 0
-            || limits.max_output_bytes == 0
-        {
-            return Err(ToolError::invalid_request(
-                "host limits must be positive; concurrency <= 1024",
-            ));
+        if let Err(reason) = limits.validate() {
+            return Err(ToolError::invalid_request(reason));
         }
         let root = std::fs::canonicalize(root)?;
         if !root.is_dir() {
             return Err(ToolError::invalid_request("host root must be a directory"));
         }
+        let monitor = Arc::new(ResourceMonitor::default());
+        let resource_pool = Arc::new(crate::process::HostResourcePool::new(
+            limits.clone(),
+            Arc::clone(&monitor),
+        ));
         Ok(Self {
             root,
             interpreter: if processes {
@@ -103,44 +68,28 @@ impl LocalHost {
             } else {
                 PathBuf::new()
             },
-            permits: Arc::new(Semaphore::new(limits.max_concurrent)),
             workspace: Arc::new(tokio::sync::RwLock::new(())),
             jobs: Arc::new(crate::jobs::ProcessStore::default()),
+            resource_pool,
+            monitor,
             file_writes: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-            protected_paths: Arc::new(std::sync::RwLock::new(crate::paths::Policy::new(
-                unrestricted_fs,
-            ))),
             process_execution: Arc::new(std::sync::atomic::AtomicBool::new(processes)),
             resources: Arc::new(crate::resources::HandleTable::default()),
+            net: Arc::new(crate::net::NetStore::default()),
             limits,
         })
     }
 
-    /// Register an existing private file/directory before starting Session work.
-    /// Relative paths resolve under the Host root. Clones share protection, and
-    /// registration waits for admitted blocking file operations to finish.
-    /// This does not constrain external OS processes; disable process execution
-    /// as well when untrusted sessions share the server's OS identity.
-    pub fn protect_workspace_path(&self, path: PathBuf) -> Result<(), ToolError> {
-        let path = self.root.join(path);
-        let canonical = std::fs::canonicalize(&path)?;
-        let metadata = std::fs::metadata(&canonical)?;
-        if !metadata.is_file() && !metadata.is_dir() {
-            return Err(ToolError::invalid_request(
-                "private path must be an ordinary file or directory",
-            ));
-        }
-        if canonical.starts_with(&self.root) {
-            crate::paths::resolve(&self.root, &canonical)?;
-        }
-        // Keep external registrations too: unrestricted admission can reach them.
-        // Canonical identity prevents aliases from bypassing the private prefix.
-        self.protected_paths
-            .write()
-            .map_err(|_| ToolError::worker("private path policy lock poisoned"))?
-            .private
-            .insert(canonical);
-        Ok(())
+    pub fn limits(&self) -> &ResourceLimits {
+        &self.limits
+    }
+
+    /// Configure host-level `(host/IP, port)` network authorization policy.
+    pub fn set_net_policy(
+        &self,
+        policy: microcrab_host_api::NetPolicy,
+    ) -> Result<(), ToolError> {
+        self.net.set_policy(policy).map_err(ToolError::Host)
     }
 
     /// One-way startup policy, shared by clones; not a sandbox and not a means
@@ -148,6 +97,7 @@ impl LocalHost {
     pub fn disable_process_execution(&self) {
         self.process_execution.store(false, Ordering::SeqCst);
     }
+
     pub(crate) fn require_process_execution(
         &self,
         capability: &'static str,
@@ -163,44 +113,53 @@ impl LocalHost {
         &self.root
     }
 
+    pub fn markdown_reference(
+        self: &Arc<Self>,
+        kind: impl Into<String>,
+        paths: Vec<PathBuf>,
+    ) -> Result<microcrab_host_api::DynReference, microcrab_host_api::ReferenceError> {
+        let host: Arc<dyn Host> = self.clone();
+        microcrab_host_api::DynReference::new(
+            microcrab_host_api::HostMarkdownReference::from_host(kind, host, paths),
+        )
+    }
+
+    pub fn skills_reference(
+        self: &Arc<Self>,
+        kind: impl Into<String>,
+        roots: Vec<PathBuf>,
+    ) -> Result<microcrab_host_api::DynReference, microcrab_host_api::ReferenceError> {
+        let host: Arc<dyn Host> = self.clone();
+        microcrab_host_api::DynReference::new(
+            microcrab_host_api::HostSkillsReference::from_host(kind, host, roots),
+        )
+    }
+
     async fn state_glob_read<T: Send + 'static>(
         &self,
         ctx: &microcrab_host_api::OpContext,
-        work: impl FnOnce(&Path, &crate::paths::Policy, &CancellationToken) -> Result<T, ToolError>
-        + Send
-        + 'static,
+        work: impl FnOnce(&Path, &CancellationToken) -> Result<T, ToolError> + Send + 'static,
     ) -> Result<T, ToolError> {
         let token = ctx.cancel.child_token();
         let _cancel_on_drop = token.clone().drop_guard();
-        ctx
-            .run(async {
-                let permit = self.permits.clone().acquire_owned().await.map_err(|_| {
-                    microcrab_host_api::HostError::known(
-                        microcrab_host_api::ErrorCategory::Io,
-                        "Host file admission closed",
-                    )
-                })?;
-                let guard = self.workspace.clone().read_owned().await;
-                let root = self.root.clone();
-                let protected_paths = self.protected_paths.clone();
-                let result = tokio::task::spawn_blocking(move || {
-                    let (_permit, _guard) = (permit, guard);
-                    let protected = protected_paths
-                        .read()
-                        .map_err(|_| ToolError::worker("private path policy lock poisoned"))?;
-                    work(&root, &protected, &token)
-                })
-                .await
-                .map_err(|error| {
-                    ToolError::Worker(
-                        microcrab_host_api::FailureReason::from(error.to_string())
-                            .with_public_reason("Host file worker failed"),
-                    )
-                })
-                .and_then(std::convert::identity);
-                Ok(result)
+        ctx.run(async {
+            let guard = self.workspace.clone().read_owned().await;
+            let root = self.root.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                let _guard = guard;
+                work(&root, &token)
             })
-            .await?
+            .await
+            .map_err(|error| {
+                ToolError::Worker(
+                    microcrab_host_api::ErrorReason::from(error.to_string())
+                        .with_public_reason("Host file worker failed"),
+                )
+            })
+            .and_then(std::convert::identity);
+            Ok(result)
+        })
+        .await?
     }
 }
 
@@ -217,10 +176,9 @@ impl Host for LocalHost {
                 return None;
             }
             let metadata = self.root.metadata().ok()?;
-            let unrestricted = self.protected_paths.read().ok()?.unrestricted;
             use sha2::{Digest, Sha256};
             let facts = format!(
-                "microcrab.local-file-authority.v1\0{machine}:{}:{}:{unrestricted}:{root}",
+                "microcrab.local-file-authority.v2\0{machine}:{}:{}:{root}",
                 metadata.dev(),
                 metadata.ino()
             );
@@ -254,21 +212,11 @@ impl Host for LocalHost {
         cancellation: CancellationToken,
     ) -> Result<String, ToolError> {
         let root = self.root.clone();
-        let protected_paths = self.protected_paths.clone();
         let token = cancellation.child_token();
         let _cancel_on_drop = token.clone().drop_guard();
-        let permit = tokio::select! {
-            biased;
-            _ = token.cancelled() => return Err(ToolError::Cancelled),
-            permit = self.permits.clone().acquire_owned() => permit.map_err(|error| ToolError::Worker(microcrab_host_api::FailureReason::from(error.to_string()).with_public_reason("Host file admission closed")))?,
-        };
         tokio::task::spawn_blocking(move || {
-            let protected = protected_paths
-                .read()
-                .map_err(|_| ToolError::worker("private path policy lock poisoned"))?;
-            let _permit = permit;
             crate::paths::cancelled(&token)?;
-            let path = crate::paths::admit(&root, &path, &protected)?;
+            let path = crate::paths::admit(&root, &path)?;
             let resource = crate::paths::returned_text(&root, &path)?;
             let resource = if resource.is_empty() {
                 ".".into()
@@ -283,7 +231,7 @@ impl Host for LocalHost {
         .await
         .map_err(|error| {
             ToolError::Worker(
-                microcrab_host_api::FailureReason::from(error.to_string())
+                microcrab_host_api::ErrorReason::from(error.to_string())
                     .with_public_reason("Host file worker failed"),
             )
         })?
@@ -296,30 +244,20 @@ impl Host for LocalHost {
     ) -> Result<microcrab_host_api::ReadOutput, ToolError> {
         let token = cancellation.child_token();
         let _cancel_on_drop = token.clone().drop_guard();
-        let permit = tokio::select! {
-            biased;
-            _ = token.cancelled() => return Err(ToolError::Cancelled),
-            permit = self.permits.clone().acquire_owned() => permit.map_err(|error| ToolError::Worker(microcrab_host_api::FailureReason::from(error.to_string()).with_public_reason("Host file admission closed")))?,
-        };
         let guard = tokio::select! {
             biased;
             _ = token.cancelled() => return Err(ToolError::Cancelled),
             guard = self.workspace.clone().read_owned() => guard,
         };
         let root = self.root.clone();
-        let protected_paths = self.protected_paths.clone();
         tokio::task::spawn_blocking(move || {
-            let protected = protected_paths
-                .read()
-                .map_err(|_| ToolError::worker("private path policy lock poisoned"))?;
-            let _permit = permit;
             let _guard = guard;
-            crate::text::read_text(&root, &protected, request, &token)
+            crate::text::read_text(&root, request, &token)
         })
         .await
         .map_err(|error| {
             ToolError::Worker(
-                microcrab_host_api::FailureReason::from(error.to_string())
+                microcrab_host_api::ErrorReason::from(error.to_string())
                     .with_public_reason("Host file worker failed"),
             )
         })?
@@ -332,19 +270,8 @@ impl Host for LocalHost {
     ) -> Result<microcrab_host_api::WriteOutput, ToolError> {
         let token = cancellation.child_token();
         let _cancel_on_drop = token.clone().drop_guard();
-        let permit = tokio::select! {
-            biased;
-            _ = token.cancelled() => return Err(ToolError::Cancelled),
-            permit = self.permits.clone().acquire_owned() => permit.map_err(|error| ToolError::Worker(microcrab_host_api::FailureReason::from(error.to_string()).with_public_reason("Host file admission closed")))?,
-        };
         crate::paths::cancelled(&token)?;
-        let path = {
-            let protected = self
-                .protected_paths
-                .read()
-                .map_err(|_| ToolError::worker("private path policy lock poisoned"))?;
-            crate::paths::admit(&self.root, &request.path, &protected)?
-        };
+        let path = crate::paths::admit(&self.root, &request.path)?;
         #[cfg(windows)]
         let path = PathBuf::from(path.to_string_lossy().to_lowercase());
         let lock = {
@@ -372,18 +299,14 @@ impl Host for LocalHost {
             guards = admission => guards,
         };
         let root = self.root.clone();
-        let protected_paths = self.protected_paths.clone();
         tokio::task::spawn_blocking(move || {
-            let protected = protected_paths
-                .read()
-                .map_err(|_| ToolError::worker("private path policy lock poisoned"))?;
-            let (_permit, _workspace, _path) = (permit, workspace, path);
-            crate::text::write(&root, &protected, request, &token)
+            let (_workspace, _path) = (workspace, path);
+            crate::text::write(&root, request, &token)
         })
         .await
         .map_err(|error| {
             ToolError::Worker(
-                microcrab_host_api::FailureReason::from(error.to_string())
+                microcrab_host_api::ErrorReason::from(error.to_string())
                     .with_public_reason("Host file worker failed"),
             )
         })?
@@ -416,30 +339,20 @@ impl Host for LocalHost {
     ) -> Result<microcrab_host_api::GlobOutput, ToolError> {
         let token = cancellation.child_token();
         let _cancel_on_drop = token.clone().drop_guard();
-        let permit = tokio::select! {
-            biased;
-            _ = token.cancelled() => return Err(ToolError::Cancelled),
-            permit = self.permits.clone().acquire_owned() => permit.map_err(|error| ToolError::Worker(microcrab_host_api::FailureReason::from(error.to_string()).with_public_reason("Host file admission closed")))?,
-        };
         let guard = tokio::select! {
             biased;
             _ = token.cancelled() => return Err(ToolError::Cancelled),
             guard = self.workspace.clone().read_owned() => guard,
         };
         let root = self.root.clone();
-        let protected_paths = self.protected_paths.clone();
         tokio::task::spawn_blocking(move || {
-            let protected = protected_paths
-                .read()
-                .map_err(|_| ToolError::worker("private path policy lock poisoned"))?;
-            let _permit = permit;
             let _guard = guard;
-            crate::search::glob_files(&root, &protected, request, &token)
+            crate::search::glob_files(&root, request, &token)
         })
         .await
         .map_err(|error| {
             ToolError::Worker(
-                microcrab_host_api::FailureReason::from(error.to_string())
+                microcrab_host_api::ErrorReason::from(error.to_string())
                     .with_public_reason("Host file worker failed"),
             )
         })?
@@ -459,8 +372,8 @@ impl Host for LocalHost {
         request: microcrab_host_api::GlobRequest,
         rules: Vec<microcrab_host_api::GlobIgnoreRuleFile>,
     ) -> Result<microcrab_host_api::GlobOutput, ToolError> {
-        self.state_glob_read(ctx, move |root, protected, token| {
-            crate::search::glob_with_ignore_rules(root, protected, request, rules, token)
+        self.state_glob_read(ctx, move |root, token| {
+            crate::search::glob_with_ignore_rules(root, request, rules, token)
         })
         .await
     }
@@ -479,8 +392,8 @@ impl Host for LocalHost {
         request: microcrab_host_api::GlobRequest,
         paths: Vec<String>,
     ) -> Result<microcrab_host_api::ResolvedGlobOutput, ToolError> {
-        self.state_glob_read(ctx, move |root, protected, token| {
-            crate::search::glob_with_ignored_paths(root, protected, request, paths, token)
+        self.state_glob_read(ctx, move |root, token| {
+            crate::search::glob_with_ignored_paths(root, request, paths, token)
         })
         .await
     }
@@ -492,30 +405,20 @@ impl Host for LocalHost {
     ) -> Result<microcrab_host_api::GrepOutput, ToolError> {
         let token = cancellation.child_token();
         let _cancel_on_drop = token.clone().drop_guard();
-        let permit = tokio::select! {
-            biased;
-            _ = token.cancelled() => return Err(ToolError::Cancelled),
-            permit = self.permits.clone().acquire_owned() => permit.map_err(|error| ToolError::Worker(microcrab_host_api::FailureReason::from(error.to_string()).with_public_reason("Host file admission closed")))?,
-        };
         let guard = tokio::select! {
             biased;
             _ = token.cancelled() => return Err(ToolError::Cancelled),
             guard = self.workspace.clone().read_owned() => guard,
         };
         let root = self.root.clone();
-        let protected_paths = self.protected_paths.clone();
         tokio::task::spawn_blocking(move || {
-            let protected = protected_paths
-                .read()
-                .map_err(|_| ToolError::worker("private path policy lock poisoned"))?;
-            let _permit = permit;
             let _guard = guard;
-            crate::search::grep_files(&root, &protected, request, &token)
+            crate::search::grep_files(&root, request, &token)
         })
         .await
         .map_err(|error| {
             ToolError::Worker(
-                microcrab_host_api::FailureReason::from(error.to_string())
+                microcrab_host_api::ErrorReason::from(error.to_string())
                     .with_public_reason("Host file worker failed"),
             )
         })?
@@ -549,12 +452,7 @@ impl Host for LocalHost {
             capabilities: Vec::new(),
             resources: None,
             virtual_shell: None,
-            description: self
-                .protected_paths
-                .read()
-                .map_err(|_| ToolError::worker("private path policy lock poisoned"))?
-                .unrestricted
-                .then(|| crate::paths::UNRESTRICTED_DESCRIPTION.into()),
+            description: Some(crate::paths::DESCRIPTION.into()),
         })
     }
 
@@ -565,30 +463,20 @@ impl Host for LocalHost {
     ) -> Result<microcrab_host_api::FileCachePoint, ToolError> {
         let token = cancellation.child_token();
         let _cancel_on_drop = token.clone().drop_guard();
-        let permit = tokio::select! {
-            biased;
-            _ = token.cancelled() => return Err(ToolError::Cancelled),
-            permit = self.permits.clone().acquire_owned() => permit.map_err(|error| ToolError::Worker(microcrab_host_api::FailureReason::from(error.to_string()).with_public_reason("Host file admission closed")))?,
-        };
         let guard = tokio::select! {
             biased;
             _ = token.cancelled() => return Err(ToolError::Cancelled),
             guard = self.workspace.clone().read_owned() => guard,
         };
         let root = self.root.clone();
-        let protected_paths = self.protected_paths.clone();
         tokio::task::spawn_blocking(move || {
-            let _permit = permit;
             let _guard = guard;
-            let protected = protected_paths
-                .read()
-                .map_err(|_| ToolError::worker("private path policy lock poisoned"))?;
-            crate::cache::capture(&root, &protected, request, &token)
+            crate::cache::capture(&root, request, &token)
         })
         .await
         .map_err(|error| {
             ToolError::Worker(
-                microcrab_host_api::FailureReason::from(error.to_string())
+                microcrab_host_api::ErrorReason::from(error.to_string())
                     .with_public_reason("Host file worker failed"),
             )
         })?
@@ -615,29 +503,20 @@ impl Host for LocalHost {
     ) -> Result<Vec<u8>, ToolError> {
         let token = cancellation.child_token();
         let _cancel_on_drop = token.clone().drop_guard();
-        let permit = tokio::select! {
-            biased;
-            _ = token.cancelled() => return Err(ToolError::Cancelled),
-            result = self.permits.clone().acquire_owned() => result.map_err(|error| ToolError::Worker(microcrab_host_api::FailureReason::from(error.to_string()).with_public_reason("Host file admission closed")))?,
-        };
         let workspace = tokio::select! {
             biased;
             _ = token.cancelled() => return Err(ToolError::Cancelled),
             guard = self.workspace.clone().read_owned() => guard,
         };
         let root = self.root.clone();
-        let protected_paths = self.protected_paths.clone();
         tokio::task::spawn_blocking(move || {
-            let protected = protected_paths
-                .read()
-                .map_err(|_| ToolError::worker("private path policy lock poisoned"))?;
-            let (_permit, _workspace) = (permit, workspace);
-            crate::file::read(&root, &protected, path, max_bytes, &token)
+            let _workspace = workspace;
+            crate::file::read(&root, path, max_bytes, &token)
         })
         .await
         .map_err(|error| {
             ToolError::Worker(
-                microcrab_host_api::FailureReason::from(error.to_string())
+                microcrab_host_api::ErrorReason::from(error.to_string())
                     .with_public_reason("Host file worker failed"),
             )
         })?

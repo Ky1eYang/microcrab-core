@@ -122,6 +122,7 @@ struct Effect {
 impl Tool for Effect {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
+            attachment_types: Vec::new(),
             name: "write".into(),
             description: "scoped effect fixture".into(),
             parameters: json!({"type":"object"}),
@@ -581,7 +582,6 @@ async fn selecting_and_recovering_modes_preserves_catalogs_and_current_overrides
         release: Notify::new(),
     });
     let agent = AgentInfo {
-        tool_media_output_bytes: Default::default(),
         name: "coding".into(),
         modes: vec![
             AgentMode {

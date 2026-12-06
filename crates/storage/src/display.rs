@@ -160,11 +160,29 @@ impl DisplaySource {
         }
     }
     pub fn open(&self) -> Result<Box<dyn DisplayStore>, Error> {
+        self.open_with_frame_bytes(microcrab_protocol::application::MAX_FRAME_BYTES)
+    }
+
+    /// Apply the configured size to newly written frames. Readers use the
+    /// recorded frame structure so older archives survive a lower writer cap.
+    pub fn open_with_frame_bytes(
+        &self,
+        max_frame_bytes: usize,
+    ) -> Result<Box<dyn DisplayStore>, Error> {
+        if max_frame_bytes < 1024 {
+            return Err(Error::config(
+                "display max_frame_bytes must be at least 1024",
+            ));
+        }
         match self {
             Self::File { directory, scope } => {
                 #[cfg(feature = "storage-file")]
                 {
-                    Ok(Box::new(file::Store::open(directory, scope)?))
+                    Ok(Box::new(file::Store::open(
+                        directory,
+                        scope,
+                        max_frame_bytes,
+                    )?))
                 }
                 #[cfg(not(feature = "storage-file"))]
                 {
@@ -175,7 +193,11 @@ impl DisplaySource {
             Self::Sqlite { database, scope } => {
                 #[cfg(feature = "storage-sqlite")]
                 {
-                    Ok(Box::new(sqlite::Store::open(database, scope)?))
+                    Ok(Box::new(sqlite::Store::open(
+                        database,
+                        scope,
+                        max_frame_bytes,
+                    )?))
                 }
                 #[cfg(not(feature = "storage-sqlite"))]
                 {

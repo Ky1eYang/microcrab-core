@@ -40,7 +40,7 @@ impl SessionInner {
             ));
         }
         *self
-            .configured_limits
+            .mode_config.limits
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = desired.clone();
         self.state.update(|state| {
@@ -83,42 +83,5 @@ impl SessionInner {
                 "automatic compaction requires an assembled route-aware token estimator; rebuild the idle Session",
             )),
         }
-    }
-    pub(crate) async fn replace_markdown_references(
-        self: &Arc<Self>,
-        kind: String,
-        sources: Vec<crate::state::reference::ReferenceSource>,
-        limits: crate::state::reference::ReferenceLimits,
-    ) -> Result<(), Error> {
-        self.ensure_open()?;
-        let _foreground = self
-            .foreground
-            .clone()
-            .try_lock_owned()
-            .map_err(|_| Error::Busy)?;
-        let _operation = self
-            .operation
-            .clone()
-            .try_lock_owned()
-            .map_err(|_| Error::Busy)?;
-        self.ensure_open()?;
-        let reference = crate::DynReference::new(
-            crate::state::reference::MarkdownReferences::new(kind, sources, self.host.clone())
-                .limits(limits),
-        )?;
-        let token = CancellationToken::new();
-        self.register_command_token(&token)?;
-        let _active = TurnGuard {
-            inner: self.clone(),
-            clear: false,
-        };
-        let _cancel = CancelOnDrop(token.clone());
-        tokio::select! { biased;
-            _=token.cancelled()=>return Err(Error::Cancelled),
-            result=tokio::time::timeout(std::time::Duration::from_millis(self.state().limits.lifecycle_timeout_ms),reference.load())=>result.map_err(|_|Error::lifecycle("reference loading deadline"))??,
-        }
-        let _fence = self.endpoint.fence().await?;
-        self.ensure_open()?;
-        self.state.replace_reference(reference)
     }
 }

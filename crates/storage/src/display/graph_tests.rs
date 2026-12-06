@@ -311,3 +311,85 @@ fn graph_legacy_content_is_explicit_and_does_not_invent_nodes() {
     assert!(graph.blocks.is_empty());
     assert!(graph.selected_head.is_none());
 }
+#[cfg(feature = "storage-file")]
+#[test]
+fn file_incremental_deltas_persist_without_full_checkpoint_rewrite() {
+    let directory = Directory::new();
+    let dir_path = directory.0.join("inc-file");
+    let scope = DisplayScope::new("owner", "root", "session");
+    let source = DisplaySource::File {
+        directory: dir_path.clone(),
+        scope: scope.clone(),
+    };
+    let mut graph = DisplayGraph::empty(scope);
+    let mut writer = source.open().unwrap();
+    for seq in 1..=70_u64 {
+        let mut row = record(seq, &format!("a-{seq}"), &format!("chunk-{seq}"));
+        graph.decorate(&mut row, seq * 10).unwrap();
+        writer.append(graph.high_water, &row).unwrap();
+        graph.apply(&row).unwrap();
+    }
+    writer.flush().unwrap();
+    drop(writer);
+    assert!(
+        !dir_path.join("graph_checkpoint.json").exists(),
+        "incremental file writes must not write legacy full graph_checkpoint.json"
+    );
+    let delta_lines = std::fs::read_to_string(dir_path.join("graph_delta.jsonl")).unwrap();
+    assert_eq!(delta_lines.lines().count(), 70);
+    let page = source.query(0, None, 100).unwrap().unwrap();
+    assert_eq!(page.high_water, 70);
+    let reopened = source.graph().unwrap().unwrap();
+    assert_eq!(reopened.blocks, graph.blocks);
+    assert_eq!(reopened.selected_head, graph.selected_head);
+    assert_eq!(reopened.attempt_parents, graph.attempt_parents);
+    let _reopened_writer = source.open().unwrap();
+}
+#[cfg(feature = "storage-sqlite")]
+#[test]
+fn sqlite_incremental_tables_persist_without_full_checkpoint_blob() {
+    let directory = Directory::new();
+    let db_path = directory.0.join("inc.db");
+    let scope = DisplayScope::new("owner", "root", "session");
+    let source = DisplaySource::Sqlite {
+        database: db_path.clone(),
+        scope: scope.clone(),
+    };
+    let mut graph = DisplayGraph::empty(scope);
+    let mut writer = source.open().unwrap();
+    for seq in 1..=70_u64 {
+        let mut row = record(seq, &format!("a-{}", seq / 10), &format!("chunk-{seq}"));
+        graph.decorate(&mut row, seq * 10).unwrap();
+        writer.append(graph.high_water, &row).unwrap();
+        graph.apply(&row).unwrap();
+    }
+    writer.flush().unwrap();
+    drop(writer);
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let legacy_cp: i64 = conn
+        .query_row("SELECT count(*) FROM display_graph_checkpoints", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(
+        legacy_cp, 0,
+        "incremental SQLite writes must not populate full checkpoint blobs"
+    );
+    let meta_rows: i64 = conn
+        .query_row("SELECT count(*) FROM display_graph_meta", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(meta_rows, 1);
+    let block_rows: usize = conn
+        .query_row("SELECT count(*) FROM display_graph_blocks", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(block_rows, graph.blocks.len());
+    drop(conn);
+    let page = source.query(0, None, 100).unwrap().unwrap();
+    assert_eq!(page.high_water, 70);
+    let reopened = source.graph().unwrap().unwrap();
+    assert_eq!(reopened.blocks, graph.blocks);
+    assert_eq!(reopened.selected_head, graph.selected_head);
+    let _reopened_writer = source.open().unwrap();
+}

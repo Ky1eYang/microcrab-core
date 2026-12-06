@@ -98,6 +98,7 @@ struct Effect {
 impl Tool for Effect {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
+            attachment_types: Vec::new(),
             name: "effect".into(),
             description: "Record effect".into(),
             parameters: json!({"type":"object"}),
@@ -286,6 +287,7 @@ struct CauseEffect {
 impl Tool for CauseEffect {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
+            attachment_types: Vec::new(),
             name: "effect".into(),
             description: "Fail with a known cause".into(),
             parameters: json!({"type":"object"}),

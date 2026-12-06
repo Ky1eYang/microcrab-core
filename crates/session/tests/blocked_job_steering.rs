@@ -25,6 +25,7 @@ struct Producer {
 impl Tool for Producer {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
+            attachment_types: Vec::new(),
             name: "producer".into(),
             description: "live producer".into(),
             parameters: json!({"type":"object"}),

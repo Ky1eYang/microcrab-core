@@ -4,8 +4,8 @@ use async_trait::async_trait;
 use microcrab_session::Error;
 use serde_json::Value;
 use std::{
+    collections::BTreeMap,
     fs::{File, OpenOptions},
-    io::{Read, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -13,16 +13,10 @@ use std::{
 pub struct FileConfiguration {
     state: Arc<Mutex<State>>,
 }
-struct Temporary(PathBuf);
-impl Drop for Temporary {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
 struct State {
     root: PathBuf,
     _lock: Option<File>,
-    records: Vec<ConfigurationRecord>,
+    records: BTreeMap<(String, String, String), ConfigurationRecord>,
     writable: bool,
 }
 impl FileConfiguration {
@@ -43,24 +37,33 @@ impl FileConfiguration {
                 )
             })?;
             let path = root.join("records.json");
-            let records: Vec<ConfigurationRecord> = if path.try_exists()? {
-                let mut bytes = Vec::new();
-                File::open(path)?
-                    .take(64 * 1024 * 1024 + 1)
-                    .read_to_end(&mut bytes)?;
-                if bytes.len() > 64 * 1024 * 1024 {
-                    return Err(Error::config("configuration store exceeds 64 MiB"));
+            let mut records = BTreeMap::new();
+            if path.try_exists()? {
+                let bytes = std::fs::read(&path)?;
+                let loaded: Vec<ConfigurationRecord> = serde_json::from_slice(&bytes)?;
+                for r in loaded {
+                    validate(&r.owner, &r.kind, &r.target, &r.value)?;
+                    if r.revision == 0
+                        || records
+                            .insert((r.owner.clone(), r.kind.clone(), r.target.clone()), r)
+                            .is_some()
+                    {
+                        return Err(conflict());
+                    }
                 }
-                serde_json::from_slice(&bytes)?
-            } else {
-                Vec::new()
-            };
-            let mut keys = std::collections::BTreeSet::new();
-            for r in &records {
+            }
+            for r in crate::wal::read_frames::<ConfigurationRecord>(
+                &root.join("records.wal"),
+                &[],
+                crate::wal::Replay::RepairTail,
+            )? {
                 validate(&r.owner, &r.kind, &r.target, &r.value)?;
-                if r.revision == 0 || !keys.insert((&r.owner, &r.kind, &r.target)) {
+                let key = (r.owner.clone(), r.kind.clone(), r.target.clone());
+                let previous = records.get(&key).map_or(0, |record| record.revision);
+                if previous.checked_add(1) != Some(r.revision) {
                     return Err(conflict());
                 }
+                records.insert(key, r);
             }
             Ok::<_, Error>(State {
                 root,
@@ -112,23 +115,18 @@ impl Configuration for FileConfiguration {
         target: &str,
     ) -> Result<Option<ConfigurationRecord>, Error> {
         validate(owner, kind, target, &None)?;
-        let (owner, kind, target) = (owner.to_owned(), kind.to_owned(), target.to_owned());
-        self.run(move |s| {
-            Ok(s.records
-                .iter()
-                .find(|r| r.owner == owner && r.kind == kind && r.target == target)
-                .cloned())
-        })
-        .await
+        let key = (owner.to_owned(), kind.to_owned(), target.to_owned());
+        self.run(move |s| Ok(s.records.get(&key).cloned())).await
     }
     async fn list(&self, owner: &str, kind: &str) -> Result<Vec<ConfigurationRecord>, Error> {
         validate(owner, kind, "list", &None)?;
         let (owner, kind) = (owner.to_owned(), kind.to_owned());
         self.run(move |s| {
+            let start = (owner.clone(), kind.clone(), String::new());
             Ok(s.records
-                .iter()
-                .filter(|r| r.owner == owner && r.kind == kind && r.value.is_some())
-                .cloned()
+                .range(start..)
+                .take_while(|((o, k, _), _)| o == &owner && k == &kind)
+                .filter_map(|(_, r)| r.value.is_some().then(|| r.clone()))
                 .collect())
         })
         .await
@@ -142,26 +140,28 @@ impl Configuration for FileConfiguration {
         value: Option<Value>,
     ) -> Result<ConfigurationRecord, Error> {
         validate(owner, kind, target, &value)?;
-        let (owner, kind, target) = (owner.to_owned(), kind.to_owned(), target.to_owned());
+        let key = (owner.to_owned(), kind.to_owned(), target.to_owned());
         self.run(move |s| {
-            if !s.writable {return Err(Error::config("configuration store quarantined after ambiguous publication; reopen before writing"));}
-            let index=s.records.iter().position(|r|r.owner==owner&&r.kind==kind&&r.target==target);
-            let record=next(&owner,&kind,&target,expected_revision,index.map(|i|&s.records[i]),value)?;
-            let mut records=s.records.clone();
-            if let Some(i)=index {records[i]=record.clone();} else {records.push(record.clone());}
-            let bytes=serde_json::to_vec(&records)?;
-            if bytes.len()>64*1024*1024 {return Err(Error::config("configuration store exceeds 64 MiB"));}
-            let temporary=Temporary(s.root.join(format!(".tmp-{}",uuid::Uuid::new_v4())));
-            let mut options=OpenOptions::new();options.write(true).create_new(true);
-            #[cfg(unix)] {use std::os::unix::fs::OpenOptionsExt;options.mode(0o600);}
-            let mut file=options.open(&temporary.0)?;
-            file.write_all(&bytes)?;file.sync_all()?;drop(file);
-            // Before rename, errors are proven non-publications. Once replacement
-            // starts, failures quarantine this writer rather than risk stale CAS.
-            s.writable=false;
-            std::fs::rename(&temporary.0,s.root.join("records.json"))?;
-            #[cfg(unix)] File::open(&s.root)?.sync_all()?;
-            s.records=records;s.writable=true;Ok(record)
-        }).await
+            if !s.writable {
+                return Err(Error::config(
+                    "configuration store quarantined after ambiguous publication; reopen before writing",
+                ));
+            }
+            let record = next(
+                &key.0,
+                &key.1,
+                &key.2,
+                expected_revision,
+                s.records.get(&key),
+                value,
+            )?;
+            if let Err(err) = crate::wal::append_frame(&s.root.join("records.wal"), &record) {
+                s.writable = false;
+                return Err(err);
+            }
+            s.records.insert(key, record.clone());
+            Ok(record)
+        })
+        .await
     }
 }

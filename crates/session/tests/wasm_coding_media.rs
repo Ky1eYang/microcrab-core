@@ -7,7 +7,7 @@ use std::sync::Arc;
 fn actual_coding_omits_legacy_read_image() {
     let artifact = std::fs::read(
         std::env::var_os("MICROCRAB_CODING_WASM")
-            .expect("parent gate supplies the current ABI0.9 Coding Component"),
+            .expect("parent gate supplies the current ABI0.11 Coding Component"),
     )
     .unwrap();
     let workspace = tempfile::tempdir().unwrap();
@@ -16,11 +16,21 @@ fn actual_coding_omits_legacy_read_image() {
             .unwrap(),
     );
     let agent = WasmAgent::load(&artifact, WasmLimits::default(), host).unwrap();
+    assert_eq!(agent.modes(), ["plan", "build"]);
     let info = &agent.agents()[0];
-    assert!(info.tools.iter().any(|tool| tool.name == "read"));
+    for name in ["read", "write", "edit", "patch", "apply_patch", "glob", "grep"] {
+        assert!(
+            info.tools.iter().any(|tool| tool.name == name),
+            "{name} requires LocalHost fs@0.2.0 primitives"
+        );
+    }
     assert!(!info.tools.iter().any(|tool| tool.name == "read_image"));
-    assert!(info.tool_media_output_bytes.is_empty());
+    assert!(info.tools.iter().all(|tool| tool.attachment_types.is_empty()));
     // Component names, including import names, contain their UTF-8 bytes verbatim.
-    let legacy = b"microcrab:host/filesystem@0.1.0";
-    assert!(!artifact.windows(legacy.len()).any(|name| name == legacy));
+    for legacy in [
+        b"microcrab:host/filesystem@0.1.0".as_slice(),
+        b"microcrab:session/file-versions@0.2.0".as_slice(),
+    ] {
+        assert!(!artifact.windows(legacy.len()).any(|name| name == legacy));
+    }
 }

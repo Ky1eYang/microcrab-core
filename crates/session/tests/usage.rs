@@ -53,7 +53,7 @@ async fn parse_usage(usage: Option<Value>) -> Result<Usage, Error> {
         model: "usage-fixture".into(),
         api_key: None,
         timeout_ms: 2000,
-        max_response_bytes: 16_384,
+        max_request_bytes: None,
     })
     .unwrap();
     let mut context = Context::new("system".into(), vec![], 16_384).unwrap();

@@ -100,6 +100,7 @@ async fn protected_attempts_link_metadata_and_authored_stage_without_retaining_w
         .await
         .unwrap();
         let tools = vec![microcrab_protocol::ToolDefinition {
+            attachment_types: Vec::new(),
             name: "view_image".into(),
             description: "Frozen image definition".into(),
             parameters: serde_json::json!({"type":"object"}),
@@ -169,11 +170,10 @@ async fn protected_attempts_link_metadata_and_authored_stage_without_retaining_w
                         round: Some(1),
                         tool_call_id: Some("image-call".into()),
                         tool_execution_id: Some(5),
-                        authored_image_arguments: true,
                         started_at_unix_ms: Some(105),
                         payload: HookPayload::ToolCall {
-                            name: "view_image".into(),
-                            arguments: serde_json::json!({"image_url":false}),
+                            name: "reference".into(),
+                            arguments: serde_json::json!({"action":"expand","ids":["ref_1"]}),
                         },
                         ..Default::default()
                     },
@@ -217,29 +217,6 @@ async fn protected_attempts_link_metadata_and_authored_stage_without_retaining_w
         assert!(
             attempt.tools.is_none() && attempt.sent_request.is_none() && attempt.delta.is_none()
         );
-        let result = AuditQuery {
-            tool_call_id: Some("image-call".into()),
-            call_id: None,
-            ..schema.clone()
-        };
-        let continuation = query(&result);
-        assert_eq!(continuation.attempts.len(), 1);
-        assert_eq!(continuation.attempts[0].request_hash, identities[1]);
-        let authored = AuditQuery {
-            turn: Some(8),
-            round: Some(1),
-            ..result
-        };
-        assert_eq!(
-            query(&authored).authored_tool_arguments,
-            Some(serde_json::json!({"image_url":false}))
-        );
-        assert!(
-            super::super::query(&source, &authored)
-                .unwrap()
-                .authored_tool_arguments
-                .is_none()
-        );
         let recorder = Recorder::open_source(source, options).unwrap();
         let bytes = serde_json::to_string(&recorder.rows().unwrap()).unwrap();
         assert!(!bytes.contains("must never persist"));
@@ -247,138 +224,138 @@ async fn protected_attempts_link_metadata_and_authored_stage_without_retaining_w
 }
 
 #[tokio::test]
-async fn ordinary_attempt_links_authored_arguments_by_exact_normalized_tool_call() {
-    use super::super::AuditQuery;
-    use microcrab_protocol::{Response, ToolCall};
-    use serde_json::json;
+async fn native_writer_preserves_multiframe_wire_and_identity_on_reopen() {
+    use super::super::{AuditQuery, query};
+    use microcrab_storage::audit::AuditSource;
+    use std::io::Read;
 
-    let directory = tempfile::tempdir().unwrap();
-    let history = "b".repeat(64);
-    let anchor = Arc::new(Mutex::new(AuditAnchor {
-        history_head: Some(history.clone()),
-        ..Default::default()
-    }));
-    let auditor = NativeAuditor::open(directory.path(), anchor.clone(), RecorderOptions::default())
+    let temp = tempfile::tempdir().unwrap();
+    let file = AuditSource::from(temp.path());
+    #[cfg(feature = "storage-sqlite")]
+    let sources = [
+        file,
+        AuditSource::Sqlite {
+            database: temp.path().join("audit.sqlite"),
+            scope: microcrab_storage::audit::AuditScope::new("owner", "root", "root"),
+        },
+    ];
+    #[cfg(not(feature = "storage-sqlite"))]
+    let sources = [file];
+    let wire =
+        serde_json::json!({"messages":[{"role":"user","content":"🦀escaped\n".repeat(250)}]})
+            .to_string();
+    let response = format!(
+        "data: {}\r\n\r\n",
+        serde_json::json!({"text":"🦀received".repeat(500)})
+    );
+    let mut canonical = None;
+    for source in sources {
+        let anchor = Arc::new(Mutex::new(AuditAnchor::default()));
+        let auditor = NativeAuditor::open_source_with_observer(
+            source.clone(),
+            anchor.clone(),
+            RecorderOptions {
+                max_frame_bytes: 2048,
+                ..Default::default()
+            },
+            None,
+        )
         .await
         .unwrap();
-    let request = prepare(&auditor, "ordinary", 2, None).await;
-    auditor.publish(
-        Moment::RequestPrepared,
-        AuditBody {
-            epoch: 2,
-            turn_id: Some(1),
-            round: Some(1),
-            call_id: Some("ordinary".into()),
-            sent_request: Some(WIRE.into()),
-            ..Default::default()
-        },
-    );
-    assert_eq!(anchor.lock().unwrap().request_head.as_ref(), Some(&request));
-    let authored = json!({"image_url":"file:///fixture/$IMAGE.png"});
-    auditor.publish(
-        Moment::RoundCompleted,
-        AuditBody {
-            epoch: 2,
-            turn_id: Some(1),
-            round: Some(1),
-            call_id: Some("ordinary".into()),
-            outcome: Some(AuditOutcome::Accepted),
-            response: Some("data: {\"text\":\"raw-only\"}\n\n".into()),
-            response_content_type: Some("text/event-stream".into()),
-            response_complete: Some(true),
-            response_status: Some(200),
-            payload: HookPayload::RoundCompleted {
-                response: Some(Response {
-                    content: "not-a-call".into(),
-                    tool_calls: [
-                        ("normalized-id", "view_image"),
-                        ("duplicate-id", "view_image"),
-                        ("duplicate-id", "other_tool"),
-                        ("wrong-name", "other_tool"),
-                    ]
-                    .into_iter()
-                    .map(|(id, name)| ToolCall {
-                        id: id.into(),
-                        name: name.into(),
-                        arguments: authored.clone(),
-                        provider_metadata: None,
-                    })
-                    .collect(),
-                    usage: Default::default(),
-                    provider_metadata: None,
-                }),
-                status: Some(200),
-                usage: None,
-            },
-            ..Default::default()
-        },
-    );
-    for (index, id) in [
-        "normalized-id",
-        "normalized",
-        "raw-only",
-        "not-a-call",
-        "duplicate-id",
-        "wrong-name",
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        auditor.publish(
-            Moment::ToolCall,
-            AuditBody {
-                epoch: 2,
-                turn_id: Some(1),
-                round: Some(1),
-                tool_call_id: Some(id.into()),
-                tool_execution_id: Some(index as u64 + 1),
-                authored_image_arguments: true,
-                payload: HookPayload::ToolCall {
-                    name: "view_image".into(),
-                    arguments: authored.clone(),
+        let call = "large-exact-wire";
+        auditor
+            .intervene(
+                Moment::RequestPrepared,
+                HookContext {
+                    epoch: 0,
+                    turn: Some(3),
+                    round: Some(1),
+                    call_id: Some(call.into()),
+                    request_body: Some(&wire),
+                    max_request_bytes: None,
+                    variables: &EmptyVariableView,
+                    payload: Default::default(),
+                    subagent: None,
                 },
+            )
+            .await
+            .unwrap();
+        let identity = auditor.request_head(call).unwrap();
+        auditor.publish(
+            Moment::RequestPrepared,
+            AuditBody {
+                turn_id: Some(3),
+                round: Some(1),
+                call_id: Some(call.into()),
+                sent_request: Some(wire.clone()),
                 ..Default::default()
             },
         );
-    }
-    auditor.close().await.unwrap();
-    let selector = |id: &str| AuditQuery {
-        epoch: 2,
-        turn: Some(1),
-        round: Some(1),
-        tool_call_id: Some(id.into()),
-        request_hash: None,
-        call_id: None,
-        history_head: None,
-        subagent: None,
-    };
-    let query = |id, head: Option<&str>| {
-        super::super::query_selected_with_ancestry(
-            directory.path(),
-            &selector(id),
-            head,
-            Some(&history),
-            std::slice::from_ref(&history),
+        assert_eq!(
+            anchor.lock().unwrap().request_head.as_deref(),
+            Some(identity.as_str())
+        );
+        auditor.publish(
+            Moment::RoundCompleted,
+            AuditBody {
+                turn_id: Some(3),
+                round: Some(1),
+                call_id: Some(call.into()),
+                outcome: Some(AuditOutcome::Accepted),
+                response: Some(response.clone()),
+                response_complete: Some(true),
+                response_status: Some(200),
+                ..Default::default()
+            },
+        );
+        auditor.close().await.unwrap();
+        let reopened = Recorder::open_source(
+            source.clone(),
+            RecorderOptions {
+                max_frame_bytes: 1024,
+                ..Default::default()
+            },
         )
-        .unwrap()
-        .authored_tool_arguments
-    };
-    assert_eq!(query("normalized-id", Some(&request)), Some(authored));
-    assert_eq!(query("normalized-id", None), None);
-    assert_eq!(
-        super::super::query(directory.path(), &selector("normalized-id"))
+        .unwrap();
+        let rows = reopened.rows().unwrap();
+        assert_eq!(rows[1]["data"]["request_body"], wire);
+        assert_eq!(rows[1]["sha256"], identity);
+        assert!(reopened.request_head(call).is_none());
+        let result = query(
+            &source,
+            &AuditQuery {
+                epoch: 0,
+                turn: Some(3),
+                round: Some(1),
+                request_hash: Some(identity),
+                history_head: None,
+                subagent: None,
+                call_id: None,
+                tool_call_id: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(result.committed_sequence, 4);
+        assert!(!result.incomplete_tail);
+        assert_eq!(
+            result.attempts[0].sent_request.as_deref(),
+            Some(wire.as_str())
+        );
+        assert_eq!(
+            result.attempts[0].response_raw.as_deref(),
+            Some(response.as_str())
+        );
+        assert_eq!(result.attempts[0].response_complete, Some(true));
+        let mut bytes = Vec::new();
+        source
+            .reader()
             .unwrap()
-            .authored_tool_arguments,
-        None
-    );
-    for id in [
-        "normalized",
-        "raw-only",
-        "not-a-call",
-        "duplicate-id",
-        "wrong-name",
-    ] {
-        assert_eq!(query(id, Some(&request)), None, "{id}");
+            .unwrap()
+            .read_to_end(&mut bytes)
+            .unwrap();
+        assert!(bytes.ends_with(b"\n"));
+        let baseline = canonical.get_or_insert_with(|| bytes.clone());
+        assert_eq!(baseline.as_slice(), bytes.as_slice());
     }
 }
 
@@ -580,4 +557,113 @@ async fn tool_stage_keeps_its_admission_branch_and_never_advances_provider_autho
         (result.stages[1].started_at_ms, result.stages[1].ended_at_ms),
         (Some(200), Some(205))
     );
+}
+
+#[tokio::test]
+async fn stalled_writer_spills_in_order_and_applies_publication_identity_immediately() {
+    use super::super::AuditCommit;
+    use std::{sync::mpsc, time::Duration};
+
+    let directory = tempfile::tempdir().unwrap();
+    let anchor = Arc::new(Mutex::new(AuditAnchor::default()));
+    let entered = Arc::new(Notify::new());
+    let (release, blocked) = mpsc::channel::<()>();
+    let blocked = Mutex::new(blocked);
+    let observer = {
+        let entered = entered.clone();
+        Arc::new(move |commit: AuditCommit| {
+            if commit.call_id.as_deref() == Some("gate") && commit.kind == "effective" {
+                entered.notify_one();
+                let _ = blocked.lock().unwrap().recv();
+            }
+        })
+    };
+    let options = RecorderOptions {
+        retention: Retention::Effective,
+        pending_records: 1,
+        max_frame_bytes: 1024,
+    };
+    let auditor = NativeAuditor::open_with_observer(
+        directory.path(),
+        anchor.clone(),
+        options.clone(),
+        Some(observer),
+    )
+    .await
+    .unwrap();
+    let first = prepare(&auditor, "first", 0, None).await;
+    let gate = {
+        let auditor = auditor.clone();
+        tokio::spawn(async move { prepare(&auditor, "gate", 0, None).await })
+    };
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .unwrap();
+
+    auditor.publish(Moment::SessionCreated, AuditBody::default());
+    assert_eq!(auditor.shared.capacity.available_permits(), 0);
+    auditor.publish(
+        Moment::RequestPrepared,
+        AuditBody {
+            call_id: Some("first".into()),
+            sent_request: Some("unretained scratch fixture".into()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(anchor.lock().unwrap().request_head.as_ref(), Some(&first));
+    let response = "fixture🦀\r\n".repeat(800);
+    auditor.publish(
+        Moment::RoundCompleted,
+        AuditBody {
+            call_id: Some("first".into()),
+            outcome: Some(AuditOutcome::Accepted),
+            response: Some(response.clone()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(auditor.request_head("first"), None);
+    assert!(auditor.failure().is_none());
+    {
+        let mut ingress = auditor.shared.ingress.lock().unwrap();
+        let spill = ingress.spill_bytes().unwrap();
+        assert!(
+            !spill
+                .windows(b"unretained scratch fixture".len())
+                .any(|window| { window == b"unretained scratch fixture" })
+        );
+    }
+
+    release.send(()).unwrap();
+    gate.await.unwrap();
+    let next = prepare(&auditor, "next", 0, None).await;
+    auditor.flush().await.unwrap();
+    auditor.publish(Moment::SessionTerminated, AuditBody::default());
+    auditor.close().await.unwrap();
+    assert!(auditor.failure().is_none());
+    assert!(
+        auditor
+            .shared
+            .ingress
+            .lock()
+            .unwrap()
+            .spill_bytes()
+            .is_none()
+    );
+
+    let rows = Recorder::open(directory.path(), options)
+        .unwrap()
+        .rows()
+        .unwrap();
+    assert_eq!(rows.len(), 8);
+    assert_eq!(rows[1]["sha256"], first);
+    assert_eq!(rows[2]["data"]["call_id"], "gate");
+    assert_eq!(rows[3]["data"]["record"]["sequence"], 1);
+    assert_eq!(rows[4]["data"]["record"]["sequence"], 2);
+    assert!(rows[4]["data"]["record"].get("sent_request").is_none());
+    assert_eq!(rows[4]["data"]["request_hash"], first);
+    assert_eq!(rows[5]["data"]["record"]["sequence"], 3);
+    assert_eq!(rows[5]["data"]["record"]["response"], response);
+    assert_eq!(rows[6]["sha256"], next);
+    assert_eq!(rows[6]["data"]["parent_request"], first);
+    assert_eq!(rows[7]["data"]["record"]["sequence"], 4);
 }

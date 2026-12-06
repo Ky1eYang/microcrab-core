@@ -105,7 +105,7 @@ pub(crate) fn decode<T: DeserializeOwned>(value: serde_json::Value) -> Result<T,
                 Ok(_) => "Host result does not match the declared response schema",
             };
             Err(ToolError::Worker(
-                microcrab_host_api::FailureReason::from(private.to_string())
+                microcrab_host_api::ErrorReason::from(private.to_string())
                     .with_public_reason(reason),
             ))
         }

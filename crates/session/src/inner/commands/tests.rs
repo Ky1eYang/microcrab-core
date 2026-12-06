@@ -84,6 +84,7 @@ fn session(
         journal,
         host: None,
         references: vec![],
+        default_writable_reference: None,
         session_id: "command-close".into(),
         processes_parent: None,
         catalog: vec![],
@@ -336,29 +337,112 @@ struct ModePublicationGap {
     controller: Arc<crate::policy::PermissionController>,
     armed: Arc<AtomicBool>,
 }
+#[async_trait::async_trait]
 impl crate::Reference for ModePublicationGap {
-    type Error = std::io::Error;
     fn kind(&self) -> &str {
         "skills"
     }
-    async fn load(&self) -> Result<(), Self::Error> {
+    fn capabilities(&self) -> crate::ReferenceCapabilities {
+        crate::ReferenceCapabilities::read_only()
+    }
+    async fn load(&self, _cancel: CancellationToken) -> Result<(), crate::ReferenceError> {
         Ok(())
     }
-    fn list(&self) -> Result<Vec<crate::ReferenceInfo>, Self::Error> {
+    fn list(&self) -> Result<Vec<crate::ReferenceEntry>, crate::ReferenceError> {
         Ok(vec![])
     }
-    fn read(&self, _: &str) -> Result<Option<crate::ReferenceContent>, Self::Error> {
-        Ok(None)
-    }
-    fn change(&self) -> Result<Option<Value>, Self::Error> {
+    fn projections(&self) -> Result<crate::ReferenceProjection, crate::ReferenceError> {
         if self.armed.swap(false, Ordering::SeqCst) {
             // Pause a real mode publication after policy commit but before its
             // State name commit, exactly while candidate reference refresh runs.
             self.controller
                 .configure_mode("input-fixture", "build", &[])
-                .map_err(|error| std::io::Error::other(error.to_string()))?;
+                .map_err(|error| crate::ReferenceError::failed(error.to_string()))?;
         }
-        Ok(Some(serde_json::json!([])))
+        Ok(crate::ReferenceProjection {
+            exact: Some(serde_json::json!([])),
+            short_model: None,
+        })
+    }
+    async fn expand(
+        &self,
+        _: &str,
+        _cancel: CancellationToken,
+    ) -> Result<Option<crate::ReferenceContent>, crate::ReferenceError> {
+        Ok(None)
+    }
+}
+
+struct TurnEndProjectionFailure {
+    owner: Arc<std::sync::OnceLock<std::sync::Weak<SessionInner>>>,
+    attempts: Arc<AtomicUsize>,
+    panic: bool,
+}
+
+#[async_trait::async_trait]
+impl crate::Reference for TurnEndProjectionFailure {
+    fn kind(&self) -> &str {
+        "skills"
+    }
+
+    fn capabilities(&self) -> crate::ReferenceCapabilities {
+        crate::ReferenceCapabilities::read_only()
+    }
+
+    async fn load(&self, _: CancellationToken) -> Result<(), crate::ReferenceError> {
+        Ok(())
+    }
+
+    fn list(&self) -> Result<Vec<crate::ReferenceEntry>, crate::ReferenceError> {
+        Ok(vec![])
+    }
+
+    fn projections(&self) -> Result<crate::ReferenceProjection, crate::ReferenceError> {
+        let after_round = self.owner.get().and_then(std::sync::Weak::upgrade)
+            .and_then(|owner| owner.state.view().ok())
+            .is_some_and(|view| view["session"]["boundary"] == "round_ended");
+        if after_round && self.attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+            assert!(!self.panic, "injected TurnEnded callback panic");
+            return Err(crate::ReferenceError::failed("injected TurnEnded read failure"));
+        }
+        Ok(crate::ReferenceProjection {
+            exact: Some(serde_json::json!([])),
+            short_model: None,
+        })
+    }
+
+    async fn expand(
+        &self,
+        _: &str,
+        _: CancellationToken,
+    ) -> Result<Option<crate::ReferenceContent>, crate::ReferenceError> {
+        Ok(None)
+    }
+}
+
+#[tokio::test]
+async fn turn_end_reference_failure_and_panic_preserve_settlement_and_clear_activity() {
+    for panic in [false, true] {
+        let owner = Arc::new(std::sync::OnceLock::new());
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let runtime = Runtime::new(vec![], Arc::new(DenyAll)).unwrap();
+        let model = Arc::new(CoherentInputModel::default());
+        let session = crate::Session::builder_arc(model.clone(), runtime)
+            .references(vec![crate::DynReference::new(TurnEndProjectionFailure {
+                owner: owner.clone(),
+                attempts: attempts.clone(),
+                panic,
+            }).unwrap()])
+            .build().unwrap();
+        owner.set(Arc::downgrade(&session.inner)).unwrap();
+        session.start().await.unwrap();
+        session.submit("settle the first turn").await.unwrap();
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert!(!session.inbox_snapshot().active);
+        assert!(!session.inner.is_faulted());
+        session.submit("accept a second turn").await.unwrap();
+        assert_eq!(model.0.lock().unwrap().len(), 2);
+        session.close().await.unwrap();
     }
 }
 
@@ -464,6 +548,7 @@ struct OnceTool(Arc<AtomicUsize>, Arc<AtomicBool>);
 impl crate::runtime::tool::Tool for OnceTool {
     fn definition(&self) -> microcrab_protocol::ToolDefinition {
         microcrab_protocol::ToolDefinition {
+            attachment_types: Vec::new(),
             name: "once".into(),
             description: "Count committed effects".into(),
             parameters: serde_json::json!({"type":"object","additionalProperties":false}),

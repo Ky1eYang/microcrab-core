@@ -145,7 +145,8 @@ async fn two_rounds(
         model: "synthetic-model".into(),
         api_key: None,
         timeout_ms: 10_000,
-        max_response_bytes: 4 * 1024 * 1024,
+        max_request_bytes: None,
+        headers: Default::default(),
     })
     .unwrap();
     if let Some(recording) = recording {
@@ -196,6 +197,147 @@ async fn two_rounds(
         });
     }
     (worker.join().unwrap(), responses)
+}
+
+struct AppendRequestNewline;
+
+impl microcrab_auditor::Auditor for AppendRequestNewline {
+    fn is_enabled(&self) -> bool {
+        false
+    }
+
+    fn publish(&self, _: microcrab_auditor::Moment, _: microcrab_auditor::AuditBody) {}
+
+    fn intervene<'a>(
+        &'a self,
+        moment: microcrab_auditor::Moment,
+        context: microcrab_auditor::HookContext<'a>,
+    ) -> microcrab_auditor::BoxFuture<
+        'a,
+        Result<microcrab_auditor::Injection, microcrab_auditor::AuditorError>,
+    > {
+        assert_eq!(moment, microcrab_auditor::Moment::RequestPrepared);
+        let body = context.request_body.unwrap();
+        Box::pin(async move {
+            Ok(microcrab_auditor::Injection {
+                request_body: Some(format!("{body}\n")),
+                ..Default::default()
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn all_protocols_measure_the_exact_rewritten_body_on_helper_calls() {
+    let answer = "response 界🦀".repeat(16_384);
+    let content = Content {
+        epoch: 1,
+        subagent: Some("fixture-helper".into()),
+        system: "Frozen prompt 界".into(),
+        items: vec![ContentItem::User {
+            source: None,
+            envelope: None,
+            parts: vec![
+                InputPart::Text {
+                    text: "question 🦀".into(),
+                },
+                InputPart::Image {
+                    source: microcrab_protocol::ImageSource::Data {
+                        media_type: "image/png".into(),
+                        data: vec![1, 2, 3, 4],
+                    },
+                },
+            ],
+        }],
+        tools: vec![],
+        max_output_tokens: 32,
+        max_bytes: 1,
+        turn_id: None,
+        round: None,
+    };
+    for protocol in [
+        Protocol::OpenaiCompatible,
+        Protocol::OpenaiResponses,
+        Protocol::Anthropic,
+        Protocol::Google,
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut config = TransportConfig {
+            auth: Default::default(),
+            protocol,
+            endpoint: format!("http://{}/v1", listener.local_addr().unwrap()),
+            model: "fixture".into(),
+            api_key: None,
+            timeout_ms: 5000,
+            max_request_bytes: None,
+            headers: Default::default(),
+        };
+        let peer = listener.try_clone().unwrap();
+        let body = json_fixture(protocol, "fixture reasoning", &answer);
+        let (request_tx, mut request_rx) = tokio::sync::mpsc::channel(2);
+        let worker = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut socket, _) = peer.accept().unwrap();
+                request_tx.blocking_send(read_body(&mut socket)).unwrap();
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let response = TransportClient::new(config.clone())
+            .unwrap()
+            .complete(
+                &content,
+                &AppendRequestNewline,
+                &EmptyVariableView,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.content, answer);
+        let body = request_rx.recv().await.unwrap();
+        let wire = std::str::from_utf8(&body).unwrap();
+        assert!(wire.contains("AQIDBA=="));
+        assert!(wire.ends_with('\n'));
+        let required = body.len() as u64;
+        assert!(answer.len() as u64 > required);
+
+        config.max_request_bytes = Some(required);
+        let response = TransportClient::new(config.clone())
+            .unwrap()
+            .complete(
+                &content,
+                &AppendRequestNewline,
+                &EmptyVariableView,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.content, answer);
+        assert_eq!(request_rx.recv().await.unwrap(), body);
+        worker.join().unwrap();
+
+        config.max_request_bytes = Some(required - 1);
+        listener.set_nonblocking(true).unwrap();
+        let result = TransportClient::new(config)
+            .unwrap()
+            .complete(
+                &content,
+                &AppendRequestNewline,
+                &EmptyVariableView,
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(
+            matches!(result, Err(microcrab_transport::Error::RequestTooLarge {
+            required: actual,
+            budget,
+            sent: false,
+        }) if actual == required && budget == required - 1),
+            "{protocol:?}: {result:?}"
+        );
+        assert!(
+            matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+        );
+    }
 }
 
 #[tokio::test]
@@ -307,7 +449,8 @@ async fn rejected_json_response_never_publishes_its_reasoning_as_display_evidenc
             model: "synthetic-model".into(),
             api_key: None,
             timeout_ms: 10_000,
-            max_response_bytes: 4 * 1024 * 1024,
+            max_request_bytes: None,
+            headers: Default::default(),
         })
         .unwrap()
         .with_recording(recorder.clone());

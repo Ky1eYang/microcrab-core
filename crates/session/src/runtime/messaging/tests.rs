@@ -13,7 +13,7 @@ impl AgentPeer for Peer {
     ) -> Result<crate::state::communication::inbox::QueuedReceipt, Error> {
         Err(Error::denied("read-only directory fixture"))
     }
-    async fn escalate(
+    async fn report(
         &self,
         _: serde_json::Value,
         _: crate::runtime::tool::ToolContext,

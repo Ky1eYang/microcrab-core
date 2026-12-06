@@ -4,8 +4,6 @@ mod ancestry;
 #[cfg(test)]
 mod commit_observer_tests;
 mod communication;
-#[cfg(any(feature = "storage-file", feature = "storage-sqlite"))]
-mod dedup;
 #[cfg(feature = "storage-file")]
 mod disk;
 mod file_versions;
@@ -15,7 +13,10 @@ mod gateway_tests;
 #[cfg(all(test, any(feature = "storage-file", feature = "storage-sqlite")))]
 #[path = "history/google_replay_tests.rs"]
 mod google_replay_tests;
+#[cfg(any(feature = "storage-file", feature = "storage-sqlite"))]
+mod incremental;
 mod memory;
+mod mutations;
 #[cfg(feature = "storage-sqlite")]
 mod sqlite;
 #[cfg(all(test, feature = "storage-sqlite"))]
@@ -35,13 +36,18 @@ mod request_head_tests;
 #[cfg(feature = "storage-file")]
 pub use disk::FileJournal;
 pub use memory::MemoryJournal;
-use microcrab_session::runtime::journal::AdmissionCheckpoint;
+use microcrab_session::runtime::journal::{
+    AdmissionCheckpoint, AgentMutationRecord, EvidenceRef, MutationDirection, MutationLedger,
+};
 use microcrab_session::{Error, Journal, Recover};
 #[cfg(feature = "storage-sqlite")]
 pub use sqlite::SqliteJournal;
 use std::{future::Future, sync::Arc};
 use tokio::sync::Mutex;
 pub use types::*;
+
+/// Safe public reason for a stored v5 history that must remain closed.
+pub const UNSUPPORTED_V5_FORMAT: &str = "journal v5 is unsupported; this version requires v6";
 
 pub trait History: Send + Sync {
     fn close(&self) -> impl Future<Output = Result<(), Error>> + Send {
@@ -52,6 +58,19 @@ pub trait History: Send + Sync {
         expected: Option<JournalCursor>,
         checkpoint: CreatorEnvelope,
     ) -> impl Future<Output = Result<JournalCursor, Error>> + Send;
+    fn commit_with_mutations(
+        &self,
+        expected: Option<JournalCursor>,
+        checkpoint: CreatorEnvelope,
+        mutations: Vec<AgentMutationRecord>,
+    ) -> impl Future<Output = Result<JournalCursor, Error>> + Send {
+        async move {
+            if !mutations.is_empty() {
+                return Err(Error::config("history backend does not support agent mutations"));
+            }
+            self.commit(expected, checkpoint).await
+        }
+    }
     fn restore(
         &self,
         target: RestoreTarget,
@@ -99,6 +118,20 @@ impl History for Backend {
             Self::Sqlite(x) => x.commit(expected, checkpoint).await,
         }
     }
+    async fn commit_with_mutations(
+        &self,
+        expected: Option<JournalCursor>,
+        checkpoint: CreatorEnvelope,
+        mutations: Vec<AgentMutationRecord>,
+    ) -> Result<JournalCursor, Error> {
+        match self {
+            Self::Memory(x) => x.commit_with_mutations(expected, checkpoint, mutations).await,
+            #[cfg(feature = "storage-file")]
+            Self::Disk(x) => x.commit_with_mutations(expected, checkpoint, mutations).await,
+            #[cfg(feature = "storage-sqlite")]
+            Self::Sqlite(x) => x.commit_with_mutations(expected, checkpoint, mutations).await,
+        }
+    }
     async fn restore(&self, target: RestoreTarget) -> Result<RestorePoint, Error> {
         match self {
             Self::Memory(x) => x.restore(target).await,
@@ -136,7 +169,82 @@ impl History for Backend {
         }
     }
 }
+impl Backend {
+    async fn last_travel(&self) -> Result<Option<TravelCommit>, Error> {
+        match self {
+            Self::Memory(journal) => journal.last_travel(),
+            #[cfg(feature = "storage-file")]
+            Self::Disk(journal) => journal.last_travel().await,
+            #[cfg(feature = "storage-sqlite")]
+            Self::Sqlite(journal) => journal.last_travel().await,
+        }
+    }
+
+    async fn commit_travel(&self, witness: TravelCommit) -> Result<JournalCursor, Error> {
+        match self {
+            Self::Memory(journal) => journal.commit_travel(witness),
+            #[cfg(feature = "storage-file")]
+            Self::Disk(journal) => journal.commit_travel(witness).await,
+            #[cfg(feature = "storage-sqlite")]
+            Self::Sqlite(journal) => journal.commit_travel(witness).await,
+        }
+    }
+
+    async fn navigation_target(
+        &self,
+        expected: JournalCursor,
+        via: Travel,
+    ) -> Result<Option<String>, Error> {
+        match self {
+            Self::Memory(journal) => journal.navigation_target(expected, via),
+            #[cfg(feature = "storage-file")]
+            Self::Disk(journal) => journal.navigation_target(expected, via).await,
+            #[cfg(feature = "storage-sqlite")]
+            Self::Sqlite(journal) => journal.navigation_target(expected, via).await,
+        }
+    }
+}
+
+fn undo_boundary(
+    head: &str,
+    mut node: impl FnMut(
+        &str,
+    ) -> Result<
+        (
+            Option<String>,
+            Option<microcrab_session::NavigationBoundary>,
+        ),
+        Error,
+    >,
+) -> Result<Option<String>, Error> {
+    use microcrab_session::NavigationBoundary;
+    let (parent, boundary) = node(head)?;
+    let Some(mut id) = parent else {
+        return Ok(None);
+    };
+    let skip_internal = matches!(
+        boundary,
+        Some(NavigationBoundary::EpochInitial | NavigationBoundary::InterTurn)
+    );
+    let mut seen = std::collections::HashSet::from([head.to_owned()]);
+    for _ in 0..1024 {
+        if !seen.insert(id.clone()) {
+            return Err(Error::protocol("checkpoint navigation ancestry cycle"));
+        }
+        let (parent, boundary) = node(&id)?;
+        if !skip_internal || boundary != Some(NavigationBoundary::Internal) {
+            return Ok(Some(id));
+        }
+        let Some(parent) = parent else {
+            return Ok(None);
+        };
+        id = parent;
+    }
+    Err(Error::Limit("checkpoint navigation ancestry budget".into()))
+}
+
 struct Pending {
+    operation_id: Option<uuid::Uuid>,
     expected: JournalCursor,
     target: JournalCursor,
     via: Travel,
@@ -207,10 +315,28 @@ impl CreatorJournal {
         disk: bool,
         restore: bool,
     ) -> Result<(Self, Option<Recover>), Error> {
+        Self::open_with_options(
+            directory,
+            session_id,
+            disk,
+            restore,
+            JournalOptions::default(),
+        )
+        .await
+    }
+
+    pub async fn open_with_options(
+        directory: &str,
+        session_id: String,
+        disk: bool,
+        restore: bool,
+        options: JournalOptions,
+    ) -> Result<(Self, Option<Recover>), Error> {
+        options.validate()?;
         let backend = if disk {
             #[cfg(feature = "storage-file")]
             {
-                Backend::Disk(FileJournal::open(directory).await?)
+                Backend::Disk(FileJournal::open_with_options(directory, options).await?)
             }
             #[cfg(not(feature = "storage-file"))]
             {
@@ -228,7 +354,20 @@ impl CreatorJournal {
         session_id: String,
         restore: bool,
     ) -> Result<(Self, Option<Recover>), Error> {
-        let backend = Backend::Sqlite(SqliteJournal::open(database, session_id.clone()).await?);
+        Self::open_sqlite_with_options(database, session_id, restore, JournalOptions::default())
+            .await
+    }
+
+    #[cfg(feature = "storage-sqlite")]
+    pub async fn open_sqlite_with_options(
+        database: impl AsRef<std::path::Path>,
+        session_id: String,
+        restore: bool,
+        options: JournalOptions,
+    ) -> Result<(Self, Option<Recover>), Error> {
+        let backend = Backend::Sqlite(
+            SqliteJournal::open_with_options(database, session_id.clone(), options).await?,
+        );
         Self::from_backend(backend, session_id, restore).await
     }
     async fn from_backend(
@@ -366,6 +505,18 @@ impl CreatorJournal {
     }
     pub async fn history_available(&self) -> Result<HistoryAvailable, Error> {
         let mut selection = self.selection.lock().await;
+        let ledger = self.backend.load_mutation_ledger().await?;
+        if ledger
+            .as_ref()
+            .is_some_and(|ledger| ledger.travel_failure.is_some())
+        {
+            let availability = HistoryAvailable {
+                undo: false,
+                redo: false,
+            };
+            selection.availability = Some(availability);
+            return Ok(availability);
+        }
         if let Some(availability) = selection.availability {
             return Ok(availability);
         }
@@ -375,44 +526,38 @@ impl CreatorJournal {
                 redo: false,
             });
         };
-        async fn available(
-            backend: &Backend,
-            head: &JournalCursor,
-            via: Travel,
-        ) -> Result<bool, Error> {
-            match backend.travel(head.clone(), via).await {
-                Ok(_) => Ok(true),
-                Err(Error::Config(message))
-                    if message.as_str() == "journal target does not exist" =>
-                {
-                    Ok(false)
-                }
-                Err(error) => Err(error),
-            }
-        }
-        let undo = match self.checkpoint_undo_point(head).await {
-            Ok(_) => true,
-            Err(Error::Config(message)) if message.as_str() == "journal target does not exist" => {
-                false
-            }
-            Err(error) => return Err(error),
+        let barriers: std::collections::BTreeSet<String> = ledger
+            .map(|ledger| ledger.irreversible_barriers.into_iter().collect())
+            .unwrap_or_default();
+        let undo = if let Some(target_id) = self
+            .backend
+            .navigation_target(head.clone(), Travel::Undo)
+            .await?
+        {
+            !self
+                .backend
+                .crosses_barrier(&head.checkpoint_id, &target_id, &head.session_id, &barriers)
+                .await?
+        } else {
+            false
         };
-        let availability = HistoryAvailable {
-            undo,
-            redo: available(self.backend.as_ref(), head, Travel::Redo).await?,
-        };
+        let redo = self
+            .backend
+            .navigation_target(head.clone(), Travel::Redo)
+            .await?
+            .is_some();
+        let availability = HistoryAvailable { undo, redo };
         selection.availability = Some(availability);
         Ok(availability)
     }
     pub fn history_anchor(&self) -> Arc<std::sync::Mutex<AuditAnchor>> {
         self.anchor.clone()
     }
-    fn acknowledge(&self, cursor: &JournalCursor) {
-        // This projection is updated only after durable selection publication.
-        self.anchor
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .history_head = Some(cursor.checkpoint_id.clone());
+    fn acknowledge(&self, cursor: &JournalCursor, lineage: &str) {
+        // Publish both fields while the durable selection is still locked.
+        let mut anchor = self.anchor.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        anchor.history_head = Some(cursor.checkpoint_id.clone());
+        anchor.display_lineage = lineage.to_owned();
     }
     /// Read the selected immutable checkpoint without restoring the workspace.
     /// Session activation remains a separate caller-owned operation.
@@ -474,19 +619,15 @@ impl CreatorJournal {
         let mut next = Some(head.checkpoint_id.clone());
         let mut marker_id = marker.id.clone();
         let mut history = vec![];
-        let mut bytes = 0usize;
-        for _ in 0..1024 {
-            let Some(id) = next else {
-                return Ok(finish(&mut selection, &marker.id, history));
-            };
+        let mut seen = std::collections::HashSet::new();
+        while let Some(id) = next {
+            if !seen.insert(id.clone()) {
+                return Err(Error::protocol("compacted display history contains cycle"));
+            }
             let point = self
                 .backend
                 .restore(RestoreTarget::Checkpoint { checkpoint_id: id })
                 .await?;
-            bytes = bytes.saturating_add(serde_json::to_vec(&point.checkpoint)?.len());
-            if bytes > 64 * 1024 * 1024 {
-                return Err(Error::Limit("compacted display history byte budget".into()));
-            }
             next = point.parent;
             let previous = point.checkpoint.recover.context.compaction.as_ref();
             if previous.is_some_and(|previous| previous.id == marker_id) {
@@ -497,10 +638,6 @@ impl CreatorJournal {
             if let Some((cached_marker, cached)) = &selection.compacted
                 && previous_id.as_ref() == Some(cached_marker)
             {
-                bytes = bytes.saturating_add(serde_json::to_vec(cached)?.len());
-                if bytes > 64 * 1024 * 1024 {
-                    return Err(Error::Limit("compacted display history byte budget".into()));
-                }
                 let mut combined = cached.clone();
                 history.reverse();
                 combined.extend(history);
@@ -512,9 +649,7 @@ impl CreatorJournal {
             };
             marker_id = previous_id;
         }
-        Err(Error::Limit(
-            "compacted display history ancestry budget".into(),
-        ))
+        Ok(finish(&mut selection, &marker.id, history))
     }
     /// Read audit anchors at the newest selected checkpoint for requested epochs.
     /// Parent traversal uses the existing verified backend and never moves HEAD.
@@ -524,9 +659,6 @@ impl CreatorJournal {
         &self,
         epochs: &[u64],
     ) -> Result<Vec<(u64, Option<String>)>, Error> {
-        if epochs.len() > 1024 {
-            return Err(Error::Limit("display audit epoch budget".into()));
-        }
         let witness = self.display_witness().await;
         let mut wanted: std::collections::BTreeSet<_> = epochs.iter().copied().collect();
         let Some(cursor) = witness.cursor.clone().filter(|_| !wanted.is_empty()) else {
@@ -535,11 +667,9 @@ impl CreatorJournal {
         #[cfg(any(feature = "storage-file", feature = "storage-sqlite"))]
         {
             let stop = |mut requested: std::collections::BTreeSet<_>| {
-                let mut visited = 0;
                 move |node: &ancestry::VerifiedNode| {
-                    visited += 1;
                     requested.remove(&node.epoch);
-                    requested.is_empty() || visited == 1024
+                    requested.is_empty()
                 }
             };
             let nodes = match self.backend.as_ref() {
@@ -559,14 +689,10 @@ impl CreatorJournal {
             };
             if let Some(nodes) = nodes {
                 let mut heads = Vec::new();
-                let incomplete = nodes.last().is_some_and(|tail| tail.parent.is_some());
                 for node in nodes {
                     if wanted.remove(&node.epoch) {
                         heads.push((node.epoch, node.request_head));
                     }
-                }
-                if incomplete && !wanted.is_empty() {
-                    return Err(Error::Limit("display audit ancestry budget".into()));
                 }
                 if self.display_witness().await != witness {
                     return Err(Error::Busy);
@@ -578,20 +704,15 @@ impl CreatorJournal {
         let mut next = Some(cursor.checkpoint_id);
         let mut seen = std::collections::HashSet::new();
         let mut heads = vec![];
-        let mut bytes = 0usize;
         while !wanted.is_empty() {
             let Some(id) = next else { break };
-            if !seen.insert(id.clone()) || seen.len() > 1024 {
-                return Err(Error::Limit("display audit ancestry budget".into()));
+            if !seen.insert(id.clone()) {
+                return Err(Error::protocol("display audit ancestry contains cycle"));
             }
             let point = self
                 .backend
                 .restore(RestoreTarget::Checkpoint { checkpoint_id: id })
                 .await?;
-            bytes = bytes.saturating_add(serde_json::to_vec(&point.checkpoint)?.len());
-            if bytes > 64 * 1024 * 1024 {
-                return Err(Error::Limit("display audit ancestry byte budget".into()));
-            }
             let epoch = point.checkpoint.recover.state.epoch_id;
             if wanted.remove(&epoch) {
                 heads.push((epoch, point.checkpoint.request_head));
@@ -632,62 +753,40 @@ impl CreatorJournal {
     pub async fn cursor(&self) -> Option<JournalCursor> {
         self.selection.lock().await.head.clone()
     }
-    async fn checkpoint_undo_point(&self, expected: &JournalCursor) -> Result<RestorePoint, Error> {
-        let mut point = self.backend.travel(expected.clone(), Travel::Undo).await?;
-        let source = self
-            .backend
-            .restore(RestoreTarget::Checkpoint {
-                checkpoint_id: expected.checkpoint_id.clone(),
-            })
-            .await?;
-        if !matches!(
-            source.checkpoint.navigation_boundary,
-            Some(
-                microcrab_session::NavigationBoundary::EpochInitial
-                    | microcrab_session::NavigationBoundary::InterTurn
-            )
-        ) {
-            return Ok(point);
-        }
-        let mut bytes = serde_json::to_vec(&source.checkpoint)?.len();
-        for _ in 0..1024 {
-            bytes = bytes.saturating_add(serde_json::to_vec(&point.checkpoint)?.len());
-            if bytes > 64 * 1024 * 1024 {
-                return Err(Error::Limit(
-                    "checkpoint navigation ancestry byte budget".into(),
-                ));
-            }
-            if point.checkpoint.navigation_boundary
-                != Some(microcrab_session::NavigationBoundary::Internal)
-            {
-                return Ok(point);
-            }
-            let id = point
-                .parent
-                .clone()
-                .ok_or_else(|| Error::config("journal target does not exist"))?;
-            point = self
-                .backend
-                .restore(RestoreTarget::Checkpoint { checkpoint_id: id })
-                .await?;
-        }
-        Err(Error::Limit("checkpoint navigation ancestry budget".into()))
-    }
-
     /// Read and retain a proposed conversation selection without moving the head.
     /// Pass the unchanged value to Session recovery, whose Journal::recovered call
     /// verifies and commits it; cancel_pending abandons the proposal.
     pub async fn prepare_travel(&self, via: Travel) -> Result<Recover, Error> {
+        Ok(self.prepare_travel_plan(via).await?.recover)
+    }
+
+    pub async fn prepare_travel_plan(&self, via: Travel) -> Result<TravelPlan, Error> {
         let mut selection = self.selection.lock().await;
         if selection.pending.is_some() {
             return Err(Error::Busy);
+        }
+        let ledger = self.backend.load_mutation_ledger().await?;
+        if ledger
+            .as_ref()
+            .is_some_and(|ledger| ledger.travel_failure.is_some())
+        {
+            return Err(Error::config(
+                "history travel is disabled until unresolved file effects are addressed",
+            ));
         }
         let expected = selection
             .head
             .clone()
             .ok_or_else(|| Error::config("journal has no head"))?;
         let point = if via == Travel::Undo {
-            self.checkpoint_undo_point(&expected).await?
+            let checkpoint_id = self
+                .backend
+                .navigation_target(expected.clone(), Travel::Undo)
+                .await?
+                .ok_or_else(|| Error::config("journal target does not exist"))?;
+            self.backend
+                .restore(RestoreTarget::Checkpoint { checkpoint_id })
+                .await?
         } else {
             self.backend.travel(expected.clone(), via.clone()).await?
         };
@@ -698,19 +797,91 @@ impl CreatorJournal {
         } else {
             via
         };
+        let barriers: std::collections::BTreeSet<String> = ledger
+            .map(|ledger| ledger.irreversible_barriers.into_iter().collect())
+            .unwrap_or_default();
+        let (direction, mutations, crosses_barrier) = match &via {
+            Travel::Undo | Travel::UndoTo { .. } => {
+                let (mutations, crosses) = self
+                    .backend
+                    .collect_mutations(
+                        &expected.checkpoint_id,
+                        &point.cursor.checkpoint_id,
+                        &expected.session_id,
+                        &barriers,
+                    )
+                    .await?;
+                (MutationDirection::Undo, mutations, crosses)
+            }
+            Travel::Redo => {
+                let (mutations, crosses) = self
+                    .backend
+                    .collect_mutations(
+                        &point.cursor.checkpoint_id,
+                        &expected.checkpoint_id,
+                        &expected.session_id,
+                        &barriers,
+                    )
+                    .await?;
+                (MutationDirection::Redo, mutations, crosses)
+            }
+            Travel::To { .. } => (MutationDirection::Redo, Vec::new(), false),
+        };
+        if crosses_barrier {
+            return Err(Error::config(
+                "history travel cannot cross an unverified file mutation barrier",
+            ));
+        }
         let recover = point.checkpoint.recover;
         let recover_hash = content_hash(&recover)?;
+        let target = point.cursor.clone();
         selection.pending = Some(Pending {
-            expected,
-            target: point.cursor,
+            operation_id: None,
+            expected: expected.clone(),
+            target: target.clone(),
             request_head: point.checkpoint.request_head,
             model_selection: point.checkpoint.model_selection,
             route_witness: point.checkpoint.route_witness,
             recover_hash,
             via,
         });
-        Ok(recover)
+        Ok(TravelPlan {
+            recover,
+            direction,
+            expected,
+            target,
+            mutations,
+            crosses_barrier,
+        })
     }
+    pub async fn bind_travel(&self, operation_id: uuid::Uuid) -> Result<TravelCommit, Error> {
+        let mut selection = self.selection.lock().await;
+        let pending = selection
+            .pending
+            .as_mut()
+            .ok_or_else(|| Error::protocol("recovery has no prepared creator head"))?;
+        if pending.operation_id.is_some() {
+            return Err(Error::Busy);
+        }
+        let witness = TravelCommit {
+            operation_id,
+            expected: pending.expected.clone(),
+            target: pending.target.clone(),
+            travel: pending.via.clone(),
+        };
+        witness.validate(&self.session_id)?;
+        pending.operation_id = Some(operation_id);
+        Ok(witness)
+    }
+
+    pub async fn last_travel(&self) -> Result<Option<TravelCommit>, Error> {
+        let result = self.backend.last_travel().await?;
+        if let Some(witness) = &result {
+            witness.validate(&self.session_id)?;
+        }
+        Ok(result)
+    }
+
     pub async fn cancel_pending(&self) {
         self.selection.lock().await.pending = None;
     }
@@ -721,8 +892,12 @@ impl CreatorJournal {
         recover: Recover,
         navigation_boundary: Option<microcrab_session::NavigationBoundary>,
         admission: Option<AdmissionCheckpoint>,
+        mutations: Vec<AgentMutationRecord>,
     ) -> Result<(), Error> {
         recover.validate()?;
+        for mutation in &mutations {
+            mutation.validate()?;
+        }
         let admitted_len = match &admission {
             Some(proof) => proof.validate(&recover)?,
             None => recover.context.items.len(),
@@ -799,6 +974,7 @@ impl CreatorJournal {
                 navigation_boundary,
             };
             if navigation_boundary == Some(microcrab_session::NavigationBoundary::Internal)
+                && mutations.is_empty()
                 && let Some(head) = &selection.head
             {
                 let previous = journal
@@ -818,9 +994,8 @@ impl CreatorJournal {
             }
             let cursor = journal
                 .backend
-                .commit(selection.head.clone(), checkpoint)
+                .commit_with_mutations(selection.head.clone(), checkpoint, mutations)
                 .await?;
-            journal.acknowledge(&cursor);
             selection.model_selection = model_selection;
             selection.route_witness = route_witness;
             selection.prepared_model_selection = None;
@@ -857,11 +1032,6 @@ impl CreatorJournal {
             {
                 selection.lineage = uuid::Uuid::new_v4().to_string();
             }
-            journal
-                .anchor
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .display_lineage = selection.lineage.clone();
             selection.display_admission = admission;
             selection.display_prefix =
                 Some(DisplayPrefix::Ready(display_prefix.0, display_prefix.1));
@@ -869,6 +1039,7 @@ impl CreatorJournal {
             selection.display_baseline_generation = Some(display_baseline_generation);
             selection.display_marker = marker;
             selection.head = Some(cursor.clone());
+            journal.acknowledge(&cursor, &selection.lineage);
             if new_checkpoint {
                 let observer = journal
                     .commit_observer
@@ -924,11 +1095,51 @@ impl Journal for CreatorJournal {
     ) -> Result<Option<microcrab_session::state::communication::inbox::DurableInbox>, Error> {
         self.read_inbox(agent_id).await
     }
+    fn supports_mutations(&self) -> bool {
+        true
+    }
+    async fn load_mutation_ledger(&self, session: &str) -> Result<Option<MutationLedger>, Error> {
+        self.read_mutation_ledger(session).await
+    }
+    async fn commit_mutation_ledger(
+        &self,
+        session: &str,
+        next: MutationLedger,
+    ) -> Result<(), Error> {
+        self.store_mutation_ledger(session, next).await?;
+        self.selection.lock().await.availability = None;
+        Ok(())
+    }
+    async fn reserve_evidence(&self, session: &str, bytes: u64) -> Result<(), Error> {
+        if session != self.session_id {
+            return Err(Error::config("mutation evidence Session identity mismatch"));
+        }
+        self.backend.reserve_evidence(bytes).await
+    }
+    async fn put_evidence(&self, session: &str, data: Vec<u8>) -> Result<EvidenceRef, Error> {
+        if session != self.session_id {
+            return Err(Error::config("mutation evidence Session identity mismatch"));
+        }
+        self.backend.put_evidence(data).await
+    }
+    async fn get_evidence(&self, session: &str, sha256: &str) -> Result<Vec<u8>, Error> {
+        if session != self.session_id {
+            return Err(Error::config("mutation evidence Session identity mismatch"));
+        }
+        self.backend.get_evidence(sha256).await
+    }
+    async fn verify_evidence(&self, session: &str, refs: &[EvidenceRef]) -> Result<(), Error> {
+        if session != self.session_id {
+            return Err(Error::config("mutation evidence Session identity mismatch"));
+        }
+        self.backend.verify_evidence(refs).await
+    }
     async fn commit(&self, recover: Recover) -> Result<(), Error> {
         self.commit_navigation(
             recover,
             Some(microcrab_session::NavigationBoundary::Internal),
             None,
+            Vec::new(),
         )
         .await
     }
@@ -941,6 +1152,7 @@ impl Journal for CreatorJournal {
             recover,
             Some(microcrab_session::NavigationBoundary::Internal),
             Some(admission),
+            Vec::new(),
         )
         .await
     }
@@ -949,7 +1161,22 @@ impl Journal for CreatorJournal {
         recover: Recover,
         boundary: microcrab_session::NavigationBoundary,
     ) -> Result<(), Error> {
-        self.commit_navigation(recover, Some(boundary), None).await
+        self.commit_navigation(recover, Some(boundary), None, Vec::new())
+            .await
+    }
+    async fn commit_with_mutations(
+        &self,
+        recover: Recover,
+        boundary: Option<microcrab_session::NavigationBoundary>,
+        mutations: Vec<AgentMutationRecord>,
+    ) -> Result<(), Error> {
+        self.commit_navigation(
+            recover,
+            Some(boundary.unwrap_or(microcrab_session::NavigationBoundary::Internal)),
+            None,
+            mutations,
+        )
+        .await
     }
     async fn has_selected_history(&self) -> bool {
         self.selection.lock().await.head.is_some()
@@ -966,10 +1193,24 @@ impl Journal for CreatorJournal {
                 "recovery differs from prepared creator target".into(),
             ));
         }
-        let cursor = self
-            .backend
-            .move_head(pending.expected, pending.target, pending.via)
-            .await?;
+        let prefix = content_hash(&recover.context.items)?;
+        let cursor = match pending.operation_id {
+            Some(operation_id) => {
+                self.backend
+                    .commit_travel(TravelCommit {
+                        operation_id,
+                        expected: pending.expected,
+                        target: pending.target,
+                        travel: pending.via,
+                    })
+                    .await?
+            }
+            None => {
+                self.backend
+                    .move_head(pending.expected, pending.target, pending.via)
+                    .await?
+            }
+        };
         let lineage = uuid::Uuid::new_v4().to_string();
         *self
             .anchor
@@ -981,10 +1222,7 @@ impl Journal for CreatorJournal {
         };
         selection.lineage = lineage;
         selection.display_admission = None;
-        selection.display_prefix = Some(DisplayPrefix::Ready(
-            recover.context.items.len(),
-            content_hash(&recover.context.items)?,
-        ));
+        selection.display_prefix = Some(DisplayPrefix::Ready(recover.context.items.len(), prefix));
         selection.display_epoch = Some(recover.state.epoch_id);
         selection.display_baseline_generation = Some(recover.context.baseline_generation);
         selection.display_marker = recover

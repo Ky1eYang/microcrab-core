@@ -10,26 +10,27 @@ use crate::{
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Phase {
     Compile,
     Instantiate,
-    Budget,
     Describe,
     Init,
     Invoke,
+    #[allow(dead_code)]
     Drive,
+    Travel,
 }
 impl Phase {
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Compile => "compile",
             Self::Instantiate => "instantiate",
-            Self::Budget => "budget",
             Self::Describe => "describe",
             Self::Init => "init",
             Self::Invoke => "invoke",
             Self::Drive => "drive",
+            Self::Travel => "travel",
         }
     }
 }
@@ -71,43 +72,45 @@ impl EvidenceBoundary {
         }
     }
     pub(crate) fn failure(&self, error: wasmtime::Error, phase: Phase) -> Error {
-        self.classify_failure(error, phase, None, None)
+        self.classify_failure(error, phase, None)
     }
 
-    /// Call only at an engine execution boundary after the runtime has installed
-    /// these allowances. Link/compile/budget setup errors use `failure` instead.
+    /// Call at an engine execution boundary with the current wall timeout.
+    /// Link and compile errors use `failure`.
     pub(crate) fn execution_failure(
         &self,
         error: wasmtime::Error,
         phase: Phase,
-        fuel_limit: u64,
         timeout_ms: u64,
     ) -> Error {
-        self.classify_failure(error, phase, Some(fuel_limit), Some(timeout_ms))
+        self.classify_failure(error, phase, Some(timeout_ms))
     }
 
     fn classify_failure(
         &self,
         error: wasmtime::Error,
         phase: Phase,
-        fuel_limit: Option<u64>,
         wall_timeout_ms: Option<u64>,
     ) -> Error {
         // IDs are process-scoped; they are neither durable global IDs nor handles.
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let evidence_id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let failure = match error.downcast_ref::<Stop>() {
+        let stop = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<Stop>());
+        let failure = match stop {
             Some(Stop::Cancelled) => FailureClass::Cancelled,
             Some(Stop::Deadline) => FailureClass::Timeout,
             None => FailureClass::WasmTrap,
         };
-        let trap = error.downcast_ref::<wasmtime::Trap>();
-        let wasm_failure = match error.downcast_ref::<Stop>() {
+        let trap = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<wasmtime::Trap>());
+        let wasm_failure = match stop {
             Some(Stop::Cancelled) => Some(WasmFailure::Cancelled),
             Some(Stop::Deadline) => Some(WasmFailure::WallDeadline { wall_timeout_ms }),
             None => match trap {
                 Some(wasmtime::Trap::UnreachableCodeReached) => Some(WasmFailure::Unreachable),
-                Some(wasmtime::Trap::OutOfFuel) => Some(WasmFailure::OutOfFuel { fuel_limit }),
                 Some(wasmtime::Trap::StackOverflow) => Some(WasmFailure::StackOverflow),
                 Some(wasmtime::Trap::MemoryOutOfBounds) => Some(WasmFailure::MemoryOutOfBounds),
                 Some(wasmtime::Trap::TableOutOfBounds) => Some(WasmFailure::TableOutOfBounds),
@@ -165,16 +168,14 @@ impl EvidenceBoundary {
             emit!(error);
         }
         let (layer, public_phase) = match phase {
-            Phase::Compile | Phase::Budget => {
-                (DiagnosticLayer::Runtime, DiagnosticPhase::Validation)
-            }
+            Phase::Compile => (DiagnosticLayer::Runtime, DiagnosticPhase::Validation),
             Phase::Instantiate => (DiagnosticLayer::Runtime, DiagnosticPhase::Unknown),
             _ => (DiagnosticLayer::Guest, DiagnosticPhase::GuestExecution),
         };
         let mut diagnostic = ToolDiagnostic::new(DiagnosticCode::WasmTrap, layer, public_phase);
         diagnostic.evidence_id = Some(evidence_id);
         diagnostic.wasm_failure = wasm_failure;
-        Error::Diagnostic(diagnostic)
+        Error::diagnostic(diagnostic)
     }
 }
 
@@ -222,21 +223,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_typed_allowlisted_causes_get_budget_facts() {
+    fn only_typed_deadlines_get_timeout_facts() {
         let boundary = EvidenceBoundary::new("test-component", None);
-        let native = wasmtime::format_err!("out_of_fuel at /private/source.wat");
+        let native = wasmtime::format_err!("deadline exceeded at /private/source.wat");
         for error in [native, wasmtime::Trap::HeapMisaligned.into()] {
             let diagnostic = boundary
-                .execution_failure(error, Phase::Invoke, 123, 456)
+                .execution_failure(error, Phase::Invoke, 456)
                 .tool_diagnostic();
             assert_eq!(diagnostic.wasm_failure, None);
             let public = diagnostic.result_json();
             assert!(!public.contains("/private/source.wat"));
-            assert!(!public.contains("fuel_limit"));
             assert!(!public.contains("wall_timeout_ms"));
         }
         let deadline = boundary
-            .execution_failure(Stop::Deadline.into(), Phase::Invoke, 123, 456)
+            .execution_failure(Stop::Deadline.into(), Phase::Invoke, 456)
             .tool_diagnostic();
         assert_eq!(
             deadline.wasm_failure,
@@ -244,6 +244,5 @@ mod tests {
                 wall_timeout_ms: Some(456)
             })
         );
-        assert!(!deadline.result_json().contains("fuel_limit"));
     }
 }

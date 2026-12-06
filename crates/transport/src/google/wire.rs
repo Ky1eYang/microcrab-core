@@ -67,16 +67,7 @@ pub(crate) fn resolve_endpoint(endpoint: &str, model: &str, stream: bool) -> Res
 /// Both the Session intervention boundary and the Google transport use this check
 /// before state mutation/HTTP. Aliases are rejected, never silently overlaid onto
 /// the epoch-frozen authored system and tools.
-pub(crate) fn validate_request_rewrite(
-    authored: &str,
-    replacement: &str,
-    max_bytes: usize,
-) -> Result<(), Error> {
-    if replacement.len() > max_bytes {
-        return Err(Error::Limit("provider request byte budget".into()));
-    }
-    let original: Value = serde_json::from_str(authored)
-        .map_err(|_| Error::protocol("invalid authored Google body"))?;
+pub(crate) fn validate_request_rewrite(original: &Value, replacement: &str) -> Result<(), Error> {
     let rewritten: Value = serde_json::from_str(replacement)
         .map_err(|_| Error::protocol("Google rewrite must be valid JSON"))?;
     validate_body(&rewritten)?;
@@ -87,7 +78,7 @@ pub(crate) fn validate_request_rewrite(
             "request rewrite changed frozen system or tools",
         ));
     }
-    if tool_call_groups(&original) != tool_call_groups(&rewritten) {
+    if tool_call_groups(original) != tool_call_groups(&rewritten) {
         return Err(Error::protocol(
             "request rewrite changed authored tool calls",
         ));

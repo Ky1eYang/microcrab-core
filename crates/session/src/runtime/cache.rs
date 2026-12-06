@@ -84,7 +84,6 @@ struct Pending {
     generation: u64,
     report: Option<Report>,
     bytes: usize,
-    reservations: HashMap<String, (usize, usize)>,
 }
 enum Report {
     Round(RoundCacheReport),
@@ -112,7 +111,6 @@ impl Collector {
         })?;
         pending.report = Some(Report::Init(Vec::new()));
         pending.bytes = 0;
-        pending.reservations.clear();
         Ok(())
     }
     pub(crate) fn is_init(&self) -> bool {
@@ -128,7 +126,6 @@ impl Collector {
     pub(crate) fn finish_init(&self) -> Vec<RecordedCachePoint> {
         let mut pending = self.inner.lock().unwrap_or_else(|error| error.into_inner());
         pending.bytes = 0;
-        pending.reservations.clear();
         match pending.report.take() {
             Some(Report::Init(points)) => points,
             _ => Vec::new(),
@@ -146,58 +143,11 @@ impl Collector {
             points: Vec::new(),
         }));
         pending.bytes = 0;
-        pending.reservations.clear();
         Ok(())
     }
     pub(crate) fn scope(&self) -> Option<Scope> {
         let pending = self.inner.lock().unwrap_or_else(|error| error.into_inner());
         pending.report.as_ref().map(|_| Scope(pending.generation))
-    }
-    pub(crate) fn release(&self, scope: Option<Scope>, call_id: &str) {
-        let mut pending = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-        if scope.is_some_and(|scope| scope.0 == pending.generation) {
-            pending.reservations.remove(call_id);
-        }
-    }
-    pub(crate) fn reserve(
-        &self,
-        scope: Option<Scope>,
-        call_id: &str,
-        points: usize,
-        bytes: usize,
-    ) -> Result<(), Error> {
-        let mut pending = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-        if scope.is_none_or(|scope| scope.0 != pending.generation) || pending.report.is_none() {
-            return Err(Error::config(
-                "evidence reservation belongs to an inactive round",
-            ));
-        }
-        if pending.reservations.contains_key(call_id) {
-            return Err(Error::config("invocation already reserved patch evidence"));
-        }
-        let reserved_points: usize = pending.reservations.values().map(|value| value.0).sum();
-        let reserved_bytes: usize = pending.reservations.values().map(|value| value.1).sum();
-        let retained = pending
-            .report
-            .as_ref()
-            .map_or(0, |report| report.points().len());
-        crate::budget::check(
-            crate::LimitKind::CachePoints,
-            retained
-                .saturating_add(reserved_points)
-                .saturating_add(points),
-            MAX_POINTS,
-        )?;
-        crate::budget::check(
-            crate::LimitKind::CacheBytes,
-            pending
-                .bytes
-                .saturating_add(reserved_bytes)
-                .saturating_add(bytes),
-            MAX_BYTES,
-        )?;
-        pending.reservations.insert(call_id.into(), (points, bytes));
-        Ok(())
     }
     pub(crate) fn record(
         &self,
@@ -211,51 +161,24 @@ impl Collector {
         if scope.is_none_or(|scope| scope.0 != pending.generation) || pending.report.is_none() {
             return Err(Error::config("cache point belongs to an inactive round"));
         }
-        let own = pending
-            .reservations
-            .get(call_id)
-            .copied()
-            .unwrap_or_default();
-        if pending.reservations.contains_key(call_id) && (own.0 == 0 || size > own.1) {
-            return Err(crate::budget::reject(
-                crate::LimitKind::CacheBytes,
-                "patch evidence exceeds reserved envelope",
-            ));
-        }
-        let other_points: usize = pending
-            .reservations
-            .iter()
-            .filter(|(id, _)| id.as_str() != call_id)
-            .map(|(_, value)| value.0)
-            .sum();
-        let other_bytes: usize = pending
-            .reservations
-            .iter()
-            .filter(|(id, _)| id.as_str() != call_id)
-            .map(|(_, value)| value.1)
-            .sum();
         let bytes = pending.bytes.checked_add(size).ok_or_else(|| {
             crate::budget::reject(crate::LimitKind::CacheBytes, "round cache byte budget")
         })?;
         crate::budget::check(
             crate::LimitKind::CacheBytes,
-            bytes.saturating_add(other_bytes),
+            bytes,
             MAX_BYTES,
         )
         .map_err(|error| cache_label(error, "round cache point budget"))?;
         if let Some(report) = &pending.report {
             crate::budget::check(
                 crate::LimitKind::CachePoints,
-                report.points().len().saturating_add(other_points),
+                report.points().len(),
                 MAX_POINTS - 1,
             )
             .map_err(|error| cache_label(error, "round cache point budget"))?;
         }
         pending.bytes = bytes;
-        if let Some(reservation) = pending.reservations.get_mut(call_id) {
-            reservation.0 -= 1;
-            reservation.1 -= size;
-        }
         // Presence and the 128-point bound were checked under the same lock.
         if let Some(report) = pending.report.as_mut() {
             let sequence = report
@@ -275,7 +198,6 @@ impl Collector {
     pub(crate) fn finish(&self) -> Option<RoundCacheReport> {
         let mut pending = self.inner.lock().unwrap_or_else(|error| error.into_inner());
         pending.bytes = 0;
-        pending.reservations.clear();
         match pending.report.take() {
             Some(Report::Round(report)) => Some(report),
             _ => None,
@@ -377,30 +299,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn whole_patch_reservation_prevents_other_calls_from_stealing_capacity() {
-        let collector = Collector::default();
-        collector.begin(1, 2, 3).unwrap();
-        let scope = collector.scope();
-        collector
-            .reserve(scope, "patch", 127, MAX_BYTES - 1024)
-            .unwrap();
-        assert!(collector.reserve(scope, "other", 2, 1).is_err());
-        assert!(
-            collector
-                .record(scope, "other", "tool", point(Some(vec![0; 2048])))
-                .is_err()
-        );
-        collector
-            .record(scope, "patch", "tool", point(Some(vec![1; 64])))
-            .unwrap();
-        collector.release(scope, "patch");
-        collector.reserve(scope, "other", 1, 4096).unwrap();
-        collector
-            .record(scope, "other", "tool", point(Some(vec![2; 1024])))
-            .unwrap();
-        assert_eq!(collector.finish().unwrap().points.len(), 2);
-    }
     #[test]
     fn initialization_points_have_no_synthetic_round_and_preserve_scope_bounds() {
         let round = Collector::default();

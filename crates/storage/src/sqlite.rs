@@ -109,3 +109,45 @@ pub(crate) fn open(path: &Path, component: &str) -> Result<Connection, Error> {
     }
     Ok(connection)
 }
+
+pub(crate) fn open_read_only(path: &Path) -> Result<Option<Connection>, Error> {
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    let connection = Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(failure)?;
+    connection
+        .busy_timeout(Duration::from_secs(5))
+        .map_err(failure)?;
+    connection
+        .execute_batch("PRAGMA query_only=ON;")
+        .map_err(failure)?;
+    Ok(Some(connection))
+}
+
+pub(crate) fn open_read_only_deferred(path: &Path) -> Result<Option<Connection>, Error> {
+    let Some(connection) = open_read_only(path)? else {
+        return Ok(None);
+    };
+    connection
+        .execute_batch("BEGIN DEFERRED;")
+        .map_err(failure)?;
+    Ok(Some(connection))
+}
+
+pub(crate) fn open_read_only_table(path: &Path, table: &str) -> Result<Option<Connection>, Error> {
+    let Some(connection) = open_read_only_deferred(path)? else {
+        return Ok(None);
+    };
+    let exists: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+            [table],
+            |row| row.get(0),
+        )
+        .map_err(failure)?;
+    Ok(exists.then_some(connection))
+}

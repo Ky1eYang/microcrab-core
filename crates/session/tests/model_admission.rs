@@ -25,6 +25,7 @@ const RETIRED: &str = "fixture_retired_tool";
 
 fn definition(name: &str) -> ToolDefinition {
     ToolDefinition {
+        attachment_types: Vec::new(),
         name: name.into(),
         description: "fixture".into(),
         parameters: json!({"type":"object"}),

@@ -952,12 +952,8 @@ fn internal_main_timeline_is_epoch_scoped_and_explicitly_bounded() {
             .all(|row| row.started_at_ms.is_none() && row.ended_at_ms.is_none())
     );
     recorder.effective(effective("one-too-many", None)).unwrap();
-    assert!(
-        query_internal(dir.path(), &selector())
-            .unwrap_err()
-            .to_string()
-            .contains("timeline budget exceeded")
-    );
+    let extended = query_internal(dir.path(), &selector()).unwrap();
+    assert_eq!(extended.timeline.len(), 257);
 }
 
 #[test]

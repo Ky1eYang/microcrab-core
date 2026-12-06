@@ -1,10 +1,10 @@
 //! Data contracts shared by agent guests, Hosts and runtime discovery.
 //! Values remain JSON values throughout injection and template extraction.
+#![forbid(unsafe_code)]
 
 use microcrab_protocol::ToolDefinition;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
 
 /// Canonical bare MIME witness for a private stream. It describes the declared
 /// content, not a validation of the bytes. Use application/octet-stream when unknown.
@@ -28,10 +28,6 @@ pub struct AgentInfo {
     pub name: String,
     pub modes: Vec<AgentMode>,
     pub tools: Vec<ToolDefinition>,
-    /// Per-tool output declarations; Runtime validates and bounds these independently
-    /// from tool permissions and does not infer media capability from tool names.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub tool_media_output_bytes: BTreeMap<String, usize>,
     pub variables: Variable,
 }
 
@@ -101,100 +97,32 @@ pub struct Hint {
     pub description: String,
 }
 
-/// Facts about the actual execution Host, never Session variables.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HostInfo {
-    pub os_family: OsFamily,
-    pub os: String,
-    pub arch: String,
-    pub shell: String,
-    pub path_separator: String,
-    pub newline: String,
-    /// Execution imports actually linked for this guest; supplied by the linker.
-    pub capabilities: Vec<String>,
-    /// Optional projection of native Host metadata, never an authorization grant.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resources: Option<HostResources>,
-    /// Interpreter facts only, never linked operation availability or a grant.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub virtual_shell: Option<VirtualShellInfo>,
-    /// Host-authored implementation facts and limitations, never authorization.
-    /// Consumers display this text without inferring capabilities from its content.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct VirtualShellInfo {
-    pub engine: String,
-    pub python: Option<PythonInfo>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PythonInfo {
-    pub implementation: String,
-    pub version: Option<String>,
-}
-
-impl HostInfo {
-    /// A Host shell name used as an ordinary tool identity must be portable.
-    /// This validates naming only; linked capabilities still control availability.
-    pub fn shell_tool_name(&self) -> Option<&str> {
-        let name = match self.os_family {
-            OsFamily::Windows => "pwsh",
-            OsFamily::Unix => "bash",
-            OsFamily::Other => self.shell.as_str(),
-        };
-        (!name.is_empty()
-            && name.len() <= 64
-            && name
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')))
-        .then_some(name)
-    }
-}
-
-/// Wire projection only; native Host contracts own the capability definitions.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HostResources {
-    pub platform: String,
-    pub features: HostFeatures,
-}
-
-/// Optional resource refinements, independent of linked operation availability.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HostFeatures {
-    pub process_pty: bool,
-    pub process_kill_tree: bool,
-    pub fs_watch: bool,
-    pub fs_symlink: bool,
-    pub net_listen: bool,
-    pub net_udp: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OsFamily {
-    Windows,
-    Unix,
-    Other,
-}
+pub use microcrab_protocol::{
+    HostFeatures, HostInfo, HostResources, OsFamily, PythonInfo, VirtualShellInfo,
+};
 
 #[cfg(test)]
 mod tests {
     #[test]
     fn legacy_agent_bytes_remain_exact_without_media_declarations() {
-        let bytes = r#"{"name":"legacy","modes":[],"tools":[],"variables":{}}"#;
+        use microcrab_protocol::AttachmentType;
+
+        let bytes = r#"{"name":"legacy","modes":[],"tools":[{"name":"vision","description":"","parameters":{}}],"variables":{}}"#;
         let mut agent: super::AgentInfo = serde_json::from_str(bytes).unwrap();
-        assert!(agent.tool_media_output_bytes.is_empty());
+        assert!(agent.tools[0].attachment_types.is_empty());
         assert_eq!(serde_json::to_string(&agent).unwrap(), bytes);
-        agent.tool_media_output_bytes.insert("vision".into(), 1024);
+        agent.tools[0].attachment_types = vec![
+            AttachmentType::Image,
+            AttachmentType::Audio,
+            AttachmentType::Video,
+            AttachmentType::Binary,
+        ];
         let encoded = serde_json::to_vec(&agent).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&encoded).unwrap()["tools"][0]
+                ["attachment_types"],
+            serde_json::json!(["image", "audio", "video", "binary"])
+        );
         assert_eq!(
             serde_json::from_slice::<super::AgentInfo>(&encoded).unwrap(),
             agent
@@ -203,140 +131,6 @@ mod tests {
 
     use super::*;
     use serde_json::json;
-
-    #[test]
-    fn host_info_requires_extended_metadata_and_preserves_text_fields() {
-        for (family, path_separator, newline) in [
-            (OsFamily::Windows, "\\", "\r\n"),
-            (OsFamily::Unix, "/", "\n"),
-        ] {
-            let host = HostInfo {
-                os_family: family,
-                os: "fixture".into(),
-                arch: "fixture".into(),
-                shell: "fixture".into(),
-                path_separator: path_separator.into(),
-                newline: newline.into(),
-                capabilities: vec!["shell".into()],
-                resources: None,
-                virtual_shell: None,
-                description: None,
-            };
-            let value = serde_json::to_value(&host).unwrap();
-            assert_eq!(value["path_separator"], path_separator);
-            assert_eq!(value["newline"], newline);
-            assert_eq!(value["capabilities"], json!(["shell"]));
-            assert_eq!(
-                serde_json::from_value::<HostInfo>(value.clone()).unwrap(),
-                host
-            );
-            for field in ["path_separator", "newline", "capabilities"] {
-                let mut incomplete = value.clone();
-                incomplete.as_object_mut().unwrap().remove(field);
-                assert!(serde_json::from_value::<HostInfo>(incomplete).is_err());
-            }
-            let mut unexpected = value;
-            unexpected["session"] = json!("not a Host fact");
-            assert!(serde_json::from_value::<HostInfo>(unexpected).is_err());
-        }
-    }
-
-    #[test]
-    fn host_info_resources_roundtrip_and_remain_optional() {
-        let basic = json!({
-            "os_family": "unix", "os": "fixture", "arch": "fixture",
-            "shell": "fixture", "path_separator": "/", "newline": "\n",
-            "capabilities": ["shell"]
-        });
-        let mut host: HostInfo = serde_json::from_value(basic.clone()).unwrap();
-        assert_eq!(host.resources, None);
-        assert_eq!(serde_json::to_value(&host).unwrap(), basic);
-
-        host.resources = Some(HostResources {
-            platform: "linux".into(),
-            features: HostFeatures {
-                process_pty: true,
-                process_kill_tree: false,
-                fs_watch: true,
-                fs_symlink: false,
-                net_listen: true,
-                net_udp: false,
-            },
-        });
-        let value = serde_json::to_value(&host).unwrap();
-        assert_eq!(
-            value["resources"],
-            json!({
-                "platform": "linux",
-                "features": {
-                    "process_pty": true, "process_kill_tree": false,
-                    "fs_watch": true, "fs_symlink": false,
-                    "net_listen": true, "net_udp": false
-                }
-            })
-        );
-        assert_eq!(
-            serde_json::from_value::<HostInfo>(value.clone()).unwrap(),
-            host
-        );
-        let mut unexpected = value.clone();
-        unexpected["resources"]["permissions"] = json!([]);
-        assert!(serde_json::from_value::<HostInfo>(unexpected).is_err());
-        let mut unexpected_feature = value.clone();
-        unexpected_feature["resources"]["features"]["permission"] = json!(true);
-        assert!(serde_json::from_value::<HostInfo>(unexpected_feature).is_err());
-        let mut incomplete = value;
-        incomplete["resources"]["features"]
-            .as_object_mut()
-            .unwrap()
-            .remove("net_udp");
-        assert!(serde_json::from_value::<HostInfo>(incomplete).is_err());
-    }
-
-    #[test]
-    fn host_descriptions_and_interpreter_facts_are_opaque_and_optional() {
-        let value = json!({
-            "os_family": "other", "os": "fixture", "arch": "fixture",
-            "shell": "custom-shell", "path_separator": "/", "newline": "\n",
-            "capabilities": [],
-            "description": "Host supplied grammar, Unicode and network facts: 位.",
-            "virtual_shell": {
-                "engine": "custom-engine",
-                "python": { "implementation": "custom-interpreter", "version": "fixture" }
-            }
-        });
-        let host: HostInfo = serde_json::from_value(value.clone()).unwrap();
-        assert!(host.capabilities.is_empty());
-        assert_eq!(serde_json::to_value(&host).unwrap(), value);
-        assert_eq!(host.shell_tool_name(), Some("custom-shell"));
-        let mut absent = value.clone();
-        absent.as_object_mut().unwrap().remove("description");
-        let host: HostInfo = serde_json::from_value(absent.clone()).unwrap();
-        assert_eq!(host.description, None);
-        assert_eq!(serde_json::to_value(host).unwrap(), absent);
-        let mut unexpected = value;
-        unexpected["virtual_shell"]["grant"] = json!("process.execute");
-        assert!(serde_json::from_value::<HostInfo>(unexpected).is_err());
-    }
-
-    #[test]
-    fn host_shell_tool_identity_is_portable_without_interpreting_implementation() {
-        let mut host: HostInfo = serde_json::from_value(json!({
-            "os_family": "other", "os": "fixture", "arch": "fixture",
-            "shell": "custom-shell_2", "path_separator": "/", "newline": "\n",
-            "capabilities": []
-        }))
-        .unwrap();
-        assert_eq!(host.shell_tool_name(), Some("custom-shell_2"));
-        for shell in ["", "/bin/custom", "two words", "位", &"a".repeat(65)] {
-            host.shell = shell.into();
-            assert_eq!(host.shell_tool_name(), None);
-        }
-        host.os_family = OsFamily::Windows;
-        assert_eq!(host.shell_tool_name(), Some("pwsh"));
-        host.os_family = OsFamily::Unix;
-        assert_eq!(host.shell_tool_name(), Some("bash"));
-    }
 
     #[test]
     fn variables_preserve_structured_values_and_typed_extraction() {

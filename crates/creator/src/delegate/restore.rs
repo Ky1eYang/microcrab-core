@@ -155,14 +155,14 @@ impl NativeChildFactory {
         };
         registrations.extend(external.into_iter().map(ToolRegistration::External));
         registrations.extend([
-            ToolRegistration::Builtin(BuiltinTool::Expand),
+            ToolRegistration::Builtin(BuiltinTool::Reference),
             ToolRegistration::Builtin(BuiltinTool::Job),
             ToolRegistration::Builtin(BuiltinTool::Sleep),
             ToolRegistration::Builtin(BuiltinTool::SwitchMode),
         ]);
         let runtime = Runtime::new(registrations, self.permission_adapter.clone())?;
         let selected_ledger = match &self.config.journals {
-            Some(factory) => factory.usage(&id).await?,
+            Some(factory) => factory.usage(&directory, &id).await?,
             None => None,
         };
         let ledger = if let Some(ledger) = selected_ledger {
@@ -187,7 +187,7 @@ impl NativeChildFactory {
                 None => Arc::new(NoopAuditor),
             },
         };
-        let auditor: Arc<dyn Auditor> = Arc::new(UsageAuditor::new(
+        let auditor: Arc<dyn Auditor> = Arc::new(UsageAuditor::new_child(
             ledger.clone(),
             self.config.aggregate.clone(),
             sink,

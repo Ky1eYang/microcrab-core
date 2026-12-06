@@ -2,7 +2,6 @@
 use super::*;
 use microcrab_session::state::communication::{AgentId, inbox::DurableInbox};
 use serde::{Deserialize, Serialize};
-pub(super) const MAX_INBOX_STORAGE_BYTES: usize = 4 * 1024 * 1024;
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct StoredInbox {
@@ -15,13 +14,7 @@ impl StoredInbox {
         if self.session_id != session_id || &self.agent_id != agent_id {
             return Err(Error::config("communication sidecar identity mismatch"));
         }
-        self.inbox.validate()?;
-        if serde_json::to_vec(self)?.len() > MAX_INBOX_STORAGE_BYTES {
-            return Err(Error::Limit(
-                "communication sidecar byte budget exceeded".into(),
-            ));
-        }
-        Ok(())
+        self.inbox.validate()
     }
     pub fn check_next(&self, previous: Option<&Self>) -> Result<bool, Error> {
         self.validate(&self.session_id, &self.agent_id)?;
@@ -45,15 +38,19 @@ pub(super) fn reconcile_inspected(
                 "selected Recover communication identity mismatch",
             ));
         }
+        let by_op: std::collections::HashMap<String, usize> = stored
+            .inbox
+            .receipts
+            .iter()
+            .enumerate()
+            .map(|(index, row)| (row.receipt.operation_id.clone(), index))
+            .collect();
         for selected in &communication.inbox.receipts {
             if selected.receipt.status
                 == microcrab_session::state::communication::inbox::DeliveryStatus::Consumed
-                && let Some(receipt) = stored
-                    .inbox
-                    .receipts
-                    .iter_mut()
-                    .find(|row| row.receipt.operation_id == selected.receipt.operation_id)
+                && let Some(&idx) = by_op.get(selected.receipt.operation_id.as_str())
             {
+                let receipt = &mut stored.inbox.receipts[idx];
                 if !receipt.same_admission(selected) {
                     return Err(Error::config(
                         "durable carrier consumption witness mismatch",
@@ -62,13 +59,20 @@ pub(super) fn reconcile_inspected(
                 receipt.receipt.status = selected.receipt.status.clone();
             }
         }
-        stored.inbox.pending.retain(|entry| {
-            stored.inbox.receipts.iter().any(|row| {
-                row.receipt.operation_id == entry.operation_id
-                    && row.receipt.status
-                        == microcrab_session::state::communication::inbox::DeliveryStatus::Queued
+        let queued_ops: std::collections::HashSet<&str> = stored
+            .inbox
+            .receipts
+            .iter()
+            .filter(|row| {
+                row.receipt.status
+                    == microcrab_session::state::communication::inbox::DeliveryStatus::Queued
             })
-        });
+            .map(|row| row.receipt.operation_id.as_str())
+            .collect();
+        stored
+            .inbox
+            .pending
+            .retain(|entry| queued_ops.contains(entry.operation_id.as_str()));
     }
     stored.inbox.validate()?;
     Ok(stored.inbox)

@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 fn tools() -> Vec<ToolDefinition> {
     vec![ToolDefinition {
+        attachment_types: Vec::new(),
         name: "echo".into(),
         description: "Echo text".into(),
         parameters: json!({"type":"object","properties":{"text":{"type":"string"}}}),
@@ -112,7 +113,10 @@ fn restored_framework_notice_keeps_source_and_state_first_batch() {
         .admit_user("notice </framework> literal", &json!({"cwd":"a"}))
         .unwrap();
     let mut snapshot = context.snapshot().unwrap();
-    let ContentItem::User { source, envelope, .. } = &mut snapshot.items[1] else {
+    let ContentItem::User {
+        source, envelope, ..
+    } = &mut snapshot.items[1]
+    else {
         panic!("notice user item")
     };
     *source = Some(microcrab_transport::UserSource::Framework);
@@ -140,12 +144,6 @@ fn failed_mutations_are_atomic_and_pair_tool_results() {
     context.admit_user("task", &json!({})).unwrap();
     let before = context.items().to_vec();
     assert!(context.admit_user("bad", &Value::Null).is_err());
-    assert!(
-        context
-            .admit_user("x".repeat(20_000), &json!({"changed":true}))
-            .is_err()
-    );
-    assert!(context.compact("x".repeat(20_000), &json!({})).is_err());
     assert_eq!(context.items(), before);
     assert!(
         context
@@ -163,19 +161,12 @@ fn failed_mutations_are_atomic_and_pair_tool_results() {
             .append_tool_result("missing".into(), "oops".into())
             .is_err()
     );
-    let pending = context.items().to_vec();
-    assert!(
-        context
-            .append_tool_result("one".into(), "x".repeat(20_000))
-            .is_err()
-    );
-    assert_eq!(context.items(), pending);
     context
         .append_tool_result("two".into(), "ok".into())
         .unwrap();
     assert!(context.content(10).is_err());
     context
-        .append_tool_result("one".into(), "ok".into())
+        .append_tool_result("one".into(), "x".repeat(20_000))
         .unwrap();
     context.content(10).unwrap();
     assert!(
@@ -191,11 +182,14 @@ fn failed_mutations_are_atomic_and_pair_tool_results() {
 }
 
 #[test]
-fn tool_and_system_bytes_consume_budget() {
-    assert!(Context::new("s".repeat(200), tools(), 100).is_err());
+fn retains_large_tool_descriptions_and_system_in_provider_ast() {
+    let system = "s".repeat(200);
     let mut definitions = tools();
     definitions[0].description = "x".repeat(2000);
-    assert!(Context::new("system".into(), definitions, 1000).is_err());
+    let context = Context::new(system.clone(), definitions.clone(), 1).unwrap();
+    let request = microcrab_transport::render_ast(&context.content(10).unwrap()).unwrap();
+    assert_eq!(request.messages[0], Message::System { content: system });
+    assert_eq!(request.tools[0].description, definitions[0].description);
 }
 
 async fn mock_server(
@@ -271,7 +265,7 @@ fn config(endpoint: String) -> OpenAiCompatibleConfig {
         model: "test-model".into(),
         api_key: Some("secret-credential".into()),
         timeout_ms: 1000,
-        max_response_bytes: 4096,
+        max_request_bytes: None,
     }
 }
 fn good_body() -> Value {
@@ -332,21 +326,27 @@ async fn provider_materializes_wire_ast_and_validates_calls() {
 }
 
 #[tokio::test]
-async fn provider_bounds_body_refuses_redirects_and_redacts_secrets() {
+async fn provider_rejects_malformed_body_refuses_redirects_and_redacts_secrets() {
     let (endpoint, server) = mock_server("200 OK", "x".repeat(5000), "").await;
     let client = OpenAiCompatible::new(config(endpoint)).unwrap();
     assert!(!format!("{client:?}").contains("secret-credential"));
-    assert!(matches!(
-        client
-            .complete(
-                &context().content(10).unwrap(),
-                &Auditor::disconnected(),
-                &microcrab_auditor::EmptyVariableView,
-                CancellationToken::new()
-            )
-            .await,
-        Err(Error::Limit(_))
-    ));
+    let error = client
+        .complete(
+            &context().content(10).unwrap(),
+            &Auditor::disconnected(),
+            &microcrab_auditor::EmptyVariableView,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            Error::Provider(provider)
+                if provider.protocol_error().is_some_and(|cause| cause.is_retryable_decode())
+        ),
+        "expected a retryable provider decode error, got {error:?}"
+    );
     server.await.unwrap();
     let (endpoint, server) = mock_server(
         "302 Found",
@@ -388,32 +388,35 @@ async fn provider_bounds_body_refuses_redirects_and_redacts_secrets() {
 }
 
 #[tokio::test]
-async fn provider_limits_chunked_body_and_cancels_inflight_request() {
+async fn provider_accepts_large_chunked_body_and_cancels_inflight_request() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}/chat/completions", listener.local_addr().unwrap());
     let server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         read_request_headers(&mut socket).await;
         socket
-            .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n",
+            )
             .await
             .unwrap();
-        let body = "x".repeat(5000);
+        let mut response = good_body();
+        response["choices"][0]["message"]["content"] = json!("x".repeat(5000));
+        let body = response.to_string();
         let wire = format!("{:x}\r\n{}\r\n0\r\n\r\n", body.len(), body);
         let _ = socket.write_all(wire.as_bytes()).await;
     });
     let client = OpenAiCompatible::new(config(endpoint)).unwrap();
-    assert!(matches!(
-        client
-            .complete(
-                &context().content(10).unwrap(),
-                &Auditor::disconnected(),
-                &microcrab_auditor::EmptyVariableView,
-                CancellationToken::new()
-            )
-            .await,
-        Err(Error::Limit(_))
-    ));
+    let response = client
+        .complete(
+            &context().content(10).unwrap(),
+            &Auditor::disconnected(),
+            &microcrab_auditor::EmptyVariableView,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.content, "x".repeat(5000));
     server.await.unwrap();
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -583,31 +586,31 @@ async fn provider_audits_malformed_and_http_error_bodies_before_decoding() {
 }
 
 #[tokio::test]
-async fn provider_audit_marks_bounded_response_prefix_incomplete() {
-    let body = "x".repeat(5000);
+async fn provider_audit_preserves_response_larger_than_outbound_request_budget() {
+    let mut response = good_body();
+    response["choices"][0]["message"]["content"] = json!("x".repeat(5000));
+    let body = response.to_string();
     let (endpoint, server) = mock_server("200 OK", body.clone(), "").await;
     let mut config = config(endpoint);
-    config.max_response_bytes = 32;
+    config.max_request_bytes = Some(4096);
     let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
     let auditor = Auditor::from_sender(sender);
-    assert!(matches!(
-        OpenAiCompatible::new(config)
-            .unwrap()
-            .complete(
-                &context().content(10).unwrap(),
-                &auditor,
-                &microcrab_auditor::EmptyVariableView,
-                CancellationToken::new()
-            )
-            .await,
-        Err(Error::Limit(_))
-    ));
+    OpenAiCompatible::new(config)
+        .unwrap()
+        .complete(
+            &context().content(10).unwrap(),
+            &auditor,
+            &microcrab_auditor::EmptyVariableView,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
     server.await.unwrap();
     let start = receiver.try_recv().unwrap();
     let end = receiver.try_recv().unwrap();
-    assert_audit_pair(&start, &end, AuditOutcome::LimitExceeded);
-    assert_eq!(end.response.as_deref(), Some(&body[..32]));
-    assert_eq!(end.response_complete, Some(false));
+    assert_audit_pair(&start, &end, AuditOutcome::Accepted);
+    assert_eq!(end.response.as_deref(), Some(body.as_str()));
+    assert_eq!(end.response_complete, Some(true));
     assert_eq!(end.response_status, Some(200));
     assert!(receiver.try_recv().is_err());
 }

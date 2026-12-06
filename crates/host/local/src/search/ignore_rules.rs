@@ -1,6 +1,6 @@
 //! State ignore evidence discovery and matching, separate from legacy disk rules.
 use crate::{
-    paths::{Policy, admit, cancelled, protected, reparse, returned_text},
+    paths::{admit, cancelled, reparse, returned_text},
     workspace::open_regular,
 };
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
@@ -18,6 +18,8 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 const SOURCES: [&str; 2] = [".gitignore", ".ignore"];
+const SNAPSHOT_ENTRIES: usize = 16_384;
+const SNAPSHOT_DEPTH: usize = 64;
 
 #[derive(Default)]
 pub(super) struct ExplicitRules(BTreeMap<PathBuf, Gitignore>);
@@ -51,8 +53,6 @@ fn compile(rules: &[GlobIgnoreRuleFile]) -> Result<Gitignore, ToolError> {
 
 impl ExplicitRules {
     pub(super) fn new(
-        root: &Path,
-        policy: &Policy,
         rules: Vec<GlobIgnoreRuleFile>,
         token: &CancellationToken,
     ) -> Result<Self, ToolError> {
@@ -60,11 +60,6 @@ impl ExplicitRules {
         let mut scopes: BTreeMap<PathBuf, Vec<_>> = BTreeMap::new();
         for rule in rules {
             cancelled(token)?;
-            // Rules are data, never paths to open. A previously discovered path
-            // may no longer exist. A protected scope must not govern glob.
-            if protected(&root.join(&rule.path), policy) {
-                return Err(ToolError::invalid_request("ignore rule path is protected"));
-            }
             let parent = rule.path.parent().ok_or(ToolError::PathOutsideRoot)?;
             scopes.entry(key(parent)).or_default().push(rule);
         }
@@ -119,19 +114,17 @@ impl ExplicitRules {
 
 pub(crate) fn snapshot(
     root: &Path,
-    policy: &Policy,
     token: &CancellationToken,
 ) -> Result<GlobIgnoreSnapshot, ToolError> {
-    scan(root, policy, token, None)
+    scan(root, token, None)
 }
 
 pub(crate) fn resolved_paths(
     root: &Path,
-    policy: &Policy,
     token: &CancellationToken,
 ) -> Result<Vec<String>, ToolError> {
     let mut paths = ResolvedPaths::default();
-    scan(root, policy, token, Some(&mut paths))?;
+    scan(root, token, Some(&mut paths))?;
     paths.paths.sort_unstable();
     Ok(paths.paths)
 }
@@ -177,7 +170,6 @@ impl ResolvedPaths {
 
 fn scan(
     root: &Path,
-    policy: &Policy,
     token: &CancellationToken,
     mut resolved: Option<&mut ResolvedPaths>,
 ) -> Result<GlobIgnoreSnapshot, ToolError> {
@@ -192,14 +184,11 @@ fn scan(
     let mut bytes = 2;
     'scan: while let Some((directory, depth)) = pending.pop() {
         cancelled(token)?;
-        admit(root, &directory, policy)?;
+        admit(root, &directory)?;
         let mut sources = Vec::new();
         for name in SOURCES {
             cancelled(token)?;
             let path = directory.join(name);
-            if protected(&path, policy) {
-                continue;
-            }
             let metadata = match fs::symlink_metadata(&path) {
                 Ok(metadata) => metadata,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
@@ -268,7 +257,7 @@ fn scan(
         for entry in fs::read_dir(&directory)? {
             cancelled(token)?;
             observed += 1;
-            if observed > super::ENTRIES {
+            if observed > SNAPSHOT_ENTRIES {
                 if resolved.is_some() {
                     return Err(ToolError::operation_limit(
                         "glob ignore resolution exceeds 16384 observed directory entries",
@@ -282,9 +271,6 @@ fn scan(
                 continue;
             }
             let path = entry.path();
-            if protected(&path, policy) {
-                continue;
-            }
             let metadata = fs::symlink_metadata(&path)?;
             let is_link = reparse(&metadata);
             let is_dir = !is_link && metadata.is_dir();
@@ -304,7 +290,7 @@ fn scan(
             if !is_dir {
                 continue;
             }
-            if depth >= super::DEPTH {
+            if depth >= SNAPSHOT_DEPTH {
                 if resolved.is_some() {
                     return Err(ToolError::operation_limit(
                         "glob ignore resolution exceeds depth 64",

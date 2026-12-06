@@ -1,4 +1,5 @@
 //! Strict live tool policy contracts and bounded, side-effect-free compilation.
+#![forbid(unsafe_code)]
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -106,11 +107,110 @@ impl Decision {
         }
     }
 }
+pub const MAX_USER_REASON_BYTES: usize = 1024;
+
+pub fn validate_user_reason(reason: &str) -> Result<(), ValidationError> {
+    if reason.trim().is_empty()
+        || reason.len() > MAX_USER_REASON_BYTES
+        || reason.chars().any(char::is_control)
+    {
+        return Err(failure(
+            "user denial reason exceeds byte budget or contains control characters",
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AskReply {
     pub action: Action,
     pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_reason: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DelegatedGrant {
+    pub grant_id: String,
+    pub delegate_call_id: String,
+    pub child_session_id: String,
+    pub target_agent: String,
+    pub target_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    pub parent_controller_id: u64,
+    pub parent_revision: u64,
+    pub rules: Vec<Permission>,
+    #[serde(default)]
+    pub revoked: bool,
+}
+
+pub fn validate_delegated_grant(grant: &DelegatedGrant) -> Result<(), ValidationError> {
+    if grant.grant_id.is_empty()
+        || grant.grant_id.len() > 256
+        || grant.delegate_call_id.is_empty()
+        || grant.delegate_call_id.len() > 256
+        || grant.child_session_id.is_empty()
+        || grant.child_session_id.len() > 256
+        || grant.target_agent.is_empty()
+        || grant.target_agent.len() > 128
+        || grant.target_mode.is_empty()
+        || grant.target_mode.len() > 128
+        || grant.project_id.as_ref().is_some_and(|p| p.is_empty() || p.len() > 256)
+    {
+        return Err(failure("delegated grant identity exceeds budget"));
+    }
+    if grant.rules.is_empty() || grant.rules.len() > 16 {
+        return Err(failure("delegated grant rule count budget (1..=16) exceeded"));
+    }
+    for rule in &grant.rules {
+        if rule.agent.is_some() || rule.mode.is_some() || rule.action != Action::Allow {
+            return Err(failure(
+                "delegated grant rules must target child mode defaults with Action::Allow",
+            ));
+        }
+        let Some(Matcher::Exact(tool)) = &rule.tool else {
+            return Err(failure(
+                "delegated grant rules require an exact tool name",
+            ));
+        };
+        if tool.is_empty()
+            || matches!(tool.as_str(), "delegate" | "escalate" | "send_message")
+        {
+            return Err(failure("delegated grant tool target is invalid"));
+        }
+        validate_matcher(&Matcher::Exact(tool.clone()))?;
+        validate_args(&rule.args)?;
+    }
+    encoded_budget(grant, MAX_CONFIG_BYTES, "delegated grant byte budget")
+}
+
+pub fn evaluate_delegated_rules(
+    rules: &[Permission],
+    tool: &str,
+    value: &Value,
+) -> Result<bool, ValidationError> {
+    if tool.len() > MAX_TEXT {
+        return Err(failure("tool name byte budget exceeded"));
+    }
+    let mut work = MAX_MATCH_WORK;
+    for rule in rules.iter().rev() {
+        if rule.action != Action::Allow {
+            continue;
+        }
+        let Some(m) = &rule.tool else {
+            continue;
+        };
+        if !bounded_match(m, tool, &mut work)? {
+            continue;
+        }
+        if rule.args.is_empty() || args_match(&rule.args, value, &mut work)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 /// A review suggestion never directly changes current or future authority.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -162,11 +262,6 @@ pub fn validate_review_result(
                 "future grant predicates must constrain matching arguments",
             ));
         }
-        encoded_budget(
-            &request.arguments,
-            MAX_ARGUMENT_BYTES,
-            "argument byte budget",
-        )?;
         if !args_match(&grant.args, &request.arguments, &mut MAX_MATCH_WORK.clone())? {
             return Err(failure(
                 "future grant does not match original invocation arguments",
@@ -273,7 +368,6 @@ pub const MAX_POLICY_NODES: usize = 1024;
 pub const MAX_POLICY_BRANCHES: usize = 4096;
 pub const MAX_PROJECTION_BYTES: usize = 1024 * 1024;
 pub const MAX_CONFIG_BYTES: usize = 1024 * 1024;
-pub const MAX_ARGUMENT_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_MATCH_WORK: usize = 1_000_000;
 fn failure(message: &str) -> ValidationError {
     ValidationError(message.into())
@@ -446,6 +540,41 @@ fn bounded_match(m: &Matcher, text: &str, work: &mut usize) -> Result<bool, Vali
         .ok_or_else(|| failure("matcher work budget (1000000) exceeded"))?;
     Ok(matches(m, text))
 }
+fn selects_tool(
+    rule: &Permission,
+    config: &PermissionConfig,
+    tool: &str,
+    work: &mut usize,
+) -> Result<bool, ValidationError> {
+    if rule.agent.as_ref().is_some_and(|v| v != &config.agent)
+        || rule.mode.as_ref().is_some_and(|v| v != &config.mode)
+    {
+        return Ok(false);
+    }
+    match &rule.tool {
+        Some(matcher) => bounded_match(matcher, tool, work),
+        None => Ok(true),
+    }
+}
+
+/// Resolve the highest-priority matching user override for a delegated invocation.
+/// The snapshot has already passed normal policy compilation at admission.
+pub fn matching_override(
+    config: &PermissionConfig,
+    tool: &str,
+    arguments: &Value,
+) -> Result<Option<Action>, ValidationError> {
+    let mut work = MAX_MATCH_WORK;
+    for rule in config.overrides.iter().rev() {
+        if selects_tool(rule, config, tool, &mut work)?
+            && args_match(&rule.args, arguments, &mut work)?
+        {
+            return Ok(Some(rule.action));
+        }
+    }
+    Ok(None)
+}
+
 /// Compile one controller's reverse-priority decision list for its own agent/mode.
 pub fn compile(
     snapshot: &PolicySnapshot,
@@ -464,20 +593,7 @@ pub fn compile(
         ("provider", &snapshot.config.provider_defaults),
     ] {
         for (index, rule) in rules.iter().enumerate().rev() {
-            if rule
-                .agent
-                .as_ref()
-                .is_some_and(|v| v != &snapshot.config.agent)
-                || rule
-                    .mode
-                    .as_ref()
-                    .is_some_and(|v| v != &snapshot.config.mode)
-            {
-                continue;
-            }
-            if let Some(m) = &rule.tool
-                && !bounded_match(m, tool, &mut work)?
-            {
+            if !selects_tool(rule, &snapshot.config, tool, &mut work)? {
                 continue;
             }
             if rule.args.is_empty() {
@@ -604,18 +720,16 @@ pub fn evaluate_compiled(
     arguments: &Value,
 ) -> Result<Action, ValidationError> {
     validate_compiled(policy)?;
-    encoded_budget(arguments, MAX_ARGUMENT_BYTES, "argument byte budget")?;
     let mut work = MAX_MATCH_WORK;
     Ok(evaluate_node(policy, arguments, &mut work)?.0)
 }
-/// Evaluate immediate owner policies in order under one shared argument/work budget.
+/// Evaluate immediate owner policies in order using the same arguments and one shared work budget.
 /// Nested AllOf nodes remain one member; Deny never skips later member validation.
 pub fn evaluate_compiled_members(
     policy: &CompiledToolPolicy,
     arguments: &Value,
 ) -> Result<Vec<Action>, ValidationError> {
     validate_compiled(policy)?;
-    encoded_budget(arguments, MAX_ARGUMENT_BYTES, "argument byte budget")?;
     let members = match policy {
         CompiledToolPolicy::AllOf { policies } => policies.as_slice(),
         _ => std::slice::from_ref(policy),
@@ -659,11 +773,6 @@ pub fn evaluate(
     if request.revision != snapshot.revision {
         return Err(failure("stale permission revision"));
     }
-    encoded_budget(
-        &request.arguments,
-        MAX_ARGUMENT_BYTES,
-        "argument byte budget",
-    )?;
     if !request.subject.is_tool() {
         return Ok(Decision::new(
             snapshot.config.initialization,

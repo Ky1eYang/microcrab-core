@@ -51,6 +51,7 @@ struct Echo;
 impl Tool for Echo {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
+            attachment_types: Vec::new(),
             name: "echo".into(),
             description: "bounded fixture output".into(),
             parameters: json!({"type":"object","required":["n"],"properties":{"n":{"type":"integer"}},"additionalProperties":false}),

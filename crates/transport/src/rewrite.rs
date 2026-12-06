@@ -2,10 +2,6 @@
 use crate::Error;
 use serde_json::Value;
 
-/// Plugin-authored bodies have an independent cap; increasing conversation
-/// capacity must not increase the plugin replacement allocation surface.
-pub const MAX_REQUEST_REWRITE_BYTES: usize = 2 * 1024 * 1024;
-
 #[derive(Clone, Copy)]
 enum Shape {
     Chat,
@@ -17,19 +13,11 @@ enum Shape {
 /// Replacements preserve the authored protocol, frozen prompt/tool values, native
 /// tool calls, stream mode and output ceiling. Selection uses authored structure, never model names
 /// or replacement-controlled fields; endpoint and authentication stay call-owned.
-pub fn validate_request_rewrite(
-    authored: &str,
-    replacement: &str,
-    max_bytes: usize,
-) -> Result<(), Error> {
-    let max_bytes = max_bytes.min(MAX_REQUEST_REWRITE_BYTES);
+pub fn validate_request_rewrite(authored: &str, replacement: &str) -> Result<(), Error> {
     let original: Value = serde_json::from_str(authored)
         .map_err(|_| Error::protocol("invalid authored provider body"))?;
     if original.get("contents").is_some() {
-        return crate::google::validate_request_rewrite(authored, replacement, max_bytes);
-    }
-    if replacement.len() > max_bytes {
-        return Err(Error::Limit("provider request byte budget".into()));
+        return crate::google::validate_request_rewrite(&original, replacement);
     }
     let rewritten: Value = serde_json::from_str(replacement)
         .map_err(|_| Error::protocol("request rewrite must be valid JSON"))?;

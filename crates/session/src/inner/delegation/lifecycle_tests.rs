@@ -27,7 +27,6 @@ impl Client for Answer {
 }
 fn agent() -> AgentInfo {
     AgentInfo {
-        tool_media_output_bytes: Default::default(),
         name: "worker".into(),
         modes: vec![AgentMode {
             name: "work".into(),
@@ -223,6 +222,7 @@ struct ObserveMode(Arc<Mutex<Vec<Option<String>>>>);
 impl Tool for ObserveMode {
     fn definition(&self) -> microcrab_protocol::ToolDefinition {
         microcrab_protocol::ToolDefinition {
+            attachment_types: Vec::new(),
             name: "observe".into(),
             description: "fixture".into(),
             parameters: json!({"type":"object"}),
@@ -344,7 +344,6 @@ async fn requested_mode_applies_after_the_original_batch_and_before_the_next_req
         runtime,
     )
     .agent(AgentInfo {
-        tool_media_output_bytes: Default::default(),
         name: "mode-agent".into(),
         modes,
         tools: vec![],
@@ -525,7 +524,6 @@ async fn later_user_mode_selection_rejects_an_older_agent_transition() {
         .collect();
     let session = Session::builder(Answer, runtime)
         .agent(AgentInfo {
-            tool_media_output_bytes: Default::default(),
             name: "mode-race".into(),
             modes,
             tools: vec![],

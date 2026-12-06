@@ -55,8 +55,20 @@ pub trait ProcessControl: Send + Sync {
         spec: ProcessSpec,
         cancellation: CancellationToken,
     ) -> Result<ProcessHandle, Error>;
+    async fn launch_private_process(
+        &self,
+        _tool: &str,
+        _call_id: &str,
+        _spec: ProcessSpec,
+        _cancellation: CancellationToken,
+    ) -> Result<ProcessHandle, Error> {
+        Err(Error::tool("private process capture is unsupported"))
+    }
     /// Raw guest handles are authorized only against this exact Session owner.
     fn owns_process(&self, handle: ProcessHandle) -> bool;
+    fn owns_private_process(&self, _handle: ProcessHandle) -> bool {
+        false
+    }
     /// Outer None means absent ownership; Some(None) is an owned virtual process.
     fn process_pid(&self, handle: ProcessHandle) -> Option<Option<u32>>;
     /// Accepted release finishes independently of the original waiter.

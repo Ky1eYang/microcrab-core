@@ -13,6 +13,9 @@ tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 uuid.workspace = true
-sha2 = "0.10.9"
+sha2.workspace = true
 microcrab-host-api.workspace = true
-microcrab-host-protocol = { path = "../protocol" }
+microcrab-host-protocol.workspace = true
+
+[lints]
+workspace = true

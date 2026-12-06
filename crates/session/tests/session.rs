@@ -197,7 +197,6 @@ impl microcrab_session::runtime::tool::delegate::DelegateExecutor for ChildExecu
 
 fn delegate_catalog() -> Vec<microcrab_agent_types::AgentInfo> {
     vec![microcrab_agent_types::AgentInfo {
-        tool_media_output_bytes: Default::default(),
         name: "review".into(),
         modes: vec![microcrab_agent_types::AgentMode {
             description: String::new(),

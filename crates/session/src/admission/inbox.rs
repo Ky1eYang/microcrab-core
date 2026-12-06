@@ -1,4 +1,4 @@
-//! One bounded, in-memory insertion owner. Claim snapshots never remove bytes;
+//! In-memory insertion owner. Claim snapshots never remove entries;
 //! only the Context append owner acknowledges them after a successful transaction.
 use crate::runtime::execution::{ExecutionId, ExecutionStatus, ToolFailure};
 use crate::{Error, InputAdmissionResolver, SessionInput};
@@ -21,8 +21,7 @@ pub struct InboxSnapshot {
     #[serde(skip)]
     pub execution_ended_at_ms: Option<u64>,
     pub paused: bool,
-    pub max_items: usize,
-    pub max_bytes: usize,
+    /// Encoded user input bytes retained in the Inbox.
     pub used_bytes: usize,
 }
 #[derive(Clone, Debug, Serialize)]
@@ -59,8 +58,6 @@ pub enum PendingInputError {
     Continuation,
 }
 
-const USER_ITEMS: usize = 128;
-const USER_BYTES: usize = 1024 * 1024;
 const NOTICE_ITEMS: usize = 128;
 const NOTICE_BYTES: usize = 128 * 1024;
 
@@ -126,6 +123,12 @@ pub(crate) struct NoticeEntry {
     pub notice: StateNotice,
     bytes: usize,
 }
+fn retained_user_bytes(retained: usize, incoming: usize) -> Result<usize, Error> {
+    retained.checked_add(incoming).ok_or_else(|| {
+        crate::budget::reject(crate::LimitKind::Arithmetic, "Inbox encoded byte count overflow")
+    })
+}
+
 fn execution_now_ms() -> Option<u64> {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -138,26 +141,26 @@ mod timing_tests {
     use super::*;
 
     #[test]
-    fn entry_capacity_rejection_preserves_retention_and_ordinal() {
+    fn user_inbox_retains_large_entries_and_preserves_ordinals() {
         let mut inbox = InboxState::default();
-        for _ in 0..USER_ITEMS {
+        for _ in 0..128 {
             inbox.enqueue("pending".into(), false).unwrap();
         }
-        let before = serde_json::to_value(inbox.snapshot()).unwrap();
-        let error = inbox.enqueue("excess".into(), false).unwrap_err();
-        let Error::Limit(limit) = error else {
-            panic!("expected entry capacity")
-        };
-        assert_eq!(limit.kind, crate::LimitKind::InboxEntries);
-        assert!(!limit.is_pre_effect());
-        assert_eq!(serde_json::to_value(inbox.snapshot()).unwrap(), before);
-        let first = inbox.snapshot().items[0].clone();
+        let large = SessionInput::text("x".repeat(1024 * 1024 + 1));
+        inbox
+            .enqueue_submission(large.clone(), false, Some("large".into()), None)
+            .unwrap();
+        let before = inbox.snapshot();
+        assert_eq!(before.items.len(), 129);
+        assert!(before.used_bytes > 1024 * 1024);
+        let last = &before.items[128];
+        assert_eq!(last.id, 129);
+        assert_eq!(last.input, large);
+        assert_eq!(last.submission_operation_id.as_deref(), Some("large"));
+        let first = &before.items[0];
         inbox.remove("", first.id, first.revision).unwrap();
         inbox.enqueue("replacement".into(), false).unwrap();
-        assert_eq!(
-            inbox.snapshot().items.last().unwrap().id,
-            USER_ITEMS as u64 + 1
-        );
+        assert_eq!(inbox.snapshot().items.last().unwrap().id, 130);
     }
 
     #[test]
@@ -378,8 +381,6 @@ impl InboxState {
             execution_started_at_ms: self.execution_started_at_ms,
             execution_ended_at_ms: self.execution_ended_at_ms,
             paused: self.is_paused(),
-            max_items: USER_ITEMS,
-            max_bytes: USER_BYTES,
             used_bytes: self.user_bytes,
         }
     }
@@ -409,19 +410,8 @@ impl InboxState {
             return Err(Error::config("Session conversation is retired or retiring"));
         }
         crate::admission::variables::validate_change(&input.variables)?;
-        // A bounded writer rejects oversized encoded input before allocation.
-        let bytes = super::input::retained_size(&input, USER_BYTES)?;
-        crate::budget::check(
-            crate::LimitKind::InboxEntries,
-            self.users.len().saturating_add(1),
-            USER_ITEMS,
-        )?;
-        super::Admission::check(
-            super::AdmissionSource::Inbox,
-            crate::LimitKind::InboxBytes,
-            bytes,
-            USER_BYTES.saturating_sub(self.user_bytes),
-        )?;
+        let bytes = super::measurement::serialized_size(&input, None)?;
+        let used_bytes = retained_user_bytes(self.user_bytes, bytes)?;
         let id = self.id()?;
         self.users.push_back(UserEntry {
             id,
@@ -437,7 +427,7 @@ impl InboxState {
             admission_resolver,
             bytes,
         });
-        self.user_bytes += bytes;
+        self.user_bytes = used_bytes;
         Ok(())
     }
     fn pending_index(&self, inbox_id: &str, id: u64, revision: u64) -> Result<usize, Error> {
@@ -462,7 +452,7 @@ impl InboxState {
         Ok(index)
     }
     /// Every successful write intent increments revision, including no-ops.
-    /// Validation and budget arithmetic precede the sole atomic replacement.
+    /// Validate the replacement before publishing it.
     pub fn update(
         &mut self,
         inbox_id: &str,
@@ -481,14 +471,8 @@ impl InboxState {
         })?;
         let input = input.unwrap_or_else(|| old.input.clone());
         super::variables::validate_change(&input.variables)?;
-        let bytes = super::input::retained_size(&input, USER_BYTES)?;
-        let retained = self.user_bytes - old.bytes;
-        super::Admission::check(
-            super::AdmissionSource::Inbox,
-            crate::LimitKind::InboxBytes,
-            bytes,
-            USER_BYTES.saturating_sub(retained),
-        )?;
+        let bytes = super::measurement::serialized_size(&input, None)?;
+        let used_bytes = retained_user_bytes(self.user_bytes - old.bytes, bytes)?;
         let lane = match mode {
             Some(PendingInputMode::Steer) if self.active => Lane::NextStep,
             Some(_) => Lane::NextTurn,
@@ -505,7 +489,7 @@ impl InboxState {
             admission_resolver: old.admission_resolver.clone(),
             bytes,
         };
-        self.user_bytes = retained + bytes;
+        self.user_bytes = used_bytes;
         Ok(PendingInput {
             id,
             revision: next_revision,
@@ -657,12 +641,16 @@ impl InboxState {
                     .notices
                     .iter()
                     .any(|entry| entry.lane == Lane::NextStep));
-        let snapshot = StepSnapshot {
+        StepSnapshot {
             users: self
                 .users
-                .iter()
+                .iter_mut()
                 .filter(|entry| entry.lane == Lane::NextStep && !entry.claimed)
-                .cloned()
+                .map(|entry| {
+                    let selected = entry.clone();
+                    entry.claimed = true;
+                    selected
+                })
                 .collect(),
             notices: self
                 .notices
@@ -673,17 +661,7 @@ impl InboxState {
                 })
                 .cloned()
                 .collect(),
-        };
-        for entry in &mut self.users {
-            if snapshot
-                .users
-                .iter()
-                .any(|selected| selected.id == entry.id)
-            {
-                entry.claimed = true;
-            }
         }
-        snapshot
     }
     /// Retirement transfers only unclaimed framework facts. Success means a
     /// subscribed observer accepted the bounded event; absent observers retain

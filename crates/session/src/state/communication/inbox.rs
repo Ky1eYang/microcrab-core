@@ -9,10 +9,6 @@ mod dialogue;
 use dialogue::DialogueAdmission;
 pub use dialogue::{ExternalCredentialIncarnation, ExternalDialogueReceipt};
 
-pub const MAX_CARRIERS: usize = 128;
-pub const MAX_CARRIER_BYTES: usize = 128 * 1024;
-pub const MAX_BODY_BYTES: usize = 8192;
-pub const MAX_RECEIPTS: usize = 4096;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeliveryStatus {
@@ -175,7 +171,7 @@ impl AcceptedCarrier {
 }
 
 impl DurableInbox {
-    /// Idempotent full-sidecar publication with irreversible accepted receipts.
+    /// Idempotent sidecar publication with irreversible accepted receipts.
     pub fn check_successor(&self, previous: Option<&Self>) -> Result<bool, Error> {
         self.validate()?;
         if let Some(prior) = previous {
@@ -183,11 +179,17 @@ impl DurableInbox {
             if prior == self {
                 return Ok(false);
             }
+            let next_by_op: std::collections::HashMap<&str, &OperationReceipt> = self
+                .receipts
+                .iter()
+                .map(|row| (row.receipt.operation_id.as_str(), row))
+                .collect();
+            let mut prior_ops = std::collections::HashSet::with_capacity(prior.receipts.len());
             for receipt in &prior.receipts {
-                let next = self
-                    .receipts
-                    .iter()
-                    .find(|row| row.receipt.operation_id == receipt.receipt.operation_id)
+                prior_ops.insert(receipt.receipt.operation_id.as_str());
+                let next = next_by_op
+                    .get(receipt.receipt.operation_id.as_str())
+                    .copied()
                     .ok_or_else(|| Error::config("communication receipt cannot be forgotten"))?;
                 if !receipt.same_admission(next)
                     || (receipt.receipt.status == DeliveryStatus::Consumed
@@ -203,9 +205,7 @@ impl DurableInbox {
             }
             for receipt in &self.receipts {
                 if receipt.receipt.ordinal <= prior.next_ordinal
-                    && !prior.receipts.iter().any(|previous| {
-                        previous.receipt.operation_id == receipt.receipt.operation_id
-                    })
+                    && !prior_ops.contains(receipt.receipt.operation_id.as_str())
                 {
                     return Err(Error::config(
                         "new communication receipt must advance the arrival ordinal",
@@ -309,22 +309,16 @@ impl DurableInbox {
         ))
     }
     pub fn validate(&self) -> Result<(), Error> {
-        crate::budget::check(
-            crate::LimitKind::InboxEntries,
-            self.pending.len(),
-            MAX_CARRIERS,
-        )?;
-        crate::budget::check(
-            crate::LimitKind::InboxEntries,
-            self.receipts.len(),
-            MAX_RECEIPTS,
-        )?;
-        let mut bytes = 0usize;
-        let mut ordinals = std::collections::BTreeSet::new();
-        let mut operations = std::collections::BTreeSet::new();
-        let mut receipt_ordinals = std::collections::BTreeSet::new();
-        let mut dialogue_ids = std::collections::BTreeSet::new();
-        let mut dialogue_aliases = std::collections::BTreeSet::new();
+        let pending_ops: std::collections::HashSet<&str> = self
+            .pending
+            .iter()
+            .map(|carrier| carrier.operation_id.as_str())
+            .collect();
+        let mut ordinals = std::collections::HashSet::with_capacity(self.pending.len());
+        let mut operations = std::collections::HashMap::with_capacity(self.receipts.len());
+        let mut receipt_ordinals = std::collections::HashSet::with_capacity(self.receipts.len());
+        let mut dialogue_ids = std::collections::HashSet::new();
+        let mut dialogue_aliases = std::collections::HashSet::new();
         for receipt in &self.receipts {
             validate_operation(&receipt.receipt.operation_id)?;
             if let Some(dialogue) = &receipt.dialogue {
@@ -338,16 +332,15 @@ impl DurableInbox {
                 }
             }
             if receipt.receipt.status == DeliveryStatus::Queued
-                && !self
-                    .pending
-                    .iter()
-                    .any(|carrier| carrier.operation_id == receipt.receipt.operation_id)
+                && !pending_ops.contains(receipt.receipt.operation_id.as_str())
             {
                 return Err(Error::config("queued receipt has no retained carrier"));
             }
             if receipt.receipt.ordinal == 0
                 || receipt.receipt.ordinal > self.next_ordinal
-                || !operations.insert(&receipt.receipt.operation_id)
+                || operations
+                    .insert(receipt.receipt.operation_id.as_str(), receipt)
+                    .is_some()
                 || !receipt_ordinals.insert(receipt.receipt.ordinal)
                 || receipt.digest.len() != 64
                 || !receipt.digest.bytes().all(|byte| byte.is_ascii_hexdigit())
@@ -360,10 +353,9 @@ impl DurableInbox {
             if !ordinals.insert(carrier.ordinal) {
                 return Err(Error::config("duplicate carrier ordinal"));
             }
-            let receipt = self
-                .receipts
-                .iter()
-                .find(|row| row.receipt.operation_id == carrier.operation_id)
+            let receipt = operations
+                .get(carrier.operation_id.as_str())
+                .copied()
                 .ok_or_else(|| Error::config("carrier has no durable receipt"))?;
             if receipt.receipt.ordinal != carrier.ordinal
                 || receipt.receipt.status != DeliveryStatus::Queued
@@ -402,10 +394,6 @@ impl DurableInbox {
                     ));
                 }
             }
-            bytes = bytes.checked_add(carrier.body.len()).ok_or_else(|| {
-                crate::budget::reject(crate::LimitKind::Arithmetic, "carrier byte overflow")
-            })?;
-            crate::budget::check(crate::LimitKind::InboxBytes, bytes, MAX_CARRIER_BYTES)?;
         }
         Ok(())
     }
@@ -422,7 +410,7 @@ pub(crate) fn validate_body(body: &str) -> Result<(), Error> {
     if body.trim().is_empty() {
         return Err(Error::config("carrier body must not be blank"));
     }
-    crate::budget::check(crate::LimitKind::InputBytes, body.len(), MAX_BODY_BYTES)
+    Ok(())
 }
 
 #[cfg(test)]

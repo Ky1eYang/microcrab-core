@@ -51,13 +51,8 @@ fn resolves_order_and_only_existing_nodes_without_opening_pruned_parents() {
     put(&root, "nested/retained.bin", "");
     put(&root, "nested/reexcluded.bin", "");
     put(&root, "nested/file-only", "");
-    put(&root, "private/would-match.bin", "");
-    let policy = Policy {
-        private: [root.join("private")].into_iter().collect(),
-        ..Policy::default()
-    };
     let token = CancellationToken::new();
-    let list = glob_ignored_paths(&root, &policy, &token).unwrap();
+    let list = glob_ignored_paths(&root, &token).unwrap();
     assert_eq!(
         list,
         [
@@ -73,7 +68,7 @@ fn resolves_order_and_only_existing_nodes_without_opening_pruned_parents() {
     put(&root, "closed-elsewhere/new.bin", "");
     fs::remove_file(root.join("folder-name")).unwrap();
     put(&root, "folder-name/new.bin", "");
-    let out = search(&root, &policy, request("**"), list.clone(), &token).unwrap();
+    let out = search(&root, request("**"), list.clone(), &token).unwrap();
     let got = selected(&out);
     for path in [
         "root.bin",
@@ -85,17 +80,16 @@ fn resolves_order_and_only_existing_nodes_without_opening_pruned_parents() {
         assert!(got.contains(&Path::new(path)), "missing {path}");
     }
     assert!(!got.contains(&Path::new("closed/new.bin")));
-    assert!(!got.contains(&Path::new("private/would-match.bin")));
     let mut named_root = request("**");
     named_root.root = "closed".into();
     assert!(
-        search(&root, &policy, named_root.clone(), list, &token)
+        search(&root, named_root.clone(), list, &token)
             .unwrap()
             .entries
             .is_empty()
     );
     assert!(
-        !search(&root, &policy, named_root, vec![], &token)
+        !search(&root, named_root, vec![], &token)
             .unwrap()
             .entries
             .is_empty()
@@ -109,17 +103,16 @@ fn exact_and_prefix_prune_large_irrelevant_tree_and_keep_original_match_root() {
     put(&root, "needle/peer.txt", "");
     put(&root, "needle-copy/inner/match.txt", "");
     fs::create_dir(root.join("irrelevant")).unwrap();
-    for i in 0..ENTRIES {
+    for i in 0..16_385 {
         fs::File::create(root.join("irrelevant").join(i.to_string())).unwrap();
     }
-    let policy = Policy::default();
     let token = CancellationToken::new();
     for pattern in [
         "needle/inner/match.txt",
         "needle/**/match.txt",
         "needle/inner/*.txt",
     ] {
-        let out = search(&root, &policy, request(pattern), vec![], &token).unwrap();
+        let out = search(&root, request(pattern), vec![], &token).unwrap();
         assert_eq!(
             selected(&out),
             [Path::new("needle/inner/match.txt")],
@@ -128,66 +121,47 @@ fn exact_and_prefix_prune_large_irrelevant_tree_and_keep_original_match_root() {
         assert!(!out.truncated);
         assert_eq!(out.scan_incomplete, None);
     }
-    let out = search(&root, &policy, request("**/*.absent"), vec![], &token).unwrap();
+    let out = search(&root, request("**/*.absent"), vec![], &token).unwrap();
     assert!(out.entries.is_empty() && !out.truncated);
-    assert_eq!(
-        out.scan_incomplete,
-        Some(GlobScanIncomplete {
-            reason: GlobScanReason::Entries,
-            limit: ENTRIES,
-            observed: ENTRIES + 1
-        })
-    );
-    assert!(glob_ignored_paths(&root, &policy, &token).is_err());
+    assert_eq!(out.scan_incomplete, None);
+    assert!(glob_ignored_paths(&root, &token).is_err());
 }
 
 #[test]
-fn limit_reports_distinguish_omitted_output_from_holes_in_the_scan() {
+fn limit_reports_distinguish_omitted_output_from_deep_scans() {
     let (_owner, root) = temp_root();
     put(&root, "a.hit", "");
     put(&root, "b.hit", "");
-    let deep = format!("{}end", "d/".repeat(DEPTH + 1));
+    let deep = format!("{}end", "d/".repeat(65));
     put(&root, &deep, "");
-    let policy = Policy::default();
     let token = CancellationToken::new();
     let mut req = request("*.hit");
     req.max_results = 1;
-    let out = search(&root, &policy, req, vec!["d/".into()], &token).unwrap();
+    let out = search(&root, req, vec!["d/".into()], &token).unwrap();
     assert_eq!(out.entries.len(), 1);
     assert!(out.truncated);
     assert_eq!(out.scan_incomplete, None);
-    let out = search(&root, &policy, request("**/*.missing"), vec![], &token).unwrap();
+    let out = search(&root, request("**/*.missing"), vec![], &token).unwrap();
     assert!(!out.truncated);
-    assert_eq!(
-        out.scan_incomplete,
-        Some(GlobScanIncomplete {
-            reason: GlobScanReason::Depth,
-            limit: DEPTH,
-            observed: DEPTH + 1
-        })
-    );
+    assert_eq!(out.scan_incomplete, None);
     for prefix in [
         "../host", "a//", "/root", "a/../b", "**", "a\\b", "C:/b", "a\0b",
     ] {
-        assert!(search(&root, &policy, request("**"), vec![prefix.into()], &token).is_err());
+        assert!(search(&root, request("**"), vec![prefix.into()], &token).is_err());
     }
 }
 
 #[cfg(unix)]
 #[test]
-fn literal_plan_preserves_hidden_links_and_protected_nodes() {
+fn literal_plan_preserves_hidden_and_link_nodes() {
     let (_owner, root) = temp_root();
-    put(&root, "private/secret", "");
+    put(&root, "target/secret", "");
     put(&root, ".hidden/file", "");
-    std::os::unix::fs::symlink("private", root.join("link")).unwrap();
-    let policy = Policy {
-        private: [root.join("private")].into_iter().collect(),
-        ..Policy::default()
-    };
+    std::os::unix::fs::symlink("target", root.join("link")).unwrap();
     let token = CancellationToken::new();
-    for pattern in ["link/**", "private/secret", ".hidden/file"] {
+    for pattern in ["link/**", ".hidden/file"] {
         assert!(
-            search(&root, &policy, request(pattern), vec![], &token)
+            search(&root, request(pattern), vec![], &token)
                 .unwrap()
                 .entries
                 .is_empty()
@@ -195,17 +169,17 @@ fn literal_plan_preserves_hidden_links_and_protected_nodes() {
     }
     let mut req = request("link");
     req.include_directories = true;
-    let out = search(&root, &policy, req.clone(), vec!["link/".into()], &token).unwrap();
+    let out = search(&root, req.clone(), vec!["link/".into()], &token).unwrap();
     assert_eq!(out.entries[0].kind, GlobEntryKind::Symlink);
     assert!(
-        search(&root, &policy, req, vec!["link".into()], &token)
+        search(&root, req, vec!["link".into()], &token)
             .unwrap()
             .entries
             .is_empty()
     );
     token.cancel();
     assert!(matches!(
-        search(&root, &policy, request("link"), vec![], &token),
+        search(&root, request("link"), vec![], &token),
         Err(ToolError::Cancelled)
     ));
 }

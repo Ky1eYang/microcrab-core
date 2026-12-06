@@ -1,7 +1,7 @@
 use super::*;
 use microcrab_session::state::communication::reply::{
     DialogueReplyBinding, DialogueReplyMutation, DialogueReplyStore, DialogueTerminalReason,
-    MAX_CHUNK_BYTES, ReplyWrite,
+    ReplyWrite,
 };
 use uuid::Uuid;
 
@@ -59,12 +59,6 @@ async fn exercise(store: &dyn DialogueReplyStore, binding: &DialogueReplyBinding
             is_final,
             at_ms: 1000,
         };
-    assert!(
-        store
-            .apply(append("x".repeat(MAX_CHUNK_BYTES + 1), 0, effect_id, true))
-            .await
-            .is_err()
-    );
     assert!(
         store
             .apply(append("must not send".into(), 1, Uuid::new_v4(), false))
@@ -352,20 +346,20 @@ async fn sqlite_root_purge_fences_live_writers_and_exact_descendants() {
 }
 
 #[tokio::test]
-async fn memory_budget_full_keeps_terminal_and_empty_dialogue_admission_available() {
-    use microcrab_session::state::communication::reply::{MAX_CHUNKS, MemoryDialogueReplies};
+async fn terminal_and_empty_dialogue_admission_remain_available_past_4mib() {
+    use microcrab_session::state::communication::reply::MemoryDialogueReplies;
     let first = binding();
     let store = MemoryDialogueReplies::new(first.agent_id().clone());
-    let mut hit_limit = false;
-    for _ in 0..32 {
+    let mut total_bytes = 0usize;
+    for _ in 0..70 {
         let binding = binding();
         store.apply(open(&binding)).await.unwrap();
         let mut revision = 0;
         for _ in 0..8 {
-            // Contrived escaped UTF-8 charges encoded bytes, not only raw text.
             let mut message = "a".to_owned();
-            message.push_str(&"\u{0001}".repeat(MAX_CHUNK_BYTES - 1));
-            let result = store
+            message.push_str(&"\u{0001}".repeat(8191));
+            total_bytes += message.len();
+            store
                 .apply(DialogueReplyMutation::Append {
                     binding: binding.clone(),
                     expected_revision: revision,
@@ -374,22 +368,17 @@ async fn memory_budget_full_keeps_terminal_and_empty_dialogue_admission_availabl
                     is_final: false,
                     at_ms: 1000,
                 })
-                .await;
-            if matches!(result, Err(Error::Limit(_))) {
-                hit_limit = true;
-                break;
-            }
-            result.unwrap();
+                .await
+                .unwrap();
             revision += 1;
         }
         let settled = store.apply(settle(&binding, revision)).await.unwrap();
         assert!(settled.record().terminal().is_some());
-        assert!(settled.record().chunks().len() <= MAX_CHUNKS);
-        if hit_limit {
-            break;
-        }
+        assert_eq!(settled.record().chunks().len(), 8);
     }
-    assert!(hit_limit);
+    // Crosses former 4 MiB aggregate session cap across multiple dialogues without blocking.
+    assert!(total_bytes > 4 * 1024 * 1024);
+
     store.apply(open(&first)).await.unwrap();
     assert!(
         store
@@ -400,4 +389,124 @@ async fn memory_budget_full_keeps_terminal_and_empty_dialogue_admission_availabl
             .chunks()
             .is_empty()
     );
+}
+
+#[cfg(any(feature = "storage-file", feature = "storage-sqlite"))]
+async fn commit_framed_reply(
+    store: &dyn DialogueReplyStore,
+    binding: &DialogueReplyBinding,
+) -> String {
+    let message = "🦀\u{1}\n\\\"".repeat(32 * 1024);
+    store.apply(open(binding)).await.unwrap();
+    let append = DialogueReplyMutation::Append {
+        binding: binding.clone(),
+        expected_revision: 0,
+        effect_id: Uuid::new_v4(),
+        message: message.clone(),
+        is_final: true,
+        at_ms: 1234,
+    };
+    store.apply(append).await.unwrap();
+    store.apply(settle(binding, 1)).await.unwrap();
+    message
+}
+
+#[cfg(feature = "storage-file")]
+#[tokio::test]
+async fn file_reply_frames_recover_across_limit_change_and_reject_missing_tail() {
+    let directory = dir();
+    let binding = binding();
+    let scope = scope(&binding, "owner", "root", "session");
+    let writer = FileDialogueReplies::open_with_max_frame_bytes(&directory, scope.clone(), 2048)
+        .await
+        .unwrap();
+    let text = commit_framed_reply(&writer, &binding).await;
+    drop(writer);
+    let path = directory
+        .join("dialogue-replies")
+        .join(format!("{}.reply", binding.admission().id()));
+    let bytes = std::fs::read(&path).unwrap();
+    assert!(bytes.len() > 2048);
+    assert!(bytes.starts_with(crate::record_frames::MAGIC));
+    assert!(bytes[2048..].starts_with(crate::record_frames::MAGIC));
+    let reopened = FileDialogueReplies::open_with_max_frame_bytes(&directory, scope.clone(), 1024)
+        .await
+        .unwrap();
+    let stored = reopened
+        .load(binding.agent_id(), binding.admission())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.chunks()[0].message(), text);
+    assert_eq!(
+        stored.terminal().unwrap().reason(),
+        DialogueTerminalReason::Completed
+    );
+    drop(reopened);
+    std::fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
+    assert!(
+        FileDialogueReplies::inspect(&directory, scope.clone(), binding.admission())
+            .await
+            .is_err()
+    );
+    FileDialogueReplies::purge(&directory, scope).await.unwrap();
+    std::fs::remove_dir(directory).unwrap();
+}
+
+#[cfg(feature = "storage-sqlite")]
+#[tokio::test]
+async fn sqlite_reply_frames_recover_across_limit_change_and_reject_missing_row() {
+    let directory = dir();
+    let path = directory.join("reply.sqlite");
+    let binding = binding();
+    let scope = scope(&binding, "owner", "root", "session");
+    let writer = SqliteDialogueReplies::open_with_max_frame_bytes(&path, scope.clone(), 2048)
+        .await
+        .unwrap();
+    let text = commit_framed_reply(&writer, &binding).await;
+    drop(writer);
+    let db = crate::sqlite::open(&path, "dialogue_replies").unwrap();
+    let (count, largest): (i64, i64) = db
+        .query_row(
+            "SELECT count(*), max(length(body)) FROM dialogue_reply_fragments",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert!(count > 1);
+    assert_eq!(largest, 2048);
+    let reopened = SqliteDialogueReplies::open_with_max_frame_bytes(&path, scope.clone(), 1024)
+        .await
+        .unwrap();
+    let stored = reopened
+        .load(binding.agent_id(), binding.admission())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.chunks()[0].message(), text);
+    assert_eq!(
+        stored.terminal().unwrap().reason(),
+        DialogueTerminalReason::Completed
+    );
+    drop(reopened);
+    db.execute("DELETE FROM dialogue_reply_fragments WHERE ordinal=1", [])
+        .unwrap();
+    assert!(
+        SqliteDialogueReplies::inspect(&path, scope.clone(), binding.admission())
+            .await
+            .is_err()
+    );
+    db.execute(
+        "DELETE FROM dialogue_reply_scopes WHERE session='session'",
+        [],
+    )
+    .unwrap();
+    let count: i64 = db
+        .query_row("SELECT count(*) FROM dialogue_reply_fragments", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(count, 0);
+    drop(db);
+    std::fs::remove_dir_all(directory).unwrap();
 }

@@ -24,7 +24,7 @@ fn anthropic() -> Value {
 }
 
 fn validate(old: &Value, new: &Value) -> Result<(), Error> {
-    validate_request_rewrite(&old.to_string(), &new.to_string(), 65_536)
+    validate_request_rewrite(&old.to_string(), &new.to_string())
 }
 
 #[test]
@@ -307,7 +307,7 @@ fn malformed_roots_roles_and_cross_protocol_envelopes_are_rejected() {
         let mut invalid = old.clone();
         invalid["model"] = json!("");
         assert!(validate(&old, &invalid).is_err());
-        assert!(validate_request_rewrite(&old.to_string(), "{", 65_536).is_err());
+        assert!(validate_request_rewrite(&old.to_string(), "{").is_err());
     }
     for old in [chat(), anthropic()] {
         let mut invalid = old.clone();
@@ -333,14 +333,9 @@ fn malformed_roots_roles_and_cross_protocol_envelopes_are_rejected() {
 }
 
 #[test]
-fn conversation_capacity_does_not_expand_plugin_rewrite_budget() {
+fn valid_rewrite_can_exceed_the_former_byte_limit() {
     let old = chat();
     let mut large = old.clone();
-    large["messages"][1]["content"] = json!("x".repeat(MAX_REQUEST_REWRITE_BYTES));
-    assert!(matches!(
-        validate_request_rewrite(&old.to_string(), &large.to_string(), 64 * 1024 * 1024),
-        Err(Error::Limit(_))
-    ));
-    validate_request_rewrite(&old.to_string(), &old.to_string(), 64 * 1024 * 1024).unwrap();
-    assert!(validate_request_rewrite(&old.to_string(), &old.to_string(), 1).is_err());
+    large["messages"][1]["content"] = json!("x".repeat(2 * 1024 * 1024));
+    validate_request_rewrite(&old.to_string(), &large.to_string()).unwrap();
 }

@@ -83,7 +83,42 @@ pub trait DelegateExecutor: Send + Sync {
 pub struct Delegate;
 impl Delegate {
     pub fn definition() -> ToolDefinition {
+        let auto_allow_schema = json!({
+            "type": "array",
+            "maxItems": 16,
+            "description": "Optional child-only auto-allow rules for action=start; always requires explicit user approval before starting the child.",
+            "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["tool"],
+                "properties": {
+                    "tool": {"type": "string", "minLength": 1, "maxLength": 4096},
+                    "args": {
+                        "type": "array",
+                        "maxItems": 16,
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["pointer", "matcher"],
+                            "properties": {
+                                "pointer": {"type": "string", "maxLength": 512},
+                                "matcher": {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "required": ["kind", "value"],
+                                    "properties": {
+                                        "kind": {"type": "string", "enum": ["exact", "glob", "regex"]},
+                                        "value": {"type": "string", "maxLength": 4096}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
         ToolDefinition {
+            attachment_types: Vec::new(),
             name: "delegate".into(),
             description: "Start an eligible sub-agent in an isolated child conversation sharing the authorized workspace without gaining permissions. The assembled executor returns a background execution handle; use job for committed replies and updates. State reports metadata, not reply bodies.".into(),
             parameters: json!({
@@ -123,14 +158,91 @@ impl Delegate {
                         "type": "integer",
                         "minimum": 1,
                         "description": "Positive child deadline in milliseconds (unsigned 64-bit). Omission sets no deadline; null is invalid. The child executor handles deadline and cancellation cleanup before returning a settled timeout."
-                    }
+                    },
+                    "auto_allow": auto_allow_schema
                 }
             }),
         }
     }
 }
 
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DelegatedAutoAllowInput {
+    pub tool: String,
+    #[serde(default)]
+    pub args: Vec<crate::policy::ArgumentPredicate>,
+}
+
+pub(crate) fn parse_auto_allow(
+    arguments: &Value,
+) -> Result<Vec<crate::policy::Permission>, Error> {
+    let Some(raw) = arguments.get("auto_allow") else {
+        return Ok(Vec::new());
+    };
+    let entries: Vec<DelegatedAutoAllowInput> = serde_json::from_value(raw.clone())
+        .map_err(|_| Error::tool("delegate auto_allow must be an array of {tool, args?} rules"))?;
+    if entries.len() > 16 {
+        return Err(Error::tool("delegate auto_allow exceeds 16 rules"));
+    }
+    let mut rules = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if entry.tool.trim().is_empty()
+            || matches!(entry.tool.as_str(), "delegate" | "escalate" | "send_message")
+        {
+            return Err(Error::tool("delegate auto_allow tool target is invalid"));
+        }
+        rules.push(crate::policy::Permission {
+            agent: None,
+            mode: None,
+            tool: Some(crate::policy::Matcher::Exact(entry.tool)),
+            args: entry.args,
+            action: crate::policy::Action::Allow,
+        });
+    }
+    if !rules.is_empty() {
+        let preview = crate::policy::DelegatedGrant {
+            grant_id: "preview".into(),
+            delegate_call_id: "preview".into(),
+            child_session_id: "preview".into(),
+            target_agent: "preview".into(),
+            target_mode: "preview".into(),
+            project_id: None,
+            parent_controller_id: 1,
+            parent_revision: 1,
+            rules: rules.clone(),
+            revoked: false,
+        };
+        crate::policy::validate_delegated_grant(&preview)
+            .map_err(|e| Error::tool_with_private("delegate auto_allow validation failed", e.to_string()))?;
+    }
+    Ok(rules)
+}
+
 pub(crate) async fn execute(
+    executor: Option<&dyn DelegateExecutor>,
+    arguments: &Value,
+    invocation: ToolContext,
+) -> Result<super::ToolOutput, Error> {
+    invocation
+        .ensure_admitted(None)
+        .and_then(|()| invocation.ensure_admitted_arguments(arguments))
+        .map_err(|e| e.into_runtime_error())?;
+    invocation
+        .begin_dispatch(None)
+        .map_err(|e| e.into_runtime_error())?;
+    execute_inner(executor, arguments, invocation).await
+}
+
+pub(crate) async fn execute_admitted(
+    executor: Option<&dyn DelegateExecutor>,
+    arguments: &Value,
+    invocation: ToolContext,
+) -> Result<super::ToolOutput, Error> {
+    execute_inner(executor, arguments, invocation).await
+}
+
+async fn execute_inner(
     executor: Option<&dyn DelegateExecutor>,
     arguments: &Value,
     invocation: ToolContext,
@@ -140,10 +252,6 @@ pub(crate) async fn execute(
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| Error::tool("delegate requires target"))?;
-    invocation
-        .ensure_admitted(None)
-        .and_then(|()| invocation.ensure_admitted_arguments(arguments))
-        .map_err(|e| e.into_runtime_error())?;
     let snapshot = invocation.state.snapshot();
     if matches!(
         snapshot.session_kind,
@@ -157,14 +265,14 @@ pub(crate) async fn execute(
             "only a root conversational Session may delegate",
         ));
     }
-    invocation
-        .begin_dispatch(None)
-        .map_err(|e| e.into_runtime_error())?;
     let action = arguments
         .get("action")
         .and_then(Value::as_str)
         .unwrap_or("start");
     if action != "start" {
+        if arguments.get("auto_allow").is_some() {
+            return Err(Error::tool("delegate auto_allow is valid only for action=start"));
+        }
         let child_id = arguments
             .get("child_id")
             .and_then(Value::as_str)
@@ -210,6 +318,7 @@ pub(crate) async fn execute(
         .map(|value| serde_json::from_value(value.clone()))
         .transpose()?
         .unwrap_or_default();
+    let _auto_allow = parse_auto_allow(arguments)?;
     let timeout_ms = arguments.get("timeout_ms").and_then(Value::as_u64);
     let executor = executor.ok_or_else(|| Error::tool("no child-session executor was supplied"))?;
     executor

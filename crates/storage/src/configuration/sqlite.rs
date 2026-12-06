@@ -1,7 +1,5 @@
 //! Targeted SQL CAS has the same owner isolation and tombstones as file storage.
-use super::{
-    Configuration, ConfigurationRecord, MAX_CONFIGURATION_BYTES, conflict, next, validate,
-};
+use super::{Configuration, ConfigurationRecord, conflict, next, validate};
 use crate::sqlite::{failure, open};
 use async_trait::async_trait;
 use microcrab_session::Error;
@@ -42,11 +40,16 @@ fn read(
     kind: &str,
     target: &str,
 ) -> Result<Option<ConfigurationRecord>, Error> {
-    let bytes:Option<Option<Vec<u8>>>=connection.query_row("SELECT CASE WHEN length(body)<=?4 THEN body ELSE NULL END FROM owner_configuration WHERE owner=?1 AND kind=?2 AND target=?3",params![owner,kind,target,(MAX_CONFIGURATION_BYTES+8192) as i64],|r|r.get(0)).optional().map_err(failure)?;
+    let bytes: Option<Vec<u8>> = connection
+        .query_row(
+            "SELECT body FROM owner_configuration WHERE owner=?1 AND kind=?2 AND target=?3",
+            params![owner, kind, target],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(failure)?;
     bytes
         .map(|bytes| {
-            let bytes = bytes
-                .ok_or_else(|| Error::config("configuration SQL record exceeds byte bound"))?;
             let record: ConfigurationRecord = serde_json::from_slice(&bytes)?;
             validate(&record.owner, &record.kind, &record.target, &record.value)?;
             if record.owner != owner

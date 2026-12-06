@@ -108,6 +108,11 @@ impl InvocationRedaction {
                 &self.redact_text(reason.as_str()),
             )
         });
+        diagnostic.user_reason = diagnostic.user_reason.as_ref().map(|reason| {
+            crate::observation::diagnostics::SafeDiagnosticReason::new(
+                &self.redact_text(reason.as_str()),
+            )
+        });
         diagnostic
     }
     pub(crate) fn redact_error(&self, error: Error) -> Error {
@@ -130,7 +135,7 @@ impl InvocationRedaction {
                 Ok(failure) => Error::ToolFailure(failure),
                 Err(error) => error,
             },
-            error => Error::Diagnostic(self.redact_diagnostic(error.tool_diagnostic())),
+            error => Error::diagnostic(self.redact_diagnostic(error.tool_diagnostic())),
         }
     }
     pub fn stream(&self) -> InvocationRedactionStream {

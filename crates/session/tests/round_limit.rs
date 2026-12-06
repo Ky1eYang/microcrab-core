@@ -122,6 +122,7 @@ struct Echo;
 impl Tool for Echo {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
+            attachment_types: Vec::new(),
             name: "echo".into(),
             description: "echo".into(),
             parameters: json!({"type":"object"}),
@@ -696,19 +697,6 @@ fn default_budget_and_legacy_outcome_decode_are_explicit() {
 }
 
 /// Answers one fixed response; used to drive a single consumption checkpoint.
-struct Fixed(Response);
-#[async_trait::async_trait]
-impl Client for Fixed {
-    async fn complete(
-        &self,
-        _: &Content,
-        _: &dyn Auditor,
-        _: &dyn microcrab_auditor::VariableView,
-        _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
-        Ok(self.0.clone())
-    }
-}
 fn checkpoint_builder(model: Arc<dyn Client>, limits: Limits) -> SessionBuilder {
     let runtime = Runtime::new(
         vec![ToolRegistration::External(Arc::new(Echo))],
@@ -722,88 +710,7 @@ fn checkpoint_builder(model: Arc<dyn Client>, limits: Limits) -> SessionBuilder 
 }
 
 #[tokio::test]
-async fn context_checkpoint_asks_before_effects_and_continue_grants_one_block() {
-    use microcrab_session::budget::ConfirmationKind;
-    let response = Response {
-        content: "x".repeat(200 * 1024),
-        tool_calls: vec![],
-        usage: Usage::default(),
-        provider_metadata: None,
-    };
-    let budget = 64 * 1024;
-    let (callback, mut asks) = questions();
-    let session = checkpoint_builder(
-        Arc::new(Fixed(response.clone())),
-        Limits {
-            max_context_bytes: budget,
-            ..Default::default()
-        },
-    )
-    .round_limit_callback(callback)
-    .build()
-    .unwrap();
-    let running = session.clone();
-    let turn = tokio::spawn(async move { running.submit("work").await });
-    let (request, reply) = question(&mut asks).await;
-    assert_eq!(request.kind, ConfirmationKind::ContextBytes);
-    assert!(
-        request.used > budget,
-        "required bytes must exceed the budget"
-    );
-    assert_eq!(
-        request.block,
-        (request.used - budget).max(1024 * 1024),
-        "one block covers the deficit and buys usable headroom"
-    );
-    reply.send(RoundLimitDecision::Continue).unwrap();
-    let outcome = turn.await.unwrap().unwrap();
-    assert_eq!(outcome.rounds, 1);
-    assert_eq!(outcome.content.len(), response.content.len());
-    // One agreed budget in both witnesses, raised by exactly the granted block.
-    assert_eq!(
-        session.state().limits.max_context_bytes,
-        budget + request.block
-    );
-    session.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn context_checkpoint_stop_keeps_a_recoverable_continuation() {
-    use microcrab_session::budget::ConfirmationKind;
-    let budget = 64 * 1024;
-    let (callback, mut asks) = questions();
-    let session = checkpoint_builder(
-        Arc::new(Fixed(Response {
-            content: "y".repeat(200 * 1024),
-            tool_calls: vec![],
-            usage: Usage::default(),
-            provider_metadata: None,
-        })),
-        Limits {
-            max_context_bytes: budget,
-            ..Default::default()
-        },
-    )
-    .round_limit_callback(callback)
-    .build()
-    .unwrap();
-    let running = session.clone();
-    let turn = tokio::spawn(async move { running.submit("work").await });
-    let (request, reply) = question(&mut asks).await;
-    assert_eq!(request.kind, ConfirmationKind::ContextBytes);
-    reply.send(RoundLimitDecision::Stop).unwrap();
-    let Err(Error::Limit(limit)) = turn.await.unwrap() else {
-        panic!("stop must keep the pre-effect limit rejection")
-    };
-    assert!(limit.is_pre_effect());
-    assert_eq!(session.state().limits.max_context_bytes, budget);
-    assert!(session.retry_ready());
-    session.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn tool_call_checkpoint_asks_before_dispatch_and_continue_runs_the_batch() {
-    use microcrab_session::budget::ConfirmationKind;
+async fn large_batch_and_response_cross_legacy_caps_without_prompt() {
     // One batch response, then a plain answer so the turn terminates.
     struct Batch {
         first: Response,
@@ -832,7 +739,7 @@ async fn tool_call_checkpoint_asks_before_dispatch_and_continue_runs_the_batch()
     let session = checkpoint_builder(
         Arc::new(Batch {
             first: Response {
-                content: "batch".into(),
+                content: "batch".repeat(200 * 1024),
                 tool_calls: vec![
                     ToolCall {
                         id: "echo-1".into(),
@@ -860,27 +767,20 @@ async fn tool_call_checkpoint_asks_before_dispatch_and_continue_runs_the_batch()
         }),
         Limits {
             max_tool_calls_per_round: 1,
+            max_context_bytes: 64 * 1024,
             ..Default::default()
         },
     )
     .round_limit_callback(callback)
     .build()
     .unwrap();
-    let running = session.clone();
-    let turn = tokio::spawn(async move { running.submit("work").await });
-    let (request, reply) = question(&mut asks).await;
-    assert_eq!(request.kind, ConfirmationKind::ToolCalls);
-    assert_eq!(request.used, 2);
-    assert_eq!(request.block, 1);
-    reply.send(RoundLimitDecision::Continue).unwrap();
-    let outcome = turn.await.unwrap().unwrap();
+    let outcome = session.submit("work").await.unwrap();
+    assert!(asks.try_recv().is_err());
+    assert!(session.context_measurement().unwrap().bytes > 64 * 1024);
+    assert!(!session.is_faulted());
     assert_eq!(outcome.content, "finished");
     assert_eq!(outcome.rounds, 2);
     let executions = session.executions().snapshot();
-    assert_eq!(
-        executions.len(),
-        2,
-        "both calls of the confirmed batch must run"
-    );
+    assert_eq!(executions.len(), 2, "both calls must run");
     session.close().await.unwrap();
 }

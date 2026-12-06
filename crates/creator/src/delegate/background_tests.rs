@@ -59,6 +59,7 @@ struct Source(mpsc::UnboundedSender<OutputWriter>);
 impl Tool for Source {
     fn definition(&self) -> microcrab_session::protocol::ToolDefinition {
         microcrab_session::protocol::ToolDefinition {
+            attachment_types: Vec::new(),
             name: "source".into(),
             description: "source fixture".into(),
             parameters: json!({"type":"object"}),
@@ -83,7 +84,6 @@ struct Factory {
 }
 fn agent() -> AgentInfo {
     AgentInfo {
-        tool_media_output_bytes: Default::default(),
         name: "review".into(),
         modes: vec![microcrab_agent_types::AgentMode {
             description: String::new(),

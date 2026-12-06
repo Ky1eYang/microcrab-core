@@ -45,7 +45,7 @@ impl SessionInner {
         &self,
         key: &DialogueAdmissionKey,
     ) -> Result<Option<DurableDialogueReply>, Error> {
-        let store = self.dialogue_reply_store.lock().await;
+        let store = self.communication.dialogue_reply_store.lock().await;
         let Some((store, identity)) = store.as_deref().zip(self.communication_identity()) else {
             return Ok(None);
         };
@@ -117,7 +117,7 @@ impl SessionInner {
         proof: DialogueReplyInvocation,
         request: DialogueReplyRequest,
     ) -> Result<DialogueReplyReceipt, Error> {
-        let store = self.dialogue_reply_store.lock().await;
+        let store = self.communication.dialogue_reply_store.lock().await;
         self.ensure_model_open()?;
         let store = store
             .as_deref()
@@ -152,8 +152,8 @@ impl SessionInner {
             is_final,
             at_ms: now_ms()?,
         };
-        // The canonical transition checks the open/final flag, revision and
-        // per-dialogue byte/chunk budgets before consuming the dispatch claim.
+        // The canonical transition checks finalization and the exact message and
+        // revision before consuming the dispatch claim.
         let expected = mutation
             .clone()
             .apply(Some(&record))
@@ -203,7 +203,7 @@ impl SessionInner {
 
     /// Called only after the Context and carrier consumption have acknowledged.
     pub(in crate::inner) async fn open_external_dialogues(&self) -> Result<(), Error> {
-        let store = self.dialogue_reply_store.lock().await;
+        let store = self.communication.dialogue_reply_store.lock().await;
         let Some((store, witness)) = store.as_deref().zip(self.state.live_dialogue_turn()) else {
             return Ok(());
         };
@@ -222,7 +222,7 @@ impl SessionInner {
         &self,
         reason: DialogueTerminalReason,
     ) -> Result<(), Error> {
-        let store = self.dialogue_reply_store.lock().await;
+        let store = self.communication.dialogue_reply_store.lock().await;
         let witness = self.state.live_dialogue_turn();
         self.state.update(|state| state.dialogue_turn_live = false);
         if let Some((store, witness)) = store.as_deref().zip(witness.as_ref()) {
@@ -235,7 +235,7 @@ impl SessionInner {
         &self,
         witness: Option<&DialogueTurnWitness>,
     ) -> Result<(), Error> {
-        let store = self.dialogue_reply_store.lock().await;
+        let store = self.communication.dialogue_reply_store.lock().await;
         if let Some((store, witness)) = store.as_deref().zip(witness) {
             // Recover never recreates a live Turn, emits a chunk, or overwrites a
             // terminal result. Historical evidence without reply ownership is inert.
@@ -245,7 +245,7 @@ impl SessionInner {
     }
 
     pub(in crate::inner) async fn release_dialogue_reply_store(&self) {
-        self.dialogue_reply_store.lock().await.take();
+        self.communication.dialogue_reply_store.lock().await.take();
     }
 }
 
@@ -367,7 +367,7 @@ fn uncertain(error: Error) -> Error {
     let mut diagnostic = error.tool_diagnostic();
     diagnostic.effects = EffectKnowledge::MayHaveOccurred;
     diagnostic.retryable = Some(false);
-    Error::Diagnostic(diagnostic)
+    Error::diagnostic(diagnostic)
 }
 
 fn now_ms() -> Result<u64, Error> {

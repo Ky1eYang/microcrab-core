@@ -51,7 +51,11 @@ pub trait ChildJournalFactory: Send + Sync {
     async fn open(&self, directory: &Path, session_id: &str) -> Result<CreatorJournal, Error>;
     /// A selected backend may supply durable consumption alongside its Journal.
     /// None preserves the embedding's explicit file/memory policy.
-    async fn usage(&self, _session_id: &str) -> Result<Option<UsageLedger>, Error> {
+    async fn usage(
+        &self,
+        _directory: &Path,
+        _session_id: &str,
+    ) -> Result<Option<UsageLedger>, Error> {
         Ok(None)
     }
 }
@@ -289,7 +293,7 @@ impl ChildFactory for NativeChildFactory {
         };
         registrations.extend(external.into_iter().map(ToolRegistration::External));
         registrations.extend([
-            ToolRegistration::Builtin(BuiltinTool::Expand),
+            ToolRegistration::Builtin(BuiltinTool::Reference),
             ToolRegistration::Builtin(BuiltinTool::Job),
             ToolRegistration::Builtin(BuiltinTool::Sleep),
             ToolRegistration::Builtin(BuiltinTool::SwitchMode),
@@ -309,7 +313,7 @@ impl ChildFactory for NativeChildFactory {
         let ledger_path = directory.clone();
         let disk = config.disk;
         let selected_ledger = match &config.journals {
-            Some(factory) => factory.usage(&id).await?,
+            Some(factory) => factory.usage(&directory, &id).await?,
             None => None,
         };
         let ledger = if let Some(ledger) = selected_ledger {
@@ -336,7 +340,7 @@ impl ChildFactory for NativeChildFactory {
                 None => Arc::new(NoopAuditor),
             },
         };
-        let auditor: Arc<dyn Auditor> = Arc::new(UsageAuditor::new(
+        let auditor: Arc<dyn Auditor> = Arc::new(UsageAuditor::new_child(
             ledger.clone(),
             config.aggregate.clone(),
             sink,

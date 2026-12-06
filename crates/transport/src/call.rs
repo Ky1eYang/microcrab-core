@@ -15,6 +15,7 @@ pub(crate) async fn intervene_request(
     cancellation: &CancellationToken,
     call_id: &str,
     request: String,
+    max_request_bytes: Option<u64>,
 ) -> Result<String, Error> {
     let injection = tokio::select! {
         biased;
@@ -28,7 +29,7 @@ pub(crate) async fn intervene_request(
                 round: content.round,
                 call_id: Some(call_id.to_owned()),
                 request_body: Some(request.as_str()),
-                max_request_bytes: Some(content.max_bytes),
+                max_request_bytes: max_request_bytes.and_then(|limit| usize::try_from(limit).ok()),
                 variables,
                 payload: HookPayload::None,
             },
@@ -36,11 +37,25 @@ pub(crate) async fn intervene_request(
     };
     match injection.request_body {
         Some(replacement) => {
-            crate::validate_request_rewrite(&request, &replacement, content.max_bytes)?;
+            crate::validate_request_rewrite(&request, &replacement)?;
             Ok(replacement)
         }
         None => Ok(request),
     }
+}
+
+/// The HTTP adapters send this exact UTF-8 string as the body. Check it before
+/// starting the sent-request audit or handing any bytes to the HTTP client.
+pub(crate) fn check_request_size(body: &str, budget: Option<u64>) -> Result<(), Error> {
+    let required = body.len() as u64;
+    if let Some(budget) = budget.filter(|&budget| required > budget) {
+        return Err(Error::RequestTooLarge {
+            required,
+            budget,
+            sent: false,
+        });
+    }
+    Ok(())
 }
 
 fn observer_enabled(auditor: &dyn Auditor) -> bool {

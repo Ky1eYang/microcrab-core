@@ -104,6 +104,7 @@ struct Producer(Arc<Owner>);
 impl Tool for Producer {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
+            attachment_types: Vec::new(),
             name: "observe_catalog".into(),
             description: "Input-driven native producer".into(),
             parameters: json!({"type":"object"}),

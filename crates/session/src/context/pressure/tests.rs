@@ -40,6 +40,7 @@ fn fixture(version: u8) -> Context {
     let mut context = Context::with_frozen_tools(
         "Frozen SYSTEM\n  unchanged".into(),
         vec![ToolDefinition {
+            attachment_types: Vec::new(),
             name: "echo".into(),
             description: "Frozen tool".into(),
             parameters: nested.clone(),

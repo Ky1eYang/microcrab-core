@@ -37,8 +37,6 @@ fn runtime() -> Runtime {
 async fn compact_checkpoint_reopen_and_recover_preserve_pending_until_one_valid_request() {
     let client = Arc::new(Capture::default());
     let original = Session::builder_arc(client.clone(), runtime())
-        // The Context budget is the only content bound left, so an oversized
-        // submission must be rejected against it rather than a per-input cap.
         .limits(Limits {
             max_context_bytes: 1024 * 1024,
             ..Limits::default()
@@ -55,20 +53,36 @@ async fn compact_checkpoint_reopen_and_recover_preserve_pending_until_one_valid_
         .compact("second summary", json!({"phase":2}))
         .await
         .unwrap();
-    let pending = original.checkpoint().await.unwrap();
+    let mut pending = original.checkpoint().await.unwrap();
     assert_eq!(pending.state.epoch_id, 0);
     assert_eq!(pending.context.epoch, 0);
     assert!(pending.context.pending_epoch);
     assert!(client.0.lock().unwrap().is_empty());
     original.close().await.unwrap();
 
+    pending.context.max_bytes = 2 * 1024 * 1024;
+    let encoded = serde_json::to_vec(&pending).unwrap();
+    let pending =
+        serde_json::from_slice::<microcrab_session::runtime::journal::Recover>(&encoded).unwrap();
+    pending.validate().unwrap();
+    assert_eq!(serde_json::to_vec(&pending).unwrap(), encoded);
     let reopened = Session::restore(
-        Session::builder_arc(client.clone(), runtime()).audit_sender(sender),
+        Session::builder_arc(client.clone(), runtime())
+            .audit_sender(sender)
+            .limits(Limits {
+                max_context_bytes: 512 * 1024,
+                ..Limits::default()
+            }),
         pending.clone(),
     )
     .await
     .unwrap();
     reopened.start().await.unwrap();
+    assert_eq!(
+        reopened.context_snapshot().unwrap().max_bytes,
+        2 * 1024 * 1024
+    );
+    assert_eq!(reopened.state().limits.max_context_bytes, 1024 * 1024);
     let restored = audit.try_recv().unwrap();
     assert_eq!(restored.event, Moment::SessionRestored);
     assert_eq!(restored.epoch, 0);
@@ -77,11 +91,7 @@ async fn compact_checkpoint_reopen_and_recover_preserve_pending_until_one_valid_
     assert_eq!(audit.try_recv().unwrap().event, Moment::SessionRestored);
     assert!(audit.try_recv().is_err());
 
-    for input in [
-        SessionInput::text(" "),
-        SessionInput::text("bad\0input"),
-        SessionInput::text("x".repeat(2_000_000)),
-    ] {
+    for input in [SessionInput::text(" "), SessionInput::text("bad\0input")] {
         assert!(reopened.submit(input).await.is_err());
         let saved = reopened.checkpoint().await.unwrap();
         assert_eq!(saved.state.epoch_id, 0);
@@ -90,13 +100,11 @@ async fn compact_checkpoint_reopen_and_recover_preserve_pending_until_one_valid_
     }
     let mut invalid = SessionInput::text("reserved variable");
     invalid.variables.set.insert("session".into(), json!({}));
-    assert!(reopened.submit(invalid).await.is_err());
-    let mut oversized_variables = SessionInput::text("oversized variables");
-    oversized_variables
-        .variables
-        .set
-        .insert("large".into(), json!("x".repeat(3_000_000)));
-    assert!(reopened.submit(oversized_variables).await.is_err());
+    assert!(matches!(
+        reopened.submit(invalid).await,
+        Err(Error::Config(_))
+    ));
+    assert!(reopened.checkpoint().await.unwrap().context.pending_epoch);
     assert!(client.0.lock().unwrap().is_empty());
     assert!(audit.try_recv().is_err());
     reopened.submit("valid next request").await.unwrap();
@@ -146,43 +154,50 @@ async fn compact_checkpoint_reopen_and_recover_preserve_pending_until_one_valid_
 }
 
 #[tokio::test]
-async fn full_context_and_variable_budget_rejections_leave_pending_admission_reusable() {
+async fn invalid_variable_change_leaves_pending_epoch_and_large_valid_change_materializes_it() {
     let client = Arc::new(Capture::default());
-    let baseline = Session::builder(Capture::default(), runtime())
-        .build()
-        .unwrap();
-    baseline.start().await.unwrap();
-    baseline.compact("summary", json!({})).await.unwrap();
-    let budget = baseline.context_measurement().unwrap().bytes + 2048;
-    baseline.close().await.unwrap();
-    let limits = microcrab_session::Limits {
-        max_context_bytes: budget,
-        ..Default::default()
-    };
+    let legacy_limit = 1024 * 1024;
     let session = Session::builder_arc(client.clone(), runtime())
-        .limits(limits)
+        .limits(Limits {
+            max_context_bytes: legacy_limit,
+            ..Default::default()
+        })
         .build()
         .unwrap();
     session.start().await.unwrap();
     session.compact("summary", json!({})).await.unwrap();
     let before = serde_json::to_value(session.checkpoint().await.unwrap()).unwrap();
+    let mut invalid = SessionInput::text("overlapping variable change");
+    invalid.variables.set.insert("large".into(), json!(true));
+    invalid.variables.remove.push("large".into());
     assert!(matches!(
-        session.submit("x".repeat(budget * 2)).await,
-        Err(Error::Limit(_))
+        session.submit(invalid).await,
+        Err(Error::Config(_))
     ));
-    let mut input = SessionInput::text("large custom variable");
-    input
-        .variables
-        .set
-        .insert("large".into(), json!("x".repeat(budget * 2)));
-    assert!(matches!(session.submit(input).await, Err(Error::Limit(_))));
     assert_eq!(
         serde_json::to_value(session.checkpoint().await.unwrap()).unwrap(),
         before
     );
     assert!(client.0.lock().unwrap().is_empty());
-    session.submit("valid").await.unwrap();
+
+    let large = json!("x".repeat(2 * legacy_limit + 1));
+    let mut input = SessionInput::text("large custom variable");
+    input.variables.set.insert("large".into(), large.clone());
+    session.submit(input).await.unwrap();
     assert_eq!(session.state().epoch_id, 1);
+    assert!(session.context_measurement().unwrap().bytes > legacy_limit);
+    assert_eq!(session.state_handle().extract("large"), Some(large.clone()));
+    let mut model_state = json!({});
+    {
+        let requests = client.0.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        for item in &requests[0].items {
+            if let ContentItem::State(frame) = item {
+                microcrab_transport::apply_state_patch(&mut model_state, frame).unwrap();
+            }
+        }
+    }
+    assert_eq!(model_state["large"], large);
     session.close().await.unwrap();
 }
 

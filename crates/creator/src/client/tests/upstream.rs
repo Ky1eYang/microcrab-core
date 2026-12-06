@@ -78,12 +78,12 @@ fn incomplete_client(endpoint: String, protocol: Protocol) -> RetryingClient {
             model: "fixture".into(),
             api_key: None,
             timeout_ms: 200,
-            max_response_bytes: 4096,
+            max_request_bytes: None,
+            headers: Default::default(),
         },
         RetryPolicy {
             attempts: 6,
             backoff_ms: 0,
-            deadline_ms: 200,
         },
     )
     .unwrap()
@@ -167,7 +167,8 @@ async fn incomplete_success_bodies_keep_network_errors_for_all_protocols() {
                 model: "fixture".into(),
                 api_key: None,
                 timeout_ms: 200,
-                max_response_bytes: 4096,
+                max_request_bytes: None,
+                headers: Default::default(),
             })
             .unwrap();
             let result = client
@@ -251,12 +252,12 @@ fn protocol_client(endpoint: String, protocol: Protocol) -> RetryingClient {
             model: "fixture".into(),
             api_key: None,
             timeout_ms: 1000,
-            max_response_bytes: 4096,
+            max_request_bytes: None,
+            headers: Default::default(),
         },
         RetryPolicy {
             attempts: 6,
             backoff_ms: 0,
-            deadline_ms: 1000,
         },
     )
     .unwrap()

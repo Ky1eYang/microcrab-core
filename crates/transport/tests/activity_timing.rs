@@ -146,7 +146,8 @@ async fn complete(
         model: "test".into(),
         api_key: None,
         timeout_ms: 5000,
-        max_response_bytes: 65536,
+        max_request_bytes: None,
+        headers: Default::default(),
     })
     .unwrap();
     let client = if observer {

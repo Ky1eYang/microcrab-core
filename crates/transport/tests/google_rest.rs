@@ -27,6 +27,7 @@ fn content() -> Content {
             }],
         }],
         tools: vec![ToolDefinition {
+            attachment_types: Vec::new(),
             name: "lookup".into(),
             description: "Lookup a value".into(),
             parameters: json!({"type":"object","properties":{"city":{"type":"string"},"system_instruction":{"type":"string"}},"required":["city"],"additionalProperties":false}),
@@ -231,7 +232,7 @@ async fn real_google_round_trip_has_single_canonical_system_tools_config_and_fun
         model: "models/gemini-test".into(),
         api_key: Some("synthetic-key".into()),
         timeout_ms: 5000,
-        max_response_bytes: 65536,
+        max_request_bytes: None,
     })
     .unwrap();
     let mut content = content();
@@ -345,7 +346,7 @@ async fn full_sse_audit_and_native_signed_tail_survive_a_restored_continuation()
         model: "gemini-test".into(),
         api_key: None,
         timeout_ms: 5000,
-        max_response_bytes: 65536,
+        max_request_bytes: None,
     })
     .unwrap();
     let (audit_sender, mut audit_receiver) = tokio::sync::mpsc::unbounded_channel();
@@ -461,7 +462,7 @@ async fn interrupted_sse_audit_keeps_the_received_prefix_and_marks_it_partial() 
         model: "gemini-test".into(),
         api_key: None,
         timeout_ms: 5000,
-        max_response_bytes: 65536,
+        max_request_bytes: None,
     })
     .unwrap();
     let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
@@ -510,7 +511,7 @@ async fn duplicate_protobuf_alias_rewrite_is_rejected_before_any_http_effect() {
         model: "gemini-test".into(),
         api_key: None,
         timeout_ms: 1000,
-        max_response_bytes: 65536,
+        max_request_bytes: None,
     })
     .unwrap();
     let result = client

@@ -40,14 +40,14 @@ fn current_mode_targeted_child_and_return_gates_are_independent_of_inspection() 
     assert!(child.inner.require_derivation().is_err());
     assert!(child.inner.require_user_input(false).is_err());
     assert!(child.inner.require_user_input(true).is_ok());
-    *child.inner.parent_relationship.lock().unwrap() = Some(crate::DelegationRelationship {
+    *child.inner.delegation.parent_relationship.lock().unwrap() = Some(crate::DelegationRelationship {
         parent_session_id: root.process_control().session_id().into(),
         parent_execution_id: crate::runtime::execution::ExecutionId(1),
         issuer_epoch: 0,
         target: "agent".into(),
         mode: "both".into(),
     });
-    root.inner.delegated_children.lock().unwrap().insert(
+    root.inner.delegation.children.lock().unwrap().insert(
         child.process_control().session_id().into(),
         crate::inner::delegation::ChildRecord {
             target: "agent".into(),
@@ -110,7 +110,7 @@ async fn recovery_keeps_exact_identity_legacy_stays_absent_and_fork_is_fresh() {
     legacy
         .context
         .tools
-        .retain(|tool| !matches!(tool.name.as_str(), "send_message" | "escalate"));
+        .retain(|tool| !matches!(tool.name.as_str(), "send_message" | "report"));
     let historical = serde_json::to_vec(&legacy.context).unwrap();
     let legacy = crate::Session::restore(builder(), legacy).await.unwrap();
     assert!(legacy.communication_identity().is_none());

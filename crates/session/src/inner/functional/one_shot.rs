@@ -100,13 +100,14 @@ impl OneShotExecutor for SessionOneShot {
         let _cancel = CancelOnDrop(token.clone());
         let completion = self.children.register(token.clone()).await?;
         let output_tokens = request.max_output_tokens;
+        let max_context_bytes = request.max_bytes;
         // A dropped review waiter cancels its operation, while this worker retains
         // actual Context/State and observation until acknowledged cleanup completes.
         let prompt_config = self.prompt_config.clone();
         tokio::spawn(async move {
             let runtime = Runtime::new(vec![], Arc::new(crate::runtime::tool::DenyAll))?;
             let limits = Limits {
-                max_context_bytes: context.max_bytes(),
+                max_context_bytes,
                 max_output_tokens: output_tokens,
                 ..Limits::default()
             };

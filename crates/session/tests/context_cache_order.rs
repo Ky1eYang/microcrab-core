@@ -21,6 +21,7 @@ fn context() -> Context {
     Context::new(
         "Frozen system\n  unchanged".into(),
         vec![ToolDefinition {
+            attachment_types: Vec::new(),
             name: "echo".into(),
             description: "Frozen tool".into(),
             parameters: schema(),

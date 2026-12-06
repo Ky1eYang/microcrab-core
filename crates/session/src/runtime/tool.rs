@@ -4,13 +4,12 @@ mod catalog;
 mod context;
 pub mod delegate;
 mod dialogue_reply;
-pub mod expand;
 pub(crate) mod injection;
-mod messaging;
+pub(crate) mod messaging;
+pub mod reference;
 pub(crate) mod secret;
 pub mod sleep;
 pub(crate) mod switch_mode;
-pub(crate) mod view_image;
 pub use authorization::{AllowTools, DenyAll};
 pub(crate) use catalog::ToolRegistry;
 pub use dialogue_reply::{
@@ -39,6 +38,7 @@ pub struct ToolContext {
     pub(crate) observation_interrupt: Option<CancellationToken>,
     pub call_id: String,
     pub tool: String,
+    pub(crate) tool_description: Option<String>,
     pub session_id: String,
     pub agent: String,
     pub mode: Option<String>,
@@ -50,12 +50,8 @@ pub struct ToolContext {
     pub execution_progress: Option<super::execution::ExecutionProgress>,
     resolved_arguments: Option<Arc<secret::ResolvedArguments>>,
     pub(crate) literal_mask: injection::LiteralMask,
-    pub(crate) redirect_destination: Option<crate::state::access::RedirectDestination>,
+    pub(crate) redirect_destination: Option<crate::state::reference::ReferenceRedirectDestination>,
     pub(crate) file_version_policy_arguments: Option<Arc<Value>>,
-    pub(crate) image_source: Option<Arc<view_image::Source>>,
-    pub(crate) image_approval_preview: Option<view_image::ApprovalPreview>,
-    pub(crate) image_https: Option<Arc<std::sync::Mutex<Option<view_image::PendingHttps>>>>,
-    pub(crate) image_model: Option<Arc<dyn crate::Client>>,
     redaction: super::execution::InvocationRedaction,
     cache_scope: Option<super::cache::Scope>,
     cache_collector: Arc<super::cache::Collector>,
@@ -89,12 +85,6 @@ pub trait Tool: Send + Sync {
     fn uses_literal_sources(&self) -> bool {
         false
     }
-    /// Trusted registered implementation's maximum encoded image output.
-    /// Text tools keep zero. This declaration grants no Host or path permission.
-    fn media_output_bytes(&self) -> usize {
-        0
-    }
-
     /// Registered component identity binds admission to the actual implementation.
     fn component_identity(&self) -> Option<&str> {
         None
@@ -103,6 +93,18 @@ pub trait Tool: Send + Sync {
     #[cfg(feature = "wasm")]
     fn file_version_host(&self) -> Option<&dyn microcrab_host_api::Host> {
         None
+    }
+    #[cfg(feature = "wasm")]
+    fn presents_file_hashes(&self) -> bool {
+        false
+    }
+    #[cfg(feature = "wasm")]
+    async fn bind_file_version_arguments(
+        &self,
+        _invocation: &ToolContext,
+        _authored: &Value,
+    ) -> Result<Option<Value>, Error> {
+        Ok(None)
     }
     /// Component lifecycle identity is independent of any advertised tool name.
     #[cfg(feature = "wasm")]
@@ -136,11 +138,11 @@ pub enum BuiltinTool {
     Delegate,
     Job,
     Sleep,
-    Expand,
+    Reference,
     SwitchMode,
     SendMessage,
-    Escalate,
-    ViewImage,
+    Report,
+    LegacyEscalate,
 }
 
 impl BuiltinTool {
@@ -149,11 +151,11 @@ impl BuiltinTool {
             "delegate" => Some(Self::Delegate),
             "job" => Some(Self::Job),
             "sleep" => Some(Self::Sleep),
-            "expand" => Some(Self::Expand),
+            reference::NAME => Some(Self::Reference),
             "switch_mode" => Some(Self::SwitchMode),
             "send_message" => Some(Self::SendMessage),
-            "escalate" => Some(Self::Escalate),
-            view_image::NAME => Some(Self::ViewImage),
+            "report" => Some(Self::Report),
+            "escalate" => Some(Self::LegacyEscalate),
             _ => None,
         }
     }
@@ -163,11 +165,11 @@ impl BuiltinTool {
             Self::Delegate => delegate::Delegate.definition(),
             Self::Job => super::execution::job::Job.definition(),
             Self::Sleep => sleep::Sleep.definition(),
-            Self::Expand => expand::Expand.definition(),
+            Self::Reference => reference::Reference::definition(),
             Self::SwitchMode => switch_mode::SwitchMode::definition(),
             Self::SendMessage => messaging::SendMessage.definition(),
-            Self::Escalate => messaging::Escalate.definition(),
-            Self::ViewImage => view_image::ViewImage.definition(),
+            Self::Report => messaging::Report { frozen: false }.definition(),
+            Self::LegacyEscalate => messaging::Report { frozen: true }.definition(),
         }
     }
 
@@ -176,11 +178,11 @@ impl BuiltinTool {
             Self::Delegate => Arc::new(delegate::Delegate),
             Self::Job => Arc::new(super::execution::job::Job),
             Self::Sleep => Arc::new(sleep::Sleep),
-            Self::Expand => Arc::new(expand::Expand),
+            Self::Reference => Arc::new(reference::Reference),
             Self::SwitchMode => Arc::new(switch_mode::SwitchMode),
             Self::SendMessage => Arc::new(messaging::SendMessage),
-            Self::Escalate => Arc::new(messaging::Escalate),
-            Self::ViewImage => Arc::new(view_image::ViewImage),
+            Self::Report => Arc::new(messaging::Report { frozen: false }),
+            Self::LegacyEscalate => Arc::new(messaging::Report { frozen: true }),
         }
     }
 }
@@ -210,9 +212,12 @@ impl ToolRegistration {
 pub(crate) fn short_model_refs(definitions: &[ToolDefinition]) -> bool {
     definitions.iter().any(|tool| {
         tool.name == "read"
-            && tool
+            && (tool
                 .description
                 .starts_with("Read text with scoped file version references (fv_).")
+                || tool
+                    .description
+                    .starts_with("Read UTF-8 text with a short SHA-256 file_hash"))
     })
 }
 
@@ -220,8 +225,8 @@ pub(crate) fn short_model_refs(definitions: &[ToolDefinition]) -> bool {
 pub fn builtin_tools() -> [ToolRegistration; 5] {
     [
         ToolRegistration::Builtin(BuiltinTool::Delegate),
-        ToolRegistration::Builtin(BuiltinTool::Expand),
         ToolRegistration::Builtin(BuiltinTool::Job),
+        ToolRegistration::Builtin(BuiltinTool::Reference),
         ToolRegistration::Builtin(BuiltinTool::Sleep),
         ToolRegistration::Builtin(BuiltinTool::SwitchMode),
     ]

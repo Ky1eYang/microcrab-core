@@ -1,11 +1,15 @@
-//! Pre-permission expansion of model-visible custom variables.
+//! Pre-permission expansion of model-visible custom variables and mounted References.
 //! Inserted values are literal data. This pass never reads Secret plaintext.
 use crate::Error;
+use crate::state::reference::{ReferenceContent, ReferencePayload};
 use crate::state::variables::{InjectionKey, InjectionView};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::future::Future;
+use std::pin::Pin;
+use tokio_util::sync::CancellationToken;
 
-const MAX_RESOLVED_ARGUMENT_BYTES: usize = 1024 * 1024;
 const MAX_ARGUMENT_DEPTH: usize = 128;
 const MAX_POINTER_BYTES: usize = 512;
 const MAX_POINTER_SEGMENTS: usize = 32;
@@ -55,6 +59,10 @@ enum Conversion {
     String,
     Number,
     Boolean,
+    Text,
+    Base64,
+    DataUrl,
+    Json,
 }
 impl Conversion {
     fn name(self) -> &'static str {
@@ -63,45 +71,84 @@ impl Conversion {
             Self::String => "string",
             Self::Number => "number",
             Self::Boolean => "boolean",
+            Self::Text => "text",
+            Self::Base64 => "base64",
+            Self::DataUrl => "data_url",
+            Self::Json => "json",
         }
     }
+
+    fn embeddable(self) -> bool {
+        !matches!(self, Self::Native | Self::Json)
+    }
+}
+
+enum PlaceholderKind<'a> {
+    Var {
+        key: &'a str,
+    },
+    Ref {
+        id: &'a str,
+    },
 }
 
 struct Placeholder<'a> {
     end: usize,
-    key: &'a str,
+    kind: PlaceholderKind<'a>,
     pointer: &'a str,
     conversion: Conversion,
 }
 
-/// Expand `{{var:...}}` placeholders once. The returned mask marks inserted data so
-/// the later Secret pass cannot treat that data as another template.
+impl<'a> Placeholder<'a> {
+    fn key_or_id(&self) -> &'a str {
+        match self.kind {
+            PlaceholderKind::Var { key } => key,
+            PlaceholderKind::Ref { id } => id,
+        }
+    }
+}
+
+/// Expand `{{var:...}}` placeholders synchronously. Used by unit tests and pure variable callers.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn expand_visible(
     arguments: &Value,
     view: &InjectionView,
-    max_context_bytes: usize,
+    _max_context_bytes: usize,
 ) -> Result<(Value, LiteralMask), Error> {
-    if !has_visible_reference(arguments) {
+    if !has_prefix(arguments, "{{var:") {
         return Ok((arguments.clone(), LiteralMask::default()));
     }
-    let max_bytes = max_context_bytes.min(MAX_RESOLVED_ARGUMENT_BYTES);
-    if serde_json::to_vec(arguments)?.len() > max_bytes {
-        return Err(budget_error());
-    }
     let mut mask = LiteralMask::default();
-    let mut remaining = max_bytes;
-    let expanded = visit(arguments, view, &mut mask, &mut remaining, max_bytes, "", 0)?;
-    if serde_json::to_vec(&expanded)?.len() > max_bytes {
-        return Err(budget_error());
-    }
+    let expanded = visit_sync(arguments, view, &mut mask, "", 0)?;
     Ok((expanded, mask))
 }
 
-fn has_visible_reference(value: &Value) -> bool {
+/// Expand `{{var:...}}` and `{{ref:...}}` placeholders once before permission/dispatch.
+/// Inserted data is marked in `LiteralMask` and never re-scanned for Secret placeholders.
+pub(crate) async fn expand_dispatch(
+    arguments: &Value,
+    state: &crate::State,
+    legacy_max_context_bytes: usize,
+    cancel: &CancellationToken,
+) -> Result<(Value, LiteralMask), Error> {
+    if !has_prefix(arguments, "{{ref:") {
+        if !has_prefix(arguments, "{{var:") {
+            return Ok((arguments.clone(), LiteralMask::default()));
+        }
+        return expand_visible(arguments, &state.injection_view(), legacy_max_context_bytes);
+    }
+    let view = state.injection_view();
+    let mut cache: HashMap<String, ReferenceContent> = HashMap::new();
+    let mut mask = LiteralMask::default();
+    let expanded = visit_async(arguments, &view, state, &mut cache, cancel, &mut mask, "", 0).await?;
+    Ok((expanded, mask))
+}
+
+fn has_prefix(value: &Value, needle: &str) -> bool {
     let mut pending = vec![value];
     while let Some(value) = pending.pop() {
         match value {
-            Value::String(text) if text.contains("{{var:") => return true,
+            Value::String(text) if text.contains(needle) => return true,
             Value::Array(items) => pending.extend(items),
             Value::Object(fields) => pending.extend(fields.values()),
             _ => {}
@@ -110,29 +157,25 @@ fn has_visible_reference(value: &Value) -> bool {
     false
 }
 
-fn visit(
+fn visit_sync(
     value: &Value,
     view: &InjectionView,
     mask: &mut LiteralMask,
-    remaining: &mut usize,
-    max_bytes: usize,
     pointer: &str,
     depth: usize,
 ) -> Result<Value, Error> {
     if depth > MAX_ARGUMENT_DEPTH {
-        return Err(budget_error());
+        return Err(depth_error());
     }
     match value {
-        Value::String(text) => expand_string(text, view, mask, remaining, max_bytes, pointer),
+        Value::String(text) => expand_string_sync(text, view, mask, pointer),
         Value::Array(items) => {
             let mut expanded = Vec::with_capacity(items.len());
             for (index, item) in items.iter().enumerate() {
-                expanded.push(visit(
+                expanded.push(visit_sync(
                     item,
                     view,
                     mask,
-                    remaining,
-                    max_bytes,
                     &join(pointer, &index.to_string()),
                     depth + 1,
                 )?);
@@ -144,12 +187,10 @@ fn visit(
             for (key, item) in fields {
                 expanded.insert(
                     key.clone(),
-                    visit(
+                    visit_sync(
                         item,
                         view,
                         mask,
-                        remaining,
-                        max_bytes,
                         &join(pointer, &escape_pointer(key)),
                         depth + 1,
                     )?,
@@ -161,61 +202,164 @@ fn visit(
     }
 }
 
-fn expand_string(
+#[expect(clippy::too_many_arguments)]
+fn visit_async<'a>(
+    value: &'a Value,
+    view: &'a InjectionView,
+    state: &'a crate::State,
+    cache: &'a mut HashMap<String, ReferenceContent>,
+    cancel: &'a CancellationToken,
+    mask: &'a mut LiteralMask,
+    pointer: &'a str,
+    depth: usize,
+) -> Pin<Box<dyn Future<Output = Result<Value, Error>> + Send + 'a>> {
+    Box::pin(async move {
+        if depth > MAX_ARGUMENT_DEPTH {
+            return Err(depth_error());
+        }
+        match value {
+            Value::String(text) => {
+                expand_string_async(text, view, state, cache, cancel, mask, pointer).await
+            }
+            Value::Array(items) => {
+                let mut expanded = Vec::with_capacity(items.len());
+                for (index, item) in items.iter().enumerate() {
+                    let child_ptr = join(pointer, &index.to_string());
+                    expanded.push(
+                        visit_async(item, view, state, cache, cancel, mask, &child_ptr, depth + 1)
+                            .await?,
+                    );
+                }
+                Ok(Value::Array(expanded))
+            }
+            Value::Object(fields) => {
+                let mut expanded = Map::new();
+                for (key, item) in fields {
+                    let child_ptr = join(pointer, &escape_pointer(key));
+                    expanded.insert(
+                        key.clone(),
+                        visit_async(item, view, state, cache, cancel, mask, &child_ptr, depth + 1)
+                            .await?,
+                    );
+                }
+                Ok(Value::Object(expanded))
+            }
+            _ => Ok(value.clone()),
+        }
+    })
+}
+
+fn expand_string_sync(
     text: &str,
     view: &InjectionView,
     mask: &mut LiteralMask,
-    remaining: &mut usize,
-    max_bytes: usize,
     pointer: &str,
 ) -> Result<Value, Error> {
-    let found = placeholders(text)?;
+    let found = placeholders(text, false)?;
     if found.is_empty() {
-        charge(remaining, text.len())?;
         return Ok(Value::String(text.to_owned()));
     }
     if found.len() == 1 && found[0].0 == 0 && found[0].1.end == text.len() {
         let placeholder = &found[0].1;
-        let value = converted_value(view, placeholder)?;
+        let value = converted_var_value(view, placeholder)?;
         mask.insert_node(pointer);
-        charge(remaining, serde_json::to_vec(&value)?.len())?;
         return Ok(value);
     }
     let mut result = String::new();
     let mut consumed = 0;
     for (start, placeholder) in found {
-        if placeholder.conversion == Conversion::Native {
+        if !placeholder.conversion.embeddable() {
             return Err(Error::tool_dynamic(format!(
                 "placeholder {} must be the entire value or use an explicit string, number, or boolean conversion",
                 display_ref(&placeholder)
             )));
         }
-        append(&mut result, &text[consumed..start], max_bytes)?;
-        let converted = converted_value(view, &placeholder)?;
+        result.push_str(&text[consumed..start]);
+        let converted = converted_var_value(view, &placeholder)?;
         let inserted = embed_text(&converted, &placeholder)?;
-        let range = (result.len(), result.len() + inserted.len());
-        append(&mut result, &inserted, max_bytes)?;
-        mask.insert_range(pointer, range);
+        let from = result.len();
+        result.push_str(&inserted);
+        mask.insert_range(pointer, (from, result.len()));
         consumed = start + placeholder.end;
     }
-    append(&mut result, &text[consumed..], max_bytes)?;
-    charge(remaining, result.len())?;
+    result.push_str(&text[consumed..]);
     Ok(Value::String(result))
 }
 
-fn placeholders(text: &str) -> Result<Vec<(usize, Placeholder<'_>)>, Error> {
+async fn expand_string_async(
+    text: &str,
+    view: &InjectionView,
+    state: &crate::State,
+    cache: &mut HashMap<String, ReferenceContent>,
+    cancel: &CancellationToken,
+    mask: &mut LiteralMask,
+    pointer: &str,
+) -> Result<Value, Error> {
+    let found = placeholders(text, true)?;
+    if found.is_empty() {
+        return Ok(Value::String(text.to_owned()));
+    }
+    if found.len() == 1 && found[0].0 == 0 && found[0].1.end == text.len() {
+        let placeholder = &found[0].1;
+        let value = match placeholder.kind {
+            PlaceholderKind::Var { .. } => converted_var_value(view, placeholder)?,
+            PlaceholderKind::Ref { id } => {
+                converted_ref_value(state, cache, cancel, id, placeholder).await?
+            }
+        };
+        mask.insert_node(pointer);
+        return Ok(value);
+    }
+    let mut result = String::new();
+    let mut consumed = 0;
+    for (start, placeholder) in found {
+        if !placeholder.conversion.embeddable() {
+            return Err(Error::tool_dynamic(format!(
+                "placeholder {} must be the entire value or use an explicit string, number, boolean, text, base64, or data_url conversion",
+                display_ref(&placeholder)
+            )));
+        }
+        result.push_str(&text[consumed..start]);
+        let converted = match placeholder.kind {
+            PlaceholderKind::Var { .. } => converted_var_value(view, &placeholder)?,
+            PlaceholderKind::Ref { id } => {
+                converted_ref_value(state, cache, cancel, id, &placeholder).await?
+            }
+        };
+        let inserted = embed_text(&converted, &placeholder)?;
+        let from = result.len();
+        result.push_str(&inserted);
+        mask.insert_range(pointer, (from, result.len()));
+        consumed = start + placeholder.end;
+    }
+    result.push_str(&text[consumed..]);
+    Ok(Value::String(result))
+}
+
+fn placeholders(text: &str, include_refs: bool) -> Result<Vec<(usize, Placeholder<'_>)>, Error> {
     let mut found = Vec::new();
     let mut offset = 0;
-    while let Some(relative) = text[offset..].find("{{var:") {
-        let start = offset + relative;
-        let placeholder = parse_placeholder(&text[start..]).map_err(|_| invalid_placeholder())?;
+    // Scan once even when only one placeholder kind occurs. Start at each brace
+    // so a literal brace immediately before a placeholder is preserved.
+    for (start, _) in text.match_indices('{') {
+        if start < offset {
+            continue;
+        }
+        let candidate = &text[start..];
+        let placeholder = if candidate.starts_with("{{var:") {
+            parse_var_placeholder(candidate).map_err(|_| invalid_placeholder())?
+        } else if include_refs && candidate.starts_with("{{ref:") {
+            parse_ref_placeholder(candidate).map_err(|_| invalid_ref_placeholder())?
+        } else {
+            continue;
+        };
+        offset = start + placeholder.end;
         found.push((start, placeholder));
-        offset = start + found.last().expect("just pushed").1.end;
     }
     Ok(found)
 }
 
-fn parse_placeholder(text: &str) -> Result<Placeholder<'_>, ()> {
+fn parse_var_placeholder(text: &str) -> Result<Placeholder<'_>, ()> {
     let body = text.strip_prefix("{{var:").ok_or(())?;
     let window = body.len().min(MAX_PLACEHOLDER_BYTES);
     let end = body.as_bytes()[..window]
@@ -223,7 +367,7 @@ fn parse_placeholder(text: &str) -> Result<Placeholder<'_>, ()> {
         .position(|pair| pair == b"}}")
         .ok_or(())?;
     let inner = &body[..end];
-    let (conversion, rest) = conversion_prefix(inner);
+    let (conversion, rest) = var_conversion_prefix(inner);
     let key_len = key_prefix_len(rest);
     let key = &rest[..key_len];
     if !microcrab_protocol::valid_secret_key(key) {
@@ -239,7 +383,41 @@ fn parse_placeholder(text: &str) -> Result<Placeholder<'_>, ()> {
     }
     Ok(Placeholder {
         end: "{{var:".len() + end + 2,
-        key,
+        kind: PlaceholderKind::Var { key },
+        pointer,
+        conversion,
+    })
+}
+
+fn parse_ref_placeholder(text: &str) -> Result<Placeholder<'_>, ()> {
+    let body = text.strip_prefix("{{ref:").ok_or(())?;
+    let window = body.len().min(MAX_PLACEHOLDER_BYTES);
+    let end = body.as_bytes()[..window]
+        .windows(2)
+        .position(|pair| pair == b"}}")
+        .ok_or(())?;
+    let inner = &body[..end];
+    let (conversion, rest) = ref_conversion_prefix(inner);
+    let (id, pointer) = if let Some(idx) = rest.rfind(":/") {
+        (&rest[..idx], &rest[idx + 1..])
+    } else {
+        (rest, "")
+    };
+    if id.is_empty()
+        || id.len() > 256
+        || id.bytes().any(|b| b.is_ascii_whitespace() || matches!(b, b'{' | b'}' | b'\0'))
+    {
+        return Err(());
+    }
+    if !pointer.is_empty() {
+        if matches!(conversion, Conversion::Base64 | Conversion::DataUrl) {
+            return Err(());
+        }
+        validate_pointer_syntax(pointer)?;
+    }
+    Ok(Placeholder {
+        end: "{{ref:".len() + end + 2,
+        kind: PlaceholderKind::Ref { id },
         pointer,
         conversion,
     })
@@ -264,7 +442,7 @@ fn key_prefix_len(text: &str) -> usize {
     len
 }
 
-fn conversion_prefix(text: &str) -> (Conversion, &str) {
+fn var_conversion_prefix(text: &str) -> (Conversion, &str) {
     for (name, conversion) in [
         ("string:", Conversion::String),
         ("number:", Conversion::Number),
@@ -272,6 +450,25 @@ fn conversion_prefix(text: &str) -> (Conversion, &str) {
     ] {
         if let Some(rest) = text.strip_prefix(name)
             && microcrab_protocol::valid_secret_key(rest.split(':').next().unwrap_or(""))
+        {
+            return (conversion, rest);
+        }
+    }
+    (Conversion::Native, text)
+}
+
+fn ref_conversion_prefix(text: &str) -> (Conversion, &str) {
+    for (name, conversion) in [
+        ("text:", Conversion::Text),
+        ("base64:", Conversion::Base64),
+        ("data_url:", Conversion::DataUrl),
+        ("json:", Conversion::Json),
+        ("string:", Conversion::String),
+        ("number:", Conversion::Number),
+        ("boolean:", Conversion::Boolean),
+    ] {
+        if let Some(rest) = text.strip_prefix(name)
+            && !rest.is_empty()
         {
             return (conversion, rest);
         }
@@ -293,30 +490,99 @@ fn validate_pointer_syntax(pointer: &str) -> Result<(), ()> {
     Ok(())
 }
 
-fn converted_value(view: &InjectionView, placeholder: &Placeholder<'_>) -> Result<Value, Error> {
-    let value = match view.lookup(placeholder.key) {
+fn converted_var_value(view: &InjectionView, placeholder: &Placeholder<'_>) -> Result<Value, Error> {
+    let key = placeholder.key_or_id();
+    let value = match view.lookup(key) {
         InjectionKey::Visible(value) => value,
         InjectionKey::Invisible => {
             return Err(Error::tool_dynamic(format!(
                 "variable {} is not model-visible and cannot be injected",
-                placeholder.key
+                key
             )));
         }
         InjectionKey::Secret => {
             return Err(Error::tool_dynamic(format!(
                 "variable {} is secret; use {{{{secret:{}}}}} and do not read its value",
-                placeholder.key, placeholder.key
+                key, key
             )));
         }
         InjectionKey::Missing => {
-            return Err(Error::tool_dynamic(format!(
-                "unknown variable {}",
-                placeholder.key
-            )));
+            return Err(Error::tool_dynamic(format!("unknown variable {}", key)));
         }
     };
     let selected = select_pointer(value, placeholder)?;
     convert(selected, placeholder)
+}
+
+async fn converted_ref_value(
+    state: &crate::State,
+    cache: &mut HashMap<String, ReferenceContent>,
+    cancel: &CancellationToken,
+    id: &str,
+    placeholder: &Placeholder<'_>,
+) -> Result<Value, Error> {
+    if !cache.contains_key(id) {
+        let content = state.read_reference_async(id, cancel.clone()).await?;
+        cache.insert(id.to_owned(), content);
+    }
+    let content = cache.get(id).expect("just inserted or already present");
+    match placeholder.conversion {
+        Conversion::Base64 => Ok(Value::String(STANDARD.encode(content.as_bytes()))),
+        Conversion::DataUrl => Ok(Value::String(format!(
+            "data:{};base64,{}",
+            content.media_type,
+            STANDARD.encode(content.as_bytes())
+        ))),
+        Conversion::Text => {
+            let ReferencePayload::Text(text) = &content.payload else {
+                return Err(Error::tool_dynamic(format!(
+                    "reference {} is binary ({}); use {{{{ref:base64:{}}}}} or {{{{ref:data_url:{}}}}}",
+                    id, content.media_type, id, id
+                )));
+            };
+            if placeholder.pointer.is_empty() {
+                Ok(Value::String(text.clone()))
+            } else {
+                let parsed: Value = serde_json::from_str(text).map_err(|_| {
+                    Error::tool_dynamic(format!(
+                        "reference {} must contain valid JSON when using a pointer",
+                        id
+                    ))
+                })?;
+                let selected = select_pointer(&parsed, placeholder)?;
+                Ok(Value::String(string_form(selected)))
+            }
+        }
+        Conversion::Json => {
+            let ReferencePayload::Text(text) = &content.payload else {
+                return Err(Error::tool_dynamic(format!(
+                    "reference {} is binary ({}); json conversion requires text/JSON content",
+                    id, content.media_type
+                )));
+            };
+            let parsed: Value = serde_json::from_str(text).map_err(|_| {
+                Error::tool_dynamic(format!("reference {} does not contain valid JSON", id))
+            })?;
+            Ok(select_pointer(&parsed, placeholder)?.clone())
+        }
+        Conversion::Native | Conversion::String | Conversion::Number | Conversion::Boolean => {
+            let ReferencePayload::Text(text) = &content.payload else {
+                return Err(Error::tool_dynamic(format!(
+                    "reference {} is binary ({}); use {{{{ref:base64:{}}}}} or {{{{ref:data_url:{}}}}}",
+                    id, content.media_type, id, id
+                )));
+            };
+            if !placeholder.pointer.is_empty() || content.media_type == "application/json" {
+                let parsed: Value = serde_json::from_str(text).map_err(|_| {
+                    Error::tool_dynamic(format!("reference {} does not contain valid JSON", id))
+                })?;
+                let selected = select_pointer(&parsed, placeholder)?;
+                convert(selected, placeholder)
+            } else {
+                convert(&Value::String(text.clone()), placeholder)
+            }
+        }
+    }
 }
 
 fn select_pointer<'a>(value: &'a Value, placeholder: &Placeholder<'_>) -> Result<&'a Value, Error> {
@@ -365,16 +631,24 @@ fn array_index(token: &str, len: usize) -> Result<usize, IndexError> {
 
 fn convert(value: &Value, placeholder: &Placeholder<'_>) -> Result<Value, Error> {
     match placeholder.conversion {
-        Conversion::Native => Ok(value.clone()),
-        Conversion::String => Ok(Value::String(string_form(value))),
+        Conversion::Native | Conversion::Json => Ok(value.clone()),
+        Conversion::String | Conversion::Text => Ok(Value::String(string_form(value))),
         Conversion::Number => number_value(value, placeholder).map(Value::Number),
         Conversion::Boolean => boolean_value(value, placeholder).map(Value::Bool),
+        Conversion::Base64 | Conversion::DataUrl => Ok(value.clone()),
     }
 }
 
 fn embed_text(value: &Value, placeholder: &Placeholder<'_>) -> Result<String, Error> {
     match value {
-        Value::String(text) if placeholder.conversion == Conversion::String => Ok(text.clone()),
+        Value::String(text)
+            if matches!(
+                placeholder.conversion,
+                Conversion::String | Conversion::Text | Conversion::Base64 | Conversion::DataUrl
+            ) =>
+        {
+            Ok(text.clone())
+        }
         Value::Number(number) if placeholder.conversion == Conversion::Number => {
             Ok(number.to_string())
         }
@@ -447,28 +721,11 @@ fn join(parent: &str, segment: &str) -> String {
     format!("{parent}/{segment}")
 }
 
-fn append(result: &mut String, text: &str, max_bytes: usize) -> Result<(), Error> {
-    if result
-        .len()
-        .checked_add(text.len())
-        .is_none_or(|bytes| bytes > max_bytes)
-    {
-        return Err(budget_error());
-    }
-    result.push_str(text);
-    Ok(())
-}
-
-fn charge(remaining: &mut usize, bytes: usize) -> Result<(), Error> {
-    *remaining = remaining.checked_sub(bytes).ok_or_else(budget_error)?;
-    Ok(())
-}
-
 fn display_ref(placeholder: &Placeholder<'_>) -> String {
     if placeholder.pointer.is_empty() {
-        placeholder.key.to_owned()
+        placeholder.key_or_id().to_owned()
     } else {
-        format!("{}{}", placeholder.key, placeholder.pointer)
+        format!("{}{}", placeholder.key_or_id(), placeholder.pointer)
     }
 }
 
@@ -486,14 +743,17 @@ fn json_type(value: &Value) -> &'static str {
 fn absent(placeholder: &Placeholder<'_>) -> Error {
     Error::tool_dynamic(format!(
         "path {} is absent in {}",
-        placeholder.pointer, placeholder.key
+        placeholder.pointer,
+        placeholder.key_or_id()
     ))
 }
 
 fn type_error(placeholder: &Placeholder<'_>, actual: &str) -> Error {
     Error::tool_dynamic(format!(
         "path {} in {} expects an object or array, found {}",
-        placeholder.pointer, placeholder.key, actual
+        placeholder.pointer,
+        placeholder.key_or_id(),
+        actual
     ))
 }
 
@@ -512,14 +772,24 @@ fn invalid_placeholder() -> Error {
     )
 }
 
-fn budget_error() -> Error {
-    Error::tool("resolved variable arguments exceed the invocation argument byte or depth budget")
+fn invalid_ref_placeholder() -> Error {
+    Error::tool(
+        "reference placeholder is unclosed or invalid; use {{ref:ID}}, {{ref:ID:/pointer}}, {{ref:text:ID}}, {{ref:base64:ID}}, {{ref:data_url:ID}}, {{ref:json:ID}}, or {{ref:string|number|boolean:ID:/pointer}}",
+    )
+}
+
+fn depth_error() -> Error {
+    Error::tool("tool argument nesting exceeds the expansion depth limit (128)")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::Limits;
+    use crate::state::reference::{
+        DynReference, ReferencePayload, ReferenceWrite, References,
+        test_memory::InMemoryTestReference,
+    };
     use std::sync::atomic::AtomicBool;
 
     fn view_with(visible: Value, invisible: &[&str], secret: &[&str]) -> InjectionView {
@@ -634,29 +904,56 @@ mod tests {
     }
 
     #[test]
-    fn expansion_budget_does_not_lower_unmodified_argument_admission() {
-        let view = view_with(
-            serde_json::json!({"large":"a".repeat(MAX_RESOLVED_ARGUMENT_BYTES)}),
-            &[],
-            &[],
-        );
-        let ordinary = serde_json::json!({"data":"a".repeat(MAX_RESOLVED_ARGUMENT_BYTES + 16),"{{var:missing}}":"literal key"});
-        let (unchanged, mask) = expand_visible(&ordinary, &view, 64 * 1024 * 1024).unwrap();
+    fn visible_expansion_preserves_large_values_and_literal_masks() {
+        let payload = format!("{}{{{{secret:token}}}}", "a".repeat(1024 * 1024));
+        let view = view_with(serde_json::json!({"large": &payload}), &[], &[]);
+        let ordinary = serde_json::json!({"data": &payload, "{{var:missing}}": "literal key"});
+        let (unchanged, mask) = expand_visible(&ordinary, &view, 1).unwrap();
         assert_eq!(unchanged, ordinary);
         assert_eq!(mask, LiteralMask::default());
-        assert!(
-            expand_visible(
-                &serde_json::json!({"data":"{{var:large}}"}),
-                &view,
-                64 * 1024 * 1024
-            )
-            .is_err()
-        );
-        let mut deep = Value::Null;
+
+        let input = serde_json::json!({
+            "untouched": &payload,
+            "data": "{{var:large}}",
+            "text": "pré {{{var:string:large}}}!",
+        });
+        let (expanded, mask) = expand_visible(&input, &view, 1).unwrap();
+        assert_eq!(expanded["untouched"].as_str(), Some(payload.as_str()));
+        assert_eq!(expanded["data"].as_str(), Some(payload.as_str()));
+        assert_eq!(expanded["text"], format!("pré {{{payload}}}!"));
+        assert!(mask.covers("/data"));
+        assert!(!mask.covers("/untouched"));
+        let start = "pré {".len();
+        assert_eq!(mask.ranges("/text"), &[(start, start + payload.len())]);
+    }
+
+    #[tokio::test]
+    async fn depth_guard_applies_when_arguments_need_expansion() {
+        let view = view_with(serde_json::json!({"value": true}), &[], &[]);
+        let state = crate::State::new(Limits::default());
+        let cancel = CancellationToken::new();
+        let mut ordinary = Value::Null;
+        let mut variable = Value::String("{{var:value}}".into());
+        let mut reference = Value::String("{{ref:missing}}".into());
         for _ in 0..=MAX_ARGUMENT_DEPTH {
-            deep = Value::Array(vec![deep]);
+            ordinary = Value::Array(vec![ordinary]);
+            variable = Value::Array(vec![variable]);
+            reference = Value::Array(vec![reference]);
         }
-        assert_eq!(expand_visible(&deep, &view, 4096).unwrap().0, deep);
+        assert_eq!(expand_visible(&ordinary, &view, 1).unwrap().0, ordinary);
+        assert!(
+            expand_visible(&variable, &view, 1)
+                .unwrap_err()
+                .to_string()
+                .contains("depth limit (128)")
+        );
+        assert!(
+            expand_dispatch(&reference, &state, 1, &cancel)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("depth limit (128)")
+        );
     }
 
     #[test]
@@ -704,5 +1001,97 @@ mod tests {
         assert!(matches!(view.lookup("missing"), InjectionKey::Missing));
         let rendered = format!("{view:?}");
         assert!(!rendered.contains("PRIVATE"));
+    }
+
+    #[tokio::test]
+    async fn ref_injection_preserves_conversions_and_large_base64_payloads() {
+        let state = crate::State::new(Limits::default());
+        let cancel = CancellationToken::new();
+        let mem = DynReference::new(InMemoryTestReference::new("references", 64 * 1024 * 1024, 16))
+            .unwrap();
+        state
+            .install_references_with_default(
+                References::new(vec![mem]).unwrap(),
+                Some("references".into()),
+            )
+            .unwrap();
+        let json_ref = state
+            .add_reference(
+                None,
+                ReferenceWrite {
+                    title: Some("cfg".into()),
+                    media_type: "application/json".into(),
+                    payload: ReferencePayload::Text(
+                        r#"{"name":"ada","count":3,"secret":"{{secret:tok}}"}"#.into(),
+                    ),
+                    locator_hint: None,
+                },
+                cancel.clone(),
+            )
+            .await
+            .unwrap();
+        let bin_ref = state
+            .add_reference(
+                None,
+                ReferenceWrite {
+                    title: Some("blob".into()),
+                    media_type: "application/octet-stream".into(),
+                    payload: ReferencePayload::Binary {
+                        data: vec![1, 2, 3],
+                        width: None,
+                        height: None,
+                    },
+                    locator_hint: None,
+                },
+                cancel.clone(),
+            )
+            .await
+            .unwrap();
+        let input = serde_json::json!({
+            "cfg": format!("{{{{ref:{}}}}}", json_ref.id),
+            "name": format!("{{{{ref:{}:/name}}}}", json_ref.id),
+            "count": format!("pre {{{{ref:number:{}:/count}}}}", json_ref.id),
+            "b64": format!("{{{{ref:base64:{}}}}}", bin_ref.id),
+            "url": format!("pre {{{{ref:data_url:{}}}}}", bin_ref.id),
+        });
+        let (out, mask) = expand_dispatch(&input, &state, 64 * 1024 * 1024, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(out["cfg"]["count"], 3);
+        assert_eq!(out["name"], "ada");
+        assert_eq!(out["count"], "pre 3");
+        assert_eq!(out["b64"], "AQID");
+        assert_eq!(out["url"], "pre data:application/octet-stream;base64,AQID");
+        assert!(mask.covers("/cfg/secret"));
+
+        let huge_ref = state
+            .add_reference(
+                None,
+                ReferenceWrite {
+                    title: Some("huge".into()),
+                    media_type: "application/octet-stream".into(),
+                    payload: ReferencePayload::Binary {
+                        data: vec![7; 13 * 1024 * 1024],
+                        width: None,
+                        height: None,
+                    },
+                    locator_hint: None,
+                },
+                cancel.clone(),
+            )
+            .await
+            .unwrap();
+        let (out, mask) = expand_dispatch(
+            &serde_json::json!({"payload": format!("{{{{ref:base64:{}}}}}", huge_ref.id)}),
+            &state,
+            1,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        let encoded = out["payload"].as_str().unwrap();
+        assert!(encoded.len() > 16 * 1024 * 1024);
+        assert_eq!(STANDARD.decode(encoded).unwrap(), vec![7; 13 * 1024 * 1024]);
+        assert!(mask.covers("/payload"));
     }
 }

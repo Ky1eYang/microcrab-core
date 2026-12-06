@@ -16,6 +16,7 @@ pub struct SwitchMode;
 impl SwitchMode {
     pub fn definition() -> ToolDefinition {
         ToolDefinition {
+            attachment_types: Vec::new(),
             name: "switch_mode".into(),
             description: "Request another mode of the current Agent. Permission defaults to Ask. The current tool batch settles under its original mode; the selected mode and its instructions apply together before the next model request. A pending receipt does not grant the target mode to this batch.".into(),
             parameters: json!({"type":"object","additionalProperties":false,"required":["mode"],"properties":{"mode":{"type":"string","minLength":1}}}),
@@ -45,6 +46,22 @@ pub(crate) fn execute(
     invocation
         .begin_dispatch(None)
         .map_err(|e| e.into_runtime_error())?;
+    execute_inner(control, arguments, &invocation)
+}
+
+pub(crate) fn execute_admitted(
+    control: Option<&dyn SessionControl>,
+    arguments: &Value,
+    invocation: &ToolContext,
+) -> Result<ToolOutput, Error> {
+    execute_inner(control, arguments, invocation)
+}
+
+fn execute_inner(
+    control: Option<&dyn SessionControl>,
+    arguments: &Value,
+    invocation: &ToolContext,
+) -> Result<ToolOutput, Error> {
     let mode = arguments
         .get("mode")
         .and_then(Value::as_str)
@@ -52,6 +69,6 @@ pub(crate) fn execute(
         .ok_or_else(|| Error::tool("switch_mode requires a nonempty mode"))?;
     let receipt = control
         .ok_or_else(|| Error::tool("Session mode control is unavailable"))?
-        .request_mode(mode, &invocation)?;
+        .request_mode(mode, invocation)?;
     Ok(ToolOutput::text(receipt.to_string()))
 }

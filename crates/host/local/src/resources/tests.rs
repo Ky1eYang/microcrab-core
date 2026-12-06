@@ -58,23 +58,18 @@ async fn owner_deadline_retires_resources_without_polling_the_handle() {
 }
 
 #[tokio::test]
-async fn resource_ceiling_is_bounded_and_explicit_close_releases_a_slot() {
+async fn multiple_handles_open_and_explicit_close_retires_slot() {
     let table = Arc::new(HandleTable::default());
     let temp = tempfile::NamedTempFile::new().unwrap();
     let owner = OpContext::default();
     let mut handles = Vec::new();
-    for _ in 0..MAX_HANDLES {
+    for _ in 0..300 {
         handles.push(
             table
                 .insert_file(temp.reopen().unwrap(), temp.path().into(), owner.clone())
                 .unwrap(),
         );
     }
-    assert!(
-        table
-            .insert_file(temp.reopen().unwrap(), temp.path().into(), owner.clone())
-            .is_err()
-    );
     table.close_file(&owner, handles[0]).unwrap();
     let replacement = table
         .insert_file(temp.reopen().unwrap(), temp.path().into(), owner.clone())

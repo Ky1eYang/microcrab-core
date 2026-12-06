@@ -33,6 +33,7 @@ impl ToolContext {
             observation_interrupt: None,
             call_id,
             tool,
+            tool_description: None,
             session_id,
             agent,
             mode,
@@ -46,10 +47,6 @@ impl ToolContext {
             literal_mask: super::injection::LiteralMask::default(),
             redirect_destination: None,
             file_version_policy_arguments: None,
-            image_source: None,
-            image_approval_preview: None,
-            image_https: None,
-            image_model: None,
             redaction,
             cache_scope,
         }
@@ -89,6 +86,7 @@ impl ToolContext {
             observation_interrupt: None,
             call_id: String::new(),
             tool: String::new(),
+            tool_description: None,
             session_id: "detached".into(),
             agent: "detached".into(),
             mode,
@@ -101,10 +99,6 @@ impl ToolContext {
             literal_mask: super::injection::LiteralMask::default(),
             redirect_destination: None,
             file_version_policy_arguments: None,
-            image_source: None,
-            image_approval_preview: None,
-            image_https: None,
-            image_model: None,
             redaction,
             admission: None,
             cache_scope,
@@ -134,14 +128,6 @@ impl ToolContext {
     /// are trusted embedder code and must obtain truthful Host observations.
     /// Runtime checks path/hash/budgets, not filesystem provenance. WASM capture
     /// routes through the bound Host; the invocation generation rejects late writes.
-    pub(crate) fn release_cache_reservation(&self) {
-        self.cache_collector
-            .release(self.cache_scope, &self.call_id);
-    }
-    pub(crate) fn reserve_cache_points(&self, points: usize, bytes: usize) -> Result<(), Error> {
-        self.cache_collector
-            .reserve(self.cache_scope, &self.call_id, points, bytes)
-    }
     pub fn record_cache_point(
         &self,
         point: microcrab_host_api::FileCachePoint,

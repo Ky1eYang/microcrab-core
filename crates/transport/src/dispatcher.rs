@@ -26,6 +26,7 @@ impl TransportClient {
     pub fn new(config: TransportConfig) -> Result<Self, Error> {
         config.validate()?;
         let auth = config.auth;
+        let headers = config.headers;
         match config.protocol {
             Protocol::OpenaiCompatible => {
                 let client = OpenAiCompatible::new(OpenAiCompatibleConfig {
@@ -33,9 +34,10 @@ impl TransportClient {
                     model: config.model,
                     api_key: config.api_key,
                     timeout_ms: config.timeout_ms,
-                    max_response_bytes: config.max_response_bytes,
+                    max_request_bytes: config.max_request_bytes,
                 })?
-                .with_auth_mode(auth);
+                .with_auth_mode(auth)
+                .with_headers(headers)?;
                 Ok(Self::OpenAiCompatible(client))
             }
             Protocol::OpenaiResponses => {
@@ -44,9 +46,10 @@ impl TransportClient {
                     model: config.model,
                     api_key: config.api_key,
                     timeout_ms: config.timeout_ms,
-                    max_response_bytes: config.max_response_bytes,
+                    max_request_bytes: config.max_request_bytes,
                 })?
-                .with_auth_mode(auth);
+                .with_auth_mode(auth)
+                .with_headers(headers)?;
                 Ok(Self::OpenAiResponses(client))
             }
             Protocol::Anthropic => {
@@ -55,9 +58,10 @@ impl TransportClient {
                     model: config.model,
                     api_key: config.api_key,
                     timeout_ms: config.timeout_ms,
-                    max_response_bytes: config.max_response_bytes,
+                    max_request_bytes: config.max_request_bytes,
                 })?
-                .with_auth_mode(auth);
+                .with_auth_mode(auth)
+                .with_headers(headers)?;
                 Ok(Self::Anthropic(client))
             }
             Protocol::Google => {
@@ -66,11 +70,44 @@ impl TransportClient {
                     model: config.model,
                     api_key: config.api_key,
                     timeout_ms: config.timeout_ms,
-                    max_response_bytes: config.max_response_bytes,
+                    max_request_bytes: config.max_request_bytes,
                 })?
-                .with_auth_mode(auth);
+                .with_auth_mode(auth)
+                .with_headers(headers)?;
                 Ok(Self::Google(client))
             }
+        }
+    }
+
+    pub fn supports_hosted_image_fallback(&self) -> bool {
+        matches!(self, Self::OpenAiCompatible(_) | Self::OpenAiResponses(_))
+    }
+
+    pub fn with_function_response_media(self, enabled: bool) -> Self {
+        match self {
+            Self::Google(client) => Self::Google(client.with_function_response_media(enabled)),
+            client => client,
+        }
+    }
+
+    pub fn with_request_options(
+        self,
+        options: crate::OpenAiCompatibleRequestOptions,
+    ) -> Result<Self, Error> {
+        match self {
+            Self::OpenAiCompatible(client) => {
+                Ok(Self::OpenAiCompatible(client.with_request_options(options)?))
+            }
+            Self::OpenAiResponses(client) => Ok(Self::OpenAiResponses(
+                client.with_request_options(crate::OpenAiResponseRequestOptions {
+                    reasoning_effort: options.reasoning_effort,
+                    prompt_cache_key: None,
+                })?,
+            )),
+            client if options.reasoning_effort.is_none() => Ok(client),
+            _ => Err(Error::config(
+                "reasoning options are unavailable for this provider protocol",
+            )),
         }
     }
 
@@ -95,14 +132,6 @@ impl TransportClient {
 
 #[async_trait::async_trait]
 impl Client for TransportClient {
-    fn public_https_image_attempts(&self) -> u8 {
-        if matches!(self, Self::OpenAiCompatible(_) | Self::OpenAiResponses(_)) {
-            2
-        } else {
-            0
-        }
-    }
-
     async fn complete(
         &self,
         content: &Content,

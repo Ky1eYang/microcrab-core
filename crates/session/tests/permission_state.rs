@@ -45,6 +45,7 @@ struct Export(&'static str);
 impl Tool for Export {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
+            attachment_types: Vec::new(),
             name: self.0.into(),
             description: "fixture export".into(),
             parameters: json!({"type":"object"}),
@@ -111,7 +112,6 @@ fn setup_with_parent(
     let model = Arc::new(Model::default());
     let defaults = |action| vec![rule(Action::Allow), patch_rule(action)];
     let agent = AgentInfo {
-        tool_media_output_bytes: Default::default(),
         name: "coding".into(),
         modes: vec![
             AgentMode {

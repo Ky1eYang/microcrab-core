@@ -17,7 +17,7 @@ microcrab-protocol.workspace = true
 prost = "0.13"
 serde.workspace = true
 serde_json.workspace = true
-sha2 = "0.10"
+sha2.workspace = true
 tokio-stream = { version = "0.1", optional = true }
 tonic = { version = "0.13", optional = true }
 
@@ -25,3 +25,6 @@ tonic = { version = "0.13", optional = true }
 prost-build = "0.13"
 protoc-bin-vendored = "3"
 tonic-build = { version = "0.13", optional = true }
+
+[lints]
+workspace = true

@@ -2,7 +2,7 @@
 use crate::execution_fixture;
 use execution_fixture::{Fixture, channel, id, sleeping, waiting};
 use microcrab_host_api::{Host, ShellRequest};
-use microcrab_host_local::{LocalHost, ShellLimits};
+use microcrab_host_local::{LocalHost, ResourceLimits};
 use microcrab_session::{
     Error, Limits,
     execution::process::{ProcessControl, ProcessRegistry},
@@ -67,11 +67,11 @@ fn request(command: &str) -> ShellRequest {
     ShellRequest {
         command: command.into(),
         cwd: None,
-        output_bytes: ShellLimits::default().max_output_bytes,
+        output_bytes: ResourceLimits::default().capture_ring_bytes,
     }
 }
 fn host(root: &TempDir) -> Arc<LocalHost> {
-    Arc::new(LocalHost::new(root.path(), ShellLimits::default()).unwrap())
+    Arc::new(LocalHost::new(root.path(), ResourceLimits::default()).unwrap())
 }
 fn fixture(root: &TempDir, owner: &str, limits: Limits) -> Arc<Fixture> {
     Arc::new(Fixture::new(owner, host(root), limits))
@@ -593,7 +593,7 @@ async fn parent_capture_reservation_cannot_be_smaller_than_its_childs_capture() 
 }
 
 #[tokio::test]
-async fn context_preflight_rejects_release_before_discarding_retained_output() {
+async fn explicit_release_discards_retained_output_even_when_legacy_context_budget_is_crossed() {
     let root = tempfile::tempdir().unwrap();
     let f = fixture(
         &root,
@@ -606,31 +606,33 @@ async fn context_preflight_rejects_release_before_discarding_retained_output() {
     );
     let receipt = f.start(waiting(), 0).await.unwrap();
     f.finish(id(&receipt), "preserved output").await;
-    let before = f.read(id(&receipt), 0, 65536).unwrap();
+    assert!(
+        channel(&f.read(id(&receipt), 0, 65536).unwrap(), "stdout").contains("preserved output")
+    );
     f.session
         .state_handle()
         .inject("context_pressure", json!("x".repeat(63 * 1024)))
         .await
         .unwrap();
-    assert!(matches!(
-        f.invoke("job", json!({"id":id(&receipt),"action":"release"}))
-            .await,
-        Err(Error::Limit(_))
-    ));
-    let after = f.read(id(&receipt), 0, 65536).unwrap();
-    assert_eq!(
-        after
-            .chunks
-            .iter()
-            .map(|c| c.content.as_str())
-            .collect::<String>(),
-        before
-            .chunks
-            .iter()
-            .map(|c| c.content.as_str())
-            .collect::<String>()
-    );
-    assert_eq!(after.cursor, before.cursor);
+    f.invoke("job", json!({"id":id(&receipt),"action":"release"}))
+        .await
+        .unwrap();
+    let mut changed = f.session.executions().subscribe();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !f.session.executions().model_projection().is_empty() {
+            changed.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("explicit release retains the Host cleanup acknowledgement");
+    let history = f
+        .session
+        .executions()
+        .get(f.id(id(&receipt)).unwrap())
+        .unwrap();
+    let output = history.output.unwrap();
+    assert_eq!(output.start_cursor, output.end_cursor);
+    assert!(f.session.context_measurement().unwrap().bytes > 64 * 1024);
     f.close().await.unwrap();
 }
 

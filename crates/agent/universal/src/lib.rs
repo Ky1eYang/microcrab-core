@@ -7,9 +7,10 @@ use microcrab_protocol::ToolDefinition;
 use serde_json::{Value, json};
 
 fn shell_tool(host: &HostInfo) -> Result<Option<(&str, &'static str)>, String> {
-    if !["shell", "process"]
+    if !host
+        .capabilities
         .iter()
-        .all(|capability| host.capabilities.iter().any(|linked| linked == capability))
+        .any(|linked| linked == "process")
     {
         return Ok(None);
     }
@@ -18,7 +19,7 @@ fn shell_tool(host: &HostInfo) -> Result<Option<(&str, &'static str)>, String> {
         .filter(|name| {
             !matches!(
                 *name,
-                "job" | "delegate" | "sleep" | "expand" | "switch_mode" | "view_image"
+                "job" | "delegate" | "sleep" | "reference" | "switch_mode"
             )
         })
         .ok_or("Host shell must provide a portable, nonreserved tool name")?;
@@ -32,12 +33,47 @@ fn shell_tool(host: &HostInfo) -> Result<Option<(&str, &'static str)>, String> {
     Ok(Some((name, description)))
 }
 
-const SHELL_UNAVAILABLE: &str = "Shell execution is unavailable on this Host; linked shell and process capabilities are required.";
+const SHELL_UNAVAILABLE: &str =
+    "Shell execution is unavailable on this Host; the linked process capability is required.";
 
 fn private_shell(host: &HostInfo) -> bool {
     host.capabilities
         .iter()
-        .any(|capability| capability == "shell.launch-private")
+        .any(|capability| capability == "process.private")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchSpec {
+    pub program: String,
+    pub args: Vec<String>,
+    pub cwd: Option<String>,
+    pub private: bool,
+}
+
+pub fn build_process_spec(
+    host: &HostInfo,
+    command: &str,
+    cwd: Option<String>,
+    private: bool,
+) -> LaunchSpec {
+    let args = match host.os_family {
+        OsFamily::Windows => vec![
+            "-NoLogo".into(),
+            "-NoProfile".into(),
+            "-NonInteractive".into(),
+            "-Command".into(),
+            format!(
+                "[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false); [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [Console]::OutputEncoding;\n{command}"
+            ),
+        ],
+        OsFamily::Unix | OsFamily::Other => vec!["-c".into(), command.into()],
+    };
+    LaunchSpec {
+        program: host.shell.clone(),
+        args,
+        cwd,
+        private,
+    }
 }
 
 pub fn describe(host: &HostInfo) -> Result<Vec<AgentInfo>, String> {
@@ -45,6 +81,7 @@ pub fn describe(host: &HostInfo) -> Result<Vec<AgentInfo>, String> {
     let execution = "Returns a complete result or a buffered receipt with id=session_id/execution_id and optional nonconsuming initial stdout/stderr.";
     let yield_description = "Initial wait, 0..=60000 ms; zero requests an immediate receipt. Omission defaults to 1000; null is invalid. Ending the wait does not terminate or restart the process.";
     let mut tools: Vec<_> = shell.into_iter().map(|(name, description)| ToolDefinition {
+        attachment_types: Vec::new(),
         name: name.into(),
         description: format!("{description} {execution}"),
         parameters: json!({
@@ -108,7 +145,6 @@ pub fn describe(host: &HostInfo) -> Result<Vec<AgentInfo>, String> {
         .inject("hints", hints)
         .map_err(|e| e.to_string())?;
     Ok(vec![AgentInfo {
-        tool_media_output_bytes: Default::default(),
         name: "universal".into(),
         modes: vec![AgentMode {
             description: mode_description.into(),
@@ -130,10 +166,20 @@ pub fn invoke_with_shell(
     shell: impl FnOnce(&str) -> Result<String, String>,
 ) -> Result<String, String> {
     let (expected, _) = shell_tool(host)?.ok_or(SHELL_UNAVAILABLE)?;
+    validate_shell_name(expected, name)?;
+    let args: Value = serde_json::from_str(arguments).map_err(|e| e.to_string())?;
+    validate_shell_arguments(host, &args)?;
+    shell(arguments)
+}
+
+fn validate_shell_name(expected: &str, name: &str) -> Result<(), String> {
     if name != expected {
         return Err(format!("unknown tool for this Host: {name}"));
     }
-    let args: Value = serde_json::from_str(arguments).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn validate_shell_arguments(host: &HostInfo, args: &Value) -> Result<(), String> {
     let object = args.as_object().ok_or("arguments must be a JSON object")?;
     if object.keys().any(|key| {
         !matches!(
@@ -173,18 +219,7 @@ pub fn invoke_with_shell(
                     .is_some_and(microcrab_agent_types::is_capture_mime) => {}
         _ => return Err("private capture requires Host support and a canonical media_type".into()),
     }
-    shell(arguments)
-}
-
-/// Both ABI paths must describe the same facts; exports keep using their supplied value.
-#[cfg(any(target_arch = "wasm32", test))]
-fn checked_host_info(supplied: &str, imported: &str) -> Result<HostInfo, String> {
-    let supplied: HostInfo = serde_json::from_str(supplied).map_err(|e| e.to_string())?;
-    let imported: HostInfo = serde_json::from_str(imported).map_err(|e| e.to_string())?;
-    if supplied != imported {
-        return Err("host-info import does not match the supplied HostInfo".into());
-    }
-    Ok(supplied)
+    Ok(())
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -196,9 +231,9 @@ mod component {
     /// Runtime supplies sanitized messages; this guest retains category and retryability.
     fn host_failure(
         error: microcrab::host::types::HostError,
-    ) -> microcrab::agent::execution::ToolFailure {
-        use microcrab::agent::execution::{FailureKind, ToolFailure};
+    ) -> microcrab::session::types::ToolFailure {
         use microcrab::host::types::ErrorCategory;
+        use microcrab::session::types::{FailureKind, ToolFailure};
         let (kind, code) = match error.category {
             ErrorCategory::NotFound => (FailureKind::Failed, "host_not_found"),
             ErrorCategory::Permission => (FailureKind::Failed, "host_permission"),
@@ -216,224 +251,234 @@ mod component {
         }
     }
 
-    impl Guest for Universal {
-        fn init() -> InitResult {
-            InitResult::Ready
-        }
+    use exports::microcrab::agent0_11_1::framed_invoke::{self, Completion};
+    use microcrab::agent0_11_1::tool_content::{self, Invocation, ResultPiece, TransferError};
+    use microcrab::session::types::{FailureKind, FinalOutput, ProcessJob};
+    use std::io::{self, Cursor, Read};
 
-        fn describe(host_info: String) -> Result<String, String> {
-            let imported =
-                microcrab::agent::host_info::host_info().map_err(|error| error.message)?;
-            let host = super::checked_host_info(&host_info, &imported)?;
-            serde_json::to_string(&super::describe(&host)?).map_err(|e| e.to_string())
+    const CONTENT_FRAME_BYTES: u32 = 64 * 1024;
+
+    enum ShellOutput {
+        Final {
+            content: String,
+            failure: Option<ToolFailure>,
+        },
+        ProcessJob(ProcessJob),
+    }
+
+    fn failure(code: &str, message: String) -> ToolFailure {
+        ToolFailure {
+            kind: FailureKind::Failed,
+            code: code.into(),
+            message,
+            retryable: false,
         }
-        fn invoke(
-            host_info: String,
-            name: String,
-            arguments: String,
-        ) -> Result<microcrab::agent::execution::ToolOutput, microcrab::agent::execution::ToolFailure>
-        {
-            use microcrab::agent::execution::{
-                self, BufferedOutput, ContentKind, FailureKind, FinalOutput, OutputChannel,
-                ProcessSource, ToolFailure, ToolOutput,
+    }
+
+    impl Universal {
+        async fn run_shell(
+            name: &str,
+            read_arguments: impl FnOnce() -> Result<super::Value, ToolFailure>,
+        ) -> Result<ShellOutput, ToolFailure> {
+            use microcrab::host::process;
+            use microcrab::process::runner::{
+                self, ObserveOptions, ProcessError, RunOutcome, Stage,
             };
-            use microcrab::host::{process, shell};
-            let failure = |code: &str, message: String| ToolFailure {
-                kind: FailureKind::Failed,
-                code: code.into(),
-                message,
-                retryable: false,
-            };
-            let imported = microcrab::agent::host_info::host_info()
+            let imported = microcrab::host::host_info::host_info()
                 .map_err(|error| failure("host_info", error.message))?;
-            let host = super::checked_host_info(&host_info, &imported)
-                .map_err(|e| failure("host_info", e))?;
-            if super::shell_tool(&host)
+            let host: super::HostInfo =
+                serde_json::from_str(&imported).map_err(|e| failure("host_info", e.to_string()))?;
+            let (expected, _) = super::shell_tool(&host)
                 .map_err(|e| failure("invalid_argument", e))?
-                .is_none()
-            {
-                return Err(failure(
-                    "shell_unavailable",
-                    super::SHELL_UNAVAILABLE.into(),
-                ));
-            }
-            super::invoke_with_shell(&host, &name, &arguments, |_| Ok(String::new()))
+                .ok_or_else(|| failure("shell_unavailable", super::SHELL_UNAVAILABLE.into()))?;
+            super::validate_shell_name(expected, name)
                 .map_err(|e| failure("invalid_argument", e))?;
-            let args: serde_json::Value = serde_json::from_str(&arguments)
-                .map_err(|e| failure("invalid_argument", e.to_string()))?;
-            let request = shell::ShellRequest {
-                command: args["command"].as_str().expect("validated command").into(),
-                cwd: args
-                    .get("cwd")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned),
+            let args = read_arguments()?;
+            super::validate_shell_arguments(&host, &args)
+                .map_err(|e| failure("invalid_argument", e))?;
+            let command = args["command"].as_str().expect("validated command");
+            let cwd = args
+                .get("cwd")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            let private =
+                args.get("capture").and_then(serde_json::Value::as_str) == Some("private");
+            let private_media_type = if private {
+                Some(
+                    args["media_type"]
+                        .as_str()
+                        .expect("validated MIME")
+                        .to_owned(),
+                )
+            } else {
+                None
             };
-            // Select the sink and reserve ownership before any external effect.
-            if args.get("capture").and_then(serde_json::Value::as_str) == Some("private") {
-                let media_type = args["media_type"].as_str().expect("validated MIME");
-                let output = execution::create(&[OutputChannel {
-                    name: "stdout".into(),
-                    kind: ContentKind::Bytes(media_type.into()),
-                }])?;
-                execution::launch_private_shell(&output, &request)?;
-                return Ok(ToolOutput::Buffered(BufferedOutput {
-                    output,
-                    include_initial: false,
-                }));
-            }
-            let output = execution::create(&["stdout", "stderr"].map(|name| OutputChannel {
-                name: name.into(),
-                kind: ContentKind::Text,
-            }))?;
-            let handle = shell::launch(&request).map_err(|error| {
-                let mut reported = host_failure(error);
-                if matches!(reported.kind, FailureKind::Timeout) {
-                    reported.code = "startup_timeout".into();
-                }
-                reported
-            })?;
-            // This observation policy belongs entirely to this guest tool.
             let yield_ms = args
                 .get("yield_ms")
                 .and_then(serde_json::Value::as_u64)
                 .unwrap_or(1000);
-            let status = process::wait_for_state(handle, yield_ms).map_err(host_failure)?;
-            let initial = shell::drain(handle, u64::MAX).map_err(host_failure)?;
-            if !matches!(status.state, process::ProcessState::Running) {
-                process::release(handle).map_err(host_failure)?;
-                let reported = match &status.state {
-                    process::ProcessState::Failed(message) => {
-                        Some(failure("process_failed", message.clone()))
-                    }
-                    process::ProcessState::Exited(exit)
-                        if exit.code.is_some_and(|code| code != 0) =>
-                    {
+            let launch = super::build_process_spec(&host, command, cwd, private);
+            let spec = process::ProcessSpec {
+                program: launch.program,
+                args: launch.args,
+                cwd: launch.cwd,
+                env: Vec::new(),
+                pty: None,
+                capture: if launch.private {
+                    process::CaptureMode::PrivateBytes
+                } else {
+                    process::CaptureMode::Pipes
+                },
+            };
+            let outcome = runner::run(
+                spec,
+                ObserveOptions {
+                    yield_ms,
+                    final_bytes: 64,
+                    prefix_limit: 65,
+                    allow_short_release: !launch.private,
+                },
+            )
+            .await
+            .map_err(|err: ProcessError| {
+                let mut reported = host_failure(err.host);
+                if matches!(err.stage, Stage::Spawn)
+                    && matches!(reported.kind, FailureKind::Timeout)
+                {
+                    reported.code = "startup_timeout".into();
+                }
+                reported
+            })?;
+            match outcome {
+                RunOutcome::Final(short) => {
+                    let reported = if let Some(message) = short.failed_message {
+                        Some(failure("process_failed", message))
+                    } else if let Some(code) = short.exit_code.filter(|code| *code != 0) {
                         Some(failure(
                             "process_exit",
-                            format!(
-                                "Process exited with code {}",
-                                exit.code.expect("checked exit code")
-                            ),
+                            format!("Process exited with code {code}"),
                         ))
-                    }
-                    _ => None,
-                };
-                if initial.truncated || initial.stdout.len() + initial.stderr.len() > 64 {
-                    if initial.truncated {
-                        execution::mark_truncated(&output)?;
-                    }
-                    execution::append(&output, Some("stdout"), &initial.stdout)?;
-                    execution::append(&output, Some("stderr"), &initial.stderr)?;
-                    execution::finish(&output, reported.as_ref())?;
-                    return Ok(ToolOutput::Buffered(BufferedOutput {
-                        output,
-                        include_initial: true,
-                    }));
+                    } else {
+                        None
+                    };
+                    let content = serde_json::to_string(&serde_json::json!({
+                        "stdout": String::from_utf8_lossy(&short.stdout),
+                        "stderr": String::from_utf8_lossy(&short.stderr),
+                        "exit_code": short.exit_code
+                    }))
+                    .map_err(|e| failure("serialization", e.to_string()))?;
+                    Ok(ShellOutput::Final {
+                        content,
+                        failure: reported,
+                    })
                 }
-                let content = serde_json::to_string(&serde_json::json!({"stdout":initial.stdout,"stderr":initial.stderr,"exit_code":match status.state { process::ProcessState::Exited(exit) => exit.code, _ => None }})).map_err(|e| failure("serialization", e.to_string()))?;
-                return Ok(ToolOutput::Final(FinalOutput {
-                    content,
-                    failure: reported,
-                    attachments: vec![],
-                }));
-            }
-            if initial.truncated {
-                execution::mark_truncated(&output)?;
-            }
-            execution::append(&output, Some("stdout"), &initial.stdout)?;
-            execution::append(&output, Some("stderr"), &initial.stderr)?;
-            let state = serde_json::to_vec(
-                &serde_json::json!({"id":handle.id,"pid":handle.pid,"loss_seen":initial.truncated}),
-            )
-            .map_err(|e| failure("serialization", e.to_string()))?;
-            execution::retain_process(&output, handle, ProcessSource::ShellText)?;
-            execution::attach_guest(&output, &state)?;
-            Ok(ToolOutput::Buffered(BufferedOutput {
-                output,
-                include_initial: true,
-            }))
-        }
-        fn drive(
-            output: &microcrab::agent::execution::Buffer,
-            state: Vec<u8>,
-            cancelled: bool,
-        ) -> Result<microcrab::agent::execution::DriverStep, microcrab::agent::execution::ToolFailure>
-        {
-            use microcrab::agent::execution::{self, DriverStep, FailureKind, ToolFailure};
-            use microcrab::host::{process, shell};
-            let fail = |code: &str, message: String| ToolFailure {
-                kind: FailureKind::Failed,
-                code: code.into(),
-                message,
-                retryable: false,
-            };
-            let value: serde_json::Value =
-                serde_json::from_slice(&state).map_err(|e| fail("driver_state", e.to_string()))?;
-            let id = value["id"]
-                .as_u64()
-                .ok_or_else(|| fail("driver_state", "Missing process identity".into()))?;
-            let pid = serde_json::from_value::<Option<u32>>(
-                value
-                    .get("pid")
-                    .cloned()
-                    .ok_or_else(|| fail("driver_state", "Missing process identity".into()))?,
-            )
-            .map_err(|e| fail("driver_state", e.to_string()))?;
-            let handle = process::ProcessHandle { id, pid };
-            let mut loss_seen = value["loss_seen"].as_bool().unwrap_or(false);
-            if cancelled {
-                process::kill_tree(handle, true).map_err(host_failure)?;
-                let tail = shell::drain(handle, u64::MAX).map_err(host_failure)?;
-                if tail.truncated && !loss_seen {
-                    execution::mark_truncated(output)?;
-                }
-                execution::append(output, Some("stdout"), &tail.stdout)?;
-                execution::append(output, Some("stderr"), &tail.stderr)?;
-                process::release(handle).map_err(host_failure)?;
-                return Ok(DriverStep {
-                    state: Vec::new(),
-                    wake_after_ms: 0,
-                    finished: true,
-                });
-            }
-            let status = process::status(handle).map_err(host_failure)?;
-            let tail = shell::drain(handle, u64::MAX).map_err(host_failure)?;
-            if tail.truncated && !loss_seen {
-                execution::mark_truncated(output)?;
-                loss_seen = true;
-            }
-            execution::append(output, Some("stdout"), &tail.stdout)?;
-            execution::append(output, Some("stderr"), &tail.stderr)?;
-            if matches!(status.state, process::ProcessState::Running) {
-                return Ok(DriverStep {
-                    state: serde_json::to_vec(
-                        &serde_json::json!({"id":id,"pid":pid,"loss_seen":loss_seen}),
-                    )
-                    .map_err(|e| fail("driver_state", e.to_string()))?,
-                    wake_after_ms: 20,
-                    finished: false,
-                });
-            }
-            process::release(handle).map_err(host_failure)?;
-            match status.state {
-                process::ProcessState::Failed(message) => Err(fail("process_failed", message)),
-                process::ProcessState::Exited(exit) if exit.code.is_some_and(|code| code != 0) => {
-                    Err(fail(
-                        "process_exit",
-                        format!(
-                            "Process exited with code {}",
-                            exit.code.expect("checked exit code")
-                        ),
-                    ))
-                }
-                _ => Ok(DriverStep {
-                    state: Vec::new(),
-                    wake_after_ms: 0,
-                    finished: true,
-                }),
+                RunOutcome::Job(job) => Ok(ShellOutput::ProcessJob(ProcessJob {
+                    process: job.process,
+                    initial_stdout: job.initial_stdout,
+                    initial_stderr: job.initial_stderr,
+                    truncated: job.truncated,
+                    include_initial: job.include_initial,
+                    private_media_type,
+                })),
             }
         }
     }
+    impl Guest for Universal {
+        async fn init() -> InitResult {
+            InitResult::Ready
+        }
+
+        fn describe() -> Result<String, String> {
+            let imported =
+                microcrab::host::host_info::host_info().map_err(|error| error.message)?;
+            let host: super::HostInfo =
+                serde_json::from_str(&imported).map_err(|e| e.to_string())?;
+            serde_json::to_string(&super::describe(&host)?).map_err(|e| e.to_string())
+        }
+
+        async fn invoke(name: String, arguments: String) -> Result<ToolOutput, ToolFailure> {
+            let output = Self::run_shell(&name, || {
+                serde_json::from_str(&arguments)
+                    .map_err(|error| failure("invalid_argument", error.to_string()))
+            })
+            .await?;
+            Ok(match output {
+                ShellOutput::Final { content, failure } => ToolOutput::Final(FinalOutput {
+                    content,
+                    failure,
+                    attachments: Vec::new(),
+                }),
+                ShellOutput::ProcessJob(job) => ToolOutput::ProcessJob(job),
+            })
+        }
+    }
+
+    struct ArgumentFrames<'a> {
+        call: &'a Invocation,
+        frame: Cursor<Vec<u8>>,
+        eof: bool,
+        error: Option<TransferError>,
+    }
+
+    impl Read for ArgumentFrames<'_> {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            if out.is_empty() || self.eof {
+                return Ok(0);
+            }
+            if self.frame.position() == self.frame.get_ref().len() as u64 {
+                let bytes = tool_content::read_arguments(self.call, CONTENT_FRAME_BYTES)
+                    .inspect_err(|error| self.error = Some(*error))
+                    .map_err(io::Error::other)?;
+                self.eof = bytes.is_empty();
+                self.frame = Cursor::new(bytes);
+            }
+            self.frame.read(out)
+        }
+    }
+
+    fn transfer_failure(operation: &str, error: TransferError) -> ToolFailure {
+        let (kind, code) = match error {
+            TransferError::Unavailable => (FailureKind::Failed, "content_unavailable"),
+            TransferError::Invalid => (FailureKind::Failed, "content_invalid"),
+            TransferError::Limit => (FailureKind::Failed, "content_limit"),
+            TransferError::Cancelled => (FailureKind::Cancelled, "content_cancelled"),
+        };
+        ToolFailure {
+            kind,
+            code: code.into(),
+            message: format!("{operation} failed: {}", error.name()),
+            retryable: false,
+        }
+    }
+
+    impl framed_invoke::Guest for Universal {
+        async fn invoke_framed(name: String, call: &Invocation) -> Result<Completion, ToolFailure> {
+            let output = Self::run_shell(&name, || {
+                let mut arguments = ArgumentFrames {
+                    call,
+                    frame: Cursor::default(),
+                    eof: false,
+                    error: None,
+                };
+                serde_json::from_reader(&mut arguments).map_err(|error| match arguments.error {
+                    Some(error) => transfer_failure("Reading tool arguments", error),
+                    None => failure("invalid_argument", error.to_string()),
+                })
+            })
+            .await?;
+            Ok(match output {
+                ShellOutput::Final { content, failure } => {
+                    for chunk in content.as_bytes().chunks(CONTENT_FRAME_BYTES as usize) {
+                        tool_content::write_result(call, &ResultPiece::Text(chunk.to_vec()))
+                            .map_err(|error| transfer_failure("Writing tool result", error))?;
+                    }
+                    Completion::Final(failure)
+                }
+                ShellOutput::ProcessJob(job) => Completion::ProcessJob(job),
+            })
+        }
+    }
+
     export!(Universal);
 }
 
@@ -453,7 +498,7 @@ mod tests {
             shell: "fixture".into(),
             path_separator: path_separator.into(),
             newline: newline.into(),
-            capabilities: vec!["shell".into(), "process".into()],
+            capabilities: vec!["process".into()],
             resources: None,
             virtual_shell: None,
             description: None,
@@ -493,7 +538,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(!hints.iter().any(|hint| hint.name == "host_environment"));
-        for capabilities in [vec!["shell".into()], vec!["process".into()], vec![]] {
+        for capabilities in [vec!["shell".into()], vec![]] {
             host.capabilities = capabilities;
             host.description = Some("Descriptive text claims all operations are available.".into());
             assert!(describe(&host).unwrap()[0].tools.is_empty());
@@ -515,7 +560,7 @@ mod tests {
             "job",
             "delegate",
             "sleep",
-            "expand",
+            "reference",
         ] {
             let mut host = host(OsFamily::Other);
             host.shell = shell.into();
@@ -608,7 +653,7 @@ mod tests {
         let private =
             r#"{"command":"produce","capture":"private","media_type":"application/octet-stream"}"#;
         assert!(invoke_with_shell(&host, "bash", private, |_| panic!("must not launch")).is_err());
-        host.capabilities.push("shell.launch-private".into());
+        host.capabilities.push("process.private".into());
         let agents = describe(&host).unwrap();
         let tool = &agents[0].tools[0];
         assert!(tool.parameters["properties"]["capture"].is_object());
@@ -638,7 +683,6 @@ mod tests {
                 vec![],
                 vec!["host-info".into(), "variable-get".into()],
                 vec!["shell".into()],
-                vec!["process".into()],
             ] {
                 let mut host = host(family);
                 host.capabilities = capabilities;
@@ -704,32 +748,23 @@ mod tests {
     }
 
     #[test]
-    fn extended_host_info_decodes_and_checks_both_abi_paths() {
-        for family in [OsFamily::Windows, OsFamily::Unix] {
-            let expected = host(family);
-            let supplied = serde_json::to_string(&expected).unwrap();
-            let imported = serde_json::to_string_pretty(&expected).unwrap();
-            assert_eq!(checked_host_info(&supplied, &imported).unwrap(), expected);
-            assert_eq!(describe(&expected).unwrap()[0].tools.len(), 1);
+    fn build_process_spec_uses_utf8_preamble_on_windows_and_dash_c_on_unix() {
+        let mut win = host(OsFamily::Windows);
+        win.shell = "C:\\Program Files\\PowerShell\\7\\pwsh.exe".into();
+        let spec = build_process_spec(&win, "echo hi", Some("sub".into()), false);
+        assert_eq!(spec.program, win.shell);
+        assert_eq!(spec.cwd.as_deref(), Some("sub"));
+        assert!(!spec.private);
+        assert_eq!(spec.args[..4], ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"]);
+        assert!(spec.args[4].contains("[Console]::OutputEncoding"));
+        assert!(spec.args[4].ends_with("\necho hi"));
 
-            for field in [
-                "path_separator",
-                "newline",
-                "capabilities",
-                "shell",
-                "description",
-            ] {
-                let mut changed = serde_json::to_value(&expected).unwrap();
-                changed[field] = if field == "capabilities" {
-                    json!([])
-                } else {
-                    json!("different")
-                };
-                assert!(checked_host_info(&supplied, &changed.to_string()).is_err());
-            }
-            assert!(checked_host_info(&supplied, "not JSON").is_err());
-            assert!(checked_host_info("not JSON", &imported).is_err());
-        }
+        let mut unix = host(OsFamily::Unix);
+        unix.shell = "/bin/bash".into();
+        let spec = build_process_spec(&unix, "echo hi", None, true);
+        assert_eq!(spec.program, "/bin/bash");
+        assert_eq!(spec.args, ["-c", "echo hi"]);
+        assert!(spec.private);
     }
 
     #[test]

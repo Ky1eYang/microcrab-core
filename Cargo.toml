@@ -17,19 +17,28 @@ members = [
     "crates/agent/wit",
     "crates/agent/types",
     "crates/agent/universal",
-    "crates/agent/coding",
 ]
 
 [workspace.package]
-version = "0.2.38"
+version = "0.4.16"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/Ky1eYang/microcrab-core"
 
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
 [workspace.dependencies]
 async-trait = "0.1"
 base64 = "0.22"
+bytes = "1"
+regex = { version = "1", default-features = false, features = ["std"] }
+sha2 = "0.10.9"
 tracing = "0.1"
+url = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 pulldown-cmark = { version = "0.13", default-features = false }
@@ -43,14 +52,17 @@ uuid = { version = "1", features = ["v4", "serde"] }
 jsonschema = { version = "0.33", default-features = false }
 libc = "0.2"
 windows-sys = "0.61"
-wasmtime = { version = "47.0.3", default-features = false, features = ["std", "runtime", "cranelift", "component-model"] }
+wasmtime = { version = "47.0.3", default-features = false, features = ["std", "runtime", "cranelift", "component-model", "async", "component-model-async"] }
 microcrab-protocol = { path = "crates/shared/protocol" }
 microcrab-permission = { path = "crates/shared/permission" }
 microcrab-auditor = { path = "crates/auditor" }
 microcrab-transport = { path = "crates/transport" }
 microcrab-host-api = { path = "crates/host/api" }
 microcrab-host-local = { path = "crates/host/local" }
+microcrab-host-protocol = { path = "crates/host/protocol" }
 microcrab-agent-wit = { path = "crates/agent/wit" }
-
 microcrab-agent-types = { path = "crates/agent/types" }
+microcrab-session = { path = "crates/session", default-features = false }
+microcrab-storage = { path = "crates/storage", default-features = false }
 tera = { version = "2.4.0", default-features = false, features = ["preserve_order"] }
+rhai = { version = "1.27.0", features = ["sync", "serde", "internals"] }

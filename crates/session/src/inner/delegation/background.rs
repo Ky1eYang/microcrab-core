@@ -34,7 +34,7 @@ impl ChildController {
                 }
                 // Session close is a sticky acknowledged result. A later resource
                 // retry cannot erase a failed journal/lifecycle close witness.
-                return result.map_err(Error::Diagnostic);
+                return result.map_err(Error::diagnostic);
             }
             tokio::select! {
                 biased;
@@ -122,6 +122,7 @@ pub(super) async fn start(
     let output_budget = invocation.state.snapshot().limits.max_tool_output_bytes;
     tokio::spawn(async move {
         let mut child = None;
+        let mut start_diagnostic = None;
         let work = async {
             child = Some(
                 factory
@@ -151,7 +152,8 @@ pub(super) async fn start(
             *child
                 .session
                 .inner
-                .delegation_completion
+                .delegation
+                .completion
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = Some(receiver.clone());
             if let Some(progress) = &invocation.execution_progress {
@@ -198,7 +200,13 @@ pub(super) async fn start(
                 &child.session,
                 &invocation,
             )?;
-            child.session.start().await?;
+            child.session.start().await.inspect_err(|error| {
+                let mut diagnostic = error.tool_diagnostic();
+                if diagnostic.phase == crate::observation::diagnostics::DiagnosticPhase::Unknown {
+                    diagnostic.phase = crate::observation::diagnostics::DiagnosticPhase::AgentInitialization;
+                }
+                start_diagnostic = Some(diagnostic);
+            })?;
 
             observe(
                 child,
@@ -266,6 +274,7 @@ pub(super) async fn start(
         {
             parent.child_settled(&id, &target, cleanup_result.clone());
         }
+        let work_diagnostic = start_diagnostic.or_else(|| result.as_ref().err().map(Error::tool_diagnostic));
         let terminal = cleanup.and(result);
         // Publish cleanup ACK before the terminal buffer event: an explicit release
         // can immediately request controller cleanup and must not await itself.
@@ -283,13 +292,14 @@ pub(super) async fn start(
                 let _ = writer.confirm_cancelled();
             }
             Err(Error::ToolFailure(failure)) => {
-                let _ = writer.finish(Err(failure));
+                let _ = writer.finish_with_diagnostic(Err(failure), work_diagnostic);
             }
             Err(error) => {
-                let _ = writer.finish(Err(ToolFailure::failed(
-                    "delegate_failed",
-                    error.tool_diagnostic().summary(),
-                )));
+                let diagnostic = work_diagnostic.unwrap_or_else(|| error.tool_diagnostic());
+                let _ = writer.finish_with_diagnostic(
+                    Err(ToolFailure::failed("delegate_failed", diagnostic.summary())),
+                    Some(diagnostic),
+                );
             }
         }
     });

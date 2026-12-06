@@ -56,21 +56,6 @@ pub(crate) fn body_error(status: reqwest::StatusCode, error: Error) -> Error {
     }
 }
 
-/// One warning per provider call when the received body passes the large-response
-/// threshold. The configured ceiling remains the only rejection, and this record
-/// carries sizes only, never body bytes.
-pub(crate) fn warn_large_response(received: usize, ceiling: usize, warned: &mut bool) {
-    let threshold = (ceiling / 2).min(32 * 1024 * 1024);
-    if !*warned && received >= threshold {
-        *warned = true;
-        tracing::warn!(
-            received_bytes = received,
-            ceiling_bytes = ceiling,
-            "provider response passed the large-response warning threshold; reception continues"
-        );
-    }
-}
-
 pub(crate) fn response_error(error: Error) -> Error {
     match error {
         Error::Json(error) => Error::decode(error),

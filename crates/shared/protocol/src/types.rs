@@ -209,6 +209,12 @@ impl From<&str> for SessionInput {
 pub enum InputPart {
     Text { text: String },
     Image { source: ImageSource },
+    /// A self-contained tool result attachment. Images use `Image` for existing history.
+    Attachment {
+        attachment_type: crate::AttachmentType,
+        media_type: String,
+        data: Vec<u8>,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

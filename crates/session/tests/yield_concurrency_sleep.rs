@@ -3,7 +3,7 @@
 use async_trait::async_trait;
 use microcrab_auditor::{Auditor, VariableView};
 use microcrab_host_api::ShellRequest;
-use microcrab_host_local::{LocalHost, ShellLimits};
+use microcrab_host_local::{LocalHost, ResourceLimits};
 use microcrab_protocol::{Response, ToolCall, ToolDefinition};
 use microcrab_session::runtime::execution::{ExecutionId, ToolOutput};
 use microcrab_session::{
@@ -46,6 +46,7 @@ struct Launch;
 impl Tool for Launch {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
+            attachment_types: Vec::new(),
             name: "launch_fixture".into(),
             description: "Launch a real process held on stdin".into(),
             parameters: json!({"type":"object","additionalProperties":false}),
@@ -65,7 +66,7 @@ impl Tool for Launch {
                         .snapshot()
                         .limits
                         .output_buffer_bytes
-                        .min(ShellLimits::default().max_output_bytes),
+                        .min(ResourceLimits::default().capture_ring_bytes),
                 },
                 context.cancellation.clone(),
             )
@@ -95,7 +96,7 @@ fn call(id: &str, name: &str, arguments: Value) -> ToolCall {
 }
 fn fixture(calls: Vec<ToolCall>, limits: Limits) -> (tempfile::TempDir, Session) {
     let root = tempfile::tempdir().unwrap();
-    let host = Arc::new(LocalHost::new(root.path(), ShellLimits::default()).unwrap());
+    let host = Arc::new(LocalHost::new(root.path(), ResourceLimits::default()).unwrap());
     let runtime = Runtime::new(
         vec![
             ToolRegistration::External(Arc::new(Launch)),
@@ -295,7 +296,7 @@ async fn sleep_first_batch_admits_both_real_jobs_before_waiting_and_interrupts_c
     use microcrab_auditor::ChannelAuditor;
     use microcrab_protocol::Moment;
     let root = tempfile::tempdir().unwrap();
-    let host = Arc::new(LocalHost::new(root.path(), ShellLimits::default()).unwrap());
+    let host = Arc::new(LocalHost::new(root.path(), ResourceLimits::default()).unwrap());
     let (sender, mut records) = tokio::sync::mpsc::unbounded_channel();
     let runtime = Runtime::new(
         vec![
@@ -490,7 +491,7 @@ async fn actual_guest_yields_partial_output_without_process_lifetime_budget(envi
         std::fs::read(std::env::var_os(environment).expect("set maintained guest component path"))
             .unwrap();
     let root = tempfile::tempdir().unwrap();
-    let host = Arc::new(LocalHost::new(root.path(), ShellLimits::default()).unwrap());
+    let host = Arc::new(LocalHost::new(root.path(), ResourceLimits::default()).unwrap());
     let agent = WasmAgent::load(&bytes, WasmLimits::default(), host.clone()).unwrap();
     let shell = if cfg!(windows) { "pwsh" } else { "bash" };
     let command = if cfg!(windows) {

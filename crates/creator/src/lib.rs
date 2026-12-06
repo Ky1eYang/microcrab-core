@@ -1,5 +1,6 @@
 //! Pure Rust creator-owned assembly and lifetime ports shared by server and Python.
 //! Runtime remains the only tool authority; Journal remains history authority.
+#![forbid(unsafe_code)]
 pub mod audit;
 pub mod children;
 pub mod client;

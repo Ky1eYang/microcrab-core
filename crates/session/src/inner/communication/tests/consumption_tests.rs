@@ -279,7 +279,7 @@ async fn failing_context_ack_fences_concurrent_append_and_retains_accepted_carri
     let consuming = tokio::spawn(async move { consumer.resume().await });
     gate.entered.notified().await;
     assert!(
-        session.inner.communication_transaction.try_lock().is_err(),
+        session.inner.communication.transaction.try_lock().is_err(),
         "ingress fence held through Context ACK"
     );
     let incoming = session.clone();

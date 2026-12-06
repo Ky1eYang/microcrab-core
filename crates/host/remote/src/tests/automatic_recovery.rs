@@ -23,6 +23,7 @@ async fn cancelled_consumption_fences_only_its_output_until_exact_terminal_recei
             HostRequest::ProcessStreamRead {
                 handle,
                 stderr: false,
+                offset: None,
                 max_bytes: 1024,
             }
         } else {

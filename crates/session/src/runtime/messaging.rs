@@ -12,7 +12,7 @@ pub trait AgentPeer: Send + Sync {
         arguments: serde_json::Value,
         invocation: crate::runtime::tool::ToolContext,
     ) -> Result<crate::state::communication::inbox::QueuedReceipt, Error>;
-    async fn escalate(
+    async fn report(
         &self,
         arguments: serde_json::Value,
         invocation: crate::runtime::tool::ToolContext,

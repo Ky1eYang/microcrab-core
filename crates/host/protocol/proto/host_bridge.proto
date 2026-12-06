@@ -66,6 +66,8 @@ message HostFrame {
     Inspect inspect = 16;
     Inspected inspected = 17;
     HandshakeRejected handshake_rejected = 18;
+    FileReadRequest file_read_request = 19;
+    FileReadReply file_read_reply = 20;
   }
 }
 
@@ -81,6 +83,8 @@ message Pair {
   optional uint32 web_transport_version = 8;
   // Additive method offer; never sufficient to authorize web transport.
   optional bool web_transport_ws_pull = 9;
+  // Native Project Control only. Absent or unrecognized means unavailable.
+  optional uint32 file_read_version = 10;
 }
 
 message Resume {
@@ -95,6 +99,8 @@ message Resume {
   optional uint32 web_transport_version = 8;
   // Additive method offer; never sufficient to authorize web transport.
   optional bool web_transport_ws_pull = 9;
+  // Native Project Control only. Absent or unrecognized means unavailable.
+  optional uint32 file_read_version = 10;
 }
 
 message WorkspaceBound {
@@ -110,6 +116,47 @@ message Hello {
   // Acknowledge only after exact authenticated admission on the offered route.
   optional uint32 web_transport_version = 4;
   optional bool web_transport_ws_pull = 5;
+  // Acknowledge only after exact authenticated admission on the offered route.
+  optional uint32 file_read_version = 6;
+}
+
+// These frames travel on the same ordered Control stream as the handshake.
+message FileReadRequest {
+  bytes read_id = 1;
+  string lease_generation = 2;
+  oneof action {
+    string open_path = 3;
+    uint64 pull_offset = 4;
+    FileReadUnit retire = 5;
+  }
+}
+
+message FileReadReply {
+  bytes read_id = 1;
+  string lease_generation = 2;
+  oneof action {
+    FileReadOpened opened = 3;
+    FileReadPulled pulled = 4;
+    FileReadUnit retired = 5;
+  }
+}
+
+message FileReadUnit {}
+
+message FileReadOpened {
+  oneof result {
+    FileReadUnit ok = 1;
+    WireError error = 2;
+  }
+}
+
+message FileReadPulled {
+  optional uint64 offset = 1;
+  oneof result {
+    bytes data = 2;
+    FileReadUnit eof = 3;
+    WireError error = 4;
+  }
 }
 
 message Request {

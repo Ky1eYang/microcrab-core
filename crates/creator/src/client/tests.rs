@@ -13,19 +13,18 @@ use tokio::{
     time::Instant,
 };
 
-fn client(endpoint: String, backoff_ms: u64, deadline_ms: u64) -> RetryingClient {
+fn client(endpoint: String, backoff_ms: u64, timeout_ms: u64) -> RetryingClient {
     RetryingClient::new(
         OpenAiCompatibleConfig {
             endpoint,
             model: "fixture".into(),
             api_key: None,
-            timeout_ms: deadline_ms,
-            max_response_bytes: 4096,
+            timeout_ms,
+            max_request_bytes: None,
         },
         RetryPolicy {
             attempts: 6,
             backoff_ms,
-            deadline_ms,
         },
     )
     .unwrap()
@@ -63,16 +62,59 @@ impl Auditor for HeldPreparation {
 }
 
 #[tokio::test(start_paused = true)]
-async fn five_backoffs_keep_the_exact_exponential_schedule() {
+async fn five_backoffs_keep_bounded_jittered_exponential_schedule() {
     let client = client("http://127.0.0.1:1/chat/completions".into(), 1000, 100);
-    let start = Instant::now();
-    for (attempt, elapsed_ms) in [1000, 3000, 7000, 15000, 31000].into_iter().enumerate() {
+    for attempt in 0..5u32 {
+        let base = 1000u64 << attempt;
+        let step_start = Instant::now();
         client
-            .delay(attempt as u32, &CancellationToken::new())
+            .delay(attempt, &CancellationToken::new())
             .await
             .unwrap();
-        assert_eq!(start.elapsed(), Duration::from_millis(elapsed_ms));
+        let elapsed = step_start.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(base)
+                && elapsed <= Duration::from_millis(base + base / 4),
+            "attempt {attempt}: elapsed={elapsed:?}, base={base}ms"
+        );
     }
+}
+
+#[tokio::test]
+async fn compatible_constructor_preserves_unsent_request_budget_rejections() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = RetryingClient::new(
+        OpenAiCompatibleConfig {
+            endpoint: format!("http://{}/chat/completions", listener.local_addr().unwrap()),
+            model: "fixture".into(),
+            api_key: None,
+            timeout_ms: 100,
+            max_request_bytes: Some(1),
+        },
+        RetryPolicy {
+            attempts: 6,
+            backoff_ms: 0,
+        },
+    )
+    .unwrap();
+    let error = client
+        .complete(
+            &content(),
+            &NoopAuditor,
+            &EmptyVariableView,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, Error::RequestTooLarge { required, budget: 1, sent: false } if required > 1)
+    );
+    assert!(!retryable(&error));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(25), listener.accept())
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test(start_paused = true)]

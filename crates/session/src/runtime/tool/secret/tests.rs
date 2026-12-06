@@ -50,6 +50,7 @@ struct Echo {
 impl Tool for Echo {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
+            attachment_types: Vec::new(),
             name: "secret_echo".into(),
             description: "test".into(),
             parameters: self.schema.clone(),

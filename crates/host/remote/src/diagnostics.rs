@@ -1,6 +1,6 @@
 //! Bounded safe evidence shares the RemoteHost lifetime, never execution authority.
 use super::*;
-use microcrab_host_protocol::BridgeDiagnostic;
+use microcrab_host_protocol::{BridgeDiagnostic, HostRequest};
 use serde::Serialize;
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -80,7 +80,7 @@ impl RemoteHost {
             || event
                 .method
                 .as_deref()
-                .is_some_and(|name| !known_method(name))
+                .is_some_and(|name| !HostRequest::is_method_name(name))
         {
             tracing::warn!(
                 generation,
@@ -113,40 +113,6 @@ fn safe_identity(value: &str) -> bool {
 }
 fn valid_uuid(value: &str) -> bool {
     value.len() == 36 && uuid::Uuid::parse_str(value).is_ok()
-}
-fn known_method(value: &str) -> bool {
-    matches!(
-        value,
-        "cache_point"
-            | "read"
-            | "write"
-            | "glob"
-            | "grep"
-            | "normalize"
-            | "read_file"
-            | "stat"
-            | "process_spawn"
-            | "shell_launch"
-            | "process_inventory"
-            | "process_status"
-            | "process_pid"
-            | "process_wait"
-            | "process_signal"
-            | "process_kill"
-            | "process_release"
-            | "process_write"
-            | "process_close_stdin"
-            | "process_resize"
-            | "process_stream_open"
-            | "process_stream_read"
-            | "shell_capture_status"
-            | "shell_read"
-            | "shell_drain"
-            | "shell_write"
-            | "recovery"
-            | "settle_unknown"
-            | "unsupported"
-    )
 }
 fn timestamp_ms() -> u64 {
     std::time::SystemTime::now()

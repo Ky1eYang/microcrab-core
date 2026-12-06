@@ -1,6 +1,8 @@
 //! One atomically published file per dialogue. The embedding process owns the
 //! session directory exclusively, as with other scoped producer admissions.
-use super::{DialogueReplyScope, invalid, uncertain_write};
+use super::{DialogueReplyScope, invalid, uncertain_write, validate_max_frame_bytes};
+use crate::lease::{RegistryState, WriterLease, WriterRegistry};
+use crate::record_frames;
 use async_trait::async_trait;
 use microcrab_session::{
     Error,
@@ -8,29 +10,24 @@ use microcrab_session::{
         AgentId,
         reply::{
             DialogueAdmissionKey, DialogueReplyMutation, DialogueReplyStore, DurableDialogueReply,
-            MAX_REPLY_RECORD_BYTES, ReplyWrite, check_reply_budget, reply_extra_charge,
+            ReplyWrite,
         },
     },
 };
 use std::{
     collections::HashSet,
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
+    io,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock},
+    sync::Arc,
 };
+#[cfg(test)]
+use std::sync::{Mutex, OnceLock};
 use uuid::Uuid;
 
 const SCOPE_FILE: &str = "scope.json";
 const MAX_SCOPE_BYTES: usize = 20 * 1024;
-#[derive(Default)]
-struct Admission {
-    writers: HashSet<PathBuf>,
-    // An observer must not mistake visible-but-unacknowledged rename data for
-    // an acknowledged mutation. Quarantine until an explicit writer reopen.
-    uncertain: HashSet<PathBuf>,
-}
-static ADMISSION: OnceLock<Mutex<Admission>> = OnceLock::new();
+static ADMISSION: WriterRegistry<PathBuf, HashSet<PathBuf>> = WriterRegistry::new();
 #[cfg(test)]
 static FAIL_AFTER_RENAME: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
 #[cfg(test)]
@@ -45,23 +42,38 @@ pub(super) fn fail_after_rename(directory: &Path, id: Uuid) {
 pub struct FileDialogueReplies {
     root: PathBuf,
     scope: DialogueReplyScope,
-    lease: Arc<Lease>,
+    lease: Arc<WriterLease<PathBuf, HashSet<PathBuf>>>,
+    max_frame_bytes: usize,
 }
-struct Lease(PathBuf);
 impl FileDialogueReplies {
     pub async fn open(
         session_directory: impl AsRef<Path>,
         scope: DialogueReplyScope,
     ) -> Result<Self, Error> {
+        Self::open_with_max_frame_bytes(
+            session_directory,
+            scope,
+            microcrab_protocol::application::MAX_FRAME_BYTES,
+        )
+        .await
+    }
+
+    pub async fn open_with_max_frame_bytes(
+        session_directory: impl AsRef<Path>,
+        scope: DialogueReplyScope,
+        max_frame_bytes: usize,
+    ) -> Result<Self, Error> {
+        validate_max_frame_bytes(max_frame_bytes)?;
         let directory = session_directory.as_ref().to_owned();
         worker(move || {
             let root = directory.canonicalize()?.join("dialogue-replies");
-            let mut state = admission().lock().map_err(|_| invalid())?;
+            let mut state = admission()?;
             if state.writers.contains(&root) {
                 return Err(Error::config(
                     "private dialogue reply scope already has a writer",
                 ));
             }
+            #[cfg_attr(not(unix), expect(unused_mut))]
             let mut builder = fs::DirBuilder::new();
             #[cfg(unix)]
             {
@@ -79,16 +91,20 @@ impl FileDialogueReplies {
             if !verify_scope(&root, &scope)? {
                 // A crash can leave a not-yet-published scope with only a temp
                 // file. Never claim a directory containing another scope's data.
-                if account(&root, None, true)?.0 != 0 {
+                if has_records(&root, true)? {
                     return Err(invalid());
                 }
-                publish(&root.join(SCOPE_FILE), &serde_json::to_vec(&scope)?)?;
+                publish(
+                    &root.join(SCOPE_FILE),
+                    &serde_json::to_vec(&scope)?,
+                    max_frame_bytes,
+                )?;
+            } else {
+                clean_temp_files(&root)?;
             }
-            let (count, charge, _) = account(&root, None, true)?;
-            check_reply_budget(count, charge)?;
             // After a quarantined writer, revalidate/sync the surviving image
             // before any reader is allowed to report terminal evidence again.
-            if state.uncertain.contains(&root) {
+            if state.extra.contains(&root) {
                 for entry in fs::read_dir(&root)? {
                     let entry = entry?;
                     if let Some(id) = record_id(&entry.file_name().to_string_lossy())? {
@@ -101,13 +117,14 @@ impl FileDialogueReplies {
                     }
                 }
                 sync_dir(&root)?;
-                state.uncertain.remove(&root);
+                state.extra.remove(&root);
             }
             state.writers.insert(root.clone());
             Ok(Self {
-                lease: Arc::new(Lease(root.clone())),
+                lease: Arc::new(ADMISSION.lease(root.clone())),
                 root,
                 scope,
+                max_frame_bytes,
             })
         })
         .await
@@ -124,8 +141,8 @@ impl FileDialogueReplies {
             let Some(root) = existing_root(&directory)? else {
                 return Ok(None);
             };
-            let state = admission().lock().map_err(|_| invalid())?;
-            if state.uncertain.contains(&root) {
+            let state = admission()?;
+            if state.extra.contains(&root) {
                 return Err(invalid());
             }
             if !verify_directory(&root)? || !verify_scope(&root, &scope)? {
@@ -147,7 +164,7 @@ impl FileDialogueReplies {
             let Some(root) = existing_root(&directory)? else {
                 return Ok(());
             };
-            let mut state = admission().lock().map_err(|_| invalid())?;
+            let mut state = admission()?;
             if state.writers.contains(&root) {
                 return Err(Error::config(
                     "private dialogue reply scope still has a writer",
@@ -159,7 +176,7 @@ impl FileDialogueReplies {
             if verify_scope(&root, &scope)? {
                 // Keep the scope witness until all data is gone, including on
                 // partial failure. A retry can remove an empty scope directory.
-                account(&root, None, true)?;
+                clean_temp_files(&root)?;
                 for entry in fs::read_dir(&root)? {
                     let entry = entry?;
                     if record_id(entry.file_name().to_str().ok_or_else(invalid)?)?.is_some() {
@@ -168,24 +185,15 @@ impl FileDialogueReplies {
                 }
                 sync_dir(&root)?;
                 fs::remove_file(root.join(SCOPE_FILE))?;
-            } else if account(&root, None, true)?.0 != 0 {
+            } else if has_records(&root, true)? {
                 return Err(invalid());
             }
             fs::remove_dir(&root)?;
             sync_dir(root.parent().ok_or_else(invalid)?)?;
-            state.uncertain.remove(&root);
+            state.extra.remove(&root);
             Ok(())
         })
         .await
-    }
-}
-impl Drop for Lease {
-    fn drop(&mut self) {
-        admission()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .writers
-            .remove(&self.0);
     }
 }
 
@@ -203,8 +211,8 @@ impl DialogueReplyStore for FileDialogueReplies {
         let scope = self.scope.clone();
         let key = key.clone();
         worker(move || {
-            let state = admission().lock().map_err(|_| invalid())?;
-            if state.uncertain.contains(&root) || !verify_scope(&root, &scope)? {
+            let state = admission()?;
+            if state.extra.contains(&root) || !verify_scope(&root, &scope)? {
                 return Err(invalid());
             }
             load_record(&root, scope.agent_id(), &key)
@@ -219,10 +227,11 @@ impl DialogueReplyStore for FileDialogueReplies {
         let scope = self.scope.clone();
         // Keep writer ownership inside the blocking worker, even on async cancellation.
         let lease = self.lease.clone();
+        let max_frame_bytes = self.max_frame_bytes;
         worker(move || {
             let _lease = lease;
-            let mut state = admission().lock().map_err(|_| invalid())?;
-            if state.uncertain.contains(&root) || !verify_scope(&root, &scope)? {
+            let mut state = admission()?;
+            if state.extra.contains(&root) || !verify_scope(&root, &scope)? {
                 return Err(invalid());
             }
             let id = mutation.binding().admission().id();
@@ -231,11 +240,8 @@ impl DialogueReplyStore for FileDialogueReplies {
             let outcome = mutation.apply(previous.as_ref())?;
             if let ReplyWrite::Applied(record) = &outcome {
                 let bytes = record.storage_bytes()?;
-                let (count, charge, replaced_charge) = account(&root, Some(id), false)?;
-                let charge = charge - replaced_charge + reply_extra_charge(bytes.len())?;
-                check_reply_budget(count + usize::from(previous.is_none()), charge)?;
-                if let Err(error) = publish(&path, &bytes) {
-                    state.uncertain.insert(root);
+                if let Err(error) = publish(&path, &bytes, max_frame_bytes) {
+                    state.extra.insert(root);
                     return Err(uncertain_write(error));
                 }
             }
@@ -245,8 +251,8 @@ impl DialogueReplyStore for FileDialogueReplies {
     }
 }
 
-fn admission() -> &'static Mutex<Admission> {
-    ADMISSION.get_or_init(Mutex::default)
+fn admission() -> Result<std::sync::MutexGuard<'static, RegistryState<PathBuf, HashSet<PathBuf>>>, Error> {
+    ADMISSION.try_lock_checked(invalid)
 }
 async fn worker<T: Send + 'static>(
     f: impl FnOnce() -> Result<T, Error> + Send + 'static,
@@ -282,19 +288,12 @@ fn verify_scope(root: &Path, scope: &DialogueReplyScope) -> Result<bool, Error> 
 }
 fn read_bounded(path: &Path, max: usize) -> Result<Option<Vec<u8>>, Error> {
     match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_file() && metadata.len() <= max as u64 => {}
+        Ok(metadata) if metadata.is_file() => {}
         Ok(_) => return Err(invalid()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     }
-    let mut bytes = Vec::new();
-    File::open(path)?
-        .take(max as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > max {
-        return Err(invalid());
-    }
-    Ok(Some(bytes))
+    record_frames::read(File::open(path)?, max).map(Some)
 }
 fn record_id(name: &str) -> Result<Option<Uuid>, Error> {
     if name == SCOPE_FILE || name.starts_with(".tmp-") {
@@ -313,7 +312,7 @@ fn record_path(root: &Path, id: Uuid) -> PathBuf {
     root.join(format!("{id}.reply"))
 }
 fn read_record(path: &Path) -> Result<Option<DurableDialogueReply>, Error> {
-    read_bounded(path, MAX_REPLY_RECORD_BYTES)?
+    read_bounded(path, usize::MAX)?
         .map(|bytes| DurableDialogueReply::from_storage_bytes(&bytes))
         .transpose()
 }
@@ -329,41 +328,37 @@ fn load_record(
         })
         .transpose()
 }
-fn account(
-    root: &Path,
-    replacing: Option<Uuid>,
-    clean_temps: bool,
-) -> Result<(usize, usize, usize), Error> {
-    let (mut count, mut charge, mut old) = (0, 0, 0);
-    for (entries, entry) in fs::read_dir(root)?.enumerate() {
-        if entries > microcrab_session::state::communication::inbox::MAX_RECEIPTS + 2 {
-            return Err(invalid());
+fn clean_temp_files(root: &Path) -> Result<(), Error> {
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_str().ok_or_else(invalid)?;
+        if name.starts_with(".tmp-") {
+            fs::remove_file(entry.path())?;
         }
+    }
+    Ok(())
+}
+fn has_records(root: &Path, clean_temps: bool) -> Result<bool, Error> {
+    let mut found = false;
+    for entry in fs::read_dir(root)? {
         let entry = entry?;
         let name = entry.file_name();
         let name = name.to_str().ok_or_else(invalid)?;
         if clean_temps && name.starts_with(".tmp-") {
             fs::remove_file(entry.path())?;
-        }
-        let Some(id) = record_id(name)? else {
             continue;
-        };
-        let metadata = fs::symlink_metadata(entry.path())?;
-        if !metadata.is_file() {
-            return Err(invalid());
         }
-        let entry_charge =
-            reply_extra_charge(usize::try_from(metadata.len()).map_err(|_| invalid())?)?;
-        count += 1;
-        charge += entry_charge;
-        if Some(id) == replacing {
-            old = entry_charge;
+        if record_id(name)?.is_some() {
+            found = true;
+            if !clean_temps {
+                break;
+            }
         }
-        check_reply_budget(count, charge)?;
     }
-    Ok((count, charge, old))
+    Ok(found)
 }
-fn publish(path: &Path, bytes: &[u8]) -> Result<(), Error> {
+fn publish(path: &Path, bytes: &[u8], max_frame_bytes: usize) -> Result<(), Error> {
     let parent = path.parent().ok_or_else(invalid)?;
     let temp = parent.join(format!(".tmp-{}", Uuid::new_v4()));
     let mut options = OpenOptions::new();
@@ -374,7 +369,7 @@ fn publish(path: &Path, bytes: &[u8]) -> Result<(), Error> {
         options.mode(0o600);
     }
     let mut file = options.open(&temp)?;
-    file.write_all(bytes)?;
+    record_frames::write(&mut file, bytes, max_frame_bytes)?;
     file.sync_all()?;
     drop(file);
     fs::rename(temp, path)?;

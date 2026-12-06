@@ -34,6 +34,7 @@ struct Echo;
 impl Tool for Echo {
     fn definition(&self) -> microcrab_protocol::ToolDefinition {
         microcrab_protocol::ToolDefinition {
+            attachment_types: Vec::new(),
             name: "echo".into(),
             description: "Echo".into(),
             parameters: json!({"type":"object"}),

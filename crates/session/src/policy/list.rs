@@ -22,6 +22,7 @@ pub enum PermissionListError {
 
 #[derive(Debug, Serialize)]
 #[serde(tag = "view", rename_all = "snake_case")]
+#[expect(clippy::large_enum_variant)]
 pub enum PermissionList {
     Current {
         current: CurrentPermissionList,

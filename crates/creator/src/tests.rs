@@ -3,7 +3,7 @@ use crate::{Children, DeclarativePermission, UsageLedger, assemble};
 use async_trait::async_trait;
 use microcrab_agent_types::{AgentInfo, AgentMode, AgentRole, Variable};
 use microcrab_auditor::{AuditBody, Auditor, Moment, VariableView};
-use microcrab_host_local::{LocalHost, ShellLimits};
+use microcrab_host_local::{LocalHost, ResourceLimits};
 use microcrab_protocol::{Response, Usage};
 use microcrab_session::runtime::{Runtime, tool::ToolContext};
 use microcrab_session::{Client, Error, Limits, Session, SessionState};
@@ -39,7 +39,7 @@ fn child_config(
     children: Children,
 ) -> NativeDelegateConfig {
     let parent = Runtime::new(vec![], Arc::new(DeclarativePermission)).unwrap();
-    let host = Arc::new(LocalHost::new(root, ShellLimits::default()).unwrap());
+    let host = Arc::new(LocalHost::new(root, ResourceLimits::default()).unwrap());
     NativeDelegateConfig {
         children,
         aggregate: UsageLedger::open(None).unwrap(),
@@ -48,7 +48,6 @@ fn child_config(
         wasm: vec![],
         external: vec![],
         catalog: vec![AgentInfo {
-            tool_media_output_bytes: Default::default(),
             name: "reviewer".into(),
             modes: vec![AgentMode {
                 description: String::new(),
@@ -236,7 +235,6 @@ async fn failed_requested_mode_closes_the_started_session() {
 fn select_child_uses_declared_roles_without_magic_caller_or_target_names() {
     use crate::delegate::select_child;
     let catalog = vec![AgentInfo {
-        tool_media_output_bytes: Default::default(),
         name: "execute".into(),
         modes: vec![
             AgentMode {
@@ -603,6 +601,7 @@ struct ChildTaskQuestion {
 impl microcrab_session::runtime::tool::Tool for ChildTaskQuestion {
     fn definition(&self) -> microcrab_protocol::ToolDefinition {
         microcrab_protocol::ToolDefinition {
+            attachment_types: Vec::new(),
             name: "child_question".into(),
             description: "Owned fixture interaction".into(),
             parameters: serde_json::json!({"type":"object"}),
@@ -1380,7 +1379,6 @@ struct TestDelegate {
 }
 fn test_agent() -> AgentInfo {
     AgentInfo {
-        tool_media_output_bytes: Default::default(),
         name: "reviewer".into(),
         modes: vec![AgentMode {
             name: "review".into(),

@@ -3,7 +3,7 @@ use super::*;
 use crate::admission::inbox::IdleCarrier;
 use crate::state::communication::inbox::{
     AcceptedCarrier, DeliveryStatus, DurableInbox, ExternalCredentialIncarnation,
-    ExternalDialogueReceipt, MAX_RECEIPTS, OperationReceipt, QueuedReceipt,
+    ExternalDialogueReceipt, OperationReceipt, QueuedReceipt,
 };
 use crate::state::communication::{ExternalSpeaker, SessionInteraction, turn::DialogueTurnWitness};
 use microcrab_protocol::SessionInput;
@@ -89,7 +89,7 @@ impl SessionInner {
             return Ok(());
         };
         let mut known = self
-            .durable_carrier_consumption
+            .communication.durable_carrier_consumption
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         for row in communication
@@ -105,11 +105,6 @@ impl SessionInner {
                     ));
                 }
             } else {
-                crate::budget::check(
-                    crate::LimitKind::InboxEntries,
-                    known.len().saturating_add(1),
-                    MAX_RECEIPTS,
-                )?;
                 known.insert(row.receipt.operation_id.clone(), row.clone());
             }
         }
@@ -117,29 +112,32 @@ impl SessionInner {
     }
     fn apply_durable_carrier_consumption(&self, inbox: &mut DurableInbox) -> Result<bool, Error> {
         let known = self
-            .durable_carrier_consumption
+            .communication.durable_carrier_consumption
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let mut changed = false;
-        for row in &mut inbox.receipts {
-            if let Some(consumed) = known.get(&row.receipt.operation_id) {
-                if !consumed.same_admission(row) {
-                    return Err(Error::config(
-                        "durable carrier consumption witness mismatch",
-                    ));
-                }
-                if row.receipt.status != DeliveryStatus::Consumed {
-                    row.receipt.status = DeliveryStatus::Consumed;
-                    changed = true;
+        if !known.is_empty() {
+            let known_ids: std::collections::HashSet<&str> =
+                known.keys().map(String::as_str).collect();
+            for row in &mut inbox.receipts {
+                if let Some(consumed) = known.get(&row.receipt.operation_id) {
+                    if !consumed.same_admission(row) {
+                        return Err(Error::config(
+                            "durable carrier consumption witness mismatch",
+                        ));
+                    }
+                    if row.receipt.status != DeliveryStatus::Consumed {
+                        row.receipt.status = DeliveryStatus::Consumed;
+                        changed = true;
+                    }
                 }
             }
+            if changed {
+                inbox
+                    .pending
+                    .retain(|entry| !known_ids.contains(entry.operation_id.as_str()));
+            }
         }
-        inbox.pending.retain(|entry| {
-            inbox.receipts.iter().any(|row| {
-                row.receipt.operation_id == entry.operation_id
-                    && row.receipt.status == DeliveryStatus::Queued
-            })
-        });
         inbox.validate()?;
         Ok(changed)
     }
@@ -153,13 +151,13 @@ impl SessionInner {
             let mut diagnostic = error.tool_diagnostic();
             diagnostic.effects = crate::observation::diagnostics::EffectKnowledge::MayHaveOccurred;
             diagnostic.retryable = Some(false);
-            return Err(Error::Diagnostic(diagnostic));
+            return Err(Error::diagnostic(diagnostic));
         }
         Ok(())
     }
     pub(crate) async fn flush_durable_carrier_consumption_locked(&self) -> Result<(), Error> {
         if self
-            .durable_carrier_consumption
+            .communication.durable_carrier_consumption
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .is_empty()
@@ -195,7 +193,7 @@ impl SessionInner {
     ) -> Result<(), Error> {
         self.ensure_model_open()?;
         self.restore_communication_inbox().await?;
-        let _transaction = self.communication_transaction.lock().await;
+        let _transaction = self.communication.transaction.lock().await;
         let mut communication = self
             .state()
             .communication
@@ -232,7 +230,7 @@ impl SessionInner {
         let digest = DurableInbox::digest(&carrier)?;
         // Don't restore the inbox: that can publish reconciliation and install
         // queued carriers. Observe committed evidence without touching either.
-        let _transaction = self.communication_transaction.lock().await;
+        let _transaction = self.communication.transaction.lock().await;
         self.observe_operation_locked(&carrier.operation_id)
             .await?
             .filter(|row| row.matches_enqueue(&digest, None, None))
@@ -272,7 +270,7 @@ impl SessionInner {
             ));
         }
         self.restore_communication_inbox().await?;
-        let transaction = self.communication_transaction.clone().lock_owned().await;
+        let transaction = self.communication.transaction.clone().lock_owned().await;
         let inner = self.clone();
         // Accepted/unknown outcome must outlive an HTTP caller cancellation.
         tokio::spawn(async move {
@@ -329,31 +327,6 @@ impl SessionInner {
                     ));
                 }
             }
-            crate::budget::check(
-                crate::LimitKind::InboxEntries,
-                communication.inbox.receipts.len().saturating_add(1),
-                MAX_RECEIPTS,
-            )?;
-            crate::budget::check(
-                crate::LimitKind::InboxEntries,
-                communication.inbox.pending.len().saturating_add(1),
-                crate::state::communication::inbox::MAX_CARRIERS,
-            )?;
-            let bytes = communication
-                .inbox
-                .pending
-                .iter()
-                .map(|entry| entry.body.len())
-                .sum::<usize>()
-                .checked_add(carrier.body.len())
-                .ok_or_else(|| {
-                    crate::budget::reject(crate::LimitKind::Arithmetic, "carrier byte overflow")
-                })?;
-            crate::budget::check(
-                crate::LimitKind::InboxBytes,
-                bytes,
-                crate::state::communication::inbox::MAX_CARRIER_BYTES,
-            )?;
             carrier.ordinal = {
                 inner
                     .inbox
@@ -432,7 +405,7 @@ impl SessionInner {
     ) -> Result<Option<OperationReceipt>, Error> {
         crate::state::communication::inbox::validate_operation(operation_id)?;
         self.restore_communication_inbox().await?;
-        let _transaction = self.communication_transaction.lock().await;
+        let _transaction = self.communication.transaction.lock().await;
         self.observe_operation_locked(operation_id).await
     }
     async fn observe_operation_locked(
@@ -449,7 +422,7 @@ impl SessionInner {
             .as_ref()
             .and_then(|value| value.operation(operation_id));
         let selected = self
-            .durable_carrier_consumption
+            .communication.durable_carrier_consumption
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .get(operation_id)
@@ -464,11 +437,11 @@ impl SessionInner {
         Ok(selected.or_else(|| stored.cloned()))
     }
     pub(crate) async fn restore_communication_inbox(&self) -> Result<(), Error> {
-        if self.communication_loaded.load(Ordering::Acquire) {
+        if self.communication.loaded.load(Ordering::Acquire) {
             return Ok(());
         }
-        let _transaction = self.communication_transaction.lock().await;
-        if self.communication_loaded.load(Ordering::Acquire) {
+        let _transaction = self.communication.transaction.lock().await;
+        if self.communication.loaded.load(Ordering::Acquire) {
             return Ok(());
         }
         self.restore_communication_inbox_locked().await
@@ -511,7 +484,7 @@ impl SessionInner {
             );
         self.state
             .update(|snapshot| snapshot.communication = Some(communication));
-        self.communication_loaded.store(true, Ordering::Release);
+        self.communication.loaded.store(true, Ordering::Release);
         Ok(())
     }
     pub(crate) async fn acknowledge_carrier_run_locked(

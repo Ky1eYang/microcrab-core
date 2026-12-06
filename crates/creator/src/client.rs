@@ -10,6 +10,7 @@ use microcrab_transport::{
 use std::{sync::Arc, time::Duration};
 use tokio::{sync::mpsc, time::sleep};
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument;
 
 mod media;
 
@@ -29,10 +30,6 @@ pub struct RetryPolicy {
     pub attempts: u32,
     /// Initial exponential backoff between retryable failures.
     pub backoff_ms: u64,
-    /// Legacy name for the transport's resettable network inactivity window.
-    /// This is not an absolute attempt or turn deadline; preparation and event
-    /// forwarding remain controlled by the caller's cancellation token.
-    pub deadline_ms: u64,
 }
 impl RetryingClient {
     pub fn new(config: OpenAiCompatibleConfig, policy: RetryPolicy) -> Result<Self, Error> {
@@ -44,23 +41,22 @@ impl RetryingClient {
                 model: config.model,
                 api_key: config.api_key,
                 timeout_ms: config.timeout_ms,
-                max_response_bytes: config.max_response_bytes,
+                max_request_bytes: config.max_request_bytes,
+                headers: Default::default(),
             },
             policy,
         )
     }
-    pub fn new_transport(mut config: TransportConfig, policy: RetryPolicy) -> Result<Self, Error> {
+    pub fn new_transport(config: TransportConfig, policy: RetryPolicy) -> Result<Self, Error> {
         if policy.attempts == 0
             || policy.attempts > 10
-            || policy.deadline_ms == 0
+            || config.timeout_ms == 0
             || policy.backoff_ms > 60_000
         {
             return Err(Error::config(
                 "retry attempts must be 1..=10 with a positive idle window and backoff <= 60000 ms",
             ));
         }
-        // Preserve the public policy field as an idle-window alias for callers.
-        config.timeout_ms = policy.deadline_ms;
         Ok(Self {
             inner: Arc::new(TransportClient::new(config)?),
             policy,
@@ -74,10 +70,7 @@ impl RetryingClient {
         config: ImageHostingConfig,
         resolver: Arc<dyn ImageUrlResolver>,
     ) -> Result<Self, Error> {
-        if !matches!(
-            self.inner.as_ref(),
-            TransportClient::OpenAiCompatible(_) | TransportClient::OpenAiResponses(_)
-        ) {
+        if !self.inner.supports_hosted_image_fallback() {
             return Err(Error::config(
                 "route protocol has no verified hosted-image fallback",
             ));
@@ -162,12 +155,12 @@ impl RetryingClient {
     }
 
     pub fn with_function_response_media(mut self, enabled: bool) -> Self {
-        self.inner = Arc::new(match self.inner.as_ref().clone() {
-            TransportClient::Google(client) => {
-                TransportClient::Google(client.with_function_response_media(enabled))
-            }
-            client => client,
-        });
+        self.inner = Arc::new(
+            self.inner
+                .as_ref()
+                .clone()
+                .with_function_response_media(enabled),
+        );
         self
     }
 
@@ -175,25 +168,7 @@ impl RetryingClient {
         mut self,
         options: microcrab_transport::OpenAiCompatibleRequestOptions,
     ) -> Result<Self, Error> {
-        self.inner = Arc::new(match self.inner.as_ref().clone() {
-            TransportClient::OpenAiCompatible(client) => {
-                TransportClient::OpenAiCompatible(client.with_request_options(options)?)
-            }
-            TransportClient::OpenAiResponses(client) => {
-                TransportClient::OpenAiResponses(client.with_request_options(
-                    microcrab_transport::OpenAiResponseRequestOptions {
-                        reasoning_effort: options.reasoning_effort,
-                        prompt_cache_key: None,
-                    },
-                )?)
-            }
-            client if options.reasoning_effort.is_none() => client,
-            _ => {
-                return Err(Error::config(
-                    "reasoning options are unavailable for this provider protocol",
-                ));
-            }
-        });
+        self.inner = Arc::new(self.inner.as_ref().clone().with_request_options(options)?);
         Ok(self)
     }
 
@@ -211,11 +186,20 @@ impl RetryingClient {
     }
 
     async fn delay(&self, attempt: u32, cancellation: &CancellationToken) -> Result<(), Error> {
-        let delay = Duration::from_millis(
-            self.policy
-                .backoff_ms
-                .saturating_mul(1u64 << attempt.min(16)),
-        );
+        let base = self
+            .policy
+            .backoff_ms
+            .saturating_mul(1u64 << attempt.min(16));
+        let jitter = if base == 0 {
+            0
+        } else {
+            let cap = base / 4;
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| u64::from(d.subsec_nanos()))
+                % (cap + 1)
+        };
+        let delay = Duration::from_millis(base.saturating_add(jitter));
         tokio::select! {
             biased;
             _ = cancellation.cancelled() => Err(Error::Cancelled),
@@ -246,25 +230,6 @@ fn retryable(error: &Error) -> bool {
 }
 #[async_trait::async_trait]
 impl Client for RetryingClient {
-    fn public_https_image_attempts(&self) -> u8 {
-        self.inner
-            .public_https_image_attempts()
-            .min(self.policy.attempts as u8)
-    }
-
-    async fn stream_public_https_image_attempt(
-        &self,
-        content: &Content,
-        auditor: &dyn Auditor,
-        variables: &dyn VariableView,
-        cancellation: CancellationToken,
-        events: Option<mpsc::Sender<ModelEvent>>,
-    ) -> Result<ResponseOutcome, Error> {
-        self.inner
-            .stream_public_https_image_attempt(content, auditor, variables, cancellation, events)
-            .await
-    }
-
     async fn complete(
         &self,
         content: &Content,
@@ -331,13 +296,21 @@ impl RetryingClient {
                 projected = None;
             }
             let (sender, mut receiver) = mpsc::channel(16);
-            let future = self.inner.stream_admitted_outcome(
-                attempt_content,
-                auditor,
-                variables,
-                cancellation.clone(),
-                Some(sender),
+            let request_span = tracing::info_span!(
+                "provider_request",
+                attempt = attempt + 1,
+                max_attempts = self.policy.attempts
             );
+            let future = self
+                .inner
+                .stream_admitted_outcome(
+                    attempt_content,
+                    auditor,
+                    variables,
+                    cancellation.clone(),
+                    Some(sender),
+                )
+                .instrument(request_span);
             tokio::pin!(future);
             let mut published = false;
             let mut receiving = true;
@@ -365,10 +338,8 @@ impl RetryingClient {
                 && result
                     .as_ref()
                     .is_err_and(|error| error.is_remote_image_fetch_rejection());
-            if rejected_hosted {
-                if let Some(media) = projected.take() {
-                    media.invalidate();
-                }
+            if rejected_hosted && let Some(media) = projected.take() {
+                media.invalidate();
             }
             // A provider can enqueue its final deltas and return Ready during the
             // same poll. Drain those events before observing success or retrying.

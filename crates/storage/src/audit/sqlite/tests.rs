@@ -32,6 +32,145 @@ fn expected_head_conflict_does_not_commit_record_or_notify_new_head() {
     record(&mut reopened, 3, Some("second"), "third").unwrap();
 }
 #[test]
+fn framed_append_keeps_scope_indexes_and_head_atomic() {
+    let path = root().join("storage.sqlite");
+    let scope = AuditScope::new("owner", "root", "child");
+    let other = AuditScope::new("other", "other-root", "other-child");
+    let mut legacy = SqliteAuditStore::open(&path, scope.clone()).unwrap();
+    let mut prior = format!(
+        "{{\"data\":{{\"kind\":\"format\",\"padding\":\"{}\"}}}}",
+        "x".repeat(4096)
+    )
+    .into_bytes();
+    prior.push(b'\n');
+    legacy.append(0, None, 1, "first", &prior).unwrap();
+    drop(legacy);
+    let mut pinned = SqliteAuditStore::inspect(&path, &scope).unwrap().unwrap();
+    let mut writer = SqliteAuditStore::open_with_frame_bytes(&path, scope.clone(), 2048).unwrap();
+    let mut foreign = SqliteAuditStore::open_with_frame_bytes(&path, other.clone(), 2048).unwrap();
+    record(&mut foreign, 1, None, "first").unwrap();
+    let mut bytes = serde_json::to_vec(&serde_json::json!({"data": {
+        "kind":"published", "request_hash":"request-head", "record":{"body":{
+            "epoch":2, "turn_id":5, "round":3, "call_id":"call", "response":"🦀".repeat(1500)
+        }}
+    }}))
+    .unwrap();
+    bytes.push(b'\n');
+    foreign
+        .append(1, Some("first"), 2, "second", &bytes)
+        .unwrap();
+
+    let connection = Connection::open(&path).unwrap();
+    connection.execute_batch("CREATE TRIGGER fail_audit_fragment BEFORE INSERT ON audit_record_fragments
+         WHEN NEW.owner='owner' AND NEW.ordinal=1 BEGIN SELECT RAISE(ABORT,'fixture fragment failure'); END;")
+        .unwrap();
+    assert!(
+        writer
+            .append(1, Some("first"), 2, "second", &bytes)
+            .is_err()
+    );
+    assert_eq!(SqliteAuditStore::revision(&path, &scope).unwrap(), Some(1));
+    for table in ["audit_records", "audit_record_fragments"] {
+        let present: bool = connection
+            .query_row(
+                &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE owner='owner' AND sequence=2)"),
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!present);
+    }
+    connection
+        .execute_batch("DROP TRIGGER fail_audit_fragment;")
+        .unwrap();
+    writer
+        .append(1, Some("first"), 2, "second", &bytes)
+        .unwrap();
+    let index: (String, i64, i64, i64, String, String) = connection
+        .query_row(
+            "SELECT kind,epoch,turn,round,call_id,request_hash FROM audit_records
+         WHERE owner='owner' AND root_session='root' AND session='child' AND sequence=2",
+            [],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        index,
+        (
+            "published".into(),
+            2,
+            5,
+            3,
+            "call".into(),
+            "request-head".into()
+        )
+    );
+    let (count, max): (u64, u64) = connection
+        .query_row(
+            "SELECT count(*), max(length(frame)) FROM audit_record_fragments
+         WHERE owner='owner' AND root_session='root' AND session='child' AND sequence=2",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert!(count > 1);
+    assert_eq!(max, 2048);
+    let mut read = Vec::new();
+    pinned.read_to_end(&mut read).unwrap();
+    assert_eq!(read, prior);
+    drop(writer);
+    let mut reopened = SqliteAuditStore::open_with_frame_bytes(&path, scope.clone(), 1024).unwrap();
+    read.clear();
+    reopened.reader().unwrap().read_to_end(&mut read).unwrap();
+    assert_eq!(read, [prior, bytes].concat());
+    assert!(
+        SqliteAuditStore::inspect(&path, &AuditScope::new("other", "root", "child"))
+            .unwrap()
+            .is_none()
+    );
+
+    connection
+        .execute(
+            "DELETE FROM audit_record_fragments WHERE owner='owner' AND root_session='root'
+         AND session='child' AND sequence=2 AND ordinal=1",
+            [],
+        )
+        .unwrap();
+    let error = reopened
+        .reader()
+        .unwrap()
+        .read_to_end(&mut Vec::new())
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert!(
+        SqliteAuditStore::inspect(&path, &other)
+            .unwrap()
+            .unwrap()
+            .read_to_end(&mut Vec::new())
+            .is_ok()
+    );
+    drop(reopened);
+    SqliteAuditStore::purge_root(&path, &scope.owner, &scope.root_session).unwrap();
+    let remaining: u64 = connection
+        .query_row(
+            "SELECT count(*) FROM audit_record_fragments WHERE owner='owner'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(remaining, 0);
+}
+
+#[test]
 fn root_purge_fences_live_writers_and_removes_only_authorized_descendants() {
     let directory = root();
     let path = directory.join("storage.sqlite");

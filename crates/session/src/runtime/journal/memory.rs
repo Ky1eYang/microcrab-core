@@ -1,13 +1,20 @@
 //! Shared in-process latest recovery value, without file or history semantics.
 use std::sync::{Arc, Mutex};
 
-use super::{Journal, Recover};
+use super::{
+    AgentMutationRecord, EvidenceRef, Journal, MAX_EVIDENCE_BLOB_BYTES, MutationLedger,
+    NavigationBoundary, Recover, valid_sha256,
+};
 use crate::Error;
+use sha2::{Digest, Sha256};
 
 #[derive(Clone, Default)]
 pub struct MemoryJournal {
     latest: Arc<Mutex<Option<Recover>>>,
     file_versions: Arc<Mutex<std::collections::BTreeMap<String, super::FileVersions>>>,
+    mutation_ledgers: Arc<Mutex<std::collections::BTreeMap<String, MutationLedger>>>,
+    evidence: Arc<Mutex<std::collections::BTreeMap<String, std::collections::BTreeMap<String, Vec<u8>>>>>,
+    evidence_reserved: Arc<Mutex<std::collections::BTreeMap<String, u64>>>,
     inboxes: Arc<
         Mutex<
             std::collections::BTreeMap<
@@ -94,7 +101,129 @@ impl Journal for MemoryJournal {
             .get(agent_id)
             .cloned())
     }
+    fn supports_mutations(&self) -> bool {
+        true
+    }
+    async fn load_mutation_ledger(&self, session: &str) -> Result<Option<MutationLedger>, Error> {
+        let ledger = self
+            .mutation_ledgers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(session)
+            .cloned();
+        if let Some(ledger) = &ledger {
+            ledger.validate(session)?;
+        }
+        Ok(ledger)
+    }
+    async fn commit_mutation_ledger(
+        &self,
+        session: &str,
+        ledger: MutationLedger,
+    ) -> Result<(), Error> {
+        let mut ledgers = self
+            .mutation_ledgers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if ledger.check_successor(session, ledgers.get(session))? {
+            ledgers.insert(session.into(), ledger);
+        }
+        Ok(())
+    }
+    async fn reserve_evidence(&self, session: &str, bytes: u64) -> Result<(), Error> {
+        let evidence = self.evidence.lock().unwrap_or_else(|e| e.into_inner());
+        let used: u64 = evidence
+            .get(session)
+            .map(|map| map.values().map(|v| v.len() as u64).sum())
+            .unwrap_or(0);
+        let mut reserved = self
+            .evidence_reserved
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let current = reserved.get(session).copied().unwrap_or(0);
+        let _ = used.saturating_add(current).checked_add(bytes).ok_or_else(|| {
+            crate::budget::reject(
+                crate::budget::LimitKind::CacheBytes,
+                "mutation evidence quota exceeded",
+            )
+        })?;
+        reserved.insert(session.to_owned(), current.saturating_add(bytes));
+        Ok(())
+    }
+    async fn put_evidence(&self, session: &str, data: Vec<u8>) -> Result<EvidenceRef, Error> {
+        crate::budget::check(
+            crate::budget::LimitKind::CacheBytes,
+            data.len(),
+            MAX_EVIDENCE_BLOB_BYTES,
+        )?;
+        let digest = format!("{:x}", Sha256::digest(&data));
+        let length = data.len() as u64;
+        let mut evidence = self.evidence.lock().unwrap_or_else(|e| e.into_inner());
+        let session_map = evidence.entry(session.to_owned()).or_default();
+        if let Some(existing) = session_map.get(&digest) {
+            if existing != &data {
+                return Err(Error::protocol("immutable mutation evidence collision"));
+            }
+            return Ok(EvidenceRef { sha256: digest, length });
+        }
+        session_map.insert(digest.clone(), data);
+        let mut reserved = self
+            .evidence_reserved
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = reserved.get_mut(session) {
+            *slot = slot.saturating_sub(length);
+        }
+        Ok(EvidenceRef { sha256: digest, length })
+    }
+    async fn get_evidence(&self, session: &str, sha256: &str) -> Result<Vec<u8>, Error> {
+        if !valid_sha256(sha256) {
+            return Err(Error::config("invalid evidence sha256"));
+        }
+        let evidence = self.evidence.lock().unwrap_or_else(|e| e.into_inner());
+        let bytes = evidence
+            .get(session)
+            .and_then(|map| map.get(sha256))
+            .cloned()
+            .ok_or_else(|| Error::config("mutation evidence blob not found"))?;
+        if format!("{:x}", Sha256::digest(&bytes)) != sha256 {
+            return Err(Error::protocol("mutation evidence sha256 mismatch"));
+        }
+        Ok(bytes)
+    }
+    async fn verify_evidence(&self, session: &str, refs: &[EvidenceRef]) -> Result<(), Error> {
+        if refs.is_empty() {
+            return Ok(());
+        }
+        let evidence = self.evidence.lock().unwrap_or_else(|e| e.into_inner());
+        let session_map = evidence
+            .get(session)
+            .ok_or_else(|| Error::config("mutation evidence store is empty"))?;
+        for reference in refs {
+            reference.validate()?;
+            let bytes = session_map
+                .get(&reference.sha256)
+                .ok_or_else(|| Error::config("mutation evidence blob missing"))?;
+            if bytes.len() as u64 != reference.length
+                || format!("{:x}", Sha256::digest(bytes)) != reference.sha256
+            {
+                return Err(Error::protocol("mutation evidence verification mismatch"));
+            }
+        }
+        Ok(())
+    }
     async fn commit(&self, recover: Recover) -> Result<(), Error> {
+        self.store(recover)
+    }
+    async fn commit_with_mutations(
+        &self,
+        recover: Recover,
+        _boundary: Option<NavigationBoundary>,
+        mutations: Vec<AgentMutationRecord>,
+    ) -> Result<(), Error> {
+        for mutation in &mutations {
+            mutation.validate()?;
+        }
         self.store(recover)
     }
 

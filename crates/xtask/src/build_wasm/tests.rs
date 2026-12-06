@@ -5,9 +5,9 @@ fn metadata() -> Value {
     json!({
         "workspace_members": ["coding-id", "universal-id", "native-id"],
         "packages": [
-            {"id":"coding-id", "name":"coding-package", "metadata":{"microcrab":{"component-name":"coding"}},
+            {"id":"coding-id", "name":"coding-package", "manifest_path":"coding/Cargo.toml", "metadata":{"microcrab":{"component-name":"coding"}},
              "targets":[{"name":"coding_module", "crate_types":["cdylib","rlib"]}]},
-            {"id":"universal-id", "name":"universal-package", "metadata":{"microcrab":{"component-name":"universal"}},
+            {"id":"universal-id", "name":"universal-package", "manifest_path":"universal/Cargo.toml", "metadata":{"microcrab":{"component-name":"universal"}},
              "targets":[{"name":"universal_module", "crate_types":["cdylib","rlib"]}]},
             {"id":"native-id", "name":"native", "targets":[{"name":"native", "crate_types":["rlib"]}]},
             {"id":"external-id", "name":"external", "targets":[{"name":"external", "crate_types":["cdylib"]}]}

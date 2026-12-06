@@ -1,7 +1,7 @@
 //! Real shared-adapter permissions inspect and control generic owned executions.
 use super::*;
 use microcrab_auditor::{Auditor, VariableView};
-use microcrab_host_local::{LocalHost, ShellLimits};
+use microcrab_host_local::{LocalHost, ResourceLimits};
 use microcrab_protocol::{Response, ToolCall, Usage};
 use microcrab_session::{
     Client, Session,
@@ -61,6 +61,25 @@ impl Script {
             })
             .expect("next model request contains the tool result")
     }
+    fn permission_hints(&self) -> Value {
+        self.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find_map(|request| {
+                request.items.iter().rev().find_map(|item| match item {
+                    microcrab_session::context::ContentItem::State(
+                        microcrab_transport::StateFrame::StateSnapshot { state },
+                    ) => state.get("permission").cloned(),
+                    microcrab_session::context::ContentItem::State(
+                        microcrab_transport::StateFrame::StatePatch { set, .. },
+                    ) => set.get("permission").cloned(),
+                    _ => None,
+                })
+            })
+            .expect("model request contains permission projection")
+    }
 }
 #[async_trait]
 impl Client for Script {
@@ -114,6 +133,7 @@ impl microcrab_session::runtime::execution::ExecutionController for FixtureOwner
 impl microcrab_session::runtime::tool::Tool for FixtureProducer {
     fn definition(&self) -> microcrab_protocol::ToolDefinition {
         microcrab_protocol::ToolDefinition {
+            attachment_types: Vec::new(),
             name: "fixture_producer".into(),
             description: "Owned nonprocess fixture".into(),
             parameters: json!({"type":"object"}),
@@ -200,7 +220,7 @@ async fn start_job(session: &Session, client: &Script) -> String {
 async fn declarative_inspection_grant_does_not_allow_job_input_or_stop() {
     tokio::time::timeout(Duration::from_secs(30), async {
         let root = tempfile::tempdir().unwrap();
-        let host = Arc::new(LocalHost::new(root.path(), ShellLimits::default()).unwrap());
+        let host = Arc::new(LocalHost::new(root.path(), ResourceLimits::default()).unwrap());
         let runtime = runtime();
         let controller = runtime.permission_controller();
         let policy = controller.snapshot().unwrap();
@@ -229,7 +249,8 @@ async fn declarative_inspection_grant_does_not_allow_job_input_or_stop() {
             session.executions().has_pending(),
             "denied cancellation must preserve the owned producer"
         );
-        let hints = session.state_handle().get("permission").unwrap();
+        assert!(session.state_handle().get("permission").is_none());
+        let hints = client.permission_hints();
         let job_hint = hints
             .as_array()
             .unwrap()
@@ -287,7 +308,8 @@ async fn declarative_explicit_builtin_deny_overrides_mode_allow() {
         .unwrap();
     session.submit("must honor explicit deny").await.unwrap();
     assert_permission_denial(&client.output("explicit-deny"));
-    let hints = session.state_handle().get("permission").unwrap();
+    assert!(session.state_handle().get("permission").is_none());
+    let hints = client.permission_hints();
     assert!(hints.as_array().unwrap().iter().any(|hint| {
         hint["tools"]
             .as_array()
@@ -355,8 +377,8 @@ async fn declarative_child_job_permissions_keep_the_live_parent_ceiling() {
         }
 
         let root = tempfile::tempdir().unwrap();
-        let host: Arc<dyn microcrab_host_api::Host> = Arc::new(LocalHost::new(root.path(), ShellLimits::default()).unwrap());
-        let agent = AgentInfo { tool_media_output_bytes: Default::default(), name: "policy-worker".into(), modes: vec![AgentMode {
+        let host: Arc<dyn microcrab_host_api::Host> = Arc::new(LocalHost::new(root.path(), ResourceLimits::default()).unwrap());
+        let agent = AgentInfo { name: "policy-worker".into(), modes: vec![AgentMode {
             name: "execute".into(), description: "Inspect the owned producer.".into(),
             prompt: "Follow parent assignments without exceeding the parent permission ceiling.".into(),
             role: AgentRole::SubAgent, permissions: vec![],

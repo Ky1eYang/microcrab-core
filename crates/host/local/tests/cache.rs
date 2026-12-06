@@ -1,6 +1,6 @@
 //! Cache points are evidence for selected paths, not implicit workspace snapshots.
-use microcrab_host_api::{CachePointRequest, Host, MAX_CACHE_POINT_BYTES, ToolError};
-use microcrab_host_local::{LocalHost, ShellLimits};
+use microcrab_host_api::{CachePointRequest, Host, ToolError};
+use microcrab_host_local::{LocalHost, ResourceLimits};
 use tokio_util::sync::CancellationToken;
 
 async fn point(
@@ -21,7 +21,7 @@ async fn point(
 #[tokio::test]
 async fn missing_empty_and_fresh_same_metadata_content_are_distinct_without_traversal() {
     let root = tempfile::tempdir().unwrap();
-    let host = LocalHost::new_filesystem(root.path(), ShellLimits::default()).unwrap();
+    let host = LocalHost::new_filesystem(root.path(), ResourceLimits::default()).unwrap();
     // An unrelated file exceeds even the legacy whole-workspace byte limit.
     // Selected-path capture must remain available and must never read it.
     let unrelated = std::fs::File::create(root.path().join("unrelated")).unwrap();
@@ -57,7 +57,7 @@ async fn missing_empty_and_fresh_same_metadata_content_are_distinct_without_trav
 #[tokio::test]
 async fn bounds_admission_and_cancellation_fail_explicitly() {
     let root = tempfile::tempdir().unwrap();
-    let host = LocalHost::new_filesystem(root.path(), ShellLimits::default()).unwrap();
+    let host = LocalHost::new_filesystem(root.path(), ResourceLimits::default()).unwrap();
     std::fs::write(root.path().join("large"), b"12345").unwrap();
     assert!(matches!(
         point(&host, "large", 4).await,
@@ -67,21 +67,17 @@ async fn bounds_admission_and_cancellation_fail_explicitly() {
         point(&host, "large", 0).await,
         Err(ToolError::InvalidRequest(_))
     ));
-    assert!(matches!(
-        point(&host, "large", MAX_CACHE_POINT_BYTES + 1).await,
-        Err(ToolError::InvalidRequest(_))
-    ));
-    assert!(matches!(
-        point(&host, "../outside", 16).await,
-        Err(ToolError::PathOutsideRoot)
-    ));
     assert!(point(&host, ".", 16).await.is_err());
-    std::fs::create_dir(root.path().join("private")).unwrap();
-    host.protect_workspace_path("private".into()).unwrap();
-    assert!(matches!(
-        point(&host, "private/new", 16).await,
-        Err(ToolError::Host(ref error)) if error.public_reason.as_deref() == Some("target path is protected by Host private-directory policy")
-    ));
+    // Paths outside root and .microcrab are governed by OS permissions, not blocked by LocalHost.
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("ext"), b"ext").unwrap();
+    assert_eq!(
+        point(&host, &outside.path().join("ext").to_string_lossy(), 16)
+            .await
+            .unwrap()
+            .data,
+        Some(b"ext".to_vec())
+    );
     let token = CancellationToken::new();
     token.cancel();
     assert!(matches!(
@@ -101,7 +97,7 @@ async fn bounds_admission_and_cancellation_fail_explicitly() {
 #[tokio::test]
 async fn cache_points_reject_symlinks_and_hardlinks() {
     let root = tempfile::tempdir().unwrap();
-    let host = LocalHost::new_filesystem(root.path(), ShellLimits::default()).unwrap();
+    let host = LocalHost::new_filesystem(root.path(), ResourceLimits::default()).unwrap();
     std::fs::write(root.path().join("source"), b"content").unwrap();
     std::os::unix::fs::symlink(root.path().join("source"), root.path().join("link")).unwrap();
     assert!(point(&host, "link", 16).await.is_err());

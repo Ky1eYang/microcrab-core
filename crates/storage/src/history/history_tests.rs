@@ -461,6 +461,102 @@ async fn availability_reports_real_root_and_redo_without_staging_or_moving_head(
 }
 
 #[tokio::test]
+async fn disk_undo_navigation_verifies_headers_without_loading_internal_recovery() {
+    use microcrab_session::NavigationBoundary;
+
+    let directory = directory();
+    let (journal, _) = CreatorJournal::open(
+        directory.to_str().unwrap(),
+        "navigation-headers".into(),
+        true,
+        false,
+    )
+    .await
+    .unwrap();
+    let initial = recover(0, "initial");
+    journal
+        .commit_boundary(initial.clone(), NavigationBoundary::EpochInitial)
+        .await
+        .unwrap();
+    let target = journal.cursor().await.unwrap();
+    let mut internal = recover(0, "internal");
+    internal.prompt_config = Some(microcrab_session::context::system::PromptConfig::default());
+    journal
+        .commit_boundary(internal, NavigationBoundary::Internal)
+        .await
+        .unwrap();
+    let skipped = journal.cursor().await.unwrap();
+    journal
+        .commit_boundary(recover(0, "end"), NavigationBoundary::InterTurn)
+        .await
+        .unwrap();
+    let head = journal.cursor().await.unwrap();
+
+    let path = directory
+        .join("journal/nodes")
+        .join(format!("{}.json", skipped.checkpoint_id));
+    let header: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let tail = header["payload"]["digest"].as_str().unwrap();
+    let blob = directory.join("journal/blobs").join(format!("{tail}.json"));
+    let held = directory.join("held-internal-tail.json");
+    std::fs::rename(&blob, &held).unwrap();
+    assert_eq!(
+        journal.history_available().await.unwrap(),
+        HistoryAvailable {
+            undo: true,
+            redo: false
+        }
+    );
+    let restored = journal.prepare_travel(Travel::Undo).await.unwrap();
+    assert_eq!(
+        content_hash(&restored).unwrap(),
+        content_hash(&initial).unwrap()
+    );
+    assert_eq!(journal.cursor().await.unwrap(), head);
+    assert_ne!(target, skipped);
+    std::fs::rename(held, blob).unwrap();
+    journal.close().await.unwrap();
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
+async fn v5_history_is_rejected_without_replacing_the_published_manifest() {
+    let directory = directory();
+    let journal = FileJournal::open(&directory).await.unwrap();
+    let original = journal.commit(None, envelope(0)).await.unwrap();
+    journal.close().await.unwrap();
+    let manifest = directory.join("journal/manifest.json");
+    let mut view: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+    let legacy = json!({"version":5,"kind":"checkpoint","parent":null,"checkpoint":{
+        "session_id":original.session_id,"epoch":0,
+        "request_head":null,"recover_ref":{
+            "context_static_hash":"1".repeat(64),
+            "item_chunk_hashes": vec!["3".repeat(64); 320],
+            "tail_hash":"2".repeat(64)
+        }
+    }});
+    let legacy_id = content_hash(&legacy).unwrap();
+    let legacy_path = directory
+        .join("journal/nodes")
+        .join(format!("{legacy_id}.json"));
+    let node_bytes = canonical_bytes(&legacy).unwrap();
+    std::fs::write(&legacy_path, &node_bytes).unwrap();
+    view["head"]["checkpoint_id"] = json!(legacy_id);
+    let manifest_bytes = canonical_bytes(&view).unwrap();
+    std::fs::write(&manifest, &manifest_bytes).unwrap();
+    for error in [
+        FileJournal::open(&directory).await.err().unwrap(),
+        FileJournal::inspect_head(&directory).await.err().unwrap(),
+    ] {
+        assert_eq!(error.public_reason(), Some(UNSUPPORTED_V5_FORMAT));
+    }
+    assert_eq!(std::fs::read(manifest).unwrap(), manifest_bytes);
+    assert_eq!(std::fs::read(legacy_path).unwrap(), node_bytes);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
 async fn staged_travel_only_recovered_publishes_exact_head_and_request_anchor() {
     let (journal, _) =
         CreatorJournal::open("unused-memory", "0123456789abcdef".into(), false, false)
@@ -597,15 +693,17 @@ async fn disk_branch_hashes_retain_both_turn_two_nodes_and_exact_reopen_position
         let payload: serde_json::Value =
             serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         assert_eq!(payload["parent"], a.checkpoint_id);
-        let tail_hash = payload["checkpoint"]["recover_ref"]["tail_hash"]
-            .as_str()
-            .unwrap();
-        let tail_path = directory
+        assert_eq!(payload["payload"]["kind"], "session_patch");
+        let patch_hash = payload["payload"]["digest"].as_str().unwrap();
+        let patch_path = directory
             .join("journal/blobs")
-            .join(format!("{tail_hash}.json"));
-        let tail: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(tail_path).unwrap()).unwrap();
-        assert_eq!(tail["state"]["last_turn_id"], 2);
+            .join(format!("{patch_hash}.json"));
+        let patch: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(patch_path).unwrap()).unwrap();
+        assert_eq!(
+            patch["session_changes"]["set"]["state"]["set"]["last_turn_id"]["value"],
+            2
+        );
     }
     journal.close().await.unwrap();
     let reopened = FileJournal::open(&directory).await.unwrap();
@@ -653,29 +751,74 @@ async fn disk_rejects_body_tampering_and_incomplete_files_without_changing_head(
 }
 
 #[tokio::test]
-async fn disk_checkpoint_encoding_is_bounded_before_any_head_publication() {
-    let directory = directory();
-    let journal = FileJournal::open_with_options(
-        &directory,
-        JournalOptions {
-            max_checkpoint_bytes: 128,
-        },
-    )
-    .await
-    .unwrap();
-    assert!(journal.commit(None, envelope(0)).await.is_err());
-    let manifest: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(directory.join("journal/manifest.json")).unwrap())
-            .unwrap();
-    assert!(manifest["head"].is_null());
-    assert_eq!(
-        std::fs::read_dir(directory.join("journal/nodes"))
+async fn disk_checkpoints_reopen_across_frame_sizes_and_detect_truncation() {
+    let legacy_dir = directory();
+    let framed_dir = directory();
+    let mut checkpoint = envelope(0);
+    checkpoint.session_id = format!("session{}", "\u{1}".repeat(800));
+    checkpoint.recover.context.system = "Large checkpoint 🦀\n".repeat(2048);
+    let expected = canonical_bytes(&checkpoint).unwrap();
+    let legacy = FileJournal::open(&legacy_dir).await.unwrap();
+    let cap = JournalOptions {
+        max_frame_bytes: 4096,
+    };
+    let framed = FileJournal::open_with_options(&framed_dir, cap)
+        .await
+        .unwrap();
+    let cursor = legacy.commit(None, checkpoint.clone()).await.unwrap();
+    assert_eq!(framed.commit(None, checkpoint).await.unwrap(), cursor);
+    legacy.close().await.unwrap();
+    framed.close().await.unwrap();
+
+    let framed_root = framed_dir.join("journal");
+    let header = framed_root
+        .join("nodes")
+        .join(format!("{}.json", cursor.checkpoint_id));
+    let manifest = framed_root.join("manifest.json");
+    assert!(
+        std::fs::read(header)
             .unwrap()
-            .count(),
-        0
+            .starts_with(crate::record_frames::MAGIC)
     );
-    journal.close().await.unwrap();
-    std::fs::remove_dir_all(directory).unwrap();
+    assert!(
+        std::fs::read(&manifest)
+            .unwrap()
+            .starts_with(crate::record_frames::MAGIC)
+    );
+    for directory in [&legacy_dir, &framed_dir] {
+        let history = FileJournal::open_with_options(
+            directory,
+            JournalOptions {
+                max_frame_bytes: 1024,
+            },
+        )
+        .await
+        .unwrap();
+        let restored = history.restore(RestoreTarget::Head).await.unwrap();
+        assert_eq!(restored.cursor, cursor);
+        assert_eq!(canonical_bytes(&restored.checkpoint).unwrap(), expected);
+        history.close().await.unwrap();
+    }
+
+    let manifest_before = std::fs::read(&manifest).unwrap();
+    let payload = std::fs::read_dir(framed_root.join("blobs"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let damaged = std::fs::OpenOptions::new()
+        .write(true)
+        .open(payload)
+        .unwrap();
+    damaged
+        .set_len(damaged.metadata().unwrap().len() - 1)
+        .unwrap();
+    drop(damaged);
+    assert!(FileJournal::open(&framed_dir).await.is_err());
+    assert_eq!(std::fs::read(manifest).unwrap(), manifest_before);
+    std::fs::remove_dir_all(legacy_dir).unwrap();
+    std::fs::remove_dir_all(framed_dir).unwrap();
 }
 
 #[tokio::test]
@@ -821,6 +964,7 @@ fn admission_context() -> Context {
     let mut context = Context::new(
         "system".into(),
         vec![ToolDefinition {
+            attachment_types: Vec::new(),
             name: "inspect".into(),
             description: "inspect".into(),
             parameters: json!({"type":"object"}),
@@ -1171,4 +1315,104 @@ async fn file_ancestry_reuses_verified_prefix_and_rechecks_file_identity() {
             .await
             .is_err()
     );
+}
+
+#[ignore = "benchmark"]
+#[tokio::test]
+async fn benchmark_v5_vs_v6_100_checkpoints() {
+    use microcrab_session::{
+        Limits, SessionState,
+        context::{ContentItem, Context},
+    };
+    use std::time::Instant;
+
+    fn dir_bytes(path: &std::path::Path) -> u64 {
+        let mut total = 0;
+        let Ok(entries) = std::fs::read_dir(path) else {
+            return 0;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                total += dir_bytes(&p);
+            } else if let Ok(meta) = entry.metadata() {
+                total += meta.len();
+            }
+        }
+        total
+    }
+
+    let root = directory();
+    let path_str = root.to_str().unwrap().to_owned();
+    let (journal, _) = CreatorJournal::open(&path_str, "bench-v6".into(), true, false)
+        .await
+        .unwrap();
+    let limits = Limits::default();
+    let system_prompt = "S".repeat(4096);
+    let mut context = Context::new(system_prompt, vec![], limits.max_context_bytes).unwrap();
+    let mut v5_equivalent_bytes: u64 = 0;
+
+    for turn in 0..100usize {
+        context
+            .admit_user(format!("user turn {turn}: {}", "u".repeat(256)), &json!({}))
+            .unwrap();
+        let mut snapshot = context.snapshot().unwrap();
+        snapshot.epoch = 1;
+        snapshot.items.push(ContentItem::Assistant {
+            content: format!("assistant turn {turn}: {}", "a".repeat(384)),
+            tool_calls: vec![],
+            provider_metadata: None,
+        });
+        context = Context::from_snapshot(snapshot.clone()).unwrap();
+        let mut state = SessionState::new(limits.clone());
+        state.epoch_id = 1;
+        let r = Recover {
+            state,
+            context: snapshot,
+            continuation: None,
+            workspace: None,
+            cache_report: None,
+            agent: None,
+            prompt_config: None,
+        };
+        v5_equivalent_bytes += canonical_bytes(&r).unwrap().len() as u64;
+        let boundary = if turn == 0 {
+            microcrab_session::NavigationBoundary::EpochInitial
+        } else {
+            microcrab_session::NavigationBoundary::InterTurn
+        };
+        journal.commit_boundary(r, boundary).await.unwrap();
+    }
+    let v6_disk_bytes = dir_bytes(&root.join("journal"));
+    let head = journal.cursor().await.unwrap();
+    journal.close().await.unwrap();
+
+    let t_open = Instant::now();
+    let (reopened, restored) = CreatorJournal::open(&path_str, "bench-v6".into(), true, true)
+        .await
+        .unwrap();
+    let cold_replay_ms = t_open.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(restored.unwrap().context.items.len(), 300);
+
+    let t_probe = Instant::now();
+    let avail = reopened.history_available().await.unwrap();
+    let probe_ms = t_probe.elapsed().as_secs_f64() * 1000.0;
+    assert!(avail.undo);
+    assert!(!avail.redo);
+    assert_eq!(reopened.cursor().await, Some(head));
+    reopened.close().await.unwrap();
+
+    let v6_replay_files_bytes = dir_bytes(&root.join("journal/nodes"))
+        + dir_bytes(&root.join("journal/blobs"));
+    let reduction_pct = 100.0 * (1.0 - (v6_disk_bytes as f64 / v5_equivalent_bytes as f64));
+    println!(
+        "BENCHMARK_100_CKPT v5_payload_bytes={} v6_disk_bytes={} reduction_pct={:.2}% v6_replay_bytes={} cold_replay_ms={:.2} attach_probe_ms={:.2}",
+        v5_equivalent_bytes,
+        v6_disk_bytes,
+        reduction_pct,
+        v6_replay_files_bytes,
+        cold_replay_ms,
+        probe_ms
+    );
+    let _ = std::fs::remove_dir_all(&root);
 }

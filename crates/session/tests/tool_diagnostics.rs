@@ -1,7 +1,8 @@
 #![cfg(feature = "wasm")]
 //! Current guest resource errors preserve trusted Host facts in Context and audit.
 use microcrab_host_api::{
-    Host, HostAPI, HostError, HostInfo, OpContext, ShellRequest, ToolError, process::ProcessHandle,
+    Host, HostAPI, HostError, HostInfo, OpContext, ToolError,
+    process::{ProcessHandle, ProcessSpec},
 };
 use microcrab_protocol::{Response, ToolCall, Usage};
 use microcrab_session::{
@@ -27,6 +28,14 @@ struct RejectLaunch {
 }
 #[async_trait::async_trait]
 impl microcrab_host_api::ProcessApi for RejectLaunch {
+    async fn spawn(&self, _: &OpContext, _: ProcessSpec) -> Result<ProcessHandle, HostError> {
+        let mut error = HostError::new(
+            self.category,
+            "fixture process spawn failed; token=private-host-fixture-secret; response_body=private-host-fixture-body",
+        );
+        error.retryable = self.retryable;
+        Err(error)
+    }
     async fn status(
         &self,
         ctx: &OpContext,
@@ -40,41 +49,16 @@ impl microcrab_host_api::ProcessApi for RejectLaunch {
 }
 impl microcrab_host_api::FsApi for RejectLaunch {}
 impl microcrab_host_api::NetApi for RejectLaunch {}
-#[async_trait::async_trait]
-impl microcrab_host_api::ShellApi for RejectLaunch {
-    async fn read(
-        &self,
-        ctx: &OpContext,
-        handle: ProcessHandle,
-        position: Option<microcrab_host_api::ShellPosition>,
-    ) -> Result<microcrab_host_api::ShellOutput, HostError> {
-        microcrab_host_api::ShellApi::read(self.local.as_ref(), ctx, handle, position).await
-    }
-    async fn drain(
-        &self,
-        ctx: &OpContext,
-        handle: ProcessHandle,
-        max_bytes: usize,
-    ) -> Result<microcrab_host_api::ShellOutput, HostError> {
-        microcrab_host_api::ShellApi::drain(self.local.as_ref(), ctx, handle, max_bytes).await
-    }
-    async fn launch(&self, _: &OpContext, _: ShellRequest) -> Result<ProcessHandle, HostError> {
-        let mut error = HostError::new(
-            self.category,
-            "fixture shell launch failed; token=private-host-fixture-secret; response_body=private-host-fixture-body",
-        );
-        error.retryable = self.retryable;
-        Err(error)
-    }
-}
+impl microcrab_host_api::ShellApi for RejectLaunch {}
 impl HostAPI for RejectLaunch {
     fn capabilities(&self) -> &microcrab_host_api::Capabilities {
         static CAPABILITIES: std::sync::LazyLock<microcrab_host_api::Capabilities> =
             std::sync::LazyLock::new(|| microcrab_host_api::Capabilities {
                 supported_operations: [
-                    "shell.launch",
-                    "shell.read",
-                    "shell.drain",
+                    "process.spawn",
+                    "process.stdout",
+                    "process.stderr",
+                    "process.release",
                     "process.status",
                     "process.watch",
                 ]
@@ -202,14 +186,14 @@ async fn current_guest_launch_failure_retains_host_facts_in_context_and_audit() 
         })
         .unwrap();
     let value: Value = serde_json::from_str(&output).unwrap();
-    assert_eq!(value["failure"]["code"], "host_permission");
-    assert_eq!(value["failure"]["kind"], "failed");
-    assert_eq!(value["failure"]["retryable"], false);
+    assert_eq!(value["diagnostic"]["code"], "permission_denied");
+    assert_eq!(value["diagnostic"]["layer"], "host");
+    assert_eq!(value["diagnostic"]["retryable"], false);
     assert!(
-        value["failure"]["message"]
+        value["diagnostic"]["reason"]
             .as_str()
             .unwrap()
-            .contains("fixture shell launch failed")
+            .contains("fixture process spawn failed")
     );
     assert!(!output.contains("private-host-fixture-secret"));
     assert!(!output.contains("private-host-fixture-body"));
@@ -221,7 +205,7 @@ async fn current_guest_launch_failure_retains_host_facts_in_context_and_audit() 
             .unwrap();
         let payload = serde_json::to_value(&record.payload).unwrap();
         assert_eq!(
-            serde_json::from_str::<Value>(payload["result"].as_str().unwrap()).unwrap(),
+            serde_json::from_str::<Value>(payload["error"].as_str().unwrap()).unwrap(),
             value
         );
     }
@@ -236,48 +220,22 @@ async fn current_guest_preserves_host_failure_categories_and_retryability() {
     use microcrab_host_api::ErrorCategory;
     use microcrab_session::{
         SessionState,
-        runtime::{
-            execution::{ToolFailureKind, ToolOutput},
-            tool::ToolContext,
-        },
+        observation::diagnostics::{DiagnosticCode as Code, DiagnosticLayer},
+        runtime::tool::ToolContext,
     };
 
     let path =
         std::env::var_os("MICROCRAB_UNIVERSAL_WASM").expect("set current guest component path");
     let bytes = std::fs::read(path).unwrap();
     let root = tempfile::tempdir().unwrap();
-    for (category, code, kind) in [
-        (
-            ErrorCategory::NotFound,
-            "host_not_found",
-            ToolFailureKind::Failed,
-        ),
-        (
-            ErrorCategory::Permission,
-            "host_permission",
-            ToolFailureKind::Failed,
-        ),
-        (
-            ErrorCategory::Timeout,
-            "startup_timeout",
-            ToolFailureKind::Timeout,
-        ),
-        (
-            ErrorCategory::Cancelled,
-            "host_cancelled",
-            ToolFailureKind::Cancelled,
-        ),
-        (
-            ErrorCategory::Conflict,
-            "host_conflict",
-            ToolFailureKind::Failed,
-        ),
-        (
-            ErrorCategory::Unsupported,
-            "host_unsupported",
-            ToolFailureKind::Failed,
-        ),
-        (ErrorCategory::Io, "host_io", ToolFailureKind::Failed),
+    for (category, code) in [
+        (ErrorCategory::NotFound, Code::NotFound),
+        (ErrorCategory::Permission, Code::PermissionDenied),
+        (ErrorCategory::Timeout, Code::Timeout),
+        (ErrorCategory::Cancelled, Code::Cancelled),
+        (ErrorCategory::Conflict, Code::Conflict),
+        (ErrorCategory::Unsupported, Code::Unsupported),
+        (ErrorCategory::Io, Code::Io),
     ] {
         for retryable in [false, true] {
             let host = Arc::new(RejectLaunch {
@@ -310,19 +268,15 @@ async fn current_guest_preserves_host_failure_categories_and_retryability() {
                 assert!(matches!(result, Err(microcrab_session::Error::Cancelled)));
                 continue;
             }
-            // Other Host failures retain the guest's typed failure semantics.
-            let ToolOutput::Final(output) = result.unwrap() else {
-                panic!("failed launch must return Final")
+            let Err(microcrab_session::Error::Diagnostic(diagnostic)) = result else {
+                panic!("failed spawn must retain the Host diagnostic");
             };
-            let failure = output
-                .failure
-                .expect("failed launch must retain typed failure");
-            assert_eq!(failure.code, code, "category {category:?}");
-            assert_eq!(failure.kind, kind, "category {category:?}");
-            assert_eq!(failure.retryable, retryable, "category {category:?}");
-            assert!(failure.message.contains("fixture shell launch failed"));
-            assert!(!failure.message.contains("private-host-fixture-secret"));
-            assert!(!failure.message.contains("private-host-fixture-body"));
+            assert_eq!(diagnostic.code, code, "category {category:?}");
+            assert_eq!(diagnostic.layer, DiagnosticLayer::Host);
+            assert_eq!(diagnostic.retryable, Some(retryable), "category {category:?}");
+            assert!(diagnostic.summary().contains("fixture process spawn failed"));
+            assert!(!diagnostic.summary().contains("private-host-fixture-secret"));
+            assert!(!diagnostic.summary().contains("private-host-fixture-body"));
             assert!(!microcrab_host_api::ProcessApi::has_running_processes(
                 host.local.as_ref()
             ));

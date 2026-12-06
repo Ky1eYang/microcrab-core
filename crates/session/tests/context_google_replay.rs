@@ -12,6 +12,7 @@ fn full_google_model_parts_survive_context_restore_and_keep_wire_id_absence() {
     let mut context = Context::new(
         "Frozen Google system".into(),
         vec![ToolDefinition {
+            attachment_types: Vec::new(),
             name: "lookup".into(),
             description: "Frozen lookup tool".into(),
             parameters: json!({"type":"object","properties":{"city":{"type":"string"}}}),
@@ -25,7 +26,7 @@ fn full_google_model_parts_survive_context_restore_and_keep_wire_id_absence() {
         model: "gemini-test".into(),
         api_key: None,
         timeout_ms: 1000,
-        max_response_bytes: 65_536,
+        max_request_bytes: None,
     })
     .unwrap();
     let initial = client

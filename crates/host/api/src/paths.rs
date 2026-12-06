@@ -3,7 +3,7 @@
 
 /// Stable Host-authored scope fact authenticated by HostInfo's descriptor digest.
 /// Older confined Hosts omit it. Do not rewrite an existing Session pin to opt in.
-pub const UNRESTRICTED_FILESYSTEM_DESCRIPTION: &str = "Filesystem scope: unrestricted ordinary paths; private paths, device/ADS and link/reparse restrictions still apply. Relative paths resolve from the workspace, including parent traversal. Returned paths are workspace-relative inside the workspace and absolute outside it. Shell/Process authority is independent.";
+pub const UNRESTRICTED_FILESYSTEM_DESCRIPTION: &str = "Filesystem scope: unrestricted ordinary paths governed by OS permissions; device/ADS and link/reparse restrictions still apply. Relative paths resolve from the workspace, including parent traversal. Returned paths are workspace-relative inside the workspace and absolute outside it. Shell/Process cwd must be workspace-relative without symlinks.";
 
 /// Reject portable device aliases and Windows ADS even on non-Windows servers.
 pub fn is_portable_file_name(name: &str) -> bool {

@@ -1,6 +1,7 @@
 //! Own admitted work through caller cancellation, including Host-backed input preparation.
 use super::*;
 use crate::{SessionInput, state::communication::reply::DialogueTerminalReason};
+use tracing::Instrument;
 
 struct LiveMeasurementGuard<'a>(&'a SessionInner);
 impl Drop for LiveMeasurementGuard<'_> {
@@ -28,6 +29,39 @@ pub(crate) struct OperationReservation {
     _operation: tokio::sync::OwnedMutexGuard<()>,
     _foreground: tokio::sync::OwnedMutexGuard<()>,
 }
+/// Keep the admission reservation through Inbox and active-operation cleanup.
+struct InboxTurn {
+    turn: TurnGuard,
+    operation: Arc<OperationReservation>,
+    finished: bool,
+}
+
+impl InboxTurn {
+    fn finish(&mut self, pause: bool) {
+        let inner = &self.turn.inner;
+        inner
+            .inbox
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .end_turn(pause);
+        self.finished = true;
+        inner.publish_activity();
+        inner.inbox.changed.notify_one();
+    }
+}
+
+impl Drop for InboxTurn {
+    fn drop(&mut self) {
+        if !self.finished {
+            if self.turn.clear {
+                self.turn.inner.faulted.store(true, Ordering::Release);
+            }
+            self.finish(true);
+        }
+    }
+}
+
 /// A reusable replacement owns admission until all old work has acknowledged
 /// settlement. Dropping a cancelled caller releases only the fence, never a worker.
 pub(super) struct ReplacementReservation {
@@ -359,16 +393,17 @@ impl SessionInner {
                 reason: operation.interrupt_reason.clone(),
             });
         }
+        let inbox_turn = InboxTurn {
+            turn: TurnGuard {
+                inner: self.clone(),
+                clear: false,
+            },
+            operation,
+            finished: false,
+        };
         self.publish_activity();
         if let Err(error) = self.ensure_model_open() {
             token.cancel();
-            self.active.lock().unwrap_or_else(|e| e.into_inner()).take();
-            self.inbox
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .end_turn(true);
-            self.publish_activity();
             return Err(error);
         }
         self.inbox_validation_failed.store(false, Ordering::SeqCst);
@@ -383,28 +418,29 @@ impl SessionInner {
                 })
             } else {
                 (
-                    operation.submission_operation_id.clone(),
-                    operation.admission_resolver.clone(),
+                    inbox_turn.operation.submission_operation_id.clone(),
+                    inbox_turn.operation.admission_resolver.clone(),
                 )
             };
         let inner = self.clone();
         let worker_token = token.clone();
+        let turn_span = tracing::info_span!(
+            "session_turn",
+            session_id = %self.state.processes().session_id(),
+            epoch_id = self.state().epoch_id
+        );
         let worker = tokio::spawn(async move {
-            let user_target = operation
+            let mut inbox_turn = inbox_turn;
+            let user_target = inbox_turn
+                .operation
                 .user_target
                 .or_else(|| (queued.is_some() && !framework).then_some(false));
             let carrier_run = selected_carriers;
-            let _operation = operation;
             let _claim = claim;
-            let mut turn_guard = TurnGuard {
-                inner: inner.clone(),
-                clear: false,
-            };
-            let mut admitted = false;
             let result = AssertUnwindSafe(inner.run_turn(
                 input,
                 worker_token,
-                &mut admitted,
+                &mut inbox_turn.turn.clear,
                 events,
                 queued,
                 framework,
@@ -412,30 +448,36 @@ impl SessionInner {
                 admission_resolver.as_deref(),
                 user_target,
                 carrier_run.clone(),
-                _operation.model_admission.as_ref(),
+                inbox_turn.operation.model_admission.as_ref(),
             ))
             .catch_unwind()
             .await;
-            turn_guard.clear = admitted;
+            let admitted = inbox_turn.turn.clear;
             let mut outcome = match result {
                 Ok(result) => result,
-                Err(_) => Err(Error::tool("session turn panicked")),
+                Err(_) => {
+                    if admitted {
+                        inner.faulted.store(true, Ordering::Release);
+                    }
+                    Err(Error::tool("session turn panicked"))
+                }
             };
             if admitted {
-                let kind = match &outcome {
-                    Ok(_) => AuditOutcome::Accepted,
-                    Err(Error::Cancelled) => AuditOutcome::Cancelled,
-                    Err(Error::Limit(_)) => AuditOutcome::LimitExceeded,
-                    Err(Error::Protocol(_)) => AuditOutcome::InvalidResponse,
-                    Err(_) => AuditOutcome::Unavailable,
+                // TurnEnded only refreshes the local State projection. Keep the
+                // settled outcome and the last verified reference projection if
+                // a reference source fails or unwinds during this read.
+                let projection = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                    inner.state.refresh(Boundary::TurnEnded)
+                }));
+                let projection_error = match projection {
+                    Ok(Ok(())) => None,
+                    Ok(Err(error)) => Some(error.diagnostic_reason()),
+                    Err(_) => Some("reference projection panicked".to_owned()),
                 };
-                if let Err(error) = inner
-                    .boundary(Boundary::TurnEnded, Some(kind), &CancellationToken::new())
-                    .await
-                {
-                    inner.faulted.store(true, Ordering::SeqCst);
-                    if outcome.is_ok() {
-                        outcome = Err(error);
+                if let Some(reason) = projection_error {
+                    tracing::warn!(%reason, "Turn-ended State projection failed");
+                    if let Err(error) = inner.state.refresh_preview(Boundary::TurnEnded) {
+                        tracing::warn!(reason = %error.diagnostic_reason(), "Turn-ended State counter projection failed");
                     }
                 }
                 // Provider failures occur before a response/tool batch is
@@ -466,7 +508,7 @@ impl SessionInner {
                 && !inner.closed.load(Ordering::SeqCst)
             {
                 let needs_persist = inner
-                    .continuation
+                    .navigation.continuation
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .is_some()
@@ -495,7 +537,7 @@ impl SessionInner {
                                     .swap(false, Ordering::SeqCst))
                     }) {
                         inner
-                            .continuation
+                            .navigation.continuation
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .clone()
@@ -517,7 +559,7 @@ impl SessionInner {
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
                     .clone();
-                if let Err(error) = inner.persist_inter_turn(&context).await {
+                if let Err(error) = inner.persist_inter_turn(&context, true).await {
                     outcome = Err(error);
                 }
             }
@@ -545,25 +587,17 @@ impl SessionInner {
                 outcome = Err(error);
             }
             if autonomous && let Err(error) = &outcome {
-                let reason = *_operation
+                let reason = *inbox_turn
+                    .operation
                     .interrupt_reason
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 inner.publish_inbox_failure(error, reason);
             }
-            let pause = outcome.is_err() || inner.has_continuation();
-            inner
-                .inbox
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .end_turn(pause);
-            // Publish quiescence before releasing the reservation; the dispatcher
-            // waits for that exact foreground handoff before taking any item.
-            inner.publish_activity();
-            inner.inbox.changed.notify_one();
+            // Publish quiescence while still holding the admission reservation.
+            inbox_turn.finish(outcome.is_err() || inner.has_continuation());
             outcome
-        });
+        }.instrument(turn_span));
         let _cancel = CancelOnDrop(token);
         worker
             .await
@@ -608,24 +642,16 @@ impl SessionInner {
                 .next_model_epoch()?;
         }
         let input = match input {
-            Some(input) => {
-                let context_bytes = {
-                    self.context
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .max_bytes()
-                };
-                Some(
-                    crate::admission::input::prepare(
-                        input,
-                        self.host.as_deref(),
-                        self.attachment_resolver.as_deref(),
-                        context_bytes,
-                        cancellation.clone(),
-                    )
-                    .await?,
+            Some(input) => Some(
+                crate::admission::input::prepare(
+                    input,
+                    self.host.as_deref(),
+                    self.attachment_resolver.as_deref(),
+                    self.state.processes().session_id(),
+                    cancellation.clone(),
                 )
-            }
+                .await?,
+            ),
             None => None,
         };
         let route_changed = if input.is_some() {
@@ -645,11 +671,11 @@ impl SessionInner {
             false
         };
         let external_catalog = if input.is_some() {
-            self.pending_tools
+            self.mode_config.pending_tools
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone()
-                .filter(|(generation, _)| *generation != self.applied_tools.load(Ordering::Acquire))
+                .filter(|(generation, _)| *generation != self.mode_config.applied_tools.load(Ordering::Acquire))
         } else {
             None
         };
@@ -704,6 +730,7 @@ impl SessionInner {
             if route_changed {
                 preview_context.prepare_protocol_epoch()?;
             }
+            self.state.refresh_writable_references(cancellation.clone()).await?;
             let preview = self.state.preview();
             preview.set_short_model_refs(crate::runtime::tool::short_model_refs(
                 preview_context.frozen_tools(),
@@ -751,7 +778,7 @@ impl SessionInner {
         }
         self.initialize(&cancellation).await?;
         let continuation = self
-            .continuation
+            .navigation.continuation
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
@@ -773,7 +800,7 @@ impl SessionInner {
         };
         let mut communication_admission = None;
         let reply_store =
-            !carrier_run.is_empty() && self.dialogue_reply_store.lock().await.is_some();
+            !carrier_run.is_empty() && self.communication.dialogue_reply_store.lock().await.is_some();
         if let Some(input) = input {
             if continuation.is_some() {
                 return Err(Error::config(
@@ -797,10 +824,10 @@ impl SessionInner {
                 admission_transition.armed = true;
                 *admitted = true;
             }
-            if let Some((registry, candidate)) = &catalog {
+            if let Some((registry, candidate)) = catalog {
                 self.apply_catalog(registry.clone(), candidate.clone())
                     .await?;
-                context = candidate.clone();
+                context = candidate;
             }
             if route_changed {
                 context.prepare_protocol_epoch()?;
@@ -843,7 +870,7 @@ impl SessionInner {
             // baseline. Resume never takes this path: existing semantic work and
             // invocation identity remain intact until the next new admission.
             let initial_required = *self
-                .navigation_epoch
+                .navigation.epoch
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
                 != Some(context.epoch());
@@ -866,7 +893,7 @@ impl SessionInner {
             communication_admission = if carrier_run.is_empty() {
                 None
             } else {
-                Some(self.communication_transaction.lock().await)
+                Some(self.communication.transaction.lock().await)
             };
             let fence = self.endpoint.fence().await?;
             if cancellation.is_cancelled() {
@@ -963,13 +990,14 @@ impl SessionInner {
             // only failure of its durable acknowledgement faults the Session.
             admission_transition.armed = true;
             *admitted = true;
-            self.continuation
+            self.navigation.continuation
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .take();
             context = candidate;
             prepared.commit();
             drop(fence);
+            crate::runtime::handler::RoundRecorder::observe_context(self, &context)?;
             if let Some(id) = queued {
                 let mut inbox = self.inbox.state.lock().unwrap_or_else(|e| e.into_inner());
                 if !carrier_run.is_empty() {
@@ -1010,7 +1038,7 @@ impl SessionInner {
                 self.persist(&context, None).await?;
             }
             if let Some((generation, _)) = &external_catalog {
-                self.applied_tools.store(*generation, Ordering::Release);
+                self.mode_config.applied_tools.store(*generation, Ordering::Release);
             }
         }
         if !carrier_run.is_empty() {

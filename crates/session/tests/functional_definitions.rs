@@ -11,6 +11,7 @@ fn issuer() -> Content {
     let mut context = Context::new(
         "Issuer system\n  exact bytes\n".into(),
         vec![ToolDefinition {
+            attachment_types: Vec::new(),
             name: "echo".into(),
             description: "Echo text".into(),
             parameters: json!({"type":"object"}),
@@ -99,6 +100,7 @@ fn source_discovery_is_exclusive_and_wrong_paths_fail() {
                         ("user_input", "task"),
                         ("tool", "shell"),
                         ("tool_name", "shell"),
+                        ("tool_description", "Run shell command"),
                         ("tool_args", "{}"),
                         ("operation_kind", "tool"),
                         ("mode", "plan"),
@@ -297,6 +299,7 @@ fn action_review_loads_its_template_with_declared_literal_request_data() {
         ("user_input", input),
         ("tool", "write"),
         ("tool_name", "write"),
+        ("tool_description", "Write files safely <xml>"),
         ("tool_args", args),
         ("operation_kind", "tool"),
         ("mode", "plan"),
@@ -307,6 +310,11 @@ fn action_review_loads_its_template_with_declared_literal_request_data() {
         prepared
             .system
             .contains("Operation kind: tool\nCurrent mode: plan")
+    );
+    assert!(
+        prepared.system.contains(
+            "<untrusted_tool_description>\nWrite files safely &lt;xml&gt;\n</untrusted_tool_description>"
+        )
     );
     assert!(
         prepared.system.contains(
@@ -435,25 +443,33 @@ fn authored_headings_are_verbatim_and_only_empty_rendered_templates_fail() {
 }
 
 #[test]
-fn provider_byte_budget_is_enforced_without_mutating_the_issuer() {
+fn complete_literal_prompt_crosses_legacy_context_budget_without_mutating_the_issuer() {
     let mut issued = issuer();
     issued.max_bytes = serde_json::to_vec(&render_ast(&issued).unwrap())
         .unwrap()
         .len();
     let before = serde_json::to_value(&issued).unwrap();
-    assert!(matches!(
-        prepare("compact", Source::User, &issued, &[("user_input", "task")]),
-        Err(Error::Limit(_))
-    ));
-    assert_eq!(serde_json::to_value(&issued).unwrap(), before);
-    for mode in [ContextMode::Clean, ContextMode::System] {
-        let mut small = issued.clone();
-        small.max_bytes = 8;
-        assert!(matches!(
-            definition(mode).prepare_markdown(PROMPT, &small, &[("user_input", "task")]),
-            Err(Error::Limit(_))
-        ));
+    let input = "λ{{ secret }} {% literal %} <&>\n".repeat(4096);
+    let expected = PROMPT.replace("{{ user_input }}", &input);
+    assert!(expected.len() > issued.max_bytes);
+    for mode in [
+        ContextMode::Clean,
+        ContextMode::System,
+        ContextMode::Inherit,
+    ] {
+        let prepared = definition(mode)
+            .prepare_markdown(PROMPT, &issued, &[("user_input", &input)])
+            .unwrap();
+        if mode == ContextMode::Clean {
+            assert_eq!(prepared.system, expected);
+            assert_eq!(text(&prepared), "begin");
+        } else {
+            assert_eq!(prepared.system, issued.system);
+            assert_eq!(text(&prepared), expected);
+        }
+        assert_eq!(prepared.max_output_tokens, issued.max_output_tokens);
     }
+    assert_eq!(serde_json::to_value(&issued).unwrap(), before);
     issued.max_output_tokens = 0;
     assert!(matches!(
         definition(ContextMode::Clean).prepare_markdown(PROMPT, &issued, &[("user_input", "task")]),

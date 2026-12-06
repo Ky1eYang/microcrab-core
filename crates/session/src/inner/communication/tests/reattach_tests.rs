@@ -30,7 +30,7 @@ async fn explicit_reattach_checks_persisted_owner_and_does_not_restore_jobs_or_e
         target: "agent".into(),
         mode: "both".into(),
     };
-    *child.inner.parent_relationship.lock().unwrap() = Some(relationship.clone());
+    *child.inner.delegation.parent_relationship.lock().unwrap() = Some(relationship.clone());
     child
         .inner
         .state
@@ -109,7 +109,7 @@ async fn reattach_rejects_current_process_owner_and_limit_expansion() {
         .build()
         .unwrap();
     root.inner.bind_child_communication(&child).unwrap();
-    child.inner.restored.store(true, Ordering::Release);
+    child.inner.navigation.restored.store(true, Ordering::Release);
     let relationship = crate::DelegationRelationship {
         parent_session_id: root.process_control().session_id().into(),
         parent_execution_id: crate::runtime::execution::ExecutionId(77),
@@ -117,7 +117,7 @@ async fn reattach_rejects_current_process_owner_and_limit_expansion() {
         target: "agent".into(),
         mode: "both".into(),
     };
-    *child.inner.parent_relationship.lock().unwrap() = Some(relationship);
+    *child.inner.delegation.parent_relationship.lock().unwrap() = Some(relationship);
     assert!(
         root.attach_recovered_child(&child).await.is_err(),
         "a different process owner cannot be acquired"
@@ -134,7 +134,7 @@ async fn reattach_rejects_current_process_owner_and_limit_expansion() {
         .build()
         .unwrap();
     root.inner.bind_child_communication(&returning).unwrap();
-    returning.inner.restored.store(true, Ordering::Release);
+    returning.inner.navigation.restored.store(true, Ordering::Release);
     assert!(!returning.accepts_user_input());
     assert!(root.attach_recovered_child(&returning).await.is_err());
 }
@@ -170,13 +170,13 @@ async fn reattachment_applies_default_and_explicit_image_ceilings_before_binding
             target: "agent".into(),
             mode: "both".into(),
         };
-        *child.inner.parent_relationship.lock().unwrap() = Some(relationship);
-        child.inner.restored.store(true, Ordering::Release);
+        *child.inner.delegation.parent_relationship.lock().unwrap() = Some(relationship);
+        child.inner.navigation.restored.store(true, Ordering::Release);
         let attached = root.attach_recovered_child(&child).await;
         assert_eq!(attached.is_ok(), allowed);
         assert_eq!(
             root.inner
-                .delegated_children
+                .delegation.children
                 .lock()
                 .unwrap()
                 .contains_key(child.process_control().session_id()),

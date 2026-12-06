@@ -112,35 +112,6 @@ impl ToolContext {
             .executions()
             .open_private_output(id, media_type, controller)
     }
-    pub(crate) async fn launch_private_output(
-        &self,
-        request: microcrab_host_api::PrivateShellRequest,
-        writer: super::OutputWriter,
-        cancellation: tokio_util::sync::CancellationToken,
-    ) -> Result<Arc<dyn super::ExecutionController>, Error> {
-        if !self
-            .execution_id
-            .is_some_and(|id| writer.belongs_to(&self.state.executions(), id))
-        {
-            return Err(Error::denied(
-                "private output is not owned by this invocation",
-            ));
-        }
-        let handle = self
-            .processes
-            .launch_private_shell(&self.tool, &self.call_id, request, cancellation)
-            .await?;
-        let registry = self.processes.registry();
-        match registry.attach_private_output(&self.session_id, handle, writer) {
-            Ok(controller) => Ok(controller),
-            Err(error) => {
-                self.processes
-                    .release_process(handle, tokio_util::sync::CancellationToken::new())
-                    .await?;
-                Err(error)
-            }
-        }
-    }
     pub async fn attach_process_output(
         &self,
         writer: crate::runtime::execution::OutputWriter,
@@ -158,6 +129,51 @@ impl ToolContext {
         self.processes
             .registry()
             .attach_output(&self.session_id, handle, channels, captured, writer)
+            .await
+    }
+    pub(crate) async fn attach_private_process_output(
+        &self,
+        writer: crate::runtime::execution::OutputWriter,
+        handle: microcrab_host_api::process::ProcessHandle,
+    ) -> Result<Arc<dyn crate::runtime::execution::ExecutionController>, Error> {
+        if !self
+            .execution_id
+            .is_some_and(|id| writer.belongs_to(&self.state.executions(), id))
+            || !self.processes.owns_private_process(handle)
+        {
+            return Err(Error::tool("private process output is not owned by this execution"));
+        }
+        self.processes
+            .registry()
+            .attach_private_output(&self.session_id, handle, writer)
+    }
+    pub(crate) async fn attach_process_job(
+        &self,
+        writer: crate::runtime::execution::OutputWriter,
+        handle: microcrab_host_api::process::ProcessHandle,
+        channels: Vec<String>,
+        initial_stdout: Vec<u8>,
+        initial_stderr: Vec<u8>,
+        epoch: tokio_util::sync::CancellationToken,
+    ) -> Result<Arc<dyn crate::runtime::execution::ExecutionController>, Error> {
+        if !self
+            .execution_id
+            .is_some_and(|id| writer.belongs_to(&self.state.executions(), id))
+            || !self.processes.owns_process(handle)
+        {
+            return Err(Error::tool("process output is not owned by this execution"));
+        }
+        self.processes
+            .registry()
+            .attach_process_job_output(
+                &self.session_id,
+                handle,
+                channels,
+                writer,
+                initial_stdout,
+                initial_stderr,
+                epoch,
+            )
             .await
     }
     pub async fn adopt_process_output(

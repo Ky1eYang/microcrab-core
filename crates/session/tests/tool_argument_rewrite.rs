@@ -4,12 +4,12 @@ use microcrab_auditor::{
     AuditBody, Auditor, AuditorError, BoxFuture, HookContext, Injection, VariableView,
 };
 use microcrab_host_api::ShellRequest;
-use microcrab_host_local::{LocalHost, ShellLimits};
+use microcrab_host_local::{LocalHost, ResourceLimits};
 use microcrab_protocol::{
     HookPayload, Moment, Response, ToolCall, ToolDefinition, VariablesChange,
 };
 use microcrab_session::context::{Content, ContentItem};
-use microcrab_session::{Client, Error, Limits, Session};
+use microcrab_session::{Client, Error, Session};
 use microcrab_session::{
     policy::SessionPermission,
     runtime::{
@@ -213,6 +213,7 @@ impl SessionPermission for InspectPermission {
         Ok(microcrab_permission::AskReply {
             action: microcrab_permission::Action::Allow,
             reason: "synthetic fixture approval".into(),
+            user_reason: None,
         })
     }
 }
@@ -233,6 +234,7 @@ struct Effect(Arc<Effects>);
 impl Tool for Effect {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
+            attachment_types: Vec::new(),
             name: "synthetic_effect".into(),
             description: "Record an explicitly synthetic execution fixture".into(),
             parameters: json!({"type":"object"}),
@@ -467,7 +469,7 @@ async fn tool_result_stays_observation_only_even_when_a_transport_probes_interve
 }
 
 #[tokio::test]
-async fn rewritten_job_release_rechecks_context_capacity_before_discarding_capture() {
+async fn invalid_hook_variable_change_blocks_rewritten_job_release() {
     struct Queue(Mutex<std::collections::VecDeque<Vec<ToolCall>>>);
     #[async_trait]
     impl Client for Queue {
@@ -501,6 +503,7 @@ async fn rewritten_job_release_rechecks_context_capacity_before_discarding_captu
     impl Tool for Seed {
         fn definition(&self) -> ToolDefinition {
             ToolDefinition {
+                attachment_types: Vec::new(),
                 name: "seed_output".into(),
                 description: "Retained native output".into(),
                 parameters: json!({"type":"object"}),
@@ -521,7 +524,6 @@ async fn rewritten_job_release_rechecks_context_capacity_before_discarding_captu
     }
     struct JobRewrite {
         arguments: Mutex<Option<Value>>,
-        context_bytes: usize,
         restored: Mutex<Vec<HookPayload>>,
         published: Mutex<Vec<HookPayload>>,
     }
@@ -550,7 +552,7 @@ async fn rewritten_job_release_rechecks_context_capacity_before_discarding_captu
                     tool_arguments: self.arguments.lock().unwrap().clone(),
                     variables: VariablesChange {
                         scoped_set: vec![],
-                        set: json!({"rewritten_context_pressure":"x".repeat(self.context_bytes)})
+                        set: json!({"session": {}, "rewrite_marker": true})
                             .as_object()
                             .unwrap()
                             .clone(),
@@ -561,12 +563,8 @@ async fn rewritten_job_release_rechecks_context_capacity_before_discarding_captu
             })
         }
     }
-    for (context_bytes, following_drain, output_bytes, batch_ids) in [
-        (64 * 1024, false, 1024, false),
-        (2 * 1024 * 1024, true, 16 * 1024, false),
-        (64 * 1024, false, 1024, true),
-        (2 * 1024 * 1024, true, 16 * 1024, true),
-    ] {
+    for (following_drain, batch_ids) in [(false, false), (true, false), (false, true), (true, true)]
+    {
         let client = Arc::new(Queue(Mutex::new(std::collections::VecDeque::from([
             vec![ToolCall {
                 provider_metadata: None,
@@ -578,7 +576,6 @@ async fn rewritten_job_release_rechecks_context_capacity_before_discarding_captu
         ]))));
         let auditor = Arc::new(JobRewrite {
             arguments: Mutex::new(None),
-            context_bytes,
             restored: Mutex::new(vec![]),
             published: Mutex::new(vec![]),
         });
@@ -591,13 +588,8 @@ async fn rewritten_job_release_rechecks_context_capacity_before_discarding_captu
         )
         .unwrap();
         let session = Session::builder_arc(client.clone(), runtime)
-            .session_id("rewrite-budget")
+            .session_id("rewrite-validation")
             .auditor(auditor.clone())
-            .limits(Limits {
-                max_context_bytes: context_bytes,
-                max_tool_output_bytes: output_bytes,
-                ..Limits::default()
-            })
             .build()
             .unwrap();
         session.submit("create retained output").await.unwrap();
@@ -632,12 +624,13 @@ async fn rewritten_job_release_rechecks_context_capacity_before_discarding_captu
         let before = session
             .read_execution_output(row.execution_id, 0, 65536)
             .unwrap();
-        assert!(
+        assert!(matches!(
             session
-                .submit("restore drain with an oversized boundary patch")
-                .await
-                .is_err()
-        );
+                .submit("restore release with an invalid variable change")
+                .await,
+            Err(Error::Lifecycle(message)) if message.contains("reserved variable name")
+        ));
+        assert_eq!(session.state_handle().extract("rewrite_marker"), None);
         let after = session
             .read_execution_output(row.execution_id, 0, 65536)
             .unwrap();
@@ -665,7 +658,7 @@ async fn rewritten_job_release_rechecks_context_capacity_before_discarding_captu
                 .unwrap()
                 .iter()
                 .any(|payload| matches!(payload, HookPayload::ToolCall {name,..} if name == "job")),
-            "an oversized boundary patch is rejected before publishing dispatch"
+            "an invalid variable change is rejected before publishing dispatch"
         );
         session.close().await.unwrap();
     }
@@ -716,6 +709,7 @@ async fn rewriting_a_finite_sleep_to_job_wait_defers_it_once_until_a_sibling_lau
     impl Tool for Launch {
         fn definition(&self) -> ToolDefinition {
             ToolDefinition {
+                attachment_types: Vec::new(),
                 name: "launch_fixture".into(),
                 description: "Start a bounded synthetic local job".into(),
                 parameters: json!({"type":"object"}),
@@ -749,7 +743,7 @@ async fn rewriting_a_finite_sleep_to_job_wait_defers_it_once_until_a_sibling_lau
                             .snapshot()
                             .limits
                             .output_buffer_bytes
-                            .min(ShellLimits::default().max_output_bytes),
+                            .min(ResourceLimits::default().capture_ring_bytes),
                     },
                     context.cancellation.clone(),
                 )
@@ -762,7 +756,7 @@ async fn rewriting_a_finite_sleep_to_job_wait_defers_it_once_until_a_sibling_lau
         }
     }
     let root = tempfile::tempdir().unwrap();
-    let host = Arc::new(LocalHost::new(root.path(), ShellLimits::default()).unwrap());
+    let host = Arc::new(LocalHost::new(root.path(), ResourceLimits::default()).unwrap());
     let preparations = Arc::new(AtomicUsize::new(0));
     let launched = Arc::new(AtomicUsize::new(0));
     let runtime = Runtime::new(

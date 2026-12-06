@@ -14,6 +14,24 @@ pub use file::FileAuditStore;
 #[cfg(feature = "storage-sqlite")]
 pub use sqlite::SqliteAuditStore;
 
+pub const DEFAULT_MAX_FRAME_BYTES: usize = microcrab_protocol::application::MAX_FRAME_BYTES;
+pub const MIN_MAX_FRAME_BYTES: usize = 1024;
+
+#[cfg(any(feature = "storage-file", feature = "storage-sqlite"))]
+fn validate_frame_bytes(max_frame_bytes: usize) -> Result<(), Error> {
+    if max_frame_bytes < MIN_MAX_FRAME_BYTES {
+        return Err(Error::config("audit max_frame_bytes must be at least 1024"));
+    }
+    Ok(())
+}
+
+#[cfg(any(feature = "storage-file", feature = "storage-sqlite"))]
+fn is_canonical_line(bytes: &[u8]) -> bool {
+    bytes
+        .strip_suffix(b"\n")
+        .is_some_and(|line| !line.is_empty() && !line.contains(&b'\n'))
+}
+
 /// Owner and root are checked on every read, including detached child inspection.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct AuditScope {
@@ -99,26 +117,39 @@ pub trait AuditStore: Send {
 }
 impl AuditSource {
     pub fn open(&self) -> Result<Box<dyn AuditStore>, Error> {
+        self.open_with_frame_bytes(DEFAULT_MAX_FRAME_BYTES)
+    }
+    pub fn open_with_frame_bytes(
+        &self,
+        max_frame_bytes: usize,
+    ) -> Result<Box<dyn AuditStore>, Error> {
         match self {
             Self::File(path) => {
                 #[cfg(feature = "storage-file")]
                 {
-                    Ok(Box::new(FileAuditStore::open(path)?))
+                    Ok(Box::new(FileAuditStore::open_with_frame_bytes(
+                        path,
+                        max_frame_bytes,
+                    )?))
                 }
                 #[cfg(not(feature = "storage-file"))]
                 {
-                    let _ = path;
+                    let _ = (path, max_frame_bytes);
                     Err(Error::config("File audit support is not compiled"))
                 }
             }
             Self::Sqlite { database, scope } => {
                 #[cfg(feature = "storage-sqlite")]
                 {
-                    Ok(Box::new(SqliteAuditStore::open(database, scope.clone())?))
+                    Ok(Box::new(SqliteAuditStore::open_with_frame_bytes(
+                        database,
+                        scope.clone(),
+                        max_frame_bytes,
+                    )?))
                 }
                 #[cfg(not(feature = "storage-sqlite"))]
                 {
-                    let _ = (database, scope);
+                    let _ = (database, scope, max_frame_bytes);
                     Err(Error::config("SQLite audit support is not compiled"))
                 }
             }

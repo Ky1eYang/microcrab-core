@@ -56,6 +56,7 @@ fn request() -> Request {
             },
         ],
         tools: vec![ToolDefinition {
+            attachment_types: Vec::new(),
             name: "read".into(),
             description: "read".into(),
             parameters: json!({"type":"object"}),
@@ -69,7 +70,7 @@ fn bodies(request: &Request) -> Vec<Value> {
         model: "fixture".into(),
         api_key: None,
         timeout_ms: 1000,
-        max_response_bytes: 4096,
+        max_request_bytes: None,
     })
     .unwrap();
     let responses = OpenAiResponse::new(OpenAiResponseConfig {
@@ -77,7 +78,7 @@ fn bodies(request: &Request) -> Vec<Value> {
         model: "fixture".into(),
         api_key: None,
         timeout_ms: 1000,
-        max_response_bytes: 4096,
+        max_request_bytes: None,
     })
     .unwrap();
     let compatible = OpenAiCompatible::new(OpenAiCompatibleConfig {
@@ -85,7 +86,7 @@ fn bodies(request: &Request) -> Vec<Value> {
         model: "fixture".into(),
         api_key: None,
         timeout_ms: 1000,
-        max_response_bytes: 4096,
+        max_request_bytes: None,
     })
     .unwrap();
     let google = google();
@@ -105,7 +106,7 @@ fn google() -> Google {
         model: "fixture".into(),
         api_key: None,
         timeout_ms: 1000,
-        max_response_bytes: 4096,
+        max_request_bytes: None,
     })
     .unwrap()
 }
@@ -154,7 +155,7 @@ fn native_tool_image_shapes_and_complete_batch_order_are_preserved() {
     assert_eq!(g[1]["functionResponse"]["name"], "read");
     for body in bodies {
         let authored = body.to_string();
-        crate::validate_request_rewrite(&authored, &authored, 65536).unwrap();
+        crate::validate_request_rewrite(&authored, &authored).unwrap();
         let mut changed = body.clone();
         if changed.get("system").is_some() {
             changed["system"] = json!("changed");
@@ -167,7 +168,7 @@ fn native_tool_image_shapes_and_complete_batch_order_are_preserved() {
         } else {
             changed["messages"][0]["content"] = json!("changed");
         }
-        assert!(crate::validate_request_rewrite(&authored, &changed.to_string(), 65536).is_err());
+        assert!(crate::validate_request_rewrite(&authored, &changed.to_string()).is_err());
     }
 }
 #[test]
@@ -197,12 +198,12 @@ fn empty_tool_parts_retain_legacy_wire_shapes() {
 #[test]
 fn google_capability_default_and_unwitnessed_url_fail_explicitly() {
     let mut request = request();
-    assert!(
+    assert_eq!(
         google()
             .adapt(&request)
             .unwrap_err()
-            .to_string()
-            .contains("route/model")
+            .public_protocol_reason(),
+        Some("Google route/model does not support multimodal function responses")
     );
     if let Message::Tool { parts, .. } = &mut request.messages[2] {
         *parts = vec![InputPart::Image {
@@ -249,7 +250,7 @@ fn request_rewrite_rejects_malformed_tool_media_unions_and_retains_tools() {
         let authored = body.to_string();
         let mut changed = body.clone();
         changed["tools"] = json!([]);
-        assert!(crate::validate_request_rewrite(&authored, &changed.to_string(), 65536).is_err());
+        assert!(crate::validate_request_rewrite(&authored, &changed.to_string()).is_err());
         let mut changed = body.clone();
         if changed.get("input").is_some() {
             changed["input"][3]["output"][2] = json!({"type":"input_image"});
@@ -262,6 +263,6 @@ fn request_rewrite_rejects_malformed_tool_media_unions_and_retains_tools() {
         } else {
             changed["messages"][4]["content"][1] = json!({"type":"image_url"});
         }
-        assert!(crate::validate_request_rewrite(&authored, &changed.to_string(), 65536).is_err());
+        assert!(crate::validate_request_rewrite(&authored, &changed.to_string()).is_err());
     }
 }

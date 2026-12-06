@@ -10,6 +10,7 @@ use crate::observation::diagnostics::{PermissionDecisionSource as Source, SafeDi
 pub(super) struct Denial {
     pub(super) source: Source,
     pub(super) reason: SafeDiagnosticReason,
+    pub(super) user_reason: Option<SafeDiagnosticReason>,
 }
 
 impl Denial {
@@ -37,13 +38,30 @@ impl Denial {
                 Self::new(Source::Timeout, "Permission expired without an Allow decision.")
             }
             ("executor_disconnected" | "session_closed", _) => Self::unavailable(),
-            ("user_once", _) => Self::new(Source::User, "The user denied the operation."),
+            ("user_once", _) => {
+                let mut denial = Self::new(Source::User, "The user denied the operation.");
+                let safe_user = answer
+                    .user_reason
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|r| !r.is_empty())
+                    .and_then(|raw| {
+                        crate::runtime::execution::InvocationRedaction::from_snapshot(state.secret_snapshot())
+                            .ok()
+                            .map(|redaction| redaction.redact_text(raw))
+                            .or_else(|| Some(raw.to_owned()))
+                    });
+                if let Some(user_reason) = safe_user.filter(|r| !r.is_empty()) {
+                    denial.user_reason = Some(SafeDiagnosticReason::new(&user_reason));
+                }
+                denial
+            }
             _ => Self::new(Source::Interaction, "The permission interaction denied the operation."),
         }
     }
 
     fn new(source: Source, reason: &str) -> Self {
-        Self { source, reason: SafeDiagnosticReason::new(reason) }
+        Self { source, reason: SafeDiagnosticReason::new(reason), user_reason: None }
     }
 }
 
@@ -125,6 +143,7 @@ impl PermissionInteraction for CallbackInteraction {
             } else {
                 decision.reason.clone()
             },
+            user_reason: None,
         })
     }
 }

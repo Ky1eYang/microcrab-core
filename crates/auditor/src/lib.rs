@@ -1,4 +1,5 @@
 //! Object-safe intervention and nonblocking observation, independent of Session.
+#![forbid(unsafe_code)]
 mod diff;
 mod producer;
 mod records;
@@ -56,8 +57,8 @@ pub struct HookContext<'a> {
     pub call_id: Option<String>,
     /// Pre-rewrite body, present only for RequestPrepared. Never copied to records.
     pub request_body: Option<&'a str>,
-    /// Actual serialized request byte budget, present only for RequestPrepared.
-    /// Validate any replacement against this limit before committing variables.
+    /// Optional final request byte ceiling, exposed to RequestPrepared as metadata.
+    /// Transport checks the serialized request once after rewriting.
     pub max_request_bytes: Option<usize>,
     pub variables: &'a dyn VariableView,
     pub payload: HookPayload,
@@ -84,8 +85,10 @@ pub struct Injection {
     pub tool_arguments: Option<serde_json::Value>,
 }
 
-/// Publish never blocks or fails a stage. Intervention is awaited and fallible;
-/// the embedding stage owns its deadline, cancellation and atomic variable writes.
+/// Publish is synchronous and does not return a stage failure. An implementation
+/// may stage accepted observations in private overflow storage. Intervention is
+/// awaited and fallible; the embedding stage owns its deadline, cancellation and
+/// atomic variable writes.
 /// Session treats ToolResult as observation-only: Runtime publishes it, and the
 /// Session-bound adapter rejects intervention before invoking the embedder hook.
 /// Implementations may borrow a request-scoped observer. Owners that store an
@@ -102,6 +105,10 @@ pub trait Auditor: Send + Sync {
     }
     fn flush(&self) -> BoxFuture<'_, Result<(), AuditorError>> {
         Box::pin(async { Ok(()) })
+    }
+    /// Terminal acknowledgment after the owning Session has stopped producing events.
+    fn settle_terminal(&self) -> BoxFuture<'_, Result<(), AuditorError>> {
+        self.flush()
     }
 }
 
@@ -121,6 +128,9 @@ impl<A: Auditor + ?Sized> Auditor for std::sync::Arc<A> {
     }
     fn flush(&self) -> BoxFuture<'_, Result<(), AuditorError>> {
         self.as_ref().flush()
+    }
+    fn settle_terminal(&self) -> BoxFuture<'_, Result<(), AuditorError>> {
+        self.as_ref().settle_terminal()
     }
 }
 

@@ -12,7 +12,7 @@ WebAssembly agents.
 | [`creator`](crates/creator), [`storage`](crates/storage) | Session assembly, persistence and recovery |
 | [`transport`](crates/transport) | OpenAI-compatible, OpenAI Responses, Anthropic and Google model transport |
 | [`host`](crates/host) | Host interfaces, local/remote implementations and browser source resources |
-| [`agent`](crates/agent) | Shared agent types, WIT contracts, Coding and Universal WASM agents |
+| [`agent`](crates/agent) | Shared agent types, WIT contracts and the Universal WASM agent |
 | [`shared`](crates/shared), [`auditor`](crates/auditor) | Protocol, permission and audit contracts |
 | [`xtask`](crates/xtask) | Architecture checks and WASM agent builds |
 
@@ -49,8 +49,14 @@ cargo test --workspace --all-features --locked --offline -- --test-threads=1
 ```
 
 Routine checks use the committed lockfile and cached dependencies. Tests that
-explicitly require prepared guest components are opt-in and identify their
-prerequisites in their ignore messages.
+explicitly require prepared guest components identify their prerequisites in their
+ignore messages or artifact loader errors. Use `MICROCRAB_CODING_WASM` with the
+current Zig Coding component from the sibling `microcrab-agents` repository.
+Use `MICROCRAB_UNIVERSAL_WASM` and `MICROCRAB_BROWSER_WASM` for the corresponding
+prepared Universal and Browser components. LocalHost provides authenticated
+file-version authority on Linux. The Coding catalog fixture uses the real Host
+on every platform, and the buffered read fixture supplies an isolated test
+identity if the Host has no such authority.
 
 To build and validate WASM agents, first install `wasm-tools` and the
 `wasm32-unknown-unknown` Rust target, then run:

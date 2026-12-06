@@ -106,22 +106,59 @@ impl DisplayGraph {
         }
         Ok(())
     }
+    #[allow(dead_code)]
     pub(super) fn apply_import(&mut self, event: &serde_json::Value) -> Result<(), Error> {
+        let mut upserted_blocks = Vec::new();
+        let mut selected_head = self.selected_head.clone();
+        let mut projection_incomplete = self.projection_incomplete;
+        let mut legacy_content_records = self.legacy_content_records;
+        let mut active = self.active.clone();
+        self.plan_import(
+            event,
+            &mut projection_incomplete,
+            &mut legacy_content_records,
+            &mut selected_head,
+            &mut active,
+            &mut upserted_blocks,
+        )?;
+        for (id, block, content_bytes, origin) in upserted_blocks {
+            self.lengths.insert(id.clone(), content_bytes);
+            if let Some(scope) = origin {
+                self.origins.insert(id.clone(), scope);
+            }
+            self.blocks.insert(id, block);
+        }
+        self.selected_head = selected_head;
+        self.projection_incomplete = projection_incomplete;
+        self.legacy_content_records = legacy_content_records;
+        self.active = active;
+        Ok(())
+    }
+
+    pub(super) fn plan_import(
+        &self,
+        event: &serde_json::Value,
+        projection_incomplete: &mut bool,
+        legacy_content_records: &mut u64,
+        selected_head: &mut Option<String>,
+        active: &mut Option<String>,
+        upserted_blocks: &mut Vec<(String, DisplayBlock, u64, Option<DisplayScope>)>,
+    ) -> Result<(), Error> {
         let import: Import = serde_json::from_value(event["import"].clone())?;
         for item in import.blocks {
-            self.lengths
-                .insert(item.block.block_id.clone(), item.content_bytes);
-            self.origins
-                .insert(item.block.block_id.clone(), item.identity_scope);
-            self.blocks.insert(item.block.block_id.clone(), item.block);
+            upserted_blocks.push((
+                item.block.block_id.clone(),
+                item.block,
+                item.content_bytes,
+                Some(item.identity_scope),
+            ));
         }
-        self.selected_head = import.selected_head;
-        self.projection_incomplete |= import.projection_incomplete;
-        self.legacy_content_records = self
-            .legacy_content_records
+        *selected_head = import.selected_head;
+        *projection_incomplete |= import.projection_incomplete;
+        *legacy_content_records = legacy_content_records
             .checked_add(import.legacy_content_records)
             .ok_or_else(|| failure("display fork legacy record count exhausted"))?;
-        self.active = None;
+        *active = None;
         Ok(())
     }
 }

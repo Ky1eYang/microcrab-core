@@ -13,6 +13,7 @@ fn output(data: Vec<u8>, count: usize, content: &str) -> ToolOutput {
         failure: None,
         attachments: (0..count)
             .map(|_| MediaAttachment {
+                attachment_type: microcrab_protocol::AttachmentType::Image,
                 media_type: "image/png".into(),
                 data: data.clone(),
             })
@@ -20,26 +21,31 @@ fn output(data: Vec<u8>, count: usize, content: &str) -> ToolOutput {
     })
 }
 #[tokio::test]
-async fn native_media_validates_independent_caps_and_does_not_enter_inspection_bytes() {
+async fn native_media_has_no_registration_byte_gate_and_does_not_enter_inspection_bytes() {
     let owner = ExecutionRegistry::new(Limits {
         max_tool_output_bytes: 8,
         max_tool_image_bytes: 64,
         ..Limits::default()
     });
+    let mut image = png();
+    image.resize(131_634, 0);
+    let emitted = image.clone();
     let mut handle = owner
-        .start_with_media_output(row("image"), CancellationToken::new(), 64, |_| async {
-            Ok(output(png(), 1, "caption"))
+        .start(row("image"), CancellationToken::new(), |_| async move {
+            Ok(output(emitted, 1, "caption"))
         })
         .unwrap();
     handle.activate().unwrap();
-    let result = handle.wait_output().await.unwrap();
+    let (result, cleanup_unacknowledged) = handle.wait_output().await;
+    assert_eq!(cleanup_unacknowledged, Some(false));
+    let result = result.unwrap();
     assert_eq!(result.content, "caption");
-    assert_eq!(result.attachments[0].data, png());
+    assert_eq!(result.attachments[0].data, image);
     let rows = owner.recovery_snapshot();
     let projected: serde_json::Value =
         serde_json::from_str(rows[0].result.as_deref().unwrap()).unwrap();
     assert_eq!(projected["images"][0]["width"], 1);
-    assert_eq!(projected["images"][0]["byte_len"], png().len());
+    assert_eq!(projected["images"][0]["byte_len"], image.len());
     assert!(projected["images"][0].get("data").is_none());
     assert!(
         handle
@@ -53,13 +59,10 @@ async fn native_media_validates_independent_caps_and_does_not_enter_inspection_b
     owner.close().await.unwrap();
 }
 #[tokio::test]
-async fn invalid_or_undeclared_native_media_and_excess_text_fail_explicitly() {
-    for (declared, data, count, text) in [
-        (0, png(), 1, "ok"),
-        (32, png(), 1, "ok"),
-        (64, vec![1, 2, 3], 1, "ok"),
-        (64, png(), 2, "ok"),
-        (64, png(), 1, "excess text"),
+async fn rejects_invalid_media_and_preserves_valid_long_text() {
+    for (data, text, valid) in [
+        (vec![1, 2, 3], "ok", false),
+        (png(), "complete tool output", true),
     ] {
         let owner = ExecutionRegistry::new(Limits {
             max_tool_output_bytes: 8,
@@ -67,16 +70,20 @@ async fn invalid_or_undeclared_native_media_and_excess_text_fail_explicitly() {
             ..Limits::default()
         });
         let mut handle = owner
-            .start_with_media_output(
-                row("image"),
-                CancellationToken::new(),
-                declared,
-                move |_| async move { Ok(output(data, count, text)) },
-            )
+            .start(row("image"), CancellationToken::new(), move |_| async move {
+                Ok(output(data, 1, text))
+            })
             .unwrap();
         handle.activate().unwrap();
-        assert!(handle.wait_output().await.is_err());
-        assert_ne!(owner.snapshot()[0].status, ExecutionStatus::Succeeded);
+        let (result, cleanup_unacknowledged) = handle.wait_output().await;
+        assert_eq!(cleanup_unacknowledged, Some(false));
+        if valid {
+            assert_eq!(result.unwrap().content, text);
+            assert_eq!(owner.snapshot()[0].status, ExecutionStatus::Succeeded);
+        } else {
+            assert!(result.is_err());
+            assert_ne!(owner.snapshot()[0].status, ExecutionStatus::Succeeded);
+        }
         handle.detach();
         owner.close().await.unwrap();
     }
@@ -213,6 +220,31 @@ async fn subordinate_cleanup_retains_failed_owner_and_retries_only_unacknowledge
     handle.detach();
     owner.close().await.unwrap();
 }
+#[tokio::test]
+async fn initial_cleanup_failure_survives_explicit_retry_and_unrelated_tool_error() {
+    let owner = ExecutionRegistry::new(Limits::default());
+    let cleanup = Arc::new(Cleanup { calls: AtomicUsize::new(0), fail_first: true });
+    let retained = cleanup.clone();
+    let worker_owner = owner.clone();
+    let mut handle = owner
+        .start(row("cleanup"), CancellationToken::new(), move |progress| async move {
+            progress.retain_cleanup(retained)?;
+            let id = progress.execution_id();
+            assert!(worker_owner.cleanup_controller(id).await.is_err());
+            worker_owner.release(id, CancellationToken::new()).await?;
+            Err(Error::tool("adapter returned a different error"))
+        })
+        .unwrap();
+    handle.activate().unwrap();
+    let (result, cleanup_unacknowledged) = handle.wait_output().await;
+    assert!(matches!(result, Err(Error::Tool(_))));
+    assert_eq!(cleanup_unacknowledged, Some(true));
+    assert_eq!(owner.get(handle.id).unwrap().status, ExecutionStatus::Interrupted);
+    assert_eq!(cleanup.calls.load(Ordering::SeqCst), 2);
+    handle.detach();
+    owner.close().await.unwrap();
+}
+
 #[test]
 fn historical_empty_final_attachments_retain_exact_bytes() {
     let bytes = br#"{"content":"old","failure":null}"#;

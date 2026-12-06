@@ -9,4 +9,7 @@ repository.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-regex = { version = "1", default-features = false, features = ["std", "perf", "unicode"] }
+regex = { workspace = true, features = ["perf", "unicode"] }
+
+[lints]
+workspace = true

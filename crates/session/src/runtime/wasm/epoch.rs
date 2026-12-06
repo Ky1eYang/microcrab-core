@@ -1,12 +1,12 @@
 //! Session-owned stores. The catalog and Host never retain Session state.
 //! The map lock only selects/drains slots; each worker serializes its own store.
 
-use super::{Compiled, Instance};
+use super::Compiled;
 use crate::Error;
 use crate::observation::wasm::FailureEvidence;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Default)]
@@ -31,15 +31,13 @@ pub(super) struct Slot {
     epoch_ended: CancellationToken,
     predecessor: Option<u64>,
     failed: AtomicBool,
-    drivers: Mutex<Vec<Weak<super::driver::Cleanup>>>,
-    pub(super) web: Arc<super::web_transport::SlotOwner>,
     worker: Arc<tokio::sync::Mutex<Worker>>,
 }
 
 #[derive(Default)]
 pub(super) struct Worker {
     initialization_permitted: bool,
-    instance: Option<Instance>,
+    actor: Option<Arc<super::actor::StoreActorHandle>>,
     poisoned: bool,
     failure_evidence: Option<FailureEvidence>,
     replaceable: bool,
@@ -48,14 +46,11 @@ pub(super) struct Worker {
 
 struct Retirement {
     cleanup: super::RecoveryCleanup,
-    drivers: Vec<Arc<super::driver::Cleanup>>,
 }
 
 impl Retirement {
     async fn acknowledge(&self, slot: &Slot) -> bool {
-        self.cleanup
-            .acknowledge(&slot.web, &self.drivers, &slot.epoch_ended)
-            .await
+        self.cleanup.acknowledge(&slot.epoch_ended).await
     }
 }
 
@@ -77,7 +72,7 @@ impl Worker {
             diagnostic.evidence_id = Some(evidence.id);
             diagnostic.wasm_failure = evidence.cause;
         }
-        Err(Error::Diagnostic(diagnostic))
+        Err(Error::diagnostic(diagnostic))
     }
 
     pub(super) async fn acknowledge_retirement(&mut self, slot: &Slot) -> bool {
@@ -92,10 +87,6 @@ impl Worker {
 
     pub(super) fn ready(&self) -> bool {
         self.initialization_permitted
-            || self
-                .instance
-                .as_ref()
-                .is_some_and(|instance| instance.init_ready)
     }
 }
 
@@ -152,8 +143,6 @@ impl EpochInstances {
             epoch_ended: CancellationToken::new(),
             predecessor,
             failed: AtomicBool::new(false),
-            drivers: Mutex::new(Vec::new()),
-            web: Default::default(),
             worker: Arc::new(tokio::sync::Mutex::new(Worker {
                 initialization_permitted: state.initialization_complete || predecessor.is_some(),
                 ..Worker::default()
@@ -229,9 +218,10 @@ impl Slot {
     fn retire(&self) {
         self.epoch_ended.cancel();
         self.cancellation.cancel();
-        self.web.retire();
+        self._compiled.engine.increment_epoch();
     }
 
+    #[allow(dead_code)]
     pub(super) fn try_lease(&self) -> Option<tokio::sync::OwnedMutexGuard<Worker>> {
         if self.cancellation.is_cancelled() {
             return None;
@@ -268,20 +258,15 @@ impl Slot {
         }
     }
 
-    pub(super) fn track_driver(&self, driver: &Arc<super::driver::Cleanup>) {
-        let mut drivers = self
-            .drivers
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        drivers.retain(|driver| driver.strong_count() != 0);
-        drivers.push(Arc::downgrade(driver));
-    }
-
-    pub(super) fn run<T>(
+    pub(super) async fn run_actor<T, F>(
         &self,
         mut worker: tokio::sync::OwnedMutexGuard<Worker>,
-        call: impl FnOnce(&mut Option<Instance>) -> Result<T, Error>,
-    ) -> Result<T, Error> {
+        runtime: &tokio::runtime::Handle,
+        call: impl FnOnce(Arc<super::actor::StoreActorHandle>, CancellationToken) -> F,
+    ) -> Result<T, Error>
+    where
+        F: std::future::Future<Output = (Result<T, Error>, super::actor::ActorOutcomeMeta)>,
+    {
         if self.cancellation.is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -289,50 +274,33 @@ impl Slot {
         let established = worker.ready();
         // Remain poisoned on unwinding; a guest-export Err is a normal result.
         worker.poisoned = true;
-        let result = call(&mut worker.instance);
-        let initialized = worker
-            .instance
-            .as_ref()
-            .is_some_and(|instance| instance.init_ready);
-        worker.initialization_permitted |= initialized;
-        worker.failure_evidence = worker
-            .instance
-            .as_ref()
-            .and_then(|instance| instance.failure_evidence)
+        let actor = worker
+            .actor
+            .get_or_insert_with(|| {
+                Arc::new(super::actor::StoreActorHandle::spawn(
+                    self._compiled.clone(),
+                    self.epoch_ended.clone(),
+                    runtime.clone(),
+                ))
+            })
+            .clone();
+        let (result, meta) = call(actor.clone(), self.epoch_ended.clone()).await;
+        worker.initialization_permitted |= meta.init_ready;
+        worker.failure_evidence = meta
+            .failure_evidence
             .or_else(|| result.as_ref().err().and_then(FailureEvidence::from_error));
-        worker.poisoned = worker
-            .instance
-            .as_ref()
-            .is_some_and(|instance| instance.poisoned)
-            || worker.failure_evidence.is_some()
-            || matches!(&result, Err(Error::Wasm(_)));
+        worker.poisoned =
+            meta.poisoned || worker.failure_evidence.is_some() || matches!(&result, Err(Error::Wasm(_)));
         if worker.poisoned {
             self.failed.store(true, Ordering::Release);
             self.cancellation.cancel();
-            self.web.retire();
-            let cleanup = worker
-                .instance
-                .take()
-                .and_then(|mut instance| instance.recovery_cleanup.take());
-            if let Some(cleanup) = cleanup {
-                let drivers = {
-                    let mut drivers = self
-                        .drivers
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner());
-                    std::mem::take(&mut *drivers)
-                        .into_iter()
-                        .filter_map(|driver| driver.upgrade())
-                        .collect::<Vec<_>>()
-                };
-                // The old Store has been discarded. Join only exact owners,
+            actor.interrupt();
+            let _ = worker.actor.take();
+            if let Some(cleanup) = meta.recovery_cleanup {
+                // The old Store is retiring. Join only exact owners,
                 // with a single aggregate deadline; uncertainty fails closed.
-                let retirement = Retirement { cleanup, drivers };
-                let acknowledged = retirement
-                    .cleanup
-                    .runtime
-                    .clone()
-                    .block_on(retirement.acknowledge(self));
+                let retirement = Retirement { cleanup };
+                let acknowledged = retirement.acknowledge(self).await;
                 worker.replaceable = established && acknowledged;
                 if established
                     && !acknowledged
@@ -344,7 +312,9 @@ impl Slot {
             }
         }
         if self.epoch_ended.is_cancelled() {
-            worker.instance = None;
+            if let Some(actor) = worker.actor.take() {
+                actor.interrupt();
+            }
             return Err(Error::Cancelled);
         }
         result

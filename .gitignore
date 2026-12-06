@@ -1,5 +1,5 @@
 # Build outputs and local runtime state
-/target/
+**/target/
 /.microcrab/
 /logs/
 *.log

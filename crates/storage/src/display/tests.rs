@@ -1,6 +1,9 @@
 use super::*;
 use serde_json::json;
 use std::fs;
+#[cfg(any(feature = "storage-file", feature = "storage-sqlite"))]
+#[path = "framing_tests.rs"]
+mod framing_tests;
 #[path = "graph_tests.rs"]
 mod graph_tests;
 struct Directory(PathBuf);
@@ -201,4 +204,47 @@ fn rejected_display_scope_keeps_closed_cause_without_private_identifiers() {
     let head = Head::empty(DisplayScope::new("owner", "root", "session"));
     let error = page_bounds(&head, 0, None, 0).unwrap_err();
     assert_eq!(error.public_reason(), Some("invalid display page cursor"));
+}
+
+#[cfg(all(feature = "storage-file", feature = "storage-sqlite"))]
+#[test]
+fn adjacent_display_checkpoint_reopens_past_64_records_in_o1() {
+    let dir = Directory::new();
+    let file_path = dir.0.join("display-file");
+    let scope = DisplayScope::new("owner", "root", "session");
+    let source = DisplaySource::File {
+        directory: file_path.clone(),
+        scope: scope.clone(),
+    };
+    let mut writer = source.open().unwrap();
+    for seq in 1..=70u64 {
+        writer
+            .append(seq - 1, &record(seq, "a", &format!("entry-{seq}")))
+            .unwrap();
+    }
+    writer.flush().unwrap();
+    drop(writer);
+    // Corrupting record 1 does not break open() because it resumes from checkpoint 70 in O(1).
+    fs::write(file_path.join("00000000000000000001.json"), b"{corrupt").unwrap();
+    let mut reopened = source.open().unwrap();
+    assert_eq!(reopened.revision().unwrap(), 70);
+    reopened.append(70, &record(71, "a", "entry-71")).unwrap();
+    drop(reopened);
+
+    let db_path = dir.0.join("display.sqlite");
+    let sql_source = DisplaySource::Sqlite {
+        database: db_path,
+        scope,
+    };
+    let mut sql_writer = sql_source.open().unwrap();
+    for seq in 1..=70u64 {
+        sql_writer
+            .append(seq - 1, &record(seq, "a", &format!("sql-{seq}")))
+            .unwrap();
+    }
+    sql_writer.flush().unwrap();
+    drop(sql_writer);
+    let mut sql_reopened = sql_source.open().unwrap();
+    assert_eq!(sql_reopened.revision().unwrap(), 70);
+    sql_reopened.append(70, &record(71, "a", "sql-71")).unwrap();
 }

@@ -5,15 +5,13 @@
 #[cfg(feature = "wasm")]
 #[path = "support/typed_agent_fixture.rs"]
 mod typed_agent_fixture;
-#[cfg(feature = "wasm")]
-#[path = "support/guest_observation_fixture.rs"]
-mod guest_observation_fixture;
 
 #[path = "wasm_hostless.rs"]
 mod wasm_hostless;
 #[path = "wasm_init.rs"]
 mod wasm_init;
-
+#[path = "wasm_mutation_travel.rs"]
+mod wasm_mutation_travel;
 #[path = "generic_guest_execution.rs"]
 mod generic_guest_execution;
 #[path = "generic_guest_read.rs"]

@@ -18,11 +18,19 @@ pub use sqlite::SqliteDirectory;
 mod tests;
 
 pub const RECORD_VERSION: u32 = 1;
-// Safety ceiling for one session record, aligned with the directory ceiling. The
-// former 2 MiB value rejected an ordinary grown record with a save failure that had
-// no user action behind it; the record is now bounded only by this ceiling.
-pub(crate) const MAX_RECORD_BYTES: usize = 64 * 1024 * 1024;
-pub(crate) const MAX_DIRECTORY_BYTES: usize = 64 * 1024 * 1024;
+
+#[cfg(any(feature = "storage-file", feature = "storage-sqlite"))]
+fn default_frame_bytes() -> usize {
+    microcrab_protocol::application::MAX_FRAME_BYTES
+}
+
+#[cfg(any(feature = "storage-file", feature = "storage-sqlite"))]
+fn validate_frame_bytes(cap: usize) -> Result<(), Error> {
+    if cap < 1024 {
+        return Err(Error::config("directory max_frame_bytes must be at least 1024"));
+    }
+    Ok(())
+}
 
 /// Public provider catalog identity; connection settings remain creator configuration.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -287,9 +295,6 @@ impl SessionRecord {
             ..Default::default()
         })
         .map_err(|error| Error::Config(format!("stored session permissions: {error}").into()))?;
-        if serde_json::to_vec(self)?.len() > MAX_RECORD_BYTES {
-            return Err(invalid());
-        }
         Ok(())
     }
     pub(crate) fn replacement(&self, owner: &str, revision: u64, next: &Self) -> Result<(), Error> {
@@ -319,7 +324,7 @@ impl OperationRecord {
             || !text(&self.owner, 1024)
             || !text(&self.method, 256)
             || self.updated_at_ms < self.created_at_ms
-            || !matches!(
+            || (!matches!(
                 self.status.as_str(),
                 "accepted"
                     | "running"
@@ -328,14 +333,15 @@ impl OperationRecord {
                     | "failed"
                     | "interrupted"
                     | "unknown"
-            )
+            ) && !(self.method == "history.travel"
+                && matches!(
+                    self.status.as_str(),
+                    "recovery_pending" | "applied" | "rejected"
+                )))
         {
             return Err(invalid());
         }
         crate::history::valid_hash(&self.payload_hash)?;
-        if serde_json::to_vec(self)?.len() > MAX_RECORD_BYTES {
-            return Err(invalid());
-        }
         Ok(())
     }
     pub(crate) fn replacement(&self, owner: &str, revision: u64, next: &Self) -> Result<(), Error> {
@@ -354,7 +360,9 @@ impl OperationRecord {
             return Err(conflict());
         }
         // Terminal receipts are immutable; clients retry by reading the receipt.
-        if !matches!(self.status.as_str(), "accepted" | "running") {
+        if !matches!(self.status.as_str(), "accepted" | "running")
+            && !(self.method == "history.travel" && self.status == "recovery_pending")
+        {
             return Err(conflict());
         }
         if self.status == "running" && next.status == "accepted" {

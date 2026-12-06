@@ -75,6 +75,7 @@ impl SessionPermission for Inspect {
         Ok(microcrab_permission::AskReply {
             action: microcrab_permission::Action::Allow,
             reason: "synthetic fixture approval".into(),
+            user_reason: None,
         })
     }
 }
@@ -83,6 +84,7 @@ struct Effect(Arc<Effects>);
 impl Tool for Effect {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
+            attachment_types: Vec::new(),
             name: "synthetic_effect".into(),
             description: "Record an explicitly synthetic execution fixture".into(),
             parameters: json!({"type":"object"}),

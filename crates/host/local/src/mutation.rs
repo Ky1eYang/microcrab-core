@@ -1,10 +1,7 @@
 //! Whole-list validation and conditional publication. Locks cover cooperating
 //! Host clones; unrelated OS writers remain outside this CAS guarantee.
 use crate::{LocalHost, paths::cancelled};
-use microcrab_host_api::{
-    FileMutation, MAX_FILE_MUTATIONS, MAX_MUTATION_BYTES, MutationOutput, ToolError,
-    WritePrecondition,
-};
+use microcrab_host_api::{FileMutation, MutationOutput, ToolError, WritePrecondition};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
@@ -49,7 +46,6 @@ fn version(version: &str) -> Result<(), ToolError> {
 
 fn source(
     root: &Path,
-    protected: &crate::paths::Policy,
     path: &Path,
     expected: &str,
     token: &CancellationToken,
@@ -57,9 +53,8 @@ fn source(
     version(expected)?;
     let bytes = match crate::file::read(
         root,
-        protected,
         path.to_path_buf(),
-        MAX_MUTATION_BYTES,
+        usize::MAX,
         token,
     ) {
         Err(ToolError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -83,12 +78,8 @@ fn missing(path: &Path) -> Result<(), ToolError> {
     }
 }
 
-fn normalize(
-    root: &Path,
-    protected: &crate::paths::Policy,
-    path: &Path,
-) -> Result<PathBuf, ToolError> {
-    let admitted = crate::paths::admit(root, path, protected)?;
+fn normalize(root: &Path, path: &Path) -> Result<PathBuf, ToolError> {
+    let admitted = crate::paths::admit(root, path)?;
     if admitted == root {
         return Err(ToolError::invalid_request(
             "mutation path must name an ordinary file",
@@ -119,69 +110,40 @@ fn normalize(
 
 pub(crate) fn preflight(
     root: &Path,
-    protected: &crate::paths::Policy,
     mut mutations: Vec<FileMutation>,
     token: &CancellationToken,
 ) -> Result<Vec<FileMutation>, ToolError> {
     cancelled(token)?;
-    if mutations.is_empty() || mutations.len() > MAX_FILE_MUTATIONS {
+    if mutations.is_empty() {
         return Err(ToolError::invalid_request(
-            "mutation list must contain 1..=128 operations",
+            "mutation list must not be empty",
         ));
     }
     let mut touched = BTreeSet::<PathBuf>::new();
-    let mut total = 0usize;
     for mutation in &mut mutations {
         cancelled(token)?;
-        let (source_bytes, final_bytes) = match mutation {
+        match mutation {
             FileMutation::Write(request) => {
-                request.path = normalize(root, protected, &request.path)?;
-                let bytes = match &request.precondition {
+                request.path = normalize(root, &request.path)?;
+                match &request.precondition {
                     WritePrecondition::Missing => {
                         missing(&root.join(&request.path))?;
-                        0
                     }
                     WritePrecondition::Version(expected) => {
-                        source(root, protected, &request.path, expected, token)?
+                        source(root, &request.path, expected, token)?;
                     }
-                };
-                (bytes, request.content.len())
+                }
             }
             FileMutation::Delete(request) => {
-                request.path = normalize(root, protected, &request.path)?;
-                (
-                    source(
-                        root,
-                        protected,
-                        &request.path,
-                        &request.expected_version,
-                        token,
-                    )?,
-                    0,
-                )
+                request.path = normalize(root, &request.path)?;
+                source(root, &request.path, &request.expected_version, token)?;
             }
             FileMutation::Move(request) => {
-                request.path = normalize(root, protected, &request.path)?;
-                request.destination = normalize(root, protected, &request.destination)?;
+                request.path = normalize(root, &request.path)?;
+                request.destination = normalize(root, &request.destination)?;
                 missing(&root.join(&request.destination))?;
-                (
-                    source(
-                        root,
-                        protected,
-                        &request.path,
-                        &request.expected_version,
-                        token,
-                    )?,
-                    request.content.len(),
-                )
+                source(root, &request.path, &request.expected_version, token)?;
             }
-        };
-        total = total
-            .checked_add(source_bytes)
-            .and_then(|n| n.checked_add(final_bytes))
-            .ok_or(ToolError::FileLimit)?;
-        if final_bytes > MAX_MUTATION_BYTES || total > MAX_MUTATION_BYTES {
-            return Err(ToolError::FileLimit);
         }
         for path in paths(mutation) {
             let path = key(path);
@@ -217,9 +179,9 @@ fn finish_move(
                 ),
                 _ => format!("source removal failed: {error}"),
             };
-            // FailureReason excludes control characters and known secret fields;
+            // ErrorReason excludes control characters and known secret fields;
             // neither content nor a request DTO is included in this diagnostic.
-            let reason = microcrab_host_api::FailureReason::from(reason);
+            let reason = microcrab_host_api::ErrorReason::from(reason);
             output.diagnostic = reason.public_reason().map(|reason| {
                 let mut end = reason.len().min(1024);
                 while !reason.is_char_boundary(end) {
@@ -234,13 +196,12 @@ fn finish_move(
 
 fn commit(
     root: &Path,
-    protected: &crate::paths::Policy,
     mutation: FileMutation,
     token: &CancellationToken,
 ) -> Result<MutationOutput, ToolError> {
     match mutation {
         FileMutation::Write(request) => {
-            let result = crate::text::write(root, protected, request, token)?;
+            let result = crate::text::write(root, request, token)?;
             Ok(MutationOutput {
                 version: Some(result.version),
                 bytes: result.bytes,
@@ -250,15 +211,9 @@ fn commit(
             })
         }
         FileMutation::Delete(request) => {
-            let path = crate::paths::admit(root, &request.path, protected)?;
-            source(
-                root,
-                protected,
-                &request.path,
-                &request.expected_version,
-                token,
-            )?;
-            if crate::paths::admit(root, &request.path, protected)? != path {
+            let path = crate::paths::admit(root, &request.path)?;
+            source(root, &request.path, &request.expected_version, token)?;
+            if crate::paths::admit(root, &request.path)? != path {
                 return Err(ToolError::PathOutsideRoot);
             }
             cancelled(token)?;
@@ -272,8 +227,8 @@ fn commit(
             })
         }
         FileMutation::Move(request) => {
-            let path = crate::paths::admit(root, &request.path, protected)?;
-            let destination = crate::paths::admit(root, &request.destination, protected)?;
+            let path = crate::paths::admit(root, &request.path)?;
+            let destination = crate::paths::admit(root, &request.destination)?;
             let permissions = crate::workspace::open_regular(&path)?
                 .metadata()?
                 .permissions();
@@ -285,15 +240,9 @@ fn commit(
                 staged.write_all(chunk)?;
             }
             staged.as_file().sync_all()?;
-            source(
-                root,
-                protected,
-                &request.path,
-                &request.expected_version,
-                token,
-            )?;
-            if crate::paths::admit(root, &request.path, protected)? != path
-                || crate::paths::admit(root, &request.destination, protected)? != destination
+            source(root, &request.path, &request.expected_version, token)?;
+            if crate::paths::admit(root, &request.path)? != path
+                || crate::paths::admit(root, &request.destination)? != destination
             {
                 return Err(ToolError::PathOutsideRoot);
             }
@@ -343,16 +292,10 @@ fn commit(
             })?;
             Ok(finish_move(output, || {
                 cancelled(token)?;
-                if crate::paths::admit(root, &request.path, protected)? != path {
+                if crate::paths::admit(root, &request.path)? != path {
                     return Err(ToolError::PathOutsideRoot);
                 }
-                source(
-                    root,
-                    protected,
-                    &request.path,
-                    &request.expected_version,
-                    token,
-                )?;
+                source(root, &request.path, &request.expected_version, token)?;
                 cancelled(token)?;
                 fs::remove_file(path)?;
                 Ok(())
@@ -373,27 +316,16 @@ impl LocalHost {
     ) -> Result<(Vec<FileMutation>, Vec<MutationOutput>), ToolError> {
         let token = cancellation.child_token();
         let _cancel_on_drop = token.clone().drop_guard();
-        let permit = tokio::select! { biased;
-            _ = token.cancelled() => return Err(ToolError::Cancelled),
-            result = self.permits.clone().acquire_owned() => result.map_err(|_| ToolError::worker("Host file admission closed"))?,
-        };
-        if mutations.is_empty()
-            || mutations.len() > MAX_FILE_MUTATIONS
-            || (commit_one && mutations.len() != 1)
-        {
+        if mutations.is_empty() || (commit_one && mutations.len() != 1) {
             return Err(ToolError::invalid_request(
-                "mutation list must contain 1..=128 operations",
+                "mutation list must not be empty",
             ));
         }
         let keys = {
-            let protected = self
-                .protected_paths
-                .read()
-                .map_err(|_| ToolError::worker("private path policy lock poisoned"))?;
             let mut keys = BTreeSet::new();
             for mutation in &mutations {
                 for path in paths(mutation) {
-                    keys.insert(key(&crate::paths::admit(&self.root, path, &protected)?));
+                    keys.insert(key(&crate::paths::admit(&self.root, path)?));
                 }
             }
             keys
@@ -428,15 +360,11 @@ impl LocalHost {
             guards = admission => guards,
         };
         let root = self.root.clone();
-        let protected_paths = self.protected_paths.clone();
         tokio::task::spawn_blocking(move || {
-            let (_permit, _guards) = (permit, guards);
-            let protected = protected_paths
-                .read()
-                .map_err(|_| ToolError::worker("private path policy lock poisoned"))?;
-            let mut normalized = preflight(&root, &protected, mutations, &token)?;
+            let _guards = guards;
+            let mut normalized = preflight(&root, mutations, &token)?;
             if commit_one {
-                let result = commit(&root, &protected, normalized.remove(0), &token)?;
+                let result = commit(&root, normalized.remove(0), &token)?;
                 Ok((Vec::new(), vec![result]))
             } else {
                 Ok((normalized, Vec::new()))
@@ -445,7 +373,7 @@ impl LocalHost {
         .await
         .map_err(|error| {
             ToolError::Worker(
-                microcrab_host_api::FailureReason::from(error.to_string())
+                microcrab_host_api::ErrorReason::from(error.to_string())
                     .with_public_reason("Host mutation worker failed"),
             )
         })?

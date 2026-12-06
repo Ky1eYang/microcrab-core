@@ -54,8 +54,8 @@ impl RemoteHost {
         // At most one chunk lives in this stream. No background output pump or
         // unbounded queue exists: polling the consumer admits the next RPC.
         Ok(Box::pin(microcrab_host_api::stream::unfold(
-            (host, false, false),
-            move |(host, opened, done)| async move {
+            (host, false, 0_u64, false),
+            move |(host, opened, offset, done)| async move {
                 if done {
                     return None;
                 }
@@ -76,6 +76,7 @@ impl RemoteHost {
                             HostRequest::ProcessStreamRead {
                                 handle,
                                 stderr,
+                                offset: Some(offset),
                                 max_bytes: MAX_CHUNK_BYTES as u32,
                             },
                         )
@@ -91,8 +92,15 @@ impl RemoteHost {
                 .await;
                 match result {
                     Ok(chunk) if chunk.eof && chunk.data.is_empty() => None,
-                    Ok(chunk) => Some((Ok(Bytes::from(chunk.data)), (host, true, chunk.eof))),
-                    Err(error) => Some((Err(error), (host, true, true))),
+                    Ok(chunk) => {
+                        let next_offset = if chunk.next_offset > offset {
+                            chunk.next_offset
+                        } else {
+                            offset.saturating_add(chunk.data.len() as u64)
+                        };
+                        Some((Ok(Bytes::from(chunk.data)), (host, true, next_offset, chunk.eof)))
+                    }
+                    Err(error) => Some((Err(error), (host, true, offset, true))),
                 }
             },
         )))
@@ -375,18 +383,12 @@ impl ShellApi for RemoteHost {
         handle: ProcessHandle,
         max_bytes: usize,
     ) -> Result<ShellOutput, HostError> {
-        if max_bytes > microcrab_host_protocol::MAX_TRANSFER_BYTES {
-            return Err(HostError::known(
-                ErrorCategory::Conflict,
-                "shell drain byte budget exceeds relay limit",
-            ));
-        }
         self.process_call(
             ctx,
             handle,
             HostRequest::ShellDrain {
                 handle,
-                max_bytes: max_bytes as u32,
+                max_bytes: max_bytes.min(u32::MAX as usize) as u32,
             },
         )
         .await

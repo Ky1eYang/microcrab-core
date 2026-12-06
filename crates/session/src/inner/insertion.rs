@@ -160,7 +160,7 @@ impl SessionInner {
         let inbox = self.inbox.clone();
         let foreground = self.foreground.clone();
         let operation = self.operation.clone();
-        let cancel = self.task_persistence_cancel.clone();
+        let cancel = self.navigation.task_persistence_cancel.clone();
         tokio::spawn(async move {
             loop {
                 tokio::select! { biased;
@@ -301,18 +301,12 @@ impl SessionInner {
         self.publish_activity();
         let mut prepared = Vec::new();
         let hook_state = self.state.preview();
-        let context_bytes = {
-            self.context
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .max_bytes()
-        };
         for user in &snapshot.users {
             let mut input = crate::admission::input::prepare(
                 user.input.clone(),
                 self.host.as_deref(),
                 self.attachment_resolver.as_deref(),
-                context_bytes,
+                self.state.processes().session_id(),
                 cancellation.clone(),
             )
             .await
@@ -416,6 +410,7 @@ impl SessionInner {
             })
             .collect();
         *context = candidate;
+        crate::runtime::handler::RoundRecorder::observe_context(self, context)?;
         self.inbox
             .state
             .lock()

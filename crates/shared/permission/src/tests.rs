@@ -357,16 +357,12 @@ fn strict_live_schema_rejects_every_legacy_field_and_action() {
     );
 }
 #[test]
-fn compiled_and_request_evaluation_share_the_exact_argument_byte_boundary() {
+fn policy_evaluators_accept_arguments_above_the_retired_byte_limit() {
     let mut s = snapshot();
     let mut r = request(json!({
-        "content": "x".repeat(MAX_ARGUMENT_BYTES - r#"{"content":""}"#.len())
+        "content": "x".repeat(16 * 1024 * 1024 + 1),
+        "path": "safe/file",
     }));
-    assert_eq!(
-        serde_json::to_vec(&r.arguments).unwrap().len(),
-        MAX_ARGUMENT_BYTES
-    );
-    assert!(serde_json::to_vec(&r).unwrap().len() > MAX_ARGUMENT_BYTES);
     for action in [Action::Allow, Action::Ask, Action::Deny] {
         s.config.overrides = vec![rule(action)];
         let compiled = compile(&s, "read").unwrap();
@@ -377,18 +373,46 @@ fn compiled_and_request_evaluation_share_the_exact_argument_byte_boundary() {
         );
         assert_eq!(evaluate(&s, &r).unwrap().action, action);
     }
-    let Value::String(content) = &mut r.arguments["content"] else {
-        panic!("string payload fixture")
-    };
-    content.push('x');
+
+    let guarded_rule = guarded(Action::Allow, "/path", "safe/*");
+    s.config.overrides = vec![guarded_rule.clone()];
     let compiled = compile(&s, "read").unwrap();
-    for error in [
-        evaluate_compiled(&compiled, &r.arguments).unwrap_err(),
-        evaluate_compiled_members(&compiled, &r.arguments).unwrap_err(),
-        evaluate(&s, &r).unwrap_err(),
-    ] {
-        assert!(error.0.contains("argument byte budget"));
-    }
+    let combined = combine(vec![
+        compiled.clone(),
+        CompiledToolPolicy::Static {
+            action: Action::Ask,
+        },
+    ])
+    .unwrap();
+    assert_eq!(evaluate(&s, &r).unwrap().action, Action::Allow);
+    assert_eq!(evaluate_compiled(&combined, &r.arguments).unwrap(), Action::Ask);
+    assert_eq!(
+        evaluate_compiled_members(&combined, &r.arguments).unwrap(),
+        vec![Action::Allow, Action::Ask]
+    );
+    let review = ReviewResult {
+        action: Action::Allow,
+        reason: "matches the original path".into(),
+        future_grant: Some(FutureGrant {
+            args: guarded_rule.args.clone(),
+        }),
+    };
+    validate_review_result(&review, &r).unwrap();
+    assert!(evaluate_delegated_rules(&[guarded_rule], "read", &r.arguments).unwrap());
+
+    r.arguments["path"] = json!("other");
+    assert_eq!(evaluate_compiled(&compiled, &r.arguments).unwrap(), Action::Deny);
+    assert!(validate_review_result(&review, &r).is_err());
+
+    r.subject = InvocationSubject::AgentInit {
+        component: "hash".into(),
+        generation: 1,
+        attempt: 2,
+    };
+    s.config.initialization = Action::Ask;
+    let decision = evaluate(&s, &r).unwrap();
+    assert_eq!(decision.action, Action::Ask);
+    assert_eq!(decision.source, "lifecycle");
 }
 
 #[test]

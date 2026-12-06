@@ -50,6 +50,7 @@ struct Launch {
 impl Tool for Launch {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
+            attachment_types: Vec::new(),
             name: "fixture_run".into(),
             description: "Real Host producer".into(),
             parameters: json!({"type":"object","required":["command"],"properties":{"command":{"type":"string"},"yield_ms":{"type":"integer","minimum":0}},"additionalProperties":false}),
@@ -71,7 +72,7 @@ impl Tool for Launch {
                         .snapshot()
                         .limits
                         .output_buffer_bytes
-                        .min(microcrab_host_local::ShellLimits::default().max_output_bytes),
+                        .min(microcrab_host_local::ResourceLimits::default().capture_ring_bytes),
                 },
                 context.cancellation.clone(),
             )

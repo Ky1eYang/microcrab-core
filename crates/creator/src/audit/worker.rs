@@ -1,6 +1,10 @@
-//! One bounded lane owns recording. publish never waits; loss is a sticky error,
-//! never a silently complete-looking audit. flush is an acknowledged barrier.
-use super::recorder::{EffectiveRequest, ProtectedRequest, Recorder, RecorderOptions, error};
+//! Ordered audit admission with a bounded resident lane and private overflow.
+mod ingress;
+
+use self::ingress::{Ingress, Next, ScratchReader};
+use super::recorder::{
+    EffectiveRequest, ProtectedRequest, Recorder, RecorderOptions, Retention, error, json_error,
+};
 use microcrab_auditor::{
     AuditBody, AuditRecord, Auditor, AuditorError, BoxFuture, HookContext, HookPayload, Injection,
     Moment,
@@ -9,14 +13,19 @@ use microcrab_storage::AuditAnchor;
 use std::{
     collections::HashMap,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Notify, Semaphore, oneshot, watch};
 
 struct Shared {
+    ingress: Mutex<Ingress>,
+    capacity: Arc<Semaphore>,
+    ready: Notify,
     failure: Mutex<Option<AuditorError>>,
-    heads: Mutex<HashMap<String, String>>,
-    closing: Mutex<bool>,
+    closing: AtomicBool,
     settled: watch::Sender<Option<Result<(), AuditorError>>>,
 }
 impl Shared {
@@ -34,21 +43,29 @@ impl Shared {
             .map_or(Ok(()), Err)
     }
     fn is_closing(&self) -> bool {
-        *self.closing.lock().unwrap_or_else(|e| e.into_inner())
+        self.closing.load(Ordering::Acquire)
+    }
+    // Ordered with acceptance by the ingress lock. On final handle drop there
+    // is no publisher left to fence.
+    fn stop_accepting(&self) {
+        self.closing.store(true, Ordering::Release);
+        self.capacity.close();
+        self.ready.notify_one();
+    }
+    fn producer_failed(&self, failure: AuditorError) {
+        self.fail(failure);
+        self.stop_accepting();
     }
     fn settle(&self, result: Result<(), AuditorError>) {
-        if let Err(error) = &result {
-            self.fail(error.clone());
-        }
-        *self.closing.lock().unwrap_or_else(|e| e.into_inner()) = true;
-        self.settled.send_if_modified(|settled| {
-            if settled.is_some() {
-                false
-            } else {
-                *settled = Some(result);
-                true
+        {
+            let mut ingress = self.ingress.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(failure) = result {
+                self.fail(failure);
             }
-        });
+            self.stop_accepting();
+            *ingress = Ingress::default();
+        }
+        self.settled.send_replace(Some(self.healthy()));
     }
     async fn closed(&self) -> Result<(), AuditorError> {
         let mut receiver = self.settled.subscribe();
@@ -67,11 +84,11 @@ enum Command {
     Effective(
         EffectiveRequest,
         Option<ProtectedRequest>,
-        oneshot::Sender<Result<String, AuditorError>>,
+        Arc<()>,
+        oneshot::Sender<Result<(), AuditorError>>,
     ),
     Published(serde_json::Value),
     Flush(oneshot::Sender<Result<(), AuditorError>>),
-    Close,
 }
 
 #[cfg(all(test, feature = "storage-file"))]
@@ -81,6 +98,10 @@ mod tests;
 struct RequestScope {
     epoch: u64,
     subagent: Option<String>,
+}
+struct RequestHead {
+    admission: Arc<()>,
+    identity: Option<String>,
 }
 struct PreparedScope {
     scope: RequestScope,
@@ -95,9 +116,11 @@ struct ScopeHeads {
     helpers: HashMap<(u64, String), String>,
     known: HashMap<String, RequestScope>,
     prepared: HashMap<String, PreparedScope>,
+    heads: HashMap<String, RequestHead>,
     // In-flight foreground tools retain their admission branch across checkpoint
     // movement. Their producer start clock disambiguates reused conversation IDs.
     tool_history: HashMap<String, Option<String>>,
+    tool_history_order: std::collections::VecDeque<String>,
 }
 impl ScopeHeads {
     // External selection is authoritative. Even ordinary checkpoint movement
@@ -114,6 +137,14 @@ impl ScopeHeads {
         // Clear admissions as well: a late old-branch send cannot advance a head.
         self.prepared.clear();
         self.generation = self.generation.wrapping_add(1);
+        // Prune accumulated orphaned entries (e.g., from interrupted/cancelled tools)
+        // when crossing a branch boundary and past working window size.
+        while self.tool_history.len() > 256 {
+            let Some(oldest) = self.tool_history_order.pop_front() else {
+                break;
+            };
+            self.tool_history.remove(&oldest);
+        }
     }
     fn parent(&self, epoch: u64, subagent: Option<&str>) -> Option<String> {
         match subagent {
@@ -132,13 +163,11 @@ impl ScopeHeads {
 }
 
 pub struct NativeAuditor {
-    sender: mpsc::Sender<Command>,
     shared: Arc<Shared>,
     anchor: Arc<Mutex<AuditAnchor>>,
-    scopes: Mutex<ScopeHeads>,
-    sequence: Mutex<u64>,
-    admission: tokio::sync::Mutex<()>,
-    max_record_bytes: usize,
+    scopes: Arc<Mutex<ScopeHeads>>,
+    retention: Retention,
+    close_admission: tokio::sync::Mutex<()>,
 }
 impl NativeAuditor {
     pub async fn open(
@@ -169,8 +198,8 @@ impl NativeAuditor {
         observer: Option<super::CommitObserver>,
     ) -> Result<Arc<Self>, AuditorError> {
         options.validate()?;
-        let max_record_bytes = options.max_record_bytes;
         let pending = options.pending_records;
+        let retention = options.retention;
         let recorder = tokio::task::spawn_blocking(move || {
             let mut recorder = Recorder::open_source(source, options)?;
             recorder.observer = observer;
@@ -200,32 +229,32 @@ impl NativeAuditor {
         };
         scopes.synchronize(&anchor.lock().unwrap_or_else(|e| e.into_inner()));
         let (settled, _) = watch::channel(None);
+        let scopes = Arc::new(Mutex::new(scopes));
         let shared = Arc::new(Shared {
+            ingress: Mutex::new(Ingress::default()),
+            capacity: Arc::new(Semaphore::new(pending)),
+            ready: Notify::new(),
             failure: Mutex::new(None),
-            heads: Mutex::new(HashMap::new()),
-            closing: Mutex::new(false),
+            closing: AtomicBool::new(false),
             settled,
         });
-        let (sender, receiver) = mpsc::channel(pending);
-        tokio::spawn(run(recorder, receiver, shared.clone()));
+        tokio::spawn(run(recorder, shared.clone(), scopes.clone()));
         Ok(Arc::new(Self {
-            sender,
             shared,
             anchor,
-            scopes: Mutex::new(scopes),
-            sequence: Mutex::new(0),
-            admission: tokio::sync::Mutex::new(()),
-            max_record_bytes,
+            scopes,
+            retention,
+            close_admission: tokio::sync::Mutex::new(()),
         }))
     }
     /// Retained identity only, useful for checkpoints without exposing request text.
     pub fn request_head(&self, call: &str) -> Option<String> {
-        self.shared
-            .heads
+        self.scopes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .heads
             .get(call)
-            .cloned()
+            .and_then(|head| head.identity.clone())
     }
     pub fn failure(&self) -> Option<AuditorError> {
         self.shared.healthy().err()
@@ -234,36 +263,24 @@ impl NativeAuditor {
     /// abandon the lock or lose the settled result needed by another cleanup path.
     pub async fn close(&self) -> Result<(), AuditorError> {
         {
-            let _admission = self.admission.lock().await;
+            let _admission = self.close_admission.lock().await;
             if !self.shared.is_closing() {
-                let permit = match self.sender.reserve().await {
-                    Ok(permit) => permit,
-                    Err(_) => {
-                        *self
-                            .shared
-                            .closing
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner()) = true;
-                        self.shared.settle(Err(self
-                            .shared
-                            .healthy()
-                            .err()
-                            .unwrap_or_else(|| error("audit writer closed"))));
-                        return self.shared.closed().await;
-                    }
-                };
-                // Synchronous publishers share this ordering guard. Reserve first:
-                // cancellation before capacity becomes available leaves Open intact.
-                let _sequence = self.sequence.lock().unwrap_or_else(|e| e.into_inner());
-                *self
-                    .shared
-                    .closing
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = true;
-                permit.send(Command::Close);
+                let shared = self.shared.clone();
+                tokio::task::spawn_blocking(move || {
+                    let _order = shared.ingress.lock().unwrap_or_else(|e| e.into_inner());
+                    shared.stop_accepting();
+                })
+                .await
+                .map_err(|_| error("audit close admission worker failed"))?;
             }
         }
         self.shared.closed().await
+    }
+}
+
+impl Drop for NativeAuditor {
+    fn drop(&mut self) {
+        self.shared.stop_accepting();
     }
 }
 
@@ -272,21 +289,22 @@ impl Auditor for NativeAuditor {
         !self.shared.is_closing()
     }
     fn publish(&self, event: Moment, body: AuditBody) {
-        if self.shared.healthy().is_err() {
-            return;
-        }
-        let mut sequence = self.sequence.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ingress = self
+            .shared
+            .ingress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if self.shared.is_closing() {
             return;
         }
-        let Some(next) = sequence.checked_add(1) else {
-            self.shared.fail(error("audit producer sequence overflow"));
+        let Some(next) = ingress.publication.checked_add(1) else {
+            self.shared
+                .producer_failed(error("audit producer sequence overflow"));
             return;
         };
         let prepared_event = event == Moment::RequestPrepared;
         let has_sent_body = body.sent_request.is_some();
         let protected_tool_call_ids = body.protected_tool_call_ids;
-        let authored_image_arguments = body.authored_image_arguments;
         let tool_execution_id = body.tool_execution_id;
         let complete = body.outcome.is_some();
         let call = body.call_id.clone();
@@ -307,7 +325,7 @@ impl Auditor for NativeAuditor {
             context_target: body.context_target,
             tool_call_id: body.tool_call_id,
             payload: body.payload,
-            sent_request: body.sent_request,
+            sent_request: body.sent_request.filter(|_| self.retention.sent()),
             request_diff: None,
             response: body.response,
             response_bytes: body.response_bytes,
@@ -328,29 +346,16 @@ impl Auditor for NativeAuditor {
         };
         let mut value = match serde_json::to_value(record) {
             Ok(value) => value,
-            Err(_) => {
-                self.shared
-                    .fail(error("audit publication serialization failed"));
+            Err(failure) => {
+                self.shared.producer_failed(json_error(failure));
                 return;
             }
         };
-        if matches!(event, Moment::ToolCall | Moment::ToolResult) {
+        let mut anchor = self.anchor.lock().unwrap_or_else(|e| e.into_inner());
+        let mut scopes = self.scopes.lock().unwrap_or_else(|e| e.into_inner());
+        let tool = if matches!(event, Moment::ToolCall | Moment::ToolResult) {
             if let Some(execution_id) = tool_execution_id {
                 value["tool_execution_id"] = serde_json::json!(execution_id);
-            }
-            if event == Moment::ToolCall && authored_image_arguments {
-                value["authored_image_arguments"] = serde_json::json!(true);
-            }
-            let anchor = self
-                .anchor
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            let mut scopes = self
-                .scopes
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            if event == Moment::ToolCall && authored_image_arguments {
-                value["producer_request_head"] = serde_json::json!(anchor.request_head);
             }
             let key = serde_json::json!([
                 value["epoch"],
@@ -361,45 +366,54 @@ impl Auditor for NativeAuditor {
                 value["started_at_unix_ms"]
             ])
             .to_string();
-            let history = if event == Moment::ToolCall && value["tool_call_id"].is_string() {
-                if scopes.tool_history.len() >= 4096 && !scopes.tool_history.contains_key(&key) {
-                    self.shared
-                        .fail(error("audit in-flight tool metadata budget exceeded"));
-                    return;
+            let start = event == Moment::ToolCall && value["tool_call_id"].is_string();
+            // Never attach a late or unpaired result to the newly selected branch.
+            let history = scopes.tool_history.get(&key).cloned().unwrap_or_else(|| {
+                if start {
+                    anchor.history_head.clone()
+                } else {
+                    None
                 }
-                scopes
-                    .tool_history
-                    .entry(key)
-                    .or_insert_with(|| anchor.history_head.clone())
-                    .clone()
-            } else {
-                // Never attach a late/unpaired result to the newly selected branch.
-                scopes.tool_history.remove(&key).flatten()
-            };
-            value["history_head"] = serde_json::json!(history);
-        }
-        // The queue has both a record count cap and a per-message byte cap.
-        if serde_json::to_vec(&value).map_or(true, |bytes| bytes.len() > self.max_record_bytes) {
-            self.shared
-                .fail(error("audit publication byte budget exceeded"));
+            });
+            value["history_head"] = serde_json::json!(&history);
+            Some((start, key, history))
+        } else {
+            None
+        };
+        if let Ok(permit) = self.shared.capacity.clone().try_acquire_owned() {
+            ingress.enqueue(Command::Published(value), permit);
+        } else if let Err(failure) = ingress.spill(&value) {
+            self.shared.producer_failed(failure);
             return;
         }
-        if self.sender.try_send(Command::Published(value)).is_err() {
-            self.shared
-                .fail(error("audit writer queue exhausted or closed"));
-            return;
+        ingress.publication = next;
+        if let Some((start, key, history)) = tool {
+            if start {
+                if !scopes.tool_history.contains_key(&key) {
+                    while scopes.tool_history.len() >= 4096 {
+                        let Some(oldest) = scopes.tool_history_order.pop_front() else {
+                            break;
+                        };
+                        scopes.tool_history.remove(&oldest);
+                    }
+                    scopes.tool_history_order.push_back(key.clone());
+                    scopes.tool_history.insert(key, history);
+                }
+            } else if scopes.tool_history.remove(&key).is_some() {
+                scopes.tool_history_order.retain(|pending| pending != &key);
+            }
         }
-        *sequence = next;
-        let mut anchor = self.anchor.lock().unwrap_or_else(|e| e.into_inner());
-        let mut scopes = self.scopes.lock().unwrap_or_else(|e| e.into_inner());
         scopes.synchronize(&anchor);
         if restored {
             scopes.reset_helpers();
         }
         if let Some(call) = call {
-            let mut heads = self.shared.heads.lock().unwrap_or_else(|e| e.into_inner());
             if prepared_event
-                && let (Some(head), Some(prepared)) = (heads.get(&call), scopes.prepared.get(&call))
+                && let Some(head) = scopes
+                    .heads
+                    .get(&call)
+                    .and_then(|head| head.identity.clone())
+                && let Some(prepared) = scopes.prepared.get(&call)
                 && (has_sent_body || prepared.protected)
                 && prepared.generation == scopes.generation
                 && prepared.scope.epoch == scope.epoch
@@ -416,10 +430,11 @@ impl Auditor for NativeAuditor {
                 }
             }
             if complete {
-                heads.remove(&call);
+                scopes.heads.remove(&call);
                 scopes.prepared.remove(&call);
             }
         }
+        self.shared.ready.notify_one();
     }
     fn intervene<'a>(
         &'a self,
@@ -444,158 +459,185 @@ impl Auditor for NativeAuditor {
             if protected.is_none() && context.request_body.is_none() {
                 return Ok(Injection::default());
             }
-            let is_protected = protected.is_some();
             let call_id = context
                 .call_id
                 .ok_or_else(|| error("RequestPrepared recording requires call_id"))?;
-            let body = if is_protected {
-                ""
+            let request_body = if protected.is_none() && self.retention.effective() {
+                context.request_body.unwrap_or_default().into()
             } else {
-                context.request_body.unwrap_or_default()
+                String::new()
             };
-            if body.len() > self.max_record_bytes {
-                self.shared
-                    .fail(error("audit effective request byte budget exceeded"));
-                return Err(error("audit effective request byte budget exceeded"));
-            }
-            let (history_head, parent_request, generation) = {
-                let anchor = self.anchor.lock().unwrap_or_else(|e| e.into_inner());
-                let mut scopes = self.scopes.lock().unwrap_or_else(|e| e.into_inner());
-                scopes.synchronize(&anchor);
-                (
-                    anchor.history_head.clone(),
-                    scopes.parent(context.epoch, context.subagent.as_deref()),
-                    scopes.generation,
-                )
-            };
-            let scope = RequestScope {
-                epoch: context.epoch,
-                subagent: context.subagent.clone(),
-            };
-            let request = EffectiveRequest {
-                call_id: call_id.clone(),
+            let mut request = EffectiveRequest {
+                call_id,
                 epoch: context.epoch,
                 turn: context.turn,
                 round: context.round,
-                parent_request,
-                history_head,
+                parent_request: None,
+                history_head: None,
                 subagent: context.subagent,
-                request_body: body.into(),
+                request_body,
+            };
+            let Ok(permit) = self.shared.capacity.clone().acquire_owned().await else {
+                return self
+                    .shared
+                    .healthy()
+                    .and(Err(error("audit writer is closed")));
             };
             let (reply, result) = oneshot::channel();
-            {
-                let _admission = self.admission.lock().await;
-                if self.shared.is_closing() {
+            let shared = self.shared.clone();
+            let anchor = self.anchor.clone();
+            let scopes = self.scopes.clone();
+            tokio::task::spawn_blocking(move || {
+                let mut ingress = shared.ingress.lock().unwrap_or_else(|e| e.into_inner());
+                shared.healthy()?;
+                if shared.is_closing() {
                     return Err(error("audit writer is closed"));
                 }
-                self.sender
-                    .send(Command::Effective(request, protected, reply))
-                    .await
-                    .map_err(|_| error("audit writer closed"))?;
-            }
-            let identity = result
-                .await
-                .map_err(|_| error("audit effective acknowledgement abandoned"))??;
-            {
-                let anchor = self.anchor.lock().unwrap_or_else(|e| e.into_inner());
-                let mut scopes = self.scopes.lock().unwrap_or_else(|e| e.into_inner());
-                scopes.synchronize(&anchor);
-                scopes.known.insert(identity.clone(), scope.clone());
-                if scopes.generation == generation {
-                    scopes.prepared.insert(
-                        call_id.clone(),
-                        PreparedScope {
-                            scope,
-                            generation,
-                            protected: is_protected,
-                        },
-                    );
+                if reply.is_closed() {
+                    return Ok(());
                 }
-                self.shared
-                    .heads
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(call_id, identity);
+                let anchor = anchor.lock().unwrap_or_else(|e| e.into_inner());
+                let mut scopes = scopes.lock().unwrap_or_else(|e| e.into_inner());
+                scopes.synchronize(&anchor);
+                request.history_head = anchor.history_head.clone();
+                request.parent_request = scopes.parent(request.epoch, request.subagent.as_deref());
+                let admission = Arc::new(());
+                let generation = scopes.generation;
+                scopes.prepared.insert(
+                    request.call_id.clone(),
+                    PreparedScope {
+                        scope: RequestScope {
+                            epoch: request.epoch,
+                            subagent: request.subagent.clone(),
+                        },
+                        generation,
+                        protected: protected.is_some(),
+                    },
+                );
+                scopes.heads.insert(
+                    request.call_id.clone(),
+                    RequestHead {
+                        admission: admission.clone(),
+                        identity: None,
+                    },
+                );
+                ingress.enqueue(
+                    Command::Effective(request, protected, admission, reply),
+                    permit,
+                );
+                shared.ready.notify_one();
+                Ok(())
+            })
+            .await
+            .map_err(|_| error("audit effective admission worker failed"))??;
+            match result.await {
+                Ok(result) => result?,
+                Err(_) => self.shared.closed().await?,
             }
             Ok(Injection::default())
         })
     }
     fn flush(&self) -> BoxFuture<'_, Result<(), AuditorError>> {
         Box::pin(async move {
-            let result = {
-                let admission = self.admission.lock().await;
-                if self.shared.is_closing() {
-                    drop(admission);
-                    return self.shared.closed().await;
-                }
-                let (reply, result) = oneshot::channel();
-                self.sender
-                    .send(Command::Flush(reply))
-                    .await
-                    .map_err(|_| error("audit writer closed"))?;
-                result
+            let Ok(permit) = self.shared.capacity.clone().acquire_owned().await else {
+                return self.shared.closed().await;
             };
-            result
-                .await
-                .map_err(|_| error("audit flush acknowledgement abandoned"))??;
-            self.shared.healthy()
+            let (reply, result) = oneshot::channel();
+            let shared = self.shared.clone();
+            tokio::task::spawn_blocking(move || {
+                let mut ingress = shared.ingress.lock().unwrap_or_else(|e| e.into_inner());
+                if !shared.is_closing() && !reply.is_closed() {
+                    ingress.enqueue(Command::Flush(reply), permit);
+                    shared.ready.notify_one();
+                }
+            })
+            .await
+            .map_err(|_| error("audit flush admission worker failed"))?;
+            match result.await {
+                Ok(result) => result,
+                Err(_) => self.shared.closed().await,
+            }
         })
     }
 }
 
-async fn run(mut recorder: Recorder, mut receiver: mpsc::Receiver<Command>, shared: Arc<Shared>) {
-    while let Some(command) = receiver.recv().await {
-        if let Command::Close = command {
-            let state = shared.clone();
-            let shutdown = tokio::task::spawn_blocking(move || {
-                // Durability already happened per record; close only seals the writer.
-                let result = state.healthy().and_then(|_| recorder.flush());
-                drop(recorder);
-                state.settle(result);
-            })
-            .await;
-            if shutdown.is_err() {
-                shared.settle(Err(error("audit close worker failed")));
-            }
-            return;
-        }
+async fn run(recorder: Recorder, shared: Arc<Shared>, scopes: Arc<Mutex<ScopeHeads>>) {
+    let mut recorder = recorder;
+    let mut scratch = ScratchReader::default();
+    loop {
+        shared.ready.notified().await;
         let state = shared.clone();
-        // The spawned blocking operation retains ownership even if its caller's
-        // intervention/flush future is cancelled. It finishes before the next item.
-        let operation = tokio::task::spawn_blocking(move || {
-            let result = state.healthy();
-            match command {
-                Command::Close => {
-                    unreachable!("close was handled before starting a publication")
-                }
-                Command::Effective(request, protected, reply) => {
-                    let result = result.and_then(|_| recorder.record_effective(request, protected));
-                    if let Err(error) = &result {
-                        state.fail(error.clone());
-                    }
-                    let _ = reply.send(result);
-                }
-                Command::Published(record) => {
-                    if let Err(error) = result.and_then(|_| recorder.publish(record)) {
-                        state.fail(error);
-                    }
-                }
-                Command::Flush(reply) => {
-                    let result = result.and_then(|_| recorder.flush());
-                    if let Err(error) = &result {
-                        state.fail(error.clone());
-                    }
-                    let _ = reply.send(result);
+        let scopes = scopes.clone();
+        match tokio::task::spawn_blocking(move || {
+            match drain(&mut recorder, &mut scratch, &state, &scopes) {
+                Ok(false) => Some((recorder, scratch)),
+                result => {
+                    drop(recorder);
+                    drop(scratch);
+                    state.settle(result.map(|_| ()));
+                    None
                 }
             }
-            recorder
         })
-        .await;
-        match operation {
-            Ok(writer) => recorder = writer,
+        .await
+        {
+            Ok(Some((writer, reader))) => {
+                recorder = writer;
+                scratch = reader;
+            }
+            Ok(None) => return,
             Err(_) => {
-                shared.settle(Err(error("audit writer task failed")));
+                let _ = tokio::task::spawn_blocking(move || {
+                    shared.settle(Err(error("audit writer task failed")));
+                })
+                .await;
                 return;
+            }
+        }
+    }
+}
+
+fn drain(
+    recorder: &mut Recorder,
+    scratch: &mut ScratchReader,
+    shared: &Shared,
+    scopes: &Mutex<ScopeHeads>,
+) -> Result<bool, AuditorError> {
+    loop {
+        let (next, closing) = {
+            let mut ingress = shared.ingress.lock().unwrap_or_else(|e| e.into_inner());
+            (ingress.next(scratch)?, shared.is_closing())
+        };
+        let command = match next {
+            Next::Resident(command) => command,
+            Next::Spilled => Command::Published(scratch.read()?),
+            Next::Idle if closing => {
+                recorder.flush()?;
+                return Ok(true);
+            }
+            Next::Idle => return Ok(false),
+        };
+        match command {
+            Command::Effective(request, protected, admission, reply) => {
+                let call = request.call_id.clone();
+                let scope = RequestScope {
+                    epoch: request.epoch,
+                    subagent: request.subagent.clone(),
+                };
+                let identity = recorder.record_effective(request, protected)?;
+                let mut scopes = scopes.lock().unwrap_or_else(|e| e.into_inner());
+                scopes.known.insert(identity.clone(), scope);
+                if let Some(head) = scopes.heads.get_mut(&call)
+                    && Arc::ptr_eq(&head.admission, &admission)
+                {
+                    head.identity = Some(identity);
+                }
+                let _ = reply.send(Ok(()));
+            }
+            Command::Published(record) => recorder.publish(record)?,
+            Command::Flush(reply) => {
+                recorder.flush()?;
+                let _ = reply.send(Ok(()));
             }
         }
     }

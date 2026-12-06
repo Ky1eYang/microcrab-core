@@ -40,6 +40,7 @@ struct Echo;
 impl Tool for Echo {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
+            attachment_types: Vec::new(),
             name: "echo".into(),
             description: "Echo".into(),
             parameters: json!({"type":"object"}),
@@ -69,7 +70,7 @@ async fn textual_conversion_preserves_original_call_and_matches_model_feedback()
     #[async_trait]
     impl Tool for Exact {
         fn definition(&self) -> ToolDefinition {
-            ToolDefinition {name:"exact".into(), description:"accept typed input".into(), parameters:json!({
+            ToolDefinition { attachment_types: Vec::new(), name:"exact".into(), description:"accept typed input".into(), parameters:json!({
                 "type":"object", "properties":{"count":{"type":"integer","x-microcrab-text-input":true},"ref":{"type":"string"}},
                 "required":["count","ref"],"additionalProperties":false
             })}
@@ -111,6 +112,206 @@ async fn textual_conversion_preserves_original_call_and_matches_model_feedback()
     assert!(feedback[1].contains("not_started"));
 }
 
+#[derive(Clone, Copy, Debug)]
+enum ToolExit {
+    Io,
+    Panic,
+    Cancelled,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum CleanupReply {
+    Ack,
+    FailOnce,
+    PanicOnce,
+    TimeoutOnce,
+}
+
+struct InvocationCleanup {
+    reply: CleanupReply,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl microcrab_session::runtime::execution::ExecutionController for InvocationCleanup {
+    async fn cancel(&self, _: CancellationToken) -> Result<(), Error> {
+        Ok(())
+    }
+
+    async fn release(&self, _: CancellationToken) -> Result<(), Error> {
+        if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) != 0 {
+            return Ok(());
+        }
+        match self.reply {
+            CleanupReply::Ack => Ok(()),
+            CleanupReply::FailOnce => Err(Error::lifecycle("release refused")),
+            CleanupReply::PanicOnce => panic!("release panicked"),
+            CleanupReply::TimeoutOnce => std::future::pending().await,
+        }
+    }
+}
+
+struct ToolWithCleanup {
+    owner: Arc<InvocationCleanup>,
+    exit: ToolExit,
+    entered: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl Tool for ToolWithCleanup {
+    fn definition(&self) -> ToolDefinition {
+        ToolDefinition {
+            attachment_types: Vec::new(),
+            name: "cleanup_fixture".into(),
+            description: "Return a controlled execution outcome".into(),
+            parameters: json!({"type":"object"}),
+        }
+    }
+
+    async fn execute(&self, _: Value, context: ToolContext) -> Result<ToolOutput, Error> {
+        context.retain_cleanup(self.owner.clone())?;
+        self.entered.notify_one();
+        match self.exit {
+            ToolExit::Io => Err(std::io::Error::other("tool read failed").into()),
+            ToolExit::Panic => panic!("tool panicked"),
+            ToolExit::Cancelled => {
+                context.cancellation.cancelled().await;
+                Err(Error::Cancelled)
+            }
+        }
+    }
+}
+
+async fn exercise_cleanup_ack(exit: ToolExit, reply: CleanupReply) {
+    use microcrab_auditor::{AuditBody, Moment};
+    use microcrab_session::runtime::execution::ExecutionStatus;
+    use std::sync::{Mutex, atomic::Ordering};
+
+    #[derive(Default)]
+    struct Audit(Mutex<Vec<String>>);
+    impl Auditor for Audit {
+        fn is_enabled(&self) -> bool {
+            true
+        }
+
+        fn publish(&self, moment: Moment, body: AuditBody) {
+            if moment == Moment::ToolResult {
+                self.0.lock().unwrap().push(body.tool_call_id.unwrap());
+            }
+        }
+    }
+
+    let owner = Arc::new(InvocationCleanup { reply, calls: Default::default() });
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let runtime = Runtime::new(
+        vec![
+            ToolRegistration::External(Arc::new(ToolWithCleanup {
+                owner: owner.clone(),
+                exit,
+                entered: entered.clone(),
+            })),
+            ToolRegistration::External(Arc::new(Echo)),
+        ],
+        Arc::new(AllowTools::new(["cleanup_fixture", "echo"])),
+    )
+    .unwrap();
+    let client = Arc::new(Once {
+        response: Mutex::new(vec![
+            Response {
+                tool_calls: [("first", "cleanup_fixture"), ("sibling", "echo")]
+                    .into_iter()
+                    .map(|(id, name)| ToolCall {
+                        id: id.into(), name: name.into(), arguments: json!({}), provider_metadata: None,
+                    })
+                    .collect(),
+                content: String::new(),
+                provider_metadata: None,
+                usage: Usage::default(),
+            },
+            Response {
+                tool_calls: Vec::new(),
+                content: "continued".into(),
+                provider_metadata: None,
+                usage: Usage::default(),
+            },
+            Response {
+                tool_calls: Vec::new(),
+                content: "fresh input accepted".into(),
+                provider_metadata: None,
+                usage: Usage::default(),
+            },
+        ]),
+    });
+    let audit = Arc::new(Audit::default());
+    let session = microcrab_session::Session::builder_arc(client.clone(), runtime)
+        .auditor(audit.clone())
+        .limits(Limits { lifecycle_timeout_ms: 100, ..Limits::default() })
+        .build()
+        .unwrap();
+    let cancelled = matches!(exit, ToolExit::Cancelled);
+    let unacknowledged = !matches!(reply, CleanupReply::Ack);
+    let outcome = if cancelled {
+        let token = CancellationToken::new();
+        let mut stream = session.stream_with_cancellation("start a cancellable call", token.clone()).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified()).await.unwrap();
+        token.cancel();
+        loop {
+            match stream.recv().await.unwrap() {
+                Err(error) => break Err(error),
+                Ok(microcrab_session::SessionEvent::Finished { outcome }) => break Ok(outcome),
+                Ok(_) => {}
+            }
+        }
+    } else {
+        session.submit("exercise cleanup acknowledgment").await
+    };
+    assert_eq!(owner.calls.load(Ordering::SeqCst), 1, "{exit:?} {reply:?}");
+    assert_eq!(session.is_faulted(), unacknowledged, "{exit:?} {reply:?}");
+    let rows = session.execution_snapshots();
+    assert_eq!(rows[0].call_id, "first");
+    if unacknowledged || cancelled {
+        assert!(outcome.is_err());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(client.response.lock().unwrap().len(), 2);
+        assert_eq!(*audit.0.lock().unwrap(), ["first"]);
+        let expected = if unacknowledged { ExecutionStatus::Interrupted } else { ExecutionStatus::Cancelled };
+        assert_eq!(rows[0].status, expected);
+    } else {
+        assert_eq!(outcome.unwrap().content, "continued");
+        assert_eq!(rows[0].status, ExecutionStatus::Failed);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(*audit.0.lock().unwrap(), ["first", "sibling"]);
+    }
+    if unacknowledged {
+        assert!(session.submit("must stay fenced").await.is_err());
+        assert_eq!(client.response.lock().unwrap().len(), 2);
+        assert_eq!(owner.calls.load(Ordering::SeqCst), 1);
+    } else {
+        session.submit("follow-up input").await.unwrap();
+    }
+    session.close().await.unwrap();
+    assert_eq!(owner.calls.load(Ordering::SeqCst), if unacknowledged { 2 } else { 1 });
+}
+
+#[tokio::test]
+async fn failed_cleanup_fences_the_session_without_implicit_retry() {
+    for reply in [CleanupReply::FailOnce, CleanupReply::PanicOnce, CleanupReply::TimeoutOnce] {
+        exercise_cleanup_ack(ToolExit::Io, reply).await;
+    }
+}
+
+#[tokio::test]
+async fn acknowledged_cleanup_scopes_io_failure_and_panic_to_the_invocation() {
+    exercise_cleanup_ack(ToolExit::Io, CleanupReply::Ack).await;
+    exercise_cleanup_ack(ToolExit::Panic, CleanupReply::Ack).await;
+}
+
+#[tokio::test]
+async fn cancellation_observes_cleanup_acknowledgment_before_settlement() {
+    exercise_cleanup_ack(ToolExit::Cancelled, CleanupReply::Ack).await;
+    exercise_cleanup_ack(ToolExit::Cancelled, CleanupReply::FailOnce).await;
+}
+
 fn context_with(tools: Vec<ToolDefinition>) -> Context {
     let mut context = Context::new("system".into(), tools, 2 * 1024 * 1024).unwrap();
     context.admit_user("inspect", &json!({})).unwrap();
@@ -118,85 +319,82 @@ fn context_with(tools: Vec<ToolDefinition>) -> Context {
 }
 
 #[test]
-fn expand_advertises_portable_properties_without_root_selector_union() {
-    let schema = BuiltinTool::Expand.definition().parameters;
-    assert!(schema.get("oneOf").is_none());
+fn reference_advertises_multi_action_schema() {
+    let schema = BuiltinTool::Reference.definition().parameters;
     assert_eq!(schema["additionalProperties"], false);
-    assert_eq!(schema["properties"]["ids"]["minItems"], 1);
-    assert_eq!(schema["properties"]["ids"]["maxItems"], 128);
-    assert_eq!(schema["properties"]["ids"]["uniqueItems"], true);
-    assert_eq!(schema["properties"]["reference"]["minLength"], 1);
+    assert_eq!(
+        schema["properties"]["action"]["enum"],
+        json!(["expand", "add", "update", "remove", "refresh"])
+    );
     let validator = jsonschema::validator_for(&schema).unwrap();
-    for arguments in [json!({"ids":["section"]}), json!({"reference":"section"})] {
-        assert!(validator.is_valid(&arguments));
+    for arguments in [
+        json!({"action":"expand","id":"section"}),
+        json!({"action":"expand","id":["a","b"]}),
+        json!({"action":"refresh"}),
+        json!({"action":"add","content":"hi","title":"Note"}),
+        json!({"action":"add","kind":"media","content":"AQID","encoding":"base64","media_type":"image/png"}),
+        json!({"action":"update","id":"ref-1","content":"updated"}),
+        json!({"action":"remove","id":"ref-1"}),
+    ] {
+        assert!(validator.is_valid(&arguments), "{arguments}");
     }
     for arguments in [
-        json!({"ids":[]}),
-        json!({"ids":["a","a"]}),
-        json!({"reference":null}),
-        json!({"reference":""}),
+        json!({}),
+        json!({"action":"expand","id":[]}),
+        json!({"action":"expand","id":["a","a"]}),
         json!({"extra":true}),
     ] {
-        assert!(!validator.is_valid(&arguments));
+        assert!(!validator.is_valid(&arguments), "{arguments}");
     }
 }
 
 #[tokio::test]
-async fn expand_selector_xor_is_a_concrete_pre_effect_diagnostic() {
+async fn reference_validation_returns_concrete_pre_effect_diagnostic() {
     use microcrab_session::observation::diagnostics::{
         DiagnosticCode, DiagnosticLayer, DiagnosticPhase, EffectKnowledge,
     };
-    for arguments in [
-        json!({}),
-        json!({"ids":["unknown"],"reference":"also-unknown"}),
-    ] {
-        let runtime = Runtime::new(
-            vec![ToolRegistration::Builtin(BuiltinTool::Expand)],
-            Arc::new(AllowTools::new(["expand"])),
-        )
+    let runtime = Runtime::new(
+        vec![ToolRegistration::Builtin(BuiltinTool::Reference)],
+        Arc::new(AllowTools::new(["reference"])),
+    )
+    .unwrap();
+    let client = Arc::new(Once {
+        response: std::sync::Mutex::new(vec![
+            Response {
+                provider_metadata: None,
+                content: String::new(),
+                tool_calls: vec![ToolCall {
+                    provider_metadata: None,
+                    id: "reference-invalid".into(),
+                    name: "reference".into(),
+                    arguments: json!({"action":"expand"}),
+                }],
+                usage: Usage::default(),
+            },
+            Response {
+                provider_metadata: None,
+                content: "done".into(),
+                tool_calls: vec![],
+                usage: Usage::default(),
+            },
+        ]),
+    });
+    let session = microcrab_session::Session::builder_arc(client, runtime)
+        .build()
         .unwrap();
-        let client = Arc::new(Once {
-            response: std::sync::Mutex::new(vec![
-                Response {
-                    provider_metadata: None,
-                    content: String::new(),
-                    tool_calls: vec![ToolCall {
-                        provider_metadata: None,
-                        id: "expand-invalid".into(),
-                        name: "expand".into(),
-                        arguments,
-                    }],
-                    usage: Usage::default(),
-                },
-                Response {
-                    provider_metadata: None,
-                    content: "done".into(),
-                    tool_calls: vec![],
-                    usage: Usage::default(),
-                },
-            ]),
-        });
-        let session = microcrab_session::Session::builder_arc(client, runtime)
-            .build()
-            .unwrap();
-        session.submit("expand selector validation").await.unwrap();
-        let rows = session.execution_snapshots();
-        assert_eq!(rows.len(), 1);
-        let diagnostic = rows[0].diagnostic.as_ref().unwrap();
-        assert_eq!(diagnostic.code, DiagnosticCode::InvalidArgument);
-        assert_eq!(diagnostic.layer, DiagnosticLayer::Runtime);
-        assert_eq!(diagnostic.phase, DiagnosticPhase::Validation);
-        assert_eq!(diagnostic.effects, EffectKnowledge::NotStarted);
-        assert_eq!(
-            diagnostic.reason.as_ref().unwrap().as_str(),
-            "expand requires exactly one of ids or reference"
-        );
-        assert!(rows[0].output.is_none());
-        assert!(session.messages().iter().any(|item| matches!(item,
-            ContentItem::Tool { call_id, content, .. } if call_id == "expand-invalid" && content == &diagnostic.result_json()
-        )));
-        session.close().await.unwrap();
-    }
+    session.submit("reference validation").await.unwrap();
+    let rows = session.execution_snapshots();
+    assert_eq!(rows.len(), 1);
+    let diagnostic = rows[0].diagnostic.as_ref().unwrap();
+    assert_eq!(diagnostic.code, DiagnosticCode::InvalidArgument);
+    assert_eq!(diagnostic.layer, DiagnosticLayer::Runtime);
+    assert_eq!(diagnostic.phase, DiagnosticPhase::Validation);
+    assert_eq!(diagnostic.effects, EffectKnowledge::NotStarted);
+    assert!(rows[0].output.is_none());
+    assert!(session.messages().iter().any(|item| matches!(item,
+        ContentItem::Tool { call_id, content, .. } if call_id == "reference-invalid" && content == &diagnostic.result_json()
+    )));
+    session.close().await.unwrap();
 }
 
 #[test]
@@ -211,7 +409,7 @@ fn builtin_catalog_is_only_the_defined_tools() {
         .into_iter()
         .map(|tool| tool.name)
         .collect();
-    assert_eq!(names, ["delegate", "expand", "job", "sleep", "switch_mode"]);
+    assert_eq!(names, ["delegate", "job", "reference", "sleep", "switch_mode"]);
     for name in &names {
         assert_eq!(runtime.origin(name), Some(ToolOrigin::Builtin));
         assert!(BuiltinTool::from_name(name).is_some());
@@ -223,6 +421,7 @@ fn builtin_catalog_is_only_the_defined_tools() {
 fn wasm_and_external_cannot_take_a_builtin_name() {
     let tool = Arc::new(Echo);
     let claimed = ToolDefinition {
+        attachment_types: Vec::new(),
         name: "sleep".into(),
         description: "not builtin".into(),
         parameters: json!({"type":"object"}),
@@ -301,7 +500,9 @@ async fn invalid_delegate_schema_records_failed_call_without_dispatch() {
         limit_owner: None,
         evidence_id: None,
         retryable: None,
+        decision_source: None,
         wasm_failure: None,
+        user_reason: None,
     };
     for arguments in [
         json!({"input":"look"}),
@@ -340,7 +541,6 @@ async fn invalid_delegate_schema_records_failed_call_without_dispatch() {
         });
         let session = microcrab_session::Session::builder_arc(client, runtime)
             .catalog(vec![microcrab_agent_types::AgentInfo {
-                tool_media_output_bytes: Default::default(),
                 name: "review".into(),
                 modes: vec![microcrab_agent_types::AgentMode {
                     description: String::new(),

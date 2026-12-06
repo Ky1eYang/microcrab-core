@@ -268,3 +268,26 @@ fn ignores_comments_strings_raw_byte_strings_and_chars() {
     "####;
     assert!(fixture(&[("runtime/execution/registry.rs", source)]).is_empty());
 }
+
+#[test]
+fn rejects_local_include_macros_outside_out_dir_bindings() {
+    assert!(
+        fixture(&[(
+            "runtime/execution/registry.rs",
+            r#"include!("cleanup.rs");"#
+        )])
+        .iter()
+        .any(|error| error.contains("local include!()"))
+    );
+    assert!(
+        fixture(&[(
+            "runtime/wasm.rs",
+            r#"
+            // include!("commented.rs");
+            let text = "include!(\"quoted.rs\")";
+            include!(concat!(env!("OUT_DIR"), "/runtime-bindings.rs"));
+            "#
+        )])
+        .is_empty()
+    );
+}

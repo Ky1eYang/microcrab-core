@@ -259,6 +259,7 @@ struct CountTool(Arc<std::sync::atomic::AtomicUsize>);
 impl microcrab_session::runtime::tool::Tool for CountTool {
     fn definition(&self) -> microcrab_protocol::ToolDefinition {
         microcrab_protocol::ToolDefinition {
+            attachment_types: Vec::new(),
             name: "count_effect".into(),
             description: "Count a completed effect".into(),
             parameters: serde_json::json!({"type":"object"}),

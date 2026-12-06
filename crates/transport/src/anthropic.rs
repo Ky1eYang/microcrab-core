@@ -20,7 +20,8 @@ pub struct AnthropicConfig {
     pub api_key: Option<String>,
     /// Maximum network inactivity; received chunks renew it. No total call limit.
     pub timeout_ms: u64,
-    pub max_response_bytes: usize,
+    /// Maximum bytes in the complete serialized request body. None allows any size.
+    pub max_request_bytes: Option<u64>,
 }
 
 impl std::fmt::Debug for AnthropicConfig {
@@ -30,7 +31,7 @@ impl std::fmt::Debug for AnthropicConfig {
             .field("model", &self.model)
             .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
             .field("timeout_ms", &self.timeout_ms)
-            .field("max_response_bytes", &self.max_response_bytes)
+            .field("max_request_bytes", &self.max_request_bytes)
             .finish()
     }
 }
@@ -38,6 +39,7 @@ impl std::fmt::Debug for AnthropicConfig {
 #[derive(Clone)]
 pub struct Anthropic {
     auth: crate::AuthMode,
+    headers: Vec<(reqwest::header::HeaderName, reqwest::header::HeaderValue)>,
     config: AnthropicConfig,
     resolved_endpoint: String,
     http: reqwest::Client,
@@ -62,46 +64,16 @@ impl Anthropic {
         let endpoint = resolve_endpoint(&config.endpoint)?;
         let url = reqwest::Url::parse(&endpoint)
             .map_err(|_| Error::config("invalid provider endpoint"))?;
-        let local = matches!(
-            url.host_str(),
-            Some("127.0.0.1" | "localhost" | "[::1]" | "::1")
-        ) || url
-            .host_str()
-            .and_then(|h| h.parse::<std::net::IpAddr>().ok())
-            .is_some_and(|ip| match ip {
-                std::net::IpAddr::V4(ipv4) => ipv4.is_loopback() || ipv4.is_private(),
-                std::net::IpAddr::V6(ipv6) => ipv6.is_loopback(),
-            });
-        if (!matches!(url.scheme(), "https") && !(url.scheme() == "http" && local))
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.fragment().is_some()
-            || url.host_str().is_none()
-        {
-            return Err(Error::config(
-                "provider endpoint requires HTTPS (or loopback HTTP), without credentials or fragment",
-            ));
-        }
-        if config.model.trim().is_empty() {
-            return Err(Error::config("provider model must be nonempty"));
-        }
-        if config.timeout_ms == 0 {
-            return Err(Error::config(
-                "provider inactivity timeout must be positive",
-            ));
-        }
-        if config.max_response_bytes == 0 {
-            return Err(Error::config(
-                "provider response byte budget must be positive",
-            ));
-        }
-        let http = crate::http::client_builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_millis(config.timeout_ms.min(20_000)))
-            .build()
-            .map_err(|_| Error::config("cannot construct provider HTTP client"))?;
+        let http = crate::http::build_provider_client(
+            &url,
+            true,
+            &config.model,
+            config.timeout_ms,
+            config.max_request_bytes,
+        )?;
         Ok(Self {
             auth: crate::AuthMode::default(),
+            headers: Vec::new(),
             config,
             resolved_endpoint: endpoint,
             http,
@@ -113,6 +85,14 @@ impl Anthropic {
     pub fn with_auth_mode(mut self, auth: crate::AuthMode) -> Self {
         self.auth = auth;
         self
+    }
+
+    pub fn with_headers(
+        mut self,
+        headers: std::collections::BTreeMap<String, String>,
+    ) -> Result<Self, Error> {
+        self.headers = crate::config::parse_custom_headers(&headers)?;
+        Ok(self)
     }
 
     pub fn with_recording(mut self, recording: std::sync::Arc<dyn crate::ModelRecording>) -> Self {
@@ -160,7 +140,8 @@ impl Anthropic {
                                     json!({"type": "text", "text": text}),
                                 );
                             }
-                            InputPart::Image { source } => match source {
+                            InputPart::Attachment { .. } => return Err(Error::unsupported_attachment("Anthropic route does not support this attachment part")),
+                             InputPart::Image { source } => match source {
                                 ImageSource::Url { url } => {
                                     push_role_block(
                                         &mut messages,
@@ -236,7 +217,8 @@ impl Anthropic {
                         for part in parts {
                             blocks.push(match part {
                                 InputPart::Text { text } => json!({"type": "text", "text": text}),
-                                InputPart::Image { source } => match source {
+                                InputPart::Attachment { .. } => return Err(Error::unsupported_attachment("Anthropic route does not support this attachment part")),
+                             InputPart::Image { source } => match source {
                                     ImageSource::Data { media_type, data } => json!({
                                         "type": "image", "source": {"type": "base64", "media_type": media_type, "data": STANDARD.encode(data)}
                                     }),
@@ -298,15 +280,16 @@ impl Anthropic {
         observation: &crate::observation::CallObservation,
         events: Option<tokio::sync::mpsc::Sender<ModelEvent>>,
     ) -> Result<Response, Error> {
-        let mut builder = self
-            .http
-            .post(&self.resolved_endpoint)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .header(
-                reqwest::header::ACCEPT,
-                "text/event-stream, application/json",
-            )
-            .body(wire_request);
+        let mut builder = crate::config::apply_custom_headers(
+            self.http.post(&self.resolved_endpoint),
+            &self.headers,
+        )
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .header(
+            reqwest::header::ACCEPT,
+            "text/event-stream, application/json",
+        )
+        .body(wire_request);
 
         builder = self.auth.apply(
             builder,
@@ -341,8 +324,6 @@ impl Anthropic {
         let mut sse_reader = SseFrameReader::default();
         let mut sse_decoder = AnthropicSseDecoder::default();
         let mut decode_error = None;
-        let limit = self.config.max_response_bytes;
-        let mut warned_large = false;
         let mut chunks = response.bytes_stream();
 
         while let Some(chunk) =
@@ -356,19 +337,7 @@ impl Anthropic {
                     crate::failure::transport_error(error, "anthropic", "response body"),
                 )
             })?;
-            let remaining = limit.saturating_sub(audit.received.len());
-            audit
-                .received
-                .extend_from_slice(&chunk[..chunk.len().min(remaining)]);
-            crate::failure::warn_large_response(audit.received.len(), limit, &mut warned_large);
-            if chunk.len() > remaining {
-                if !status.is_success() {
-                    return Err(Error::ProviderStatus {
-                        status: status.as_u16(),
-                    });
-                }
-                return Err(Error::Limit("provider response byte budget".into()));
-            }
+            audit.received.extend_from_slice(&chunk);
 
             if status.is_success() && is_sse && decode_error.is_none() {
                 match sse_reader.push(&chunk, false) {
@@ -430,6 +399,27 @@ impl Anthropic {
                         .map(str::to_owned)
                 })
                 .collect::<Vec<_>>();
+            if value["stop_reason"] == "max_tokens" && value.get("error").is_none_or(Value::is_null)
+            {
+                for text in reasoning {
+                    emit(&events, observation, ModelEvent::ReasoningDelta { text }).await?;
+                }
+                for text in value["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|part| part["type"] == "text")
+                    .filter_map(|part| part["text"].as_str())
+                {
+                    emit(
+                        &events,
+                        observation,
+                        ModelEvent::TextDelta { text: text.into() },
+                    )
+                    .await?;
+                }
+                return Err(output_limit(request, &value["usage"]));
+            }
             let response = decode_json_response(value, request)?;
             audit.normalized();
             for text in reasoning {
@@ -515,9 +505,6 @@ impl Client for Anthropic {
     ) -> Result<crate::ResponseOutcome, Error> {
         let ast = render_ast(content)?;
         let request = serde_json::to_string(&self.adapt(&ast)?)?;
-        if request.len() > content.max_bytes {
-            return Err(Error::Limit("provider request byte budget".into()));
-        }
         let call_id = uuid::Uuid::new_v4().to_string();
 
         let request = crate::call::intervene_request(
@@ -527,12 +514,14 @@ impl Client for Anthropic {
             &cancellation,
             &call_id,
             request,
+            self.config.max_request_bytes,
         )
         .await?;
 
         if cancellation.is_cancelled() {
             return Err(Error::Cancelled);
         }
+        crate::call::check_request_size(&request, self.config.max_request_bytes)?;
 
         let mut observation = tokio::select! {
             biased;
@@ -787,20 +776,6 @@ impl AnthropicSseDecoder {
                 if block.closed {
                     return Err(Error::protocol("duplicate Anthropic content_block_stop"));
                 }
-                if block.value["type"] == "tool_use" && !block.arguments.is_empty() {
-                    let arguments: Value = serde_json::from_str(&block.arguments)
-                        .map_err(|_| Error::protocol("invalid tool arguments JSON"))?;
-                    if !arguments.is_object() {
-                        return Err(Error::protocol("tool call arguments must be an object"));
-                    }
-                    let initial = &block.value["input"];
-                    if initial.as_object().is_some_and(|v| !v.is_empty()) && initial != &arguments {
-                        return Err(Error::protocol(
-                            "Anthropic initial tool input differs from streamed arguments",
-                        ));
-                    }
-                    block.value["input"] = arguments;
-                }
                 block.closed = true;
             }
             "message_delta" => {
@@ -841,18 +816,33 @@ impl AnthropicSseDecoder {
                 "provider SSE ended before its terminal frame",
             ));
         }
-        let blocks: Vec<_> = self.blocks.into_values().map(|b| b.value).collect();
+        let usage = Value::Object(self.usage);
+        if self.stop_reason.as_deref() == Some("max_tokens") {
+            return Err(output_limit(request, &usage));
+        }
+        let mut blocks = Vec::with_capacity(self.blocks.len());
+        for mut block in self.blocks.into_values() {
+            if block.value["type"] == "tool_use" && !block.arguments.is_empty() {
+                let arguments: Value = serde_json::from_str(&block.arguments)
+                    .map_err(|_| Error::protocol("invalid tool arguments JSON"))?;
+                if !arguments.is_object() {
+                    return Err(Error::protocol("tool call arguments must be an object"));
+                }
+                let initial = &block.value["input"];
+                if initial.as_object().is_some_and(|v| !v.is_empty()) && initial != &arguments {
+                    return Err(Error::protocol(
+                        "Anthropic initial tool input differs from streamed arguments",
+                    ));
+                }
+                block.value["input"] = arguments;
+            }
+            blocks.push(block.value);
+        }
         let mut response = decode_json_response(
-            json!({"content":blocks,"usage":self.usage,"stop_reason":self.stop_reason}),
+            json!({"content":blocks,"usage":usage,"stop_reason":self.stop_reason}),
             request,
         )?;
         response.usage.provider_details = self.raw_details;
-        if self.stop_reason.as_deref() == Some("max_tokens") {
-            response
-                .usage
-                .provider_details
-                .push(json!({"stop_reason":"max_tokens"}));
-        }
         Ok(response)
     }
 }
@@ -889,10 +879,23 @@ fn anthropic_usage(value: &Value) -> Result<Usage, Error> {
     Ok(usage)
 }
 
+fn output_limit(request: &Request, usage: &Value) -> Error {
+    Error::Provider(crate::ProviderError::output_limit(
+        crate::OutputLimitFacts {
+            finish_reason: "max_tokens",
+            max_output_tokens: request.max_output_tokens,
+            output_tokens: usage.get("output_tokens").and_then(Value::as_u64),
+        },
+    ))
+}
+
 fn decode_json_response(value: Value, request: &Request) -> Result<Response, Error> {
     use microcrab_protocol::{AssistantPart, AssistantProviderMetadata, AssistantReplayHint};
     if value.get("error").is_some_and(|v| !v.is_null()) {
         return Err(crate::failure::provider_failure(&value));
+    }
+    if value["stop_reason"] == "max_tokens" {
+        return Err(output_limit(request, &value["usage"]));
     }
     let blocks = value
         .get("content")
@@ -973,17 +976,7 @@ fn decode_json_response(value: Value, request: &Request) -> Result<Response, Err
             _ => return Err(Error::protocol("unsupported Anthropic response block")),
         }
     }
-    let mut usage = anthropic_usage(value.get("usage").unwrap_or(&Value::Null))?;
-    if value.get("stop_reason").and_then(Value::as_str) == Some("max_tokens") {
-        if !tool_calls.is_empty() {
-            return Err(Error::protocol(
-                "Anthropic tool calls stopped at the output limit",
-            ));
-        }
-        usage
-            .provider_details
-            .push(json!({"stop_reason":"max_tokens"}));
-    }
+    let usage = anthropic_usage(&value["usage"])?;
     let mut metadata = AssistantProviderMetadata::Neutral {
         parts,
         replay_hints,
@@ -1001,11 +994,6 @@ fn decode_json_response(value: Value, request: &Request) -> Result<Response, Err
             &request.tools,
             crate::EmptyCompletionFinish::Stop,
         )?,
-        Some("max_tokens") => crate::validate_response_with_finish(
-            &response,
-            &request.tools,
-            crate::EmptyCompletionFinish::Length,
-        )?,
         _ => crate::validate_response(&response, &request.tools)?,
     }
     Ok(response)
@@ -1021,6 +1009,7 @@ mod tests {
             epoch: 1,
             messages: vec![],
             tools: vec![ToolDefinition {
+                attachment_types: Vec::new(),
                 name: "echo".into(),
                 description: String::new(),
                 parameters: json!({"type":"object"}),
@@ -1050,6 +1039,7 @@ mod tests {
         });
         let mut request = request();
         request.tools = vec![ToolDefinition {
+            attachment_types: Vec::new(),
             name: "job".into(),
             description: "Control executions".into(),
             parameters: schema.clone(),
@@ -1059,7 +1049,7 @@ mod tests {
             model: "fixture".into(),
             api_key: None,
             timeout_ms: 1000,
-            max_response_bytes: 65536,
+            max_request_bytes: None,
         })
         .unwrap();
         let body = client.adapt(&request).unwrap();
@@ -1127,7 +1117,7 @@ mod tests {
 
     #[test]
     fn sse_message_stop_preserves_text_usage_and_stop_reasons() {
-        for reason in ["end_turn", "stop_sequence", "max_tokens"] {
+        for reason in ["end_turn", "stop_sequence"] {
             let mut decoder = text_stream();
             push(
                 &mut decoder,

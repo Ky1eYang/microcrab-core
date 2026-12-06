@@ -8,22 +8,14 @@ fn agent() -> AgentInfo {
     .unwrap()
 }
 #[test]
-fn media_output_is_opt_in_and_bound_to_a_declared_tool() {
+fn guest_catalog_carries_media_capabilities_on_the_tool_definition() {
+    use microcrab_protocol::AttachmentType;
+
     let mut info = agent();
-    validate_agents(&[info.clone()]).unwrap();
-    assert!(info.tool_media_output_bytes.is_empty());
-    info.tool_media_output_bytes.insert(
-        "opaque_tool".into(),
-        crate::admission::image::MAX_IMAGE_BYTES,
-    );
-    validate_agents(&[info.clone()]).unwrap();
-    for bytes in [0, crate::admission::image::MAX_IMAGE_BYTES + 1] {
-        info.tool_media_output_bytes
-            .insert("opaque_tool".into(), bytes);
-        assert!(validate_agents(&[info.clone()]).is_err());
-    }
-    info.tool_media_output_bytes.clear();
-    info.tool_media_output_bytes
-        .insert("read_image".into(), 1024);
-    assert!(validate_agents(&[info]).is_err());
+    assert!(info.tools[0].attachment_types.is_empty());
+    info.tools[0].attachment_types = vec![AttachmentType::Video];
+    let encoded = serde_json::to_string(&info).unwrap();
+    let decoded: AgentInfo = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(decoded, info);
+    validate_agents(&[decoded]).unwrap();
 }

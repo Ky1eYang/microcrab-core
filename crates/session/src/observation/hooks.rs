@@ -133,10 +133,6 @@ impl Auditor for BoundAuditor {
                 }
             }
             let authored = context.request_body;
-            let request_budget = context
-                .max_request_bytes
-                .unwrap_or(self.state.snapshot().limits.max_context_bytes)
-                .min(microcrab_transport::MAX_REQUEST_REWRITE_BYTES);
             let timeout = self.state.snapshot().limits.lifecycle_timeout_ms;
             let mut injection = tokio::time::timeout(
                 Duration::from_millis(timeout),
@@ -149,7 +145,6 @@ impl Auditor for BoundAuditor {
                     microcrab_transport::validate_request_rewrite(
                         authored.ok_or_else(|| AuditorError("missing authored request".into()))?,
                         replacement,
-                        request_budget.min(self.state.snapshot().limits.max_context_bytes),
                     )
                     .map_err(|error| AuditorError(error.to_string()))?;
                 }
@@ -185,6 +180,16 @@ impl Auditor for BoundAuditor {
             )
             .await
             .map_err(|_| AuditorError("audit flush deadline".into()))?
+        })
+    }
+    fn settle_terminal(&self) -> BoxFuture<'_, Result<(), AuditorError>> {
+        Box::pin(async move {
+            tokio::time::timeout(
+                Duration::from_millis(self.state.snapshot().limits.lifecycle_timeout_ms),
+                self.inner.settle_terminal(),
+            )
+            .await
+            .map_err(|_| AuditorError("audit close deadline".into()))?
         })
     }
 }

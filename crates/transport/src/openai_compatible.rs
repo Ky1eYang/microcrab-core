@@ -21,7 +21,8 @@ pub struct OpenAiCompatibleConfig {
     pub api_key: Option<String>,
     /// Maximum network inactivity; received chunks renew it. No total call limit.
     pub timeout_ms: u64,
-    pub max_response_bytes: usize,
+    /// Maximum bytes in the complete serialized request body. None allows any size.
+    pub max_request_bytes: Option<u64>,
 }
 
 impl std::fmt::Debug for OpenAiCompatibleConfig {
@@ -31,7 +32,7 @@ impl std::fmt::Debug for OpenAiCompatibleConfig {
             .field("model", &self.model)
             .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
             .field("timeout_ms", &self.timeout_ms)
-            .field("max_response_bytes", &self.max_response_bytes)
+            .field("max_request_bytes", &self.max_request_bytes)
             .finish()
     }
 }
@@ -65,6 +66,7 @@ impl OpenAiCompatibleRequestOptions {
 #[derive(Clone)]
 pub struct OpenAiCompatible {
     auth: crate::AuthMode,
+    headers: Vec<(reqwest::header::HeaderName, reqwest::header::HeaderValue)>,
     config: OpenAiCompatibleConfig,
     options: OpenAiCompatibleRequestOptions,
     http: reqwest::Client,
@@ -84,55 +86,20 @@ impl OpenAiCompatible {
     pub fn new(config: OpenAiCompatibleConfig) -> Result<Self, Error> {
         let url = reqwest::Url::parse(&config.endpoint)
             .map_err(|_| Error::config("invalid provider endpoint"))?;
-        let local = matches!(
-            url.host_str(),
-            Some("127.0.0.1" | "localhost" | "[::1]" | "::1")
-        ) || url
-            .host_str()
-            .and_then(|h| h.parse::<std::net::IpAddr>().ok())
-            .is_some_and(|ip| match ip {
-                std::net::IpAddr::V4(ipv4) => ipv4.is_loopback() || ipv4.is_private(),
-                std::net::IpAddr::V6(ipv6) => ipv6.is_loopback(),
-            });
-        if (!matches!(url.scheme(), "https") && !(url.scheme() == "http" && local))
-            || !url.username().is_empty()
-            || url.password().is_some()
-            || url.fragment().is_some()
-            || url.query().is_some()
-            || url.host_str().is_none()
-        {
-            return Err(Error::config(
-                "provider endpoint requires HTTPS (or loopback HTTP), without credentials, query or fragment",
-            ));
-        }
-        if config.model.trim().is_empty() {
-            return Err(Error::config("provider model must be nonempty"));
-        }
-        if config.timeout_ms == 0 {
-            return Err(Error::config(
-                "provider inactivity timeout must be positive",
-            ));
-        }
-        if config.max_response_bytes == 0 {
-            return Err(Error::config(
-                "provider response byte budget must be positive",
-            ));
-        }
+        let http = crate::http::build_provider_client(
+            &url,
+            false,
+            &config.model,
+            config.timeout_ms,
+            config.max_request_bytes,
+        )?;
         if let Some(key) = &config.api_key {
             reqwest::header::HeaderValue::from_str(&format!("Bearer {key}"))
                 .map_err(|_| Error::config("invalid API credential"))?;
         }
-        let mut builder = crate::http::client_builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_millis(config.timeout_ms.min(20_000)));
-        if local {
-            builder = builder.no_proxy();
-        }
-        let http = builder
-            .build()
-            .map_err(|_| Error::config("cannot construct provider HTTP client"))?;
         Ok(Self {
             auth: crate::AuthMode::default(),
+            headers: Vec::new(),
             config,
             options: OpenAiCompatibleRequestOptions::default(),
             http,
@@ -153,6 +120,14 @@ impl OpenAiCompatible {
     pub fn with_auth_mode(mut self, auth: crate::AuthMode) -> Self {
         self.auth = auth;
         self
+    }
+
+    pub fn with_headers(
+        mut self,
+        headers: std::collections::BTreeMap<String, String>,
+    ) -> Result<Self, Error> {
+        self.headers = crate::config::parse_custom_headers(&headers)?;
+        Ok(self)
     }
 
     pub fn with_recording(mut self, recording: std::sync::Arc<dyn crate::ModelRecording>) -> Self {
@@ -204,6 +179,9 @@ impl OpenAiCompatible {
                             InputPart::Image {
                                 source: ImageSource::Data { .. } | ImageSource::Url { .. },
                             } => images.push(part.clone()),
+                            InputPart::Attachment { .. } => {
+                                return Err(Error::unsupported_attachment("Chat Completions route does not support this attachment part"));
+                            }
                             InputPart::Image { .. } => {
                                 return Err(Error::protocol(
                                     "tool images require resolved Data or route URL hints",
@@ -244,15 +222,16 @@ impl OpenAiCompatible {
         events: Option<tokio::sync::mpsc::Sender<ModelEvent>>,
     ) -> Result<Response, Error> {
         // Serialize once: the audited string is exactly the body the transport sends.
-        let mut builder = self
-            .http
-            .post(&self.config.endpoint)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .header(
-                reqwest::header::ACCEPT,
-                "text/event-stream, application/json",
-            )
-            .body(wire_request);
+        let mut builder = crate::config::apply_custom_headers(
+            self.http.post(&self.config.endpoint),
+            &self.headers,
+        )
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .header(
+            reqwest::header::ACCEPT,
+            "text/event-stream, application/json",
+        )
+        .body(wire_request);
         builder = self.auth.apply(
             builder,
             crate::Protocol::OpenaiCompatible,
@@ -285,8 +264,6 @@ impl OpenAiCompatible {
         // Retain parser failures until EOF so complete malformed bodies are audited
         // exactly. The same byte/time budget bounds draining an invalid response.
         let mut decode_error = None;
-        let limit = self.config.max_response_bytes;
-        let mut warned_large = false;
         let mut chunks = response.bytes_stream();
         while let Some(chunk) =
             crate::idle::wait(Duration::from_millis(self.config.timeout_ms), chunks.next())
@@ -299,19 +276,7 @@ impl OpenAiCompatible {
                     crate::failure::transport_error(error, "openai_compatible", "response body"),
                 )
             })?;
-            let remaining = limit.saturating_sub(audit.received.len());
-            audit
-                .received
-                .extend_from_slice(&chunk[..chunk.len().min(remaining)]);
-            crate::failure::warn_large_response(audit.received.len(), limit, &mut warned_large);
-            if chunk.len() > remaining {
-                if !status.is_success() {
-                    return Err(Error::ProviderStatus {
-                        status: status.as_u16(),
-                    });
-                }
-                return Err(Error::Limit("provider response byte budget".into()));
-            }
+            audit.received.extend_from_slice(&chunk);
             if status.is_success() && is_sse && decode_error.is_none() {
                 match decoder.push(&chunk, false) {
                     Ok(deltas) => {
@@ -343,6 +308,7 @@ impl OpenAiCompatible {
                 emit(&events, observation, delta).await?;
             }
             audit.stream_complete();
+            decoder.check_output_limit(request.max_output_tokens)?;
             let (value, usage_details, gateway_text_complete) = decoder.into_value()?;
             if gateway_text_complete {
                 tracing::info!(
@@ -372,6 +338,33 @@ impl OpenAiCompatible {
                 .map(str::to_owned)
                 .into_iter()
                 .collect::<Vec<_>>();
+            if value
+                .pointer("/choices/0/finish_reason")
+                .and_then(Value::as_str)
+                == Some("length")
+                && value.get("error").is_none_or(Value::is_null)
+                && value
+                    .get("choices")
+                    .and_then(Value::as_array)
+                    .is_some_and(|choices| choices.len() == 1)
+            {
+                for text in reasoning {
+                    emit(&events, observation, ModelEvent::ReasoningDelta { text }).await?;
+                }
+                if let Some(text) = value
+                    .pointer("/choices/0/message/content")
+                    .and_then(Value::as_str)
+                    && !text.is_empty()
+                {
+                    emit(
+                        &events,
+                        observation,
+                        ModelEvent::TextDelta { text: text.into() },
+                    )
+                    .await?;
+                }
+                return Err(output_limit(request.max_output_tokens, value.get("usage")));
+            }
             let response = decode_response(value, request, None, false)?;
             audit.normalized();
             for text in reasoning {
@@ -455,9 +448,6 @@ impl Client for OpenAiCompatible {
     ) -> Result<crate::ResponseOutcome, Error> {
         let ast = render_ast(content)?;
         let request = serde_json::to_string(&self.adapt(&ast)?)?;
-        if request.len() > content.max_bytes {
-            return Err(Error::Limit("provider request byte budget".into()));
-        }
         let call_id = uuid::Uuid::new_v4().to_string();
         // This hook runs for every HTTP attempt, including retries, with the same
         // call identity later observed by the sent-body and terminal records.
@@ -468,12 +458,14 @@ impl Client for OpenAiCompatible {
             &cancellation,
             &call_id,
             request,
+            self.config.max_request_bytes,
         )
         .await?;
 
         if cancellation.is_cancelled() {
             return Err(Error::Cancelled);
         }
+        crate::call::check_request_size(&request, self.config.max_request_bytes)?;
         let mut observation = tokio::select! {
             biased;
             _ = cancellation.cancelled() => return Err(Error::Cancelled),
@@ -523,6 +515,7 @@ fn user_content(parts: &[InputPart]) -> Result<Value, Error> {
     for part in parts {
         content.push(match part {
             InputPart::Text { text } => json!({"type":"text", "text":text}),
+            InputPart::Attachment { .. } => return Err(Error::unsupported_attachment("Chat Completions route does not support this attachment part")),
             InputPart::Image { source } => {
                 let url = match source {
                     ImageSource::Url { url } => url.clone(),
@@ -547,6 +540,18 @@ fn user_content(parts: &[InputPart]) -> Result<Value, Error> {
     Ok(Value::Array(content))
 }
 
+fn output_limit(max_output_tokens: u32, usage: Option<&Value>) -> Error {
+    Error::Provider(crate::ProviderError::output_limit(
+        crate::OutputLimitFacts {
+            finish_reason: "length",
+            max_output_tokens,
+            output_tokens: decode_usage(usage)
+                .ok()
+                .and_then(|usage| usage.output_tokens),
+        },
+    ))
+}
+
 fn decode_response(
     value: Value,
     request: &Request,
@@ -562,6 +567,9 @@ fn decode_response(
         .filter(|choices| choices.len() == 1)
         .ok_or_else(|| Error::protocol("expected one provider choice"))?;
     let choice = &choices[0];
+    if choice.get("finish_reason").and_then(Value::as_str) == Some("length") {
+        return Err(output_limit(request.max_output_tokens, value.get("usage")));
+    }
     let message = choice
         .get("message")
         .filter(|message| message.get("role").and_then(Value::as_str) == Some("assistant"))
@@ -630,9 +638,7 @@ fn decode_response(
         Some(_) => return Err(Error::protocol("invalid provider finish reason type")),
     };
     if calls.is_empty() {
-        if finish.is_some_and(|finish| {
-            !matches!(finish, "stop" | "end_turn" | "stop_sequence" | "length")
-        }) {
+        if finish.is_some_and(|finish| !matches!(finish, "stop" | "end_turn" | "stop_sequence")) {
             return Err(Error::protocol(
                 "unsupported finish reason for text response",
             ));
@@ -716,7 +722,6 @@ fn decode_response(
         &request.tools,
         match finish {
             Some("stop" | "end_turn" | "stop_sequence") => crate::EmptyCompletionFinish::Stop,
-            Some("length") => crate::EmptyCompletionFinish::Length,
             _ => crate::EmptyCompletionFinish::Unknown,
         },
     )?;
@@ -971,7 +976,7 @@ mod request_options_tests {
             model: "fixture".into(),
             api_key: None,
             timeout_ms: 1000,
-            max_response_bytes: 1024,
+            max_request_bytes: None,
         })
         .unwrap();
         let schema = json!({
@@ -997,6 +1002,7 @@ mod request_options_tests {
                 content: "frozen".into(),
             }],
             tools: vec![ToolDefinition {
+                attachment_types: Vec::new(),
                 name: "job".into(),
                 description: "Control executions".into(),
                 parameters: schema.clone(),

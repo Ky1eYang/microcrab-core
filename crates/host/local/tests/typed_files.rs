@@ -3,7 +3,7 @@ use microcrab_host_api::{
     GlobEntry, GlobEntryKind, GlobRequest, GrepRequest, Host, ReadRequest, ToolError,
     WritePrecondition, WriteRequest,
 };
-use microcrab_host_local::{LocalHost, ShellLimits};
+use microcrab_host_local::{LocalHost, ResourceLimits};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 fn host() -> (TempDir, LocalHost) {
     let root = tempfile::tempdir().unwrap();
-    let host = LocalHost::new(root.path(), ShellLimits::default()).unwrap();
+    let host = LocalHost::new(root.path(), ResourceLimits::default()).unwrap();
     (root, host)
 }
 fn read(path: &str, offset: usize, lines: usize, bytes: usize) -> ReadRequest {
@@ -159,15 +159,17 @@ async fn page_cursor_preserves_complete_lines_and_full_file_version() {
 }
 
 #[tokio::test]
-async fn oversized_file_rejected_before_full_read_and_large_skipped_line_is_streamed() {
+async fn large_file_streams_page_without_rejection_and_large_skipped_line_is_streamed() {
+    use std::io::Write;
     let (root, host) = host();
-    let file = fs::File::create(root.path().join("oversized.txt")).unwrap();
+    let mut file = fs::File::create(root.path().join("oversized.txt")).unwrap();
+    file.write_all(b"first-line\n").unwrap();
     file.set_len(64 * 1024 * 1024 + 1).unwrap();
-    assert!(matches!(
-        host.read_text(read("oversized.txt", 1, 1, 20), CancellationToken::new())
-            .await,
-        Err(ToolError::FileLimit)
-    ));
+    let page = host
+        .read_text(read("oversized.txt", 1, 1, 20), CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(page.content, "first-line\n");
     let mut bytes = vec![b'x'; 2 * 1024 * 1024];
     bytes.extend_from_slice(b"\nsmall\n");
     fs::write(root.path().join("skip.txt"), bytes).unwrap();
@@ -352,7 +354,6 @@ async fn cancellation_and_invalid_paths_have_no_mutation_side_effects() {
         Err(ToolError::Cancelled)
     ));
     for path in [
-        "../escape.txt",
         "NUL",
         "CON.txt",
         "file.txt:stream",
@@ -510,7 +511,7 @@ async fn glob_directory_opt_in_preserves_patterns_roots_filters_and_shared_limit
 }
 
 #[tokio::test]
-async fn glob_directory_depth_limit_reports_incomplete_metadata() {
+async fn glob_deep_directory_hierarchy_completes_without_truncation() {
     let (root, host) = host();
     let mut path = root.path().to_path_buf();
     for _ in 0..65 {
@@ -520,7 +521,7 @@ async fn glob_directory_depth_limit_reports_incomplete_metadata() {
     let mut request = glob("**/*", 4096);
     request.include_directories = true;
     let output = host.glob(request, CancellationToken::new()).await.unwrap();
-    assert!(output.truncated);
+    assert!(!output.truncated);
     assert_eq!(output.entries.len(), 65);
     assert!(
         output
@@ -560,14 +561,7 @@ async fn glob_lists_link_nodes_without_target_access_or_traversal() {
     fs::write(outside.path().join("secret.txt"), "needle outside").unwrap();
     // Traversing this target would fail ignore decoding before returning any names.
     fs::write(outside.path().join(".gitignore"), [0xff, 0xfe]).unwrap();
-    fs::create_dir(root.path().join("private")).unwrap();
-    fs::write(root.path().join("private/secret.txt"), "needle private").unwrap();
-    host.protect_workspace_path("private".into()).unwrap();
-    fs::create_dir(root.path().join("protected-link")).unwrap();
-    host.protect_workspace_path("protected-link".into())
-        .unwrap();
-    fs::remove_dir(root.path().join("protected-link")).unwrap();
-    for name in ["out-link", ".hidden-link", "ignored-link", "protected-link"] {
+    for name in ["out-link", ".hidden-link", "ignored-link"] {
         directory_link(outside.path(), &root.path().join(name));
     }
     directory_link(
@@ -575,10 +569,6 @@ async fn glob_lists_link_nodes_without_target_access_or_traversal() {
         &root.path().join("dangling-link"),
     );
     directory_link(root.path(), &root.path().join("cycle-link"));
-    directory_link(
-        &root.path().join("private"),
-        &root.path().join("to-private"),
-    );
     fs::write(root.path().join(".gitignore"), "ignored-link\n").unwrap();
     assert!(
         host.glob(glob("**/*", 20), CancellationToken::new())
@@ -595,7 +585,7 @@ async fn glob_lists_link_nodes_without_target_access_or_traversal() {
         .unwrap();
     assert_eq!(
         output.entries,
-        ["cycle-link", "dangling-link", "out-link", "to-private"]
+        ["cycle-link", "dangling-link", "out-link"]
             .into_iter()
             .map(|path| GlobEntry {
                 path: path.into(),
@@ -610,13 +600,7 @@ async fn glob_lists_link_nodes_without_target_access_or_traversal() {
         .glob(request.clone(), CancellationToken::new())
         .await
         .unwrap();
-    assert_eq!(all.entries.len(), 7);
-    assert!(
-        !all.entries
-            .iter()
-            .any(|entry| entry.path.starts_with("protected-link")
-                || entry.path.starts_with("private"))
-    );
+    assert_eq!(all.entries.len(), 6);
     assert!(
         host.grep(grep("needle"), CancellationToken::new())
             .await
@@ -731,7 +715,7 @@ async fn traversal_budget_counts_nonmatching_entries() {
         .await
         .unwrap();
     assert!(output.entries.is_empty());
-    assert!(output.truncated);
+    assert!(!output.truncated);
 }
 
 #[cfg(unix)]
@@ -790,11 +774,12 @@ async fn normalized_resources_are_root_relative_and_allow_missing_write_destinat
         .unwrap(),
         "sub/new.txt"
     );
-    assert!(matches!(
-        host.normalize_resource("../outside".into(), CancellationToken::new())
-            .await,
-        Err(ToolError::PathOutsideRoot)
-    ));
+    let normalized_outside = host
+        .normalize_resource("../outside".into(), CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(Path::new(&normalized_outside).is_absolute());
+    assert!(normalized_outside.ends_with("/outside"));
 }
 
 #[tokio::test]

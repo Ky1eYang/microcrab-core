@@ -1,13 +1,19 @@
 //! Session-owned process policy and UI projection; Host owns execution and capture.
 mod control;
+mod launch;
+mod projection;
 #[cfg(test)]
 #[path = "process/redaction_tests.rs"]
 mod redaction_tests;
 mod registry;
 mod source;
+mod source_registry;
 pub use control::ProcessControl;
 use microcrab_host_api::ShellPosition;
-pub use registry::{OwnedProcess, ProcessId, ProcessRegistry, ScopedProcessControl};
+#[cfg(test)]
+#[allow(unused_imports)]
+pub(crate) use projection::ScopedProcessControl;
+pub use registry::ProcessRegistry;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -51,6 +51,51 @@ pub struct DisplayGraph {
     #[serde(skip)]
     active: Option<String>,
 }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct GraphMeta {
+    pub sequence: u64,
+    pub hash: String,
+    pub selected_head: Option<String>,
+    pub selection_known: bool,
+    pub legacy_content_records: u64,
+    pub projection_incomplete: bool,
+    pub high_water: u64,
+    pub unresolved_selection: bool,
+    pub scope: DisplayScope,
+    pub active: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct GraphDelta {
+    pub meta: GraphMeta,
+    pub upserted_blocks: Vec<(String, DisplayBlock, u64, Option<DisplayScope>)>,
+    pub upserted_checkpoints: Vec<(String, Option<String>)>,
+    pub upserted_attempt_parents: Vec<(String, Option<String>)>,
+    pub upserted_selection_intents: Vec<(String, serde_json::Value)>,
+    pub removed_selection_intents: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct DisplayGraphCheckpoint {
+    pub sequence: u64,
+    pub hash: String,
+    pub blocks: BTreeMap<String, DisplayBlock>,
+    pub selected_head: Option<String>,
+    pub selection_known: bool,
+    pub legacy_content_records: u64,
+    pub projection_incomplete: bool,
+    pub high_water: u64,
+    pub checkpoints: BTreeMap<String, Option<String>>,
+    pub attempt_parents: BTreeMap<String, Option<String>>,
+    pub pending_selection: Option<serde_json::Value>,
+    pub origins: BTreeMap<String, DisplayScope>,
+    pub selection_intents: BTreeMap<String, serde_json::Value>,
+    pub unresolved_selection: bool,
+    pub scope: DisplayScope,
+    pub lengths: BTreeMap<String, u64>,
+    pub active: Option<String>,
+}
+
 impl DisplayGraph {
     pub fn empty(scope: DisplayScope) -> Self {
         Self {
@@ -291,85 +336,236 @@ impl DisplayGraph {
         }
         Ok(())
     }
-    pub fn apply(&mut self, record: &ArchiveRecord) -> Result<(), Error> {
+    pub(super) fn plan_delta(
+        &self,
+        record: &ArchiveRecord,
+        hash: String,
+    ) -> Result<GraphDelta, Error> {
         self.validate(record)?;
-        if record.event["phase"] == "display_projection_unavailable" {
-            self.projection_incomplete = true;
-        }
+        let mut projection_incomplete =
+            self.projection_incomplete || (record.event["phase"] == "display_projection_unavailable");
+        let mut legacy_content_records = self.legacy_content_records;
+        let mut selected_head = self.selected_head.clone();
+        let mut selection_known = self.selection_known;
+        let mut unresolved_selection = self.unresolved_selection;
+        let mut active = self.active.clone();
+        let mut upserted_blocks = Vec::new();
+        let mut upserted_checkpoints = Vec::new();
+        let mut upserted_attempt_parents = Vec::new();
+        let mut upserted_selection_intents = Vec::new();
+        let mut removed_selection_intents = Vec::new();
+
         if record.event["phase"] == "display_graph_import" {
-            self.apply_import(&record.event)?;
+            self.plan_import(
+                &record.event,
+                &mut projection_incomplete,
+                &mut legacy_content_records,
+                &mut selected_head,
+                &mut active,
+                &mut upserted_blocks,
+            )?;
         }
         match record.event["phase"].as_str() {
             Some("selection_intent") => {
-                if self
-                    .selection_intents
-                    .insert(record.attempt_id.clone(), record.event.clone())
-                    .is_some()
-                {
-                    self.unresolved_selection = true;
+                if self.selection_intents.contains_key(&record.attempt_id) {
+                    unresolved_selection = true;
                 }
+                upserted_selection_intents
+                    .push((record.attempt_id.clone(), record.event.clone()));
             }
-            Some("selection_commit" | "selection_abort")
-                if self.selection_intents.remove(&record.attempt_id).is_none() =>
-            {
-                self.unresolved_selection = true;
+            Some("selection_commit" | "selection_abort") => {
+                if self.selection_intents.contains_key(&record.attempt_id) {
+                    removed_selection_intents.push(record.attempt_id.clone());
+                } else {
+                    unresolved_selection = true;
+                }
             }
             _ => {}
         }
-        self.pending_selection = if self.unresolved_selection || !self.selection_intents.is_empty()
-        {
-            Some(
-                serde_json::json!({"intents":self.selection_intents,"unresolved":self.unresolved_selection}),
-            )
-        } else {
-            None
-        };
         if record.event["phase"] == "started" {
-            self.attempt_parents
-                .insert(record.attempt_id.clone(), self.selected_head.clone());
-            self.active = None;
+            upserted_attempt_parents.push((record.attempt_id.clone(), selected_head.clone()));
+            active = None;
         }
         if let Some(value) = record.event.get("display_block") {
             let chunk: DisplayChunk = serde_json::from_value(value.clone())?;
-            self.lengths.insert(
-                chunk.block.block_id.clone(),
-                chunk.content_offset + chunk.content_bytes,
-            );
-            self.active = Some(chunk.block.block_id.clone());
-            self.blocks
-                .entry(chunk.block.block_id.clone())
-                .or_insert(chunk.block);
+            let id = chunk.block.block_id.clone();
+            let block = self
+                .blocks
+                .get(&id)
+                .cloned()
+                .unwrap_or(chunk.block);
+            let length = chunk.content_offset + chunk.content_bytes;
+            let origin = self.origins.get(&id).cloned();
+            active = Some(id.clone());
+            upserted_blocks.push((id, block, length, origin));
         } else if content(&record.event)?.is_some() {
-            self.legacy_content_records += 1;
-            self.active = None;
+            legacy_content_records += 1;
+            active = None;
         }
         if let Some(value) = record.event.get("display_head") {
             let transition: DisplayHeadTransition = serde_json::from_value(value.clone())?;
-            self.selected_head = transition.selected_block_id;
+            selected_head = transition.selected_block_id;
             if record.event["phase"] == "display_head_selected" {
-                self.selection_known = record.event["selected_head_known"]
+                selection_known = record.event["selected_head_known"]
                     .as_bool()
                     .unwrap_or(true);
             }
             if record.event.get("display_block").is_none() {
-                self.active = None;
+                active = None;
             }
         }
         if matches!(
             record.event["phase"].as_str(),
             Some("validated" | "invalidated")
         ) {
-            self.active = None;
+            active = None;
         }
         if record.event["phase"] == "display_checkpoint" {
             let checkpoint = record.event["checkpoint_id"]
                 .as_str()
                 .ok_or_else(|| failure("display checkpoint identity missing"))?;
             let selected = serde_json::from_value(record.event["selected_head"].clone())?;
-            self.checkpoints.insert(checkpoint.into(), selected);
+            upserted_checkpoints.push((checkpoint.into(), selected));
         }
-        self.high_water = record.sequence;
+        Ok(GraphDelta {
+            meta: GraphMeta {
+                sequence: record.sequence,
+                hash,
+                selected_head,
+                selection_known,
+                legacy_content_records,
+                projection_incomplete,
+                high_water: record.sequence,
+                unresolved_selection,
+                scope: self.scope.clone(),
+                active,
+            },
+            upserted_blocks,
+            upserted_checkpoints,
+            upserted_attempt_parents,
+            upserted_selection_intents,
+            removed_selection_intents,
+        })
+    }
+
+    pub(super) fn apply_delta(&mut self, delta: &GraphDelta) {
+        for (id, block, length, origin) in &delta.upserted_blocks {
+            self.lengths.insert(id.clone(), *length);
+            if let Some(scope) = origin {
+                self.origins.insert(id.clone(), scope.clone());
+            }
+            self.blocks.entry(id.clone()).or_insert_with(|| block.clone());
+        }
+        for (checkpoint, selected) in &delta.upserted_checkpoints {
+            self.checkpoints.insert(checkpoint.clone(), selected.clone());
+        }
+        for (attempt, parent) in &delta.upserted_attempt_parents {
+            self.attempt_parents.insert(attempt.clone(), parent.clone());
+        }
+        for (attempt, intent) in &delta.upserted_selection_intents {
+            self.selection_intents.insert(attempt.clone(), intent.clone());
+        }
+        for attempt in &delta.removed_selection_intents {
+            self.selection_intents.remove(attempt);
+        }
+        self.selected_head = delta.meta.selected_head.clone();
+        self.selection_known = delta.meta.selection_known;
+        self.legacy_content_records = delta.meta.legacy_content_records;
+        self.projection_incomplete = delta.meta.projection_incomplete;
+        self.high_water = delta.meta.high_water;
+        self.unresolved_selection = delta.meta.unresolved_selection;
+        self.active = delta.meta.active.clone();
+        self.pending_selection =
+            if self.unresolved_selection || !self.selection_intents.is_empty() {
+                Some(
+                    serde_json::json!({"intents":self.selection_intents,"unresolved":self.unresolved_selection}),
+                )
+            } else {
+                None
+            };
+    }
+
+    pub fn apply(&mut self, record: &ArchiveRecord) -> Result<(), Error> {
+        let delta = self.plan_delta(record, String::new())?;
+        self.apply_delta(&delta);
         Ok(())
+    }
+
+    pub(super) fn from_parts(
+        meta: GraphMeta,
+        blocks: Vec<(String, DisplayBlock, u64, Option<DisplayScope>)>,
+        checkpoints: BTreeMap<String, Option<String>>,
+        attempt_parents: BTreeMap<String, Option<String>>,
+        selection_intents: BTreeMap<String, serde_json::Value>,
+    ) -> Self {
+        let mut graph = Self::empty(meta.scope);
+        for (id, block, length, origin) in blocks {
+            graph.lengths.insert(id.clone(), length);
+            if let Some(scope) = origin {
+                graph.origins.insert(id.clone(), scope);
+            }
+            graph.blocks.insert(id, block);
+        }
+        graph.checkpoints = checkpoints;
+        graph.attempt_parents = attempt_parents;
+        graph.selection_intents = selection_intents;
+        graph.selected_head = meta.selected_head;
+        graph.selection_known = meta.selection_known;
+        graph.legacy_content_records = meta.legacy_content_records;
+        graph.projection_incomplete = meta.projection_incomplete;
+        graph.high_water = meta.high_water;
+        graph.unresolved_selection = meta.unresolved_selection;
+        graph.active = meta.active;
+        graph.pending_selection =
+            if graph.unresolved_selection || !graph.selection_intents.is_empty() {
+                Some(
+                    serde_json::json!({"intents":graph.selection_intents,"unresolved":graph.unresolved_selection}),
+                )
+            } else {
+                None
+            };
+        graph
+    }
+    #[allow(dead_code)]
+    pub(super) fn checkpoint(&self, hash: String) -> DisplayGraphCheckpoint {
+        DisplayGraphCheckpoint {
+            sequence: self.high_water,
+            hash,
+            blocks: self.blocks.clone(),
+            selected_head: self.selected_head.clone(),
+            selection_known: self.selection_known,
+            legacy_content_records: self.legacy_content_records,
+            projection_incomplete: self.projection_incomplete,
+            high_water: self.high_water,
+            checkpoints: self.checkpoints.clone(),
+            attempt_parents: self.attempt_parents.clone(),
+            pending_selection: self.pending_selection.clone(),
+            origins: self.origins.clone(),
+            selection_intents: self.selection_intents.clone(),
+            unresolved_selection: self.unresolved_selection,
+            scope: self.scope.clone(),
+            lengths: self.lengths.clone(),
+            active: self.active.clone(),
+        }
+    }
+    pub(super) fn from_checkpoint(cp: DisplayGraphCheckpoint) -> Self {
+        Self {
+            blocks: cp.blocks,
+            selected_head: cp.selected_head,
+            selection_known: cp.selection_known,
+            legacy_content_records: cp.legacy_content_records,
+            projection_incomplete: cp.projection_incomplete,
+            high_water: cp.high_water,
+            checkpoints: cp.checkpoints,
+            attempt_parents: cp.attempt_parents,
+            pending_selection: cp.pending_selection,
+            origins: cp.origins,
+            selection_intents: cp.selection_intents,
+            unresolved_selection: cp.unresolved_selection,
+            scope: cp.scope,
+            lengths: cp.lengths,
+            active: cp.active,
+        }
     }
 }
 fn content(event: &serde_json::Value) -> Result<Option<(String, String, u64)>, Error> {

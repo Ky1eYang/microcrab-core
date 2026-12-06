@@ -550,6 +550,80 @@ async fn settlement_cas(directory: Arc<dyn Directory>) {
     );
     directory.close().await.unwrap();
 }
+#[cfg(any(feature = "storage-file", feature = "storage-sqlite"))]
+fn oversized_settlement() -> OperationSettlement {
+    let mut next = settlement(None);
+    next.session.title = "界".repeat(1000);
+    next.operation.result = Some(serde_json::json!({"text": "result 🦀".repeat(4096)}));
+    next
+}
+
+#[cfg(feature = "storage-file")]
+#[tokio::test]
+async fn file_directory_preserves_atomic_settlement_across_legacy_wal_and_torn_tail() {
+    let root = root();
+    let directory = FileDirectory::open(&root).await.unwrap();
+    directory.create(session()).await.unwrap();
+    directory.close().await.unwrap();
+    let wal = root.join("directory.wal");
+    crate::wal::append_frame(&wal, &serde_json::json!({"Operation": receipt()})).unwrap();
+    let committed = std::fs::metadata(&wal).unwrap().len();
+    let directory = FileDirectory::open_with_frame_bytes(&root, 4096).await.unwrap();
+    let next = oversized_settlement();
+    directory.settle_operation("owner-1", next.clone()).await.unwrap();
+    directory.close().await.unwrap();
+    let bytes = std::fs::read(&wal).unwrap();
+    assert_eq!(&bytes[committed as usize..][..8], crate::record_frames::MAGIC);
+    std::fs::write(&wal, &bytes[..bytes.len() - 1]).unwrap();
+    let directory = FileDirectory::open_with_frame_bytes(&root, 1024).await.unwrap();
+    unchanged(&directory).await;
+    assert_eq!(std::fs::metadata(&wal).unwrap().len(), committed);
+    directory.settle_operation("owner-1", next.clone()).await.unwrap();
+    directory.close().await.unwrap();
+    let directory = FileDirectory::open(&root).await.unwrap();
+    assert_eq!(directory.get("owner-1", "session-1").await.unwrap(), Some(next.session));
+    assert_eq!(directory.get_operation("owner-1", "operation-1").await.unwrap(), Some(next.operation));
+    directory.close().await.unwrap();
+    let mut corrupt = bytes;
+    corrupt[committed as usize + 64] ^= 1;
+    std::fs::write(&wal, &corrupt).unwrap();
+    assert!(FileDirectory::open(&root).await.is_err());
+    assert_eq!(std::fs::read(&wal).unwrap(), corrupt);
+}
+
+#[cfg(feature = "storage-sqlite")]
+#[tokio::test]
+async fn sqlite_directory_fragments_settlement_and_reopens_under_lower_cap() {
+    let database = root().join("storage.sqlite");
+    let directory = SqliteDirectory::open(&database).await.unwrap();
+    directory.create(session()).await.unwrap();
+    directory.create_operation(receipt()).await.unwrap();
+    directory.close().await.unwrap();
+    let directory = SqliteDirectory::open_with_frame_bytes(&database, 2048).await.unwrap();
+    let next = oversized_settlement();
+    let inspector = rusqlite::Connection::open(&database).unwrap();
+    inspector.execute("UPDATE directory_operations SET revision=7 WHERE id='operation-1'", []).unwrap();
+    assert!(directory.settle_operation("owner-1", next.clone()).await.is_err());
+    unchanged(&directory).await;
+    for table in ["directory_session_fragments", "directory_operation_fragments"] {
+        let count: i64 = inspector.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row.get(0)).unwrap();
+        assert_eq!(count, 0);
+    }
+    inspector.execute("UPDATE directory_operations SET revision=0 WHERE id='operation-1'", []).unwrap();
+    directory.settle_operation("owner-1", next.clone()).await.unwrap();
+    directory.close().await.unwrap();
+    for table in ["directory_session_fragments", "directory_operation_fragments"] {
+        let (count, max): (i64, i64) = inspector.query_row(&format!("SELECT count(*), max(length(body)) FROM {table}"), [], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
+        assert!(count > 1, "{table}");
+        assert!(max <= 2048, "{table}");
+    }
+    let directory = SqliteDirectory::open_with_frame_bytes(&database, 1024).await.unwrap();
+    assert_eq!(directory.get("owner-1", "session-1").await.unwrap(), Some(next.session));
+    assert_eq!(directory.get_operation("owner-1", "operation-1").await.unwrap(), Some(next.operation));
+    assert!(directory.get_operation("owner-2", "operation-1").await.unwrap().is_none());
+    directory.close().await.unwrap();
+}
+
 #[cfg(feature = "storage-file")]
 #[tokio::test]
 async fn file_settlement_atomically_updates_both_records_and_rejects_stale_cas() {
@@ -609,6 +683,7 @@ fn recover(epoch: u64, label: &str) -> microcrab_session::Recover {
 async fn settlement_head_fence(
     directory: Arc<dyn Directory>,
     journal: crate::history::CreatorJournal,
+    frame_witness: impl FnOnce(),
 ) {
     use microcrab_session::Journal;
     directory.create(session()).await.unwrap();
@@ -618,6 +693,7 @@ async fn settlement_head_fence(
     journal.commit(recover(1, "second")).await.unwrap();
     let selected = journal.cursor().await.unwrap();
     assert_ne!(stale, selected);
+    frame_witness();
     assert!(
         directory
             .settle_operation("owner-1", settlement(Some(stale)))
@@ -653,7 +729,17 @@ async fn file_settlement_fences_actual_acknowledged_creator_history() {
     .await
     .unwrap()
     .0;
-    settlement_head_fence(Arc::new(directory), journal).await;
+    let manifest = session_dir.join("journal/manifest.json");
+    settlement_head_fence(Arc::new(directory), journal, move || {
+        let plain = std::fs::read(&manifest).unwrap();
+        let mut physical = Vec::new();
+        for (header, bytes) in crate::record_frames::frames(&plain, 96) {
+            physical.extend_from_slice(&header);
+            physical.extend_from_slice(bytes);
+        }
+        assert!(physical.len() > plain.len());
+        std::fs::write(&manifest, physical).unwrap();
+    }).await;
 }
 #[cfg(feature = "storage-sqlite")]
 #[tokio::test]
@@ -664,7 +750,22 @@ async fn sqlite_settlement_fences_actual_acknowledged_creator_history_in_same_da
         .await
         .unwrap()
         .0;
-    settlement_head_fence(Arc::new(directory), journal).await;
+    settlement_head_fence(Arc::new(directory), journal, move || {
+        let connection = rusqlite::Connection::open(database).unwrap();
+        let bytes: Vec<u8> = connection.query_row(
+            "SELECT cursor FROM journal_heads WHERE session_id='session-1'", [], |row| row.get(0),
+        ).unwrap();
+        let mut descriptor = crate::record_frames::MAGIC.to_vec();
+        descriptor.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+        for (ordinal, (header, payload)) in crate::record_frames::frames(&bytes, 96).enumerate() {
+            let frame = [&header[..], payload].concat();
+            connection.execute(
+                "INSERT INTO journal_record_fragments(session_id,kind,record_id,ordinal,body) VALUES('session-1','cursor','',?1,?2)",
+                rusqlite::params![ordinal as i64,frame],
+            ).unwrap();
+        }
+        connection.execute("UPDATE journal_heads SET cursor=?1 WHERE session_id='session-1'", [descriptor]).unwrap();
+    }).await;
 }
 #[cfg(feature = "storage-sqlite")]
 #[tokio::test]

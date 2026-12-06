@@ -132,7 +132,7 @@ async fn replay_legacy_external_requires_exact_unbound_admission_and_stays_read_
     assert!(
         !cold
             .inner
-            .communication_loaded
+            .communication.loaded
             .load(std::sync::atomic::Ordering::Acquire)
     );
     assert_eq!(cold.state().communication.unwrap().inbox, prior);
@@ -274,7 +274,7 @@ async fn authenticated_dialogue_replays_exactly_and_observes_only_its_incarnatio
 
     // Simulate acknowledged consumption before restart; the alias is permanent.
     {
-        let _guard = session.inner.communication_transaction.lock().await;
+        let _guard = session.inner.communication.transaction.lock().await;
         session
             .inner
             .acknowledge_carrier_run_locked(&["exact".into()])
@@ -317,7 +317,7 @@ async fn authenticated_dialogue_replays_exactly_and_observes_only_its_incarnatio
 }
 
 #[tokio::test]
-async fn full_inbox_rejects_append_without_replacing_accepted_receipts() {
+async fn external_inbox_crosses_old_limits_without_replacing_accepted_receipts() {
     let session = builder().build().unwrap();
     session.inner.inbox.state.lock().unwrap().paused = true;
     session
@@ -333,14 +333,16 @@ async fn full_inbox_rejects_append_without_replacing_accepted_receipts() {
             .unwrap();
     }
     let before = session.state().communication.unwrap().inbox;
-    assert!(
-        session
-            .enqueue_external("overflow".into(), "speaker".into(), "body".into())
-            .await
-            .is_err()
-    );
-    assert_eq!(session.state().communication.unwrap().inbox, before);
-    assert_eq!(session.delivery_receipt("overflow").await.unwrap(), None);
+    let body = "安\"".repeat(40 * 1024);
+    let receipt = session
+        .enqueue_external("large".into(), "speaker".into(), body.clone())
+        .await
+        .unwrap();
+    let after = session.state().communication.unwrap().inbox;
+    assert_eq!(&after.pending[..128], &before.pending);
+    assert_eq!(&after.receipts[..128], &before.receipts);
+    assert_eq!(after.pending[128].body, body);
+    assert_eq!(session.delivery_receipt("large").await.unwrap(), Some(receipt));
 }
 
 #[tokio::test]
@@ -348,7 +350,7 @@ async fn initial_catalog_is_fixed_by_lineage_and_return_interaction() {
     let root = builder().build().unwrap();
     let root_tools = root.inner.context_snapshot().unwrap().tools;
     assert!(root_tools.iter().any(|tool| tool.name == "send_message"));
-    assert!(!root_tools.iter().any(|tool| tool.name == "escalate"));
+    assert!(!root_tools.iter().any(|tool| tool.name == "report"));
     let child = builder()
         .agent(modes())
         .kind(crate::SessionKind::Delegated)
@@ -357,7 +359,7 @@ async fn initial_catalog_is_fixed_by_lineage_and_return_interaction() {
     root.inner.bind_child_communication(&child).unwrap();
     let child_tools = child.inner.context_snapshot().unwrap().tools;
     assert!(child_tools.iter().any(|tool| tool.name == "send_message"));
-    assert!(child_tools.iter().any(|tool| tool.name == "escalate"));
+    assert!(child_tools.iter().any(|tool| tool.name == "report"));
     assert!(!child_tools.iter().any(|tool| tool.name == "delegate"));
     let returning = builder()
         .agent(modes())
@@ -369,7 +371,7 @@ async fn initial_catalog_is_fixed_by_lineage_and_return_interaction() {
     assert!(
         !tools
             .iter()
-            .any(|tool| matches!(tool.name.as_str(), "send_message" | "escalate" | "delegate"))
+            .any(|tool| matches!(tool.name.as_str(), "send_message" | "report" | "delegate"))
     );
     assert_eq!(root.inner.context_snapshot().unwrap().tools, root_tools);
 }

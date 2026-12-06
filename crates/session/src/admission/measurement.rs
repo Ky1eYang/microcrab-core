@@ -1,17 +1,15 @@
-//! Bounded serde measurement shared across content owners, without a payload copy.
+//! Count encoded bytes without allocating a serialized copy.
 use crate::{Error, LimitKind};
 use serde::Serialize;
 
 pub(super) fn serialized_size<T: Serialize + ?Sized>(
     value: &T,
-    kind: LimitKind,
-    budget: usize,
+    budget: Option<(LimitKind, usize)>,
 ) -> Result<usize, Error> {
     struct Writer {
         used: usize,
-        budget: usize,
+        budget: Option<(LimitKind, usize)>,
         rejected: Option<Error>,
-        kind: LimitKind,
     }
     impl std::io::Write for Writer {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -22,7 +20,9 @@ pub(super) fn serialized_size<T: Serialize + ?Sized>(
                 ));
                 return Err(std::io::Error::other("content byte count overflow"));
             };
-            if let Err(error) = crate::budget::check(self.kind, required, self.budget) {
+            if let Some((kind, budget)) = self.budget
+                && let Err(error) = crate::budget::check(kind, required, budget)
+            {
                 self.rejected = Some(error);
                 return Err(std::io::Error::other("content byte budget"));
             }
@@ -37,7 +37,6 @@ pub(super) fn serialized_size<T: Serialize + ?Sized>(
         used: 0,
         budget,
         rejected: None,
-        kind,
     };
     if let Err(error) = serde_json::to_writer(&mut writer, value) {
         return Err(writer.rejected.unwrap_or(Error::Json(error)));
@@ -66,21 +65,21 @@ mod tests {
     #[test]
     fn bounded_measurement_stops_at_rejection_without_claiming_pre_effects() {
         let visited = Cell::new(0);
-        let error = serialized_size(&Counted(&visited), LimitKind::InboxBytes, 32).unwrap_err();
+        let error = serialized_size(&Counted(&visited), Some((LimitKind::StateDeliveryBytes, 32))).unwrap_err();
         assert!(visited.get() < 1000);
         let Error::Limit(limit) = error else {
             panic!("expected typed limit")
         };
-        assert_eq!(limit.kind, LimitKind::InboxBytes);
+        assert_eq!(limit.kind, LimitKind::StateDeliveryBytes);
         assert!(!limit.is_pre_effect());
         assert!(limit.required_bytes.unwrap() > 32);
         assert_eq!(limit.budget_bytes, Some(32));
         let value = serde_json::json!({"text": "你好"});
         let exact = serde_json::to_vec(&value).unwrap().len();
         assert_eq!(
-            serialized_size(&value, LimitKind::InputBytes, exact).unwrap(),
+            serialized_size(&value, Some((LimitKind::CustomVariableBytes, exact))).unwrap(),
             exact
         );
-        assert!(serialized_size(&value, LimitKind::InputBytes, exact - 1).is_err());
+        assert!(serialized_size(&value, Some((LimitKind::CustomVariableBytes, exact - 1))).is_err());
     }
 }

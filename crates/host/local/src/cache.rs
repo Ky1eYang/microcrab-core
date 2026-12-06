@@ -1,22 +1,21 @@
 //! Stateless bounded content evidence for one guest-selected controlled-write path.
-use microcrab_host_api::{CachePointRequest, FileCachePoint, MAX_CACHE_POINT_BYTES, ToolError};
+use microcrab_host_api::{CachePointRequest, FileCachePoint, ToolError};
 use sha2::{Digest, Sha256};
 use std::{fs, io::Read, path::Path};
 use tokio_util::sync::CancellationToken;
 
 pub(crate) fn capture(
     root: &Path,
-    protected: &crate::paths::Policy,
     request: CachePointRequest,
     token: &CancellationToken,
 ) -> Result<FileCachePoint, ToolError> {
     crate::paths::cancelled(token)?;
-    if request.max_bytes == 0 || request.max_bytes > MAX_CACHE_POINT_BYTES {
+    if request.max_bytes == 0 {
         return Err(ToolError::invalid_request(
-            "cache point byte budget is out of bounds",
+            "cache point byte budget must be positive",
         ));
     }
-    let path = crate::paths::admit(root, &request.path, protected)?;
+    let path = crate::paths::admit(root, &request.path)?;
     let relative = crate::paths::returned(root, &path);
     if relative.as_os_str().is_empty() {
         return Err(ToolError::invalid_request(
@@ -24,7 +23,7 @@ pub(crate) fn capture(
         ));
     }
     let normalized = crate::paths::returned_text(root, &path)?;
-    if !microcrab_host_api::is_normalized_file_path(&normalized, protected.unrestricted) {
+    if !microcrab_host_api::is_normalized_file_path(&normalized, true) {
         return Err(ToolError::invalid_request("invalid Host cache point path"));
     }
     let mut file = match crate::workspace::open_regular(&path) {
@@ -32,7 +31,7 @@ pub(crate) fn capture(
         Err(ToolError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
             // Do not infer missing from a failed read or swallow permission errors.
             // Re-admit ancestors before publishing this absence observation.
-            crate::paths::admit(root, &request.path, protected)?;
+            crate::paths::admit(root, &request.path)?;
             match fs::symlink_metadata(&path) {
                 Ok(_) => return Err(ToolError::FileConflict),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}

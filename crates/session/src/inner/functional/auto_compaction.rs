@@ -9,7 +9,7 @@ impl SessionInner {
         self.ensure_open()?;
         let _operation = self.reserve_model().await?;
         let continuation = self
-            .continuation
+            .navigation.continuation
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
@@ -36,10 +36,14 @@ impl SessionInner {
             .clone();
         let before = context.baseline_generation();
         context.clear_auto_compaction_attempt();
+        let output_tokens = self
+            .resolve_output_tokens(self.state().limits.max_output_tokens)
+            .await?;
         self.auto_compact_settled(
             &mut context,
             continuation.clone(),
             continuation.is_none(),
+            output_tokens,
             &token,
         )
         .await?;
@@ -47,7 +51,7 @@ impl SessionInner {
         if changed && continuation.is_none() {
             // This command replaces a settled inter-Turn baseline without a new
             // epoch. Keep the new certified baseline eligible for the next input.
-            self.persist_inter_turn(&context).await?;
+            self.persist_inter_turn(&context, false).await?;
         }
         Ok(changed)
     }
@@ -57,6 +61,7 @@ impl SessionInner {
         context: &mut Context,
         continuation: Option<RoundContinuation>,
         final_round: bool,
+        output_tokens: u32,
         cancellation: &CancellationToken,
     ) -> Result<(), Error> {
         let configured = self
@@ -70,7 +75,7 @@ impl SessionInner {
         if !policy.enabled || context.pending_epoch() {
             return Ok(());
         }
-        let issued = context.content(self.state().limits.max_output_tokens)?;
+        let issued = context.content(output_tokens)?;
         let Some(estimate) =
             context.estimate_tokens(estimator.as_ref(), issued.max_output_tokens)?
         else {

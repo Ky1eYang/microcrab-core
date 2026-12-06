@@ -59,9 +59,68 @@ fn check_links(file: &File) -> Result<(), ToolError> {
 }
 
 pub(crate) fn open_regular(path: &Path) -> Result<File, ToolError> {
-    regular(&fs::symlink_metadata(path)?)?;
+    open_regular_with_options(
+        path,
+        microcrab_host_api::filesystem::OpenOptions {
+            read: true,
+            ..Default::default()
+        },
+    )
+}
+
+pub(crate) fn open_regular_with_options(
+    path: &Path,
+    flags: microcrab_host_api::filesystem::OpenOptions,
+) -> Result<File, ToolError> {
+    if !flags.read && !flags.write {
+        return Err(ToolError::invalid_request(
+            "file open requires read and/or write flag",
+        ));
+    }
+    if !flags.write && (flags.create || flags.truncate || flags.append || flags.exclusive) {
+        return Err(ToolError::invalid_request(
+            "create/truncate/append/exclusive require write access",
+        ));
+    }
+    if flags.exclusive && !flags.create {
+        return Err(ToolError::invalid_request(
+            "exclusive file open requires create flag",
+        ));
+    }
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if flags.exclusive {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "destination file already exists",
+                )
+                .into());
+            }
+            regular(&metadata)?;
+            #[cfg(windows)]
+            if flags.write && metadata.permissions().readonly() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "destination is read-only",
+                )
+                .into());
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if !flags.create {
+                return Err(error.into());
+            }
+        }
+        Err(error) => return Err(error.into()),
+    }
     let mut options = OpenOptions::new();
-    options.read(true);
+    options
+        .read(flags.read)
+        .write(flags.write)
+        .create(flags.create)
+        .truncate(flags.truncate)
+        .append(flags.append)
+        .create_new(flags.exclusive);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;

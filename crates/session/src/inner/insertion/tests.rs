@@ -164,17 +164,17 @@ async fn framework_continue_survives_confirmation_and_starts_one_round() {
 }
 
 #[test]
-fn inbox_budgets_coalescing_and_snapshot_ack_are_independent() {
+fn inbox_user_entries_coalescing_and_snapshot_ack_are_independent() {
     let mut inbox = InboxState::default();
     for _ in 0..128 {
         inbox.enqueue("kept".into(), true).unwrap();
     }
-    assert!(inbox.enqueue("overflow".into(), true).is_err());
+    inbox.enqueue("another".into(), true).unwrap();
     assert_eq!(
         inbox.next_turn().unwrap().input().unwrap(),
         crate::SessionInput::text("kept")
     );
-    // Framework capacity is separate from a completely full user budget.
+    // Framework coalescing is independent of the queued user entries.
     inbox.active = true;
     inbox.post(notice(StateDelivery::Continue, 1)).unwrap();
     let snapshot = inbox.step(true, false);
@@ -255,6 +255,7 @@ struct BufferedTool(Mutex<Option<crate::runtime::execution::OutputWriter>>);
 impl crate::runtime::tool::Tool for BufferedTool {
     fn definition(&self) -> microcrab_protocol::ToolDefinition {
         microcrab_protocol::ToolDefinition {
+            attachment_types: Vec::new(),
             name: "background".into(),
             description: "background".into(),
             parameters: serde_json::json!({"type":"object"}),

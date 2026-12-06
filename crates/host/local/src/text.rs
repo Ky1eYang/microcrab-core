@@ -12,34 +12,27 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-pub(crate) const HARD_BYTES: usize = 64 * 1024 * 1024;
 const PAGE_BYTES: usize = 1024 * 1024;
 
 pub(crate) fn read_text(
     root: &Path,
-    protected: &crate::paths::Policy,
     request: ReadRequest,
     token: &CancellationToken,
 ) -> Result<ReadOutput, ToolError> {
     cancelled(token)?;
     if request.offset_line == 0
         || request.max_lines == 0
-        || request.max_lines > 100_000
         || request.max_bytes == 0
         || request.max_bytes > PAGE_BYTES
     {
         return Err(ToolError::invalid_request(
-            "read requires a one-based offset and bounded positive line/byte budgets",
+            "read requires a one-based offset and positive line/page-byte budgets (<= 1 MiB)",
         ));
     }
-    let path = crate::paths::admit(root, &request.path, protected)?;
+    let path = crate::paths::admit(root, &request.path)?;
     let mut file = open_regular(&path)?;
-    if file.metadata()?.len() > HARD_BYTES as u64 {
-        return Err(ToolError::FileLimit);
-    }
     let mut hash = Sha256::new();
     let mut buffer = [0u8; 8192];
-    let mut total = 0usize;
     let mut line = 1usize;
     let mut returned = 0usize;
     let mut content = Vec::new();
@@ -50,10 +43,6 @@ pub(crate) fn read_text(
         let count = file.read(&mut buffer)?;
         if count == 0 {
             break;
-        }
-        total += count;
-        if total > HARD_BYTES {
-            return Err(ToolError::FileLimit);
         }
         hash.update(&buffer[..count]);
         for &byte in &buffer[..count] {
@@ -95,21 +84,13 @@ pub(crate) fn read_text(
 
 fn hash_file(path: &Path, token: &CancellationToken) -> Result<String, ToolError> {
     let mut file = open_regular(path)?;
-    if file.metadata()?.len() > HARD_BYTES as u64 {
-        return Err(ToolError::FileLimit);
-    }
     let mut hash = Sha256::new();
-    let mut used = 0usize;
     let mut buffer = [0u8; 8192];
     loop {
         cancelled(token)?;
         let count = file.read(&mut buffer)?;
         if count == 0 {
             break;
-        }
-        used += count;
-        if used > HARD_BYTES {
-            return Err(ToolError::FileLimit);
         }
         hash.update(&buffer[..count]);
     }
@@ -141,14 +122,10 @@ fn check(
 
 pub(crate) fn write(
     root: &Path,
-    protected: &crate::paths::Policy,
     request: WriteRequest,
     token: &CancellationToken,
 ) -> Result<WriteOutput, ToolError> {
     cancelled(token)?;
-    if request.content.len() > HARD_BYTES {
-        return Err(ToolError::FileLimit);
-    }
     if let WritePrecondition::Version(version) = &request.precondition
         && (version.len() != 64
             || !version
@@ -159,7 +136,7 @@ pub(crate) fn write(
             "expected version must be a lowercase SHA-256 digest",
         ));
     }
-    let path = crate::paths::admit(root, &request.path, protected)?;
+    let path = crate::paths::admit(root, &request.path)?;
     let permissions = check(&path, &request.precondition, token)?;
     #[cfg(windows)]
     if permissions.as_ref().is_some_and(fs::Permissions::readonly) {
@@ -185,7 +162,7 @@ pub(crate) fn write(
     }
     staged.as_file().sync_all()?;
     // Recheck after staging; per-path serialization covers all clones of this Host.
-    if crate::paths::admit(root, &request.path, protected)? != path {
+    if crate::paths::admit(root, &request.path)? != path {
         return Err(ToolError::PathOutsideRoot);
     }
     check(&path, &request.precondition, token)?;

@@ -20,7 +20,12 @@ fn event() -> BridgeDiagnostic {
 async fn diagnostic_frames_are_route_fenced_safe_and_bounded() {
     let host = RemoteHost::new(descriptor()).unwrap();
     let _receiver = ready(&host, 1).await;
-    let diagnostic = event();
+    let diagnostic = BridgeDiagnostic {
+        method: Some("net_read".into()),
+        phase: BridgeDiagnosticPhase::CancelReceived,
+        error_code: None,
+        ..event()
+    };
     let encoded = serde_json::to_value(HostFrame::Diagnostic {
         event: diagnostic.clone(),
     })

@@ -8,6 +8,7 @@ use crate::runtime::messaging::AgentPeer;
 use crate::state::communication::{
     ConversationIdentity, Correspondent, CorrespondentRelation, SessionInteraction,
 };
+use crate::utils::lock::{read_unpoisoned, write_unpoisoned};
 
 #[async_trait::async_trait]
 impl AgentPeer for SessionInner {
@@ -18,12 +19,12 @@ impl AgentPeer for SessionInner {
     ) -> Result<crate::state::communication::inbox::QueuedReceipt, Error> {
         self.send_message_owned(arguments, invocation).await
     }
-    async fn escalate(
+    async fn report(
         &self,
         arguments: Value,
         invocation: crate::runtime::tool::ToolContext,
     ) -> Result<crate::state::communication::inbox::QueuedReceipt, Error> {
-        self.escalate_owned(arguments, invocation).await
+        self.report_owned(arguments, invocation).await
     }
     async fn enqueue_authenticated(
         &self,
@@ -55,10 +56,7 @@ impl SessionInner {
     pub(crate) fn communication_directory(
         &self,
     ) -> Arc<crate::runtime::messaging::LineageDirectory> {
-        self.directory
-            .read()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone()
+        read_unpoisoned(&self.communication.directory).clone()
     }
     pub(super) fn configure_unstarted_conversation_tools(
         &self,
@@ -152,7 +150,7 @@ impl SessionInner {
     pub(crate) fn owned_child_by_id(&self, id: &str) -> Result<crate::Session, Error> {
         self.ensure_open()?;
         let children = self
-            .delegated_children
+            .delegation.children
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let child = children
@@ -196,11 +194,7 @@ impl SessionInner {
                 .inner
                 .state
                 .update(|snapshot| snapshot.communication = None);
-            *child
-                .inner
-                .directory
-                .write()
-                .unwrap_or_else(|error| error.into_inner()) =
+            *write_unpoisoned(&child.inner.communication.directory) =
                 Arc::new(crate::runtime::messaging::LineageDirectory::default());
             return Ok(());
         };
@@ -246,11 +240,7 @@ impl SessionInner {
         let peer: std::sync::Weak<dyn AgentPeer> = child.inner.self_weak.clone();
         self.communication_directory().register(peer)?;
         let peer: std::sync::Weak<dyn AgentPeer> = self.self_weak.clone();
-        *child
-            .inner
-            .directory
-            .write()
-            .unwrap_or_else(|error| error.into_inner()) = self.communication_directory();
+        *write_unpoisoned(&child.inner.communication.directory) = self.communication_directory();
         child.inner.communication_directory().register(peer)?;
         self.state
             .update(|snapshot| snapshot.communication = Some(parent));
@@ -259,7 +249,7 @@ impl SessionInner {
     pub(super) fn remove_child_communication(&self, child_id: &str) {
         // Accepted carriers retain their own authenticated disclosure witness.
         let child = self
-            .delegated_children
+            .delegation.children
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .get(child_id)
@@ -289,19 +279,16 @@ impl SessionInner {
             });
         }
         // An already-owned durable append settles before close can release storage.
-        let _transaction = self.communication_transaction.lock().await;
+        let _transaction = self.communication.transaction.lock().await;
     }
     pub(super) fn reset_communication_endpoints(&self) -> Result<(), Error> {
-        self.communication_loaded.store(false, Ordering::Release);
+        self.communication.loaded.store(false, Ordering::Release);
         self.state.clear_active_correspondents();
         if let Some(identity) = self.communication_identity() {
             self.communication_directory()
                 .unregister(&identity.agent_id);
         }
-        *self
-            .directory
-            .write()
-            .unwrap_or_else(|error| error.into_inner()) =
+        *write_unpoisoned(&self.communication.directory) =
             Arc::new(crate::runtime::messaging::LineageDirectory::default());
         self.register_communication_self()
     }

@@ -185,8 +185,8 @@ fn raw_sse_detail_counts_json_escapes_toward_aggregate_response_budget() {
             .unwrap();
     }
     let head = head.unwrap();
-    let error = query_selected(directory.path(), &selector(), Some(&head), None).unwrap_err();
-    assert!(error.to_string().contains("audit response budget exceeded"));
+    let full = query_selected(directory.path(), &selector(), Some(&head), None).unwrap();
+    assert_eq!(full.attempts.len(), 3);
     let exact = AuditQuery {
         request_hash: Some(head.clone()),
         ..selector()

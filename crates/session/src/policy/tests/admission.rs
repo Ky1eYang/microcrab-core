@@ -53,7 +53,7 @@ pub(super) fn invocation() -> ToolContext {
     reserve(&mut context);
     context
 }
-fn reserve(context: &mut ToolContext) {
+pub(super) fn reserve(context: &mut ToolContext) {
     let mut row = crate::runtime::execution::ExecutionSnapshot::new(
         context.session_id.clone(),
         context.call_id.clone(),
@@ -157,6 +157,7 @@ impl SessionPermission for BatchAsk {
         Ok(AskReply {
             action: Action::Allow,
             reason: "whole invocation".into(),
+            user_reason: None,
         })
     }
 }

@@ -72,6 +72,7 @@ impl SessionInner {
     /// `select_mode_now` can publish outside the turn operation latch. Its
     /// existing mode guard keeps selected State and applied policy coherent.
     /// A regular active turn does not itself exclude a current-list read.
+    #[expect(clippy::type_complexity)]
     fn permission_list_position(
         &self,
     ) -> Result<
@@ -86,7 +87,7 @@ impl SessionInner {
         self.ensure_open()
             .map_err(|_| PermissionListError::Unavailable)?;
         let mode = self
-            .configured_mode
+            .mode_config.configured_mode
             .try_lock()
             .map_err(|error| match error {
                 std::sync::TryLockError::WouldBlock => PermissionListError::Busy,
@@ -240,7 +241,7 @@ impl SessionInner {
         if let Some(owner) = &self.model_admission {
             registry.validate_model_owner(owner.as_ref())?;
         }
-        let mut configured = self.pending_tools.lock().unwrap_or_else(|e| e.into_inner());
+        let mut configured = self.mode_config.pending_tools.lock().unwrap_or_else(|e| e.into_inner());
         let generation = configured
             .as_ref()
             .map_or(Some(1), |(generation, _)| generation.checked_add(1))
@@ -351,12 +352,12 @@ impl SessionInner {
     /// Late completions serialize behind active turns. A weak observer cannot keep
     /// the Session alive; close cancels waits but never drops an in-flight commit.
     pub(super) fn start_task_persistence(&self) {
-        if self.task_persistence_started.swap(true, Ordering::SeqCst) {
+        if self.navigation.task_persistence_started.swap(true, Ordering::SeqCst) {
             return;
         }
         let mut changed = self.state.executions().subscribe();
         let weak = self.self_weak.clone();
-        let cancellation = self.task_persistence_cancel.clone();
+        let cancellation = self.navigation.task_persistence_cancel.clone();
         tokio::spawn(async move {
             loop {
                 tokio::select! { biased; _ = cancellation.cancelled() => return, update = changed.changed() => if update.is_err() { return; } }
@@ -374,7 +375,7 @@ impl SessionInner {
                 }
                 // Consume coalesced notifications after admission has settled.
                 let generation = *changed.borrow_and_update();
-                if generation <= inner.task_persisted_generation.load(Ordering::SeqCst) {
+                if generation <= inner.navigation.task_persisted_generation.load(Ordering::SeqCst) {
                     continue;
                 }
                 let context = inner
@@ -383,7 +384,7 @@ impl SessionInner {
                     .unwrap_or_else(|error| error.into_inner())
                     .clone();
                 let continuation = inner
-                    .continuation
+                    .navigation.continuation
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
                     .clone();

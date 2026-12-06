@@ -12,12 +12,11 @@ use std::{
 
 // Never reuse a handle in another RemoteHost, including after its owner is dropped.
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-// Match LocalHost's primitive resource handle budget without adding configuration.
-const MAX_HANDLES: usize = 256;
 
 #[derive(Default)]
 pub(crate) struct Files {
     entries: Mutex<HashMap<HandleId, File>>,
+    remote: Mutex<HashMap<HandleId, OpContext>>,
 }
 struct File {
     bytes: Bytes,
@@ -35,12 +34,6 @@ impl Files {
     pub(crate) fn insert(&self, bytes: Bytes, owner: OpContext) -> Result<FileHandle, HostError> {
         owner.check()?;
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        if entries.len() >= MAX_HANDLES {
-            return Err(HostError::known(
-                ErrorCategory::Io,
-                "primitive file handle limit exceeded",
-            ));
-        }
         let id = NEXT_ID
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .map_err(|_| HostError::known(ErrorCategory::Io, "primitive resource IDs exhausted"))?;
@@ -88,6 +81,62 @@ impl Files {
         }
         entries.remove(&handle.0);
         Ok(())
+    }
+
+    pub(crate) fn register_remote(&self, handle: FileHandle, owner: OpContext) -> Result<(), HostError> {
+        owner.check()?;
+        let mut remote = self.remote.lock().unwrap_or_else(|e| e.into_inner());
+        remote.insert(handle.0, owner);
+        Ok(())
+    }
+
+    pub(crate) fn has_remote(&self, handle: FileHandle) -> bool {
+        self.remote
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&handle.0)
+    }
+
+    pub(crate) fn check_remote(&self, ctx: &OpContext, handle: FileHandle) -> Result<(), HostError> {
+        ctx.check()?;
+        let remote = self.remote.lock().unwrap_or_else(|e| e.into_inner());
+        let owner = remote
+            .get(&handle.0)
+            .ok_or_else(|| HostError::known(ErrorCategory::NotFound, "closed file handle"))?;
+        if owner.principal != ctx.principal {
+            return Err(foreign());
+        }
+        owner.check()?;
+        Ok(())
+    }
+
+    pub(crate) fn check_remote_principal(
+        &self,
+        ctx: &OpContext,
+        handle: FileHandle,
+    ) -> Result<(), HostError> {
+        let remote = self.remote.lock().unwrap_or_else(|e| e.into_inner());
+        let owner = remote
+            .get(&handle.0)
+            .ok_or_else(|| HostError::known(ErrorCategory::NotFound, "closed file handle"))?;
+        if owner.principal != ctx.principal {
+            return Err(foreign());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn remove_remote(&self, handle: FileHandle) {
+        self.remote
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&handle.0);
+    }
+
+    pub(crate) fn clear_remote(&self) {
+        self.remote
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 }
 
@@ -185,27 +234,18 @@ mod tests {
     }
 
     #[test]
-    fn handle_quota_is_reclaimed_only_by_exact_owned_close() {
+    fn handles_allocate_beyond_former_ceiling_and_reclaim_only_by_exact_owned_close() {
         let files = Files::default();
         let owner = context("owner");
         let mut handles = Vec::new();
-        for _ in 0..MAX_HANDLES {
+        for _ in 0..300 {
             handles.push(files.insert(Bytes::new(), owner.clone()).unwrap());
         }
-        assert_eq!(
-            files
-                .insert(Bytes::new(), owner.clone())
-                .unwrap_err()
-                .category,
-            ErrorCategory::Io
-        );
         assert!(files.close(&context("other"), handles[0]).is_err());
         assert!(files.close(&owner, FileHandle(HandleId(0))).is_err());
-        assert!(files.insert(Bytes::new(), owner.clone()).is_err());
         files.close(&owner, handles[0]).unwrap();
         let replacement = files.insert(Bytes::new(), owner.clone()).unwrap();
         assert_ne!(replacement, handles[0]);
-        assert!(files.insert(Bytes::new(), owner).is_err());
     }
 
     #[test]

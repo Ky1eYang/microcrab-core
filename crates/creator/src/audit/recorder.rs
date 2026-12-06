@@ -1,5 +1,8 @@
 use microcrab_auditor::AuditorError;
 use microcrab_protocol::ToolDefinition;
+use microcrab_storage::audit::{
+    AuditSource, AuditStore, DEFAULT_MAX_FRAME_BYTES, MIN_MAX_FRAME_BYTES,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -21,10 +24,10 @@ pub enum Retention {
     None,
 }
 impl Retention {
-    fn effective(self) -> bool {
+    pub(super) fn effective(self) -> bool {
         matches!(self, Self::Effective | Self::Both)
     }
-    fn sent(self) -> bool {
+    pub(super) fn sent(self) -> bool {
         matches!(self, Self::Sent | Self::Both)
     }
 }
@@ -32,28 +35,25 @@ impl Retention {
 #[derive(Clone, Debug)]
 pub struct RecorderOptions {
     pub retention: Retention,
-    pub max_record_bytes: usize,
+    pub max_frame_bytes: usize,
     pub pending_records: usize,
 }
 impl Default for RecorderOptions {
     fn default() -> Self {
         Self {
             retention: Retention::Both,
-            max_record_bytes: 16 * 1024 * 1024,
+            max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
             pending_records: 16,
         }
     }
 }
 impl RecorderOptions {
     pub(crate) fn validate(&self) -> Result<(), AuditorError> {
-        if !(1024..=64 * 1024 * 1024).contains(&self.max_record_bytes)
-            || !(1..=4096).contains(&self.pending_records)
-            || self
-                .max_record_bytes
-                .checked_mul(self.pending_records)
-                .is_none_or(|bytes| bytes > 256 * 1024 * 1024)
-        {
-            return Err(error("invalid audit record or queue budget"));
+        if self.max_frame_bytes < MIN_MAX_FRAME_BYTES {
+            return Err(error("audit max_frame_bytes must be at least 1024"));
+        }
+        if !(1..=4096).contains(&self.pending_records) {
+            return Err(error("invalid audit pending record count"));
         }
         Ok(())
     }
@@ -82,8 +82,8 @@ pub(super) struct ProtectedRequest {
 /// including reopen; an async waiter dropping does not release publication ownership.
 pub struct Recorder {
     #[cfg(test)]
-    source: microcrab_storage::audit::AuditSource,
-    store: Box<dyn microcrab_storage::audit::AuditStore>,
+    source: AuditSource,
+    store: Box<dyn AuditStore>,
     options: RecorderOptions,
     sequence: u64,
     previous: Option<String>,
@@ -100,12 +100,12 @@ pub(crate) fn error(message: impl Into<String>) -> AuditorError {
         2048,
     ))
 }
-fn storage_error(error: microcrab_session::Error) -> AuditorError {
+pub(super) fn storage_error(error: microcrab_session::Error) -> AuditorError {
     super::recorder::error(error.diagnostic_reason())
 }
 pub(crate) fn io_error(source: std::io::Error) -> AuditorError {
     error(format!(
-        "audit filesystem operation failed: {}; kind={:?}; os_error={:?}",
+        "audit storage read failed: {}; kind={:?}; os_error={:?}",
         microcrab_protocol::diagnostic::describe(&source, 1800),
         source.kind(),
         source.raw_os_error()
@@ -246,16 +246,17 @@ impl Recorder {
         directory: impl AsRef<Path>,
         options: RecorderOptions,
     ) -> Result<Self, AuditorError> {
-        options.validate()?;
-        let source = microcrab_storage::audit::AuditSource::File(directory.as_ref().to_owned());
+        let source = AuditSource::File(directory.as_ref().to_owned());
         Self::open_source(source, options)
     }
     pub fn open_source(
-        source: microcrab_storage::audit::AuditSource,
+        source: AuditSource,
         options: RecorderOptions,
     ) -> Result<Self, AuditorError> {
         options.validate()?;
-        let store = source.open().map_err(storage_error)?;
+        let store = source
+            .open_with_frame_bytes(options.max_frame_bytes)
+            .map_err(storage_error)?;
         let mut recorder = Self {
             #[cfg(test)]
             source,
@@ -275,24 +276,21 @@ impl Recorder {
         }
         Ok(recorder)
     }
-    /// Verify the durable chain and rebuild only the indexes later records need, in
-    /// one pass over raw line bytes. Record bodies are never materialized here.
+    /// Verify the durable chain and rebuild only the indexes later records need,
+    /// reading one canonical line at a time.
     fn replay(&mut self) -> Result<bool, AuditorError> {
         let file = self.store.reader().map_err(storage_error)?;
         let mut reader = BufReader::new(file);
         loop {
             let mut line = vec![];
-            use std::io::Read;
-            reader
-                .by_ref()
-                .take(self.options.max_record_bytes as u64 + 1)
-                .read_until(b'\n', &mut line)
-                .map_err(io_error)?;
-            if line.is_empty() {
-                break;
-            }
-            if line.len() > self.options.max_record_bytes || !line.ends_with(b"\n") {
-                return Err(error("oversized record or incomplete audit tail"));
+            match reader.read_until(b'\n', &mut line) {
+                Ok(0) => break,
+                Ok(_) if line.ends_with(b"\n") => {}
+                Ok(_) => return Err(error("incomplete audit tail")),
+                Err(source) if source.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    return Err(error("incomplete audit tail"));
+                }
+                Err(source) => return Err(io_error(source)),
             }
             line.pop();
             let row: ReplayRow = serde_json::from_slice(&line).map_err(json_error)?;
@@ -429,22 +427,14 @@ impl Recorder {
         row["sha256"] = json!(digest);
         let mut bytes = canonical(&row)?;
         bytes.push(b'\n');
-        let result = (|| {
-            if bytes.len() > self.options.max_record_bytes {
-                return Err(error("audit record byte budget exceeded"));
-            }
-            self.store
-                .append(
-                    self.sequence,
-                    self.previous.as_deref(),
-                    self.sequence + 1,
-                    &digest,
-                    &bytes,
-                )
-                .map_err(storage_error)?;
-            Ok(())
-        })();
-        if let Err(error) = result {
+        let result = self.store.append(
+            self.sequence,
+            self.previous.as_deref(),
+            self.sequence + 1,
+            &digest,
+            &bytes,
+        );
+        if let Err(error) = result.map_err(storage_error) {
             // The sticky fault stops later audit writes. Record it once here so the
             // condition is not silent; no record body or credential is logged.
             tracing::warn!(reason = %microcrab_protocol::diagnostic::describe(&error,2048), "audit writer faulted and stops accepting records");
@@ -491,8 +481,7 @@ impl Recorder {
         }
         Ok(digest)
     }
-    /// Full record materialization for assertions; the runtime path uses `replay`,
-    /// which never allocates record bodies.
+    /// Materialize decoded records for assertions.
     #[cfg(test)]
     pub(crate) fn rows(&self) -> Result<Vec<Value>, AuditorError> {
         let file = self
@@ -504,17 +493,11 @@ impl Recorder {
         let mut rows = vec![];
         loop {
             let mut line = vec![];
-            use std::io::Read;
-            reader
-                .by_ref()
-                .take(self.options.max_record_bytes as u64 + 1)
-                .read_until(b'\n', &mut line)
-                .map_err(io_error)?;
-            if line.is_empty() {
+            if reader.read_until(b'\n', &mut line).map_err(io_error)? == 0 {
                 break;
             }
-            if line.len() > self.options.max_record_bytes || !line.ends_with(b"\n") {
-                return Err(error("oversized record or incomplete audit tail"));
+            if !line.ends_with(b"\n") {
+                return Err(error("incomplete audit tail"));
             }
             rows.push(serde_json::from_slice(&line).map_err(json_error)?);
         }

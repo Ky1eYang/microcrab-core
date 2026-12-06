@@ -1,21 +1,17 @@
 //! Exact private dialogue reply effects. Neither a storage handle nor a model
 //! alias establishes tool authority or substitutes for speaker authentication.
 use super::{AgentId, inbox::OperationReceipt, turn::AdmittedDialogueTurn};
-use crate::{Error, LimitKind, budget::check};
+use crate::Error;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, sync::Mutex};
+use std::{
+    collections::{BTreeMap, HashSet},
+    sync::Mutex,
+};
 use uuid::Uuid;
 
-pub const MAX_CHUNK_BYTES: usize = 8 * 1024;
-pub const MAX_CHUNKS: usize = 16;
-pub const MAX_DIALOGUE_TEXT_BYTES: usize = 64 * 1024;
-pub const MAX_SESSION_REPLY_BYTES: usize = 4 * 1024 * 1024;
-// Reserve room for a metadata-only terminal record for every retained inbox
-// receipt, even when existing replies have used all available payload capacity.
-pub const REPLY_METADATA_RESERVE: usize = 512;
-const TERMINAL_RESERVE: usize = 128;
-pub const MAX_REPLY_RECORD_BYTES: usize = 6 * MAX_DIALOGUE_TEXT_BYTES + 4096;
+// Retain the canonical v1 byte representation for already-persisted records.
+const UNSETTLED_PADDING: usize = 128;
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -112,13 +108,13 @@ pub struct DialogueReplyChunk {
     // Assignment by Session invocation (stable across an exact acknowledgement
     // retry), never directly supplied by model tool arguments.
     effect_id: Uuid,
-    index: u32,
+    index: u64,
     message: String,
     is_final: bool,
     at_ms: u64,
 }
 impl DialogueReplyChunk {
-    pub fn index(&self) -> u32 {
+    pub fn index(&self) -> u64 {
         self.index
     }
     pub fn message(&self) -> &str {
@@ -163,34 +159,22 @@ impl DurableDialogueReply {
     }
     pub fn validate(&self) -> Result<(), Error> {
         self.binding.validate()?;
-        check(
-            LimitKind::DialogueReplyEntries,
-            self.chunks.len(),
-            MAX_CHUNKS,
-        )?;
         if self.version != 1
             || self.revision != self.chunks.len() as u64 + u64::from(self.terminal.is_some())
         {
             return Err(invalid());
         }
-        let mut total = 0;
+        let mut seen = HashSet::new();
         for (index, chunk) in self.chunks.iter().enumerate() {
             validate_chunk(chunk.effect_id, &chunk.message)?;
-            total += chunk.message.len();
-            if chunk.index as usize != index
+            if chunk.index != index as u64
                 || (chunk.is_final && index + 1 != self.chunks.len())
-                || self.chunks[..index]
-                    .iter()
-                    .any(|other| other.effect_id == chunk.effect_id)
+                || !seen.insert(chunk.effect_id)
             {
                 return Err(invalid());
             }
         }
-        check(
-            LimitKind::DialogueReplyBytes,
-            total,
-            MAX_DIALOGUE_TEXT_BYTES,
-        )
+        Ok(())
     }
     pub fn validate_exact(
         &self,
@@ -203,46 +187,23 @@ impl DurableDialogueReply {
         }
         Ok(())
     }
-    /// Encode one bounded record. Physical padding on open records reserves
-    /// terminal growth, so backends can account from lengths without parsing
-    /// unrelated payloads. The same encoding drives the memory adapter's budget.
+    /// Encode one canonical logical record; backends own physical framing.
     pub fn storage_bytes(&self) -> Result<Vec<u8>, Error> {
         self.validate()?;
         let mut bytes = serde_json::to_vec(self)?;
         if self.terminal.is_none() {
-            bytes.resize(bytes.len() + TERMINAL_RESERVE, b' ');
+            bytes.resize(bytes.len() + UNSETTLED_PADDING, b' ');
         }
-        reply_extra_charge(bytes.len())?;
         Ok(bytes)
     }
 
     pub fn from_storage_bytes(bytes: &[u8]) -> Result<Self, Error> {
-        reply_extra_charge(bytes.len())?;
         let record: Self = serde_json::from_slice(bytes).map_err(|_| invalid())?;
         if record.storage_bytes()? != bytes {
             return Err(invalid());
         }
         Ok(record)
     }
-}
-
-pub fn reply_extra_charge(encoded_len: usize) -> Result<usize, Error> {
-    check(
-        LimitKind::DialogueReplyBytes,
-        encoded_len,
-        MAX_REPLY_RECORD_BYTES,
-    )?;
-    Ok(encoded_len.saturating_sub(REPLY_METADATA_RESERVE))
-}
-
-pub fn check_reply_budget(count: usize, extra_charge: usize) -> Result<(), Error> {
-    let slots = super::inbox::MAX_RECEIPTS;
-    check(LimitKind::DialogueReplyEntries, count, slots)?;
-    check(
-        LimitKind::DialogueReplyBytes,
-        extra_charge.saturating_add(slots * REPLY_METADATA_RESERVE),
-        MAX_SESSION_REPLY_BYTES,
-    )
 }
 
 #[derive(Clone)]
@@ -311,7 +272,7 @@ impl DialogueReplyMutation {
                     .iter()
                     .find(|chunk| chunk.effect_id == effect_id)
                 {
-                    if chunk.index as u64 == expected_revision
+                    if chunk.index == expected_revision
                         && chunk.message == message
                         && chunk.is_final == is_final
                         && chunk.at_ms == at_ms
@@ -326,30 +287,15 @@ impl DialogueReplyMutation {
                 {
                     return Err(conflict());
                 }
-                check(
-                    LimitKind::DialogueReplyEntries,
-                    record.chunks.len() + 1,
-                    MAX_CHUNKS,
-                )?;
-                check(
-                    LimitKind::DialogueReplyBytes,
-                    record
-                        .chunks
-                        .iter()
-                        .map(|chunk| chunk.message.len())
-                        .sum::<usize>()
-                        + message.len(),
-                    MAX_DIALOGUE_TEXT_BYTES,
-                )?;
                 let mut next = record.clone();
                 next.chunks.push(DialogueReplyChunk {
                     effect_id,
-                    index: next.chunks.len() as u32,
+                    index: next.revision,
                     message,
                     is_final,
                     at_ms,
                 });
-                next.revision += 1;
+                next.revision = next.revision.checked_add(1).ok_or_else(invalid)?;
                 next
             }
             Self::Settle {
@@ -370,7 +316,7 @@ impl DialogueReplyMutation {
                 }
                 let mut next = record.clone();
                 next.terminal = Some(terminal);
-                next.revision += 1;
+                next.revision = next.revision.checked_add(1).ok_or_else(invalid)?;
                 next
             }
         };
@@ -410,7 +356,7 @@ pub trait DialogueReplyStore: Send + Sync {
 /// durability. The map is tied to one Session communication identity.
 pub struct MemoryDialogueReplies {
     agent_id: AgentId,
-    records: Mutex<BTreeMap<Uuid, (usize, DurableDialogueReply)>>,
+    records: Mutex<BTreeMap<Uuid, DurableDialogueReply>>,
 }
 impl MemoryDialogueReplies {
     pub fn new(agent_id: AgentId) -> Self {
@@ -433,7 +379,7 @@ impl DialogueReplyStore for MemoryDialogueReplies {
         let records = self.records.lock().map_err(|_| invalid())?;
         records
             .get(&key.id())
-            .map(|(_, record)| {
+            .map(|record| {
                 record.validate_exact(agent_id, key)?;
                 Ok(record.clone())
             })
@@ -446,15 +392,9 @@ impl DialogueReplyStore for MemoryDialogueReplies {
         let mut records = self.records.lock().map_err(|_| invalid())?;
         let id = mutation.binding().admission().id();
         let previous = records.get(&id);
-        let outcome = mutation.apply(previous.map(|(_, record)| record))?;
+        let outcome = mutation.apply(previous)?;
         if let ReplyWrite::Applied(record) = &outcome {
-            let extra = reply_extra_charge(record.storage_bytes()?.len())?;
-            let total = records.values().map(|(charge, _)| *charge).sum::<usize>();
-            check_reply_budget(
-                records.len() + usize::from(previous.is_none()),
-                total - previous.map_or(0, |(charge, _)| *charge) + extra,
-            )?;
-            records.insert(id, (extra, record.clone()));
+            records.insert(id, record.clone());
         }
         Ok(outcome)
     }
@@ -467,11 +407,7 @@ fn validate_chunk(id: Uuid, message: &str) -> Result<(), Error> {
     if !valid_nonce(id) || message.trim().is_empty() {
         return Err(invalid());
     }
-    check(
-        LimitKind::DialogueReplyBytes,
-        message.len(),
-        MAX_CHUNK_BYTES,
-    )
+    Ok(())
 }
 fn invalid() -> Error {
     Error::protocol("invalid private dialogue reply record")

@@ -1,7 +1,7 @@
 //! File and workspace convenience facade; execution belongs to general owner ports.
 use crate::{CachePointRequest, FileCachePoint, HostAPI, files::*};
 use async_trait::async_trait;
-pub use microcrab_agent_types::{HostInfo, OsFamily};
+pub use microcrab_protocol::{ErrorReason, HostInfo, OsFamily};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use thiserror::Error;
@@ -20,68 +20,20 @@ pub struct WorkspaceFile {
     pub data: Vec<u8>,
 }
 
-/// Producer feedback with a bounded sanitized public description.
-/// Producers must exclude bodies before constructing diagnostic text.
-#[derive(Clone)]
-pub struct FailureReason {
-    message: String,
-    public_reason: Option<String>,
-}
-impl FailureReason {
-    pub fn known(reason: &'static str) -> Self {
-        Self {
-            message: reason.into(),
-            public_reason: Some(microcrab_protocol::diagnostic::sanitize(reason, 2048)),
-        }
-    }
-    pub fn with_public_reason(mut self, reason: &str) -> Self {
-        self.public_reason = Some(microcrab_protocol::diagnostic::sanitize(reason, 2048));
-        self
-    }
-    pub fn public_reason(&self) -> Option<&str> {
-        self.public_reason.as_deref()
-    }
-}
-impl From<String> for FailureReason {
-    fn from(message: String) -> Self {
-        Self {
-            public_reason: Some(microcrab_protocol::diagnostic::sanitize(&message, 2048)),
-            message,
-        }
-    }
-}
-impl From<&str> for FailureReason {
-    fn from(message: &str) -> Self {
-        message.to_owned().into()
-    }
-}
-impl std::fmt::Debug for FailureReason {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("FailureReason")
-            .field("public_reason", &self.public_reason())
-            .finish_non_exhaustive()
-    }
-}
-impl std::fmt::Display for FailureReason {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
 #[derive(Debug, Error)]
 pub enum ToolError {
     #[error(transparent)]
     Host(#[from] crate::HostError),
     #[error("host capability is unsupported: {0}")]
-    Unsupported(FailureReason),
+    Unsupported(ErrorReason),
     #[error("file path is outside the configured root")]
     PathOutsideRoot,
     #[error("file byte limit exceeded")]
     FileLimit,
     #[error("Host operation limit exceeded: {0}")]
-    OperationLimit(FailureReason),
+    OperationLimit(ErrorReason),
     #[error("invalid host request: {0}")]
-    InvalidRequest(FailureReason),
+    InvalidRequest(ErrorReason),
     #[error("shell working directory is outside the configured root")]
     CwdOutsideRoot,
     #[error("host operation cancelled")]
@@ -99,21 +51,21 @@ pub enum ToolError {
     #[error("file changed since the expected version")]
     FileConflict,
     #[error("host execution worker failed: {0}")]
-    Worker(FailureReason),
+    Worker(ErrorReason),
 }
 
 impl ToolError {
     pub fn invalid_request(reason: &'static str) -> Self {
-        Self::InvalidRequest(FailureReason::known(reason))
+        Self::InvalidRequest(ErrorReason::known(reason))
     }
     pub fn unsupported(reason: &'static str) -> Self {
-        Self::Unsupported(FailureReason::from(reason).with_public_reason(known_unsupported(reason)))
+        Self::Unsupported(ErrorReason::from(reason).with_public_reason(known_unsupported(reason)))
     }
     pub fn operation_limit(reason: &'static str) -> Self {
-        Self::OperationLimit(FailureReason::known(reason))
+        Self::OperationLimit(ErrorReason::known(reason))
     }
     pub fn worker(reason: &'static str) -> Self {
-        Self::Worker(FailureReason::known(reason))
+        Self::Worker(ErrorReason::known(reason))
     }
     /// Only closed variants and explicitly trusted producer facts cross diagnostics.
     pub fn public_reason(&self) -> Option<&str> {
@@ -432,9 +384,10 @@ pub trait Host: HostAPI {
     }
 
     /// Read a confined regular file directly into a caller-owned, precharged
-    /// binary allocation. No generic JSON/text carrier, retained source, or
-    /// duplicate raster is allowed. The Host owns the buffer until its actual
-    /// read worker settles, including when the caller drops its future.
+    /// binary allocation. Relative paths resolve against the bound Host root;
+    /// parent traversal (`..`) is rejected. No generic JSON/text carrier, retained
+    /// source, or duplicate raster is allowed. The Host owns the buffer until its
+    /// actual read worker settles, including when the caller drops its future.
     async fn read_private_file(
         &self,
         _path: PathBuf,
@@ -519,7 +472,9 @@ pub(crate) fn known_unsupported(operation: &'static str) -> &'static str {
     match operation {
         "file_mutation" => "host capability is unsupported: file_mutation",
         "cache_point" => "host capability is unsupported: cache_point",
+        "filesystem.atomic-write" => "host capability is unsupported: filesystem.atomic-write",
         "filesystem.close" => "host capability is unsupported: filesystem.close",
+        "filesystem.create-temp" => "host capability is unsupported: filesystem.create-temp",
         "filesystem.create_temp" => "host capability is unsupported: filesystem.create_temp",
         "filesystem.fsync" => "host capability is unsupported: filesystem.fsync",
         "filesystem.list" => "host capability is unsupported: filesystem.list",
@@ -541,12 +496,20 @@ pub(crate) fn known_unsupported(operation: &'static str) -> &'static str {
         "grep" => "host capability is unsupported: grep",
         "info" => "host capability is unsupported: info",
         "net.accept" => "host capability is unsupported: net.accept",
+        "net.bind-udp" => "host capability is unsupported: net.bind-udp",
+        "net.close-listener" => "host capability is unsupported: net.close-listener",
         "net.close_listener" => "host capability is unsupported: net.close_listener",
+        "net.close-socket" => "host capability is unsupported: net.close-socket",
         "net.close_socket" => "host capability is unsupported: net.close_socket",
+        "net.close-udp" => "host capability is unsupported: net.close-udp",
+        "net.connect-tcp" => "host capability is unsupported: net.connect-tcp",
         "net.connect_tcp" => "host capability is unsupported: net.connect_tcp",
+        "net.listen-tcp" => "host capability is unsupported: net.listen-tcp",
         "net.listen_tcp" => "host capability is unsupported: net.listen_tcp",
         "net.read" => "host capability is unsupported: net.read",
+        "net.recv-from" => "host capability is unsupported: net.recv-from",
         "net.resolve" => "host capability is unsupported: net.resolve",
+        "net.send-to" => "host capability is unsupported: net.send-to",
         "net.write" => "host capability is unsupported: net.write",
         "normalize_resource" => "host capability is unsupported: normalize_resource",
         "process.close_stdin" => "host capability is unsupported: process.close_stdin",

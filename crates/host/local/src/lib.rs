@@ -1,20 +1,24 @@
 //! Local implementation of injected Host shell and file capabilities.
 //!
-//! File reads and cwd admission are bounded to the configured root; commands retain
-//! the embedding user's OS permissions. Process lifetime is owned by the Host.
+//! File access relies on OS user/ACL permissions; symbolic links and Windows
+//! device/ADS aliases are rejected, and Shell working directories remain
+//! workspace-relative without links. Process resources are bounded via OS limits.
 
 mod cache;
 mod file;
 mod filesystem;
 mod jobs;
 mod mutation;
+mod net;
 mod paths;
 mod primitive;
 mod process;
+mod resource_policy;
 mod resources;
 mod search;
 mod shell;
 mod text;
 mod workspace;
 
-pub use shell::{LocalHost, ShellLimits};
+pub use resource_policy::ResourceLimits;
+pub use shell::LocalHost;

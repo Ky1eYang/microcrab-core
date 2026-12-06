@@ -77,6 +77,7 @@ fn content(url_catalog: bool) -> Content {
             }],
         }],
         tools: vec![ToolDefinition {
+            attachment_types: Vec::new(),
             name: "view_image".into(),
             description: "fixture".into(),
             parameters: if url_catalog {
@@ -159,7 +160,8 @@ fn fixture(
         model: "fixture".into(),
         api_key: Some(API_KEY.into()),
         timeout_ms: 5000,
-        max_response_bytes: 65536,
+        max_request_bytes: Some(65536),
+        headers: Default::default(),
     })
     .unwrap()
     .with_recording(recorder);

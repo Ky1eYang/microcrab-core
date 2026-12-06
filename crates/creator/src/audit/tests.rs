@@ -226,21 +226,7 @@ fn tampered_and_incomplete_authority_is_refused_without_repair() {
 }
 
 #[test]
-fn oversized_append_is_sticky_and_legacy_evidence_is_not_rewritten() {
-    let directory = tempfile::tempdir().unwrap();
-    let mut recorder = Recorder::open(
-        directory.path(),
-        RecorderOptions {
-            max_record_bytes: 1024,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let mut oversized = request("large", None, 0);
-    oversized.request_body = "x".repeat(2048);
-    assert!(recorder.effective(oversized).is_err());
-    assert!(recorder.publish(sent("other", "{}")).is_err());
-    assert!(recorder.flush().is_err());
+fn legacy_audit_evidence_is_not_rewritten() {
     // Superseded layouts fail closed instead of being reinterpreted. A current
     // `audit/` view directory is Python-owned and stays readable here.
     for legacy in [
@@ -385,10 +371,25 @@ async fn failed_close_keeps_the_same_error_for_all_cleanup_paths() {
     )
     .await
     .unwrap();
-    for _ in 0..4 {
-        auditor.publish(Moment::SessionCreated, AuditBody::default());
-    }
-    let failure = auditor.failure().unwrap();
+    let failure = auditor
+        .intervene(
+            Moment::RequestPrepared,
+            HookContext {
+                epoch: 0,
+                turn: None,
+                round: None,
+                call_id: Some(String::new()),
+                request_body: Some(WIRE),
+                max_request_bytes: None,
+                variables: &EmptyVariableView,
+                payload: Default::default(),
+                subagent: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(failure.0, "invalid audit call identity");
+    assert_eq!(auditor.failure(), Some(failure.clone()));
     let (close, flush) = tokio::join!(auditor.close(), auditor.flush());
     assert_eq!(close.unwrap_err(), failure);
     assert_eq!(flush.unwrap_err(), failure);
@@ -508,41 +509,89 @@ async fn google_raw_stream_and_partial_prefix_survive_flush_close_and_reopen_exa
 }
 
 #[test]
-fn oversized_raw_response_is_rejected_without_publishing_a_truncated_record() {
+fn mixed_file_records_keep_canonical_bytes_and_distinguish_incomplete_tail_from_corruption() {
+    use microcrab_storage::audit::AuditSource;
+    use std::io::Read;
+
     let directory = tempfile::tempdir().unwrap();
+    let source = AuditSource::from(directory.path());
+    let path = directory.path().join("audit.jsonl");
+    let mut recorder = Recorder::open_source(source.clone(), RecorderOptions::default()).unwrap();
+    let mut effective = request("file-framed", None, 0);
+    effective.request_body = "🦀escaped\n".repeat(300);
+    let head = recorder.effective(effective).unwrap();
+    recorder.publish(sent("file-framed", WIRE)).unwrap();
+    drop(recorder);
+    let legacy = fs::read(&path).unwrap();
+    assert!(legacy.len() > 1024);
+    let mut snapshot = source.reader().unwrap().unwrap();
     let options = RecorderOptions {
-        max_record_bytes: 1024,
+        max_frame_bytes: 2048,
         ..Default::default()
     };
-    let mut recorder = Recorder::open(directory.path(), options.clone()).unwrap();
-    recorder
-        .effective(request("synthetic-budget", None, 0))
-        .unwrap();
-    recorder.publish(sent("synthetic-budget", WIRE)).unwrap();
-    let before = fs::read(directory.path().join("audit.jsonl")).unwrap();
-    assert!(
-        recorder
-            .publish(json!({
-                "call_id":"synthetic-budget", "outcome":"accepted", "response_complete":true,
-                "response":format!("data: {}\n\n", "x".repeat(2048))
-            }))
-            .is_err()
-    );
-    assert!(
-        recorder.flush().is_err(),
-        "budget failure remains observable"
-    );
+    let mut recorder = Recorder::open_source(source.clone(), options.clone()).unwrap();
     assert_eq!(
-        fs::read(directory.path().join("audit.jsonl")).unwrap(),
-        before
+        recorder.request_head("file-framed").as_deref(),
+        Some(head.as_str())
     );
+    let raw = format!("data: {}\r\n\r\n", "🦀\\".repeat(1500));
+    let received = json!({
+        "call_id":"file-framed", "event":"round_completed", "outcome":"accepted",
+        "response_complete":true, "response":raw,
+    });
+    recorder.publish(received.clone()).unwrap();
     drop(recorder);
-    let reopened = Recorder::open(directory.path(), options).unwrap();
-    assert!(
-        reopened
+    let mut pinned = Vec::new();
+    snapshot.read_to_end(&mut pinned).unwrap();
+    assert_eq!(pinned, legacy);
+
+    let mut physical = fs::read(&path).unwrap();
+    assert!(physical.starts_with(&legacy));
+    assert!(physical[legacy.len()..].starts_with(b"MCJRNL\x01\0"));
+    let lower = RecorderOptions {
+        max_frame_bytes: 1024,
+        ..options
+    };
+    let mut reopened = Recorder::open_source(source.clone(), lower.clone()).unwrap();
+    let rows = reopened.rows().unwrap();
+    assert_eq!(rows[1]["sha256"], head);
+    assert_eq!(rows[3]["data"]["record"], received);
+    assert!(reopened.request_head("file-framed").is_none());
+    reopened
+        .publish(json!({"event":"session_terminated"}))
+        .unwrap();
+    drop(reopened);
+    assert_eq!(
+        Recorder::open_source(source.clone(), lower.clone())
+            .unwrap()
             .rows()
             .unwrap()
-            .iter()
-            .all(|row| row["data"]["record"]["response"].is_null())
+            .len(),
+        5
     );
+
+    let selector = AuditQuery {
+        epoch: 0,
+        turn: None,
+        round: None,
+        call_id: None,
+        request_hash: Some(head),
+        history_head: None,
+        subagent: None,
+        tool_call_id: None,
+    };
+    let truncated = &physical[..physical.len() - 1];
+    fs::write(&path, truncated).unwrap();
+    let result = query(&source, &selector).unwrap();
+    assert!(result.incomplete_tail);
+    assert_eq!(result.committed_sequence, 3);
+    assert!(Recorder::open_source(source.clone(), lower.clone()).is_err());
+    assert_eq!(fs::read(&path).unwrap(), truncated);
+
+    let last = physical.last_mut().unwrap();
+    *last ^= 1;
+    fs::write(&path, &physical).unwrap();
+    assert!(query(&source, &selector).is_err());
+    assert!(Recorder::open_source(source, lower).is_err());
+    assert_eq!(fs::read(&path).unwrap(), physical);
 }

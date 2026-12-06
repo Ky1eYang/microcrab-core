@@ -89,8 +89,14 @@ impl SessionInner {
         };
         let _cancel = CancelOnDrop(token.clone());
         if self.started.load(Ordering::SeqCst) {
-            self.load_references(&token).await?;
-            self.state.refresh_reference_projection()
+            let deadline = std::time::Duration::from_millis(self.state().limits.lifecycle_timeout_ms);
+            tokio::select! {
+                biased;
+                _ = token.cancelled() => Err(Error::Cancelled),
+                result = tokio::time::timeout(deadline, self.state.refresh_references_async(token.clone())) => {
+                    result.map_err(|_| Error::lifecycle("reference loading deadline"))?
+                }
+            }
         } else {
             self.initialize(&token).await
         }
@@ -105,7 +111,7 @@ impl SessionInner {
         tokio::select! {
             biased;
             _ = token.cancelled() => Err(Error::Cancelled),
-            result = tokio::time::timeout(deadline, self.state.load_references()) => {
+            result = tokio::time::timeout(deadline, self.state.load_references(token.clone())) => {
                 result.map_err(|_| Error::lifecycle("reference loading deadline"))?
             }
         }
@@ -145,7 +151,7 @@ impl SessionInner {
             faulted: &self.faulted,
             armed: true,
         };
-        let restored = self.restored.load(Ordering::SeqCst);
+        let restored = self.navigation.restored.load(Ordering::SeqCst);
         self.boundary(
             if restored {
                 Boundary::SessionRestored
@@ -164,7 +170,7 @@ impl SessionInner {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        if !self.restored.load(Ordering::SeqCst) && self.kind != crate::SessionKind::OneShot {
+        if !self.navigation.restored.load(Ordering::SeqCst) && self.kind != crate::SessionKind::OneShot {
             // Startup intent is durable before guest initialization effects, but
             // cannot certify a navigation baseline until all setup is ready.
             self.persist(&context, None).await?;
@@ -339,6 +345,10 @@ impl SessionInner {
                 invocation.begin_initialization_cache()?;
                 invocation.turn_id = None;
                 invocation.round_id = None;
+                invocation.tool_description = Some(
+                    "Initialize the registered WASM agent component within its declared host import scope."
+                        .into(),
+                );
                 let request = PermissionRequest {
                     subject: subject.clone(),
                     session_id: invocation.session_id.clone(),
@@ -371,6 +381,7 @@ impl SessionInner {
                     attempt,
                     status: AgentInitStatus::Intent,
                     cache_points: Vec::new(),
+                    excluded_tools: Vec::new(),
                 };
                 self.state.update(|state| {
                     state
@@ -381,7 +392,7 @@ impl SessionInner {
                 // Acknowledged durable intent precedes every guest/Host effect.
                 self.persist_init_evidence(false).await?;
                 let cache_context = invocation.clone();
-                let result = match policy
+                let (result, mut excluded_tools) = match policy
                     .admit(
                         &request,
                         &invocation,
@@ -392,10 +403,69 @@ impl SessionInner {
                 {
                     Ok(proof) => {
                         invocation.admission = Some(proof);
-                        lifecycle.initialize(invocation).await
+                        use crate::runtime::tool::switch_mode::SessionControl as _;
+                        match lifecycle.initialize(invocation).await {
+                            Ok(excluded) => match self.apply_pending_mode() {
+                                Ok(()) => (Ok(()), excluded),
+                                Err(error) => (Err(error), Vec::new()),
+                            },
+                            Err(error) => {
+                                self.discard_pending_mode();
+                                (Err(error), Vec::new())
+                            }
+                        }
                     }
-                    Err(error) => Err(error.into_runtime_error()),
+                    Err(error) => (Err(error.into_runtime_error()), Vec::new()),
                 };
+                excluded_tools.sort();
+                excluded_tools.dedup();
+                let result = if result.is_ok()
+                    && (!excluded_tools.is_empty()
+                        || self
+                            .runtime
+                            .has_excluded_wasm_tools(lifecycle.admission_identity()))
+                {
+                    let excluded_set: std::collections::BTreeSet<String> =
+                        excluded_tools.iter().cloned().collect();
+                    let mode = self.state.snapshot().selected_mode;
+                    match self.runtime.apply_init_excluded_tools(
+                        lifecycle.admission_identity(),
+                        &excluded_set,
+                        self.agent.as_ref(),
+                        mode.as_deref(),
+                    ) {
+                        Ok(registry) => {
+                            let updated = {
+                                let mut context = self
+                                    .context
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner());
+                                context
+                                    .replace_tools_for_init(registry.definitions())
+                                    .map(|()| context.frozen_tools().to_vec())
+                            };
+                            match updated {
+                                Ok(tools) => {
+                                    self.state.set_model_permission_names(&tools);
+                                    self.state.set_short_model_refs(
+                                        crate::runtime::tool::short_model_refs(&tools),
+                                    );
+                                    self.state.install_switch_mode_availability(
+                                        switch_mode_available(self.kind, &tools),
+                                    );
+                                    Ok(())
+                                }
+                                Err(error) => Err(error),
+                            }
+                        }
+                        Err(error) => Err(error),
+                    }
+                } else {
+                    result
+                };
+                if result.is_err() {
+                    excluded_tools.clear();
+                }
                 let cache_points = cache_context.finish_initialization_cache();
                 let status = match &result {
                     Ok(()) => AgentInitStatus::Ready,
@@ -434,6 +504,7 @@ impl SessionInner {
                     }) {
                         record.status = status;
                         record.cache_points = cache_points;
+                        record.excluded_tools = excluded_tools;
                     }
                 });
                 self.persist_init_evidence(false).await?;
@@ -456,7 +527,7 @@ impl SessionInner {
             .unwrap_or_else(|error| error.into_inner())
             .clone();
         let continuation = self
-            .continuation
+            .navigation.continuation
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone();
@@ -604,7 +675,7 @@ impl SessionInner {
                         self.processes
                             .seal_session(self.state.processes().session_id());
                     }
-                    self.task_persistence_cancel.cancel();
+                    self.navigation.task_persistence_cancel.cancel();
                     self.closed.store(true, Ordering::SeqCst);
                     self.permission_controller().close_interactions();
                     self.interrupt_with_reason(crate::InterruptReason::SessionClosed);
@@ -678,10 +749,10 @@ impl SessionInner {
                                 } else {
                                     false
                                 };
-                            let audit = inner.auditor.flush().await.map_err(|error| {
+                            let audit = inner.auditor.settle_terminal().await.map_err(|error| {
                                 Error::Audit(
                                     format!(
-                                        "auditor flush failed: {}",
+                                        "auditor close failed: {}",
                                         microcrab_protocol::diagnostic::describe(&error, 1800)
                                     )
                                     .into(),

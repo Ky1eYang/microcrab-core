@@ -97,6 +97,15 @@ pub struct RestorePoint {
     pub cursor: JournalCursor,
     pub checkpoint: CreatorEnvelope,
 }
+#[derive(Clone, Debug)]
+pub struct TravelPlan {
+    pub recover: Recover,
+    pub direction: microcrab_session::runtime::journal::MutationDirection,
+    pub expected: JournalCursor,
+    pub target: JournalCursor,
+    pub mutations: Vec<microcrab_session::runtime::journal::AgentMutationRecord>,
+    pub crosses_barrier: bool,
+}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Travel {
     Undo,
@@ -110,6 +119,33 @@ pub enum Travel {
         checkpoint_id: String,
     },
 }
+/// Published with the selected head. The directory owns the complete operation
+/// receipt and the creator must settle it before overwriting this witness.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TravelCommit {
+    pub operation_id: uuid::Uuid,
+    pub expected: JournalCursor,
+    pub target: JournalCursor,
+    pub travel: Travel,
+}
+impl TravelCommit {
+    pub(super) fn validate(&self, session: &str) -> Result<(), Error> {
+        if self.expected.session_id != session || self.target.session_id != session {
+            return Err(Error::protocol("travel witness names a different Session"));
+        }
+        valid_hash(&self.expected.checkpoint_id)?;
+        valid_hash(&self.target.checkpoint_id)?;
+        match &self.travel {
+            Travel::UndoTo { checkpoint_id } | Travel::To { checkpoint_id }
+                if checkpoint_id != &self.target.checkpoint_id =>
+            {
+                Err(Error::protocol("travel witness names a different target"))
+            }
+            _ => Ok(()),
+        }
+    }
+}
 #[derive(Clone, Debug)]
 pub enum RestoreTarget {
     Head,
@@ -117,12 +153,21 @@ pub enum RestoreTarget {
 }
 #[derive(Clone, Copy, Debug)]
 pub struct JournalOptions {
-    pub max_checkpoint_bytes: usize,
+    /// Maximum encoded bytes in one newly written physical Journal frame.
+    pub max_frame_bytes: usize,
+}
+impl JournalOptions {
+    pub(super) fn validate(&self) -> Result<(), Error> {
+        if self.max_frame_bytes < 1024 {
+            return Err(Error::config("journal max_frame_bytes must be at least 1024"));
+        }
+        Ok(())
+    }
 }
 impl Default for JournalOptions {
     fn default() -> Self {
         Self {
-            max_checkpoint_bytes: 64 * 1024 * 1024,
+            max_frame_bytes: microcrab_protocol::application::MAX_FRAME_BYTES,
         }
     }
 }

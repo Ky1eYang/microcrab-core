@@ -1,6 +1,7 @@
 //! Explicit recovery binding creates endpoints only; no execution producer is resumed.
 use super::*;
 use crate::inner::delegation::ChildRecord;
+use crate::utils::lock::write_unpoisoned;
 impl SessionInner {
     pub(crate) fn release_recovered_child_reservation(
         &self,
@@ -8,7 +9,7 @@ impl SessionInner {
         agent_id: &crate::state::communication::AgentId,
     ) {
         let mut pending = self
-            .recovered_child_reservations
+            .communication.recovered_child_reservations
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         if pending.get(session_id) == Some(agent_id) {
@@ -39,14 +40,14 @@ impl SessionInner {
             return Err(Error::denied("invalid restored child session identity"));
         }
         let mut pending = self
-            .recovered_child_reservations
+            .communication.recovered_child_reservations
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         if pending.contains_key(session_id) || pending.values().any(|value| value == agent_id) {
             return Err(Error::Busy);
         }
         let children = self
-            .delegated_children
+            .delegation.children
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         if children.contains_key(session_id)
@@ -88,7 +89,7 @@ impl SessionInner {
         let _parent_operation = self.reserve().await?;
         let _child_operation = child.inner.reserve().await?;
         child.inner.ensure_model_open()?;
-        if !child.inner.restored.load(Ordering::Acquire)
+        if !child.inner.navigation.restored.load(Ordering::Acquire)
             || child.kind() != crate::SessionKind::Delegated
         {
             return Err(Error::config(
@@ -187,7 +188,7 @@ impl SessionInner {
             .ensure_parent(self.permission_controller())
             .map_err(|error| error.into_runtime_error())?;
         let mut children = self
-            .delegated_children
+            .delegation.children
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         self.ensure_model_open()?;
@@ -203,11 +204,7 @@ impl SessionInner {
         let directory = self.communication_directory();
         let child_peer: std::sync::Weak<dyn AgentPeer> = child.inner.self_weak.clone();
         directory.register(child_peer)?;
-        *child
-            .inner
-            .directory
-            .write()
-            .unwrap_or_else(|error| error.into_inner()) = directory;
+        *write_unpoisoned(&child.inner.communication.directory) = directory;
         self.state
             .set_correspondent_active(derived.identity.agent_id.clone(), true);
         child

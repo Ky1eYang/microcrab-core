@@ -1,0 +1,60 @@
+package microcrab:net-transport@0.2.0;
+
+interface transport {
+  use microcrab:session/types@0.6.0.{output-chunk, tool-failure};
+
+  enum transport-error {
+    unsupported,
+    denied,
+    invalid-request,
+    limit,
+    cancelled,
+    timeout,
+    stale,
+    closed,
+    outcome-unknown,
+    io,
+  }
+
+  record http-response {
+    status: u16,
+    body: string,
+  }
+
+  variant ws-pull-result {
+    message(string),
+    empty,
+    closed,
+  }
+
+  record budget-snapshot {
+    transport-ms: u32,
+    guest-ms: u32,
+  }
+
+  record stream-handles {
+    events: stream<output-chunk>,
+    terminal: future<result<_, tool-failure>>,
+  }
+
+  http-get: async func(url: string, max-bytes: u32) -> result<http-response, transport-error>;
+  ws-open: async func(url: string) -> result<string, transport-error>;
+  ws-status: func(id: string) -> result<_, transport-error>;
+  ws-send: async func(id: string, text: string) -> result<_, transport-error>;
+  ws-pull: async func(id: string, max-bytes: u32, soft-wait-ms: u32) -> result<ws-pull-result, transport-error>;
+  ws-try-pull: func(id: string, max-bytes: u32) -> result<ws-pull-result, transport-error>;
+  ws-wait-ready: async func(id: string) -> result<_, transport-error>;
+  ws-pause-observer: func(id: string, paused: bool);
+  ws-budget: func(id: string) -> result<budget-snapshot, transport-error>;
+  ws-settle: func(id: string) -> result<_, transport-error>;
+  ws-close: async func(id: string) -> result<_, transport-error>;
+  ws-start-stream: async func(id: string) -> result<stream-handles, transport-error>;
+  ws-publish-event: func(id: string, channel: string, content: string) -> result<_, transport-error>;
+  ws-finish-stream: func(id: string, error-code: option<string>, error-message: option<string>) -> result<_, transport-error>;
+}
+
+world net-transport {
+  import microcrab:host/net@0.2.0;
+  import microcrab:session/session@0.6.0;
+  export transport;
+}
