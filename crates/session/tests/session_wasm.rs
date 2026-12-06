@@ -12,6 +12,8 @@ mod wasm_hostless;
 mod wasm_init;
 #[path = "wasm_mutation_travel.rs"]
 mod wasm_mutation_travel;
+#[path = "wasm_orchestrator.rs"]
+mod wasm_orchestrator;
 #[path = "generic_guest_execution.rs"]
 mod generic_guest_execution;
 #[path = "generic_guest_read.rs"]

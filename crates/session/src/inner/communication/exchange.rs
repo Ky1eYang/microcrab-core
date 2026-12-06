@@ -61,9 +61,12 @@ impl SessionInner {
             .ok_or_else(|| Error::denied("target lacks identity"))?;
         let relation = if identity.parent_agent_id.as_ref() == Some(&target_identity.agent_id) {
             CorrespondentRelation::Child
-        } else {
+        } else if target_identity.parent_agent_id.as_ref() == Some(&identity.agent_id) {
             CorrespondentRelation::Parent
+        } else {
+            CorrespondentRelation::Peer
         };
+        let role = self.state().communication.and_then(|c| c.role);
         Ok(AcceptedCarrier {
             operation_id,
             ordinal: 0,
@@ -77,6 +80,7 @@ impl SessionInner {
                 agent: self.agent_name(),
                 relation,
                 interaction: identity.interaction,
+                role,
             }),
             speaker: None,
         })
@@ -111,9 +115,22 @@ impl SessionInner {
             .and_then(Value::as_str)
             .ok_or_else(|| Error::config("send_message requires body"))?
             .to_owned();
+        let references: Vec<crate::state::reference::focus::FocusSelection> = arguments
+            .get("references")
+            .map(|value| serde_json::from_value(value.clone()))
+            .transpose()?
+            .unwrap_or_default();
+        if references.len() > 16 {
+            return Err(Error::config("send_message references exceeds 16 entries"));
+        }
+        let captured_focus = if references.is_empty() {
+            crate::state::reference::focus::CapturedFocus::default()
+        } else {
+            self.capture_delegation_focus(references, &invocation).await?
+        };
         let operation = self.message_operation(&invocation);
         let directory = self.communication_directory();
-        let peer = directory.resolve(&identity.agent_id, &target)?;
+        let peer = directory.resolve_with_reply(&identity.agent_id, &target, intent == "reply")?;
         let mut ledger = directory.exchanges.lock().await;
         if invocation.cancellation.is_cancelled() {
             return Err(Error::Cancelled);
@@ -146,6 +163,7 @@ impl SessionInner {
                 )?;
                 // Hold one owner across durable enqueue: another sender/reply cannot
                 // see an approval before the target has acknowledged acceptance.
+                peer.attach_shared_focus(captured_focus).await?;
                 let receipt = peer.enqueue_authenticated(carrier).await?;
                 ledger.exchanges.push(Exchange {
                     id: exchange_id,
@@ -185,6 +203,7 @@ impl SessionInner {
                         intent: ExchangeIntent::Reply,
                     }),
                 )?;
+                peer.attach_shared_focus(captured_focus).await?;
                 let receipt = peer.enqueue_authenticated(carrier).await?;
                 ledger.exchanges[index].open = false;
                 Ok(receipt)

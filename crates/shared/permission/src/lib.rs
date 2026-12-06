@@ -176,9 +176,7 @@ pub fn validate_delegated_grant(grant: &DelegatedGrant) -> Result<(), Validation
                 "delegated grant rules require an exact tool name",
             ));
         };
-        if tool.is_empty()
-            || matches!(tool.as_str(), "delegate" | "escalate" | "send_message")
-        {
+        if tool.is_empty() || matches!(tool.as_str(), "delegate" | "escalate") {
             return Err(failure("delegated grant tool target is invalid"));
         }
         validate_matcher(&Matcher::Exact(tool.clone()))?;

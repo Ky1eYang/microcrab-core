@@ -25,6 +25,7 @@ pub struct AdmittedInvocation {
     interactions: Vec<Arc<dyn PermissionInteraction>>,
     witness: AdmissionWitness,
 }
+#[derive(Clone)]
 struct AdmissionWitness {
     root: Arc<PermissionController>,
     revision: u64,
@@ -121,6 +122,38 @@ impl AdmittedInvocation {
             return Err(PermissionError::ProofMismatch("original arguments differ"));
         }
         Ok(())
+    }
+    pub(crate) fn derive_subordinate(
+        &self,
+        parent: &ToolContext,
+        sub_id: crate::runtime::execution::ExecutionId,
+        sub_cancel: CancellationToken,
+    ) -> Result<Arc<AdmittedInvocation>, PermissionError> {
+        self.validate(parent, None)?;
+        if self.execution_id.is_none() {
+            return Err(PermissionError::ProofMismatch(
+                "subordinate execution requires an admitted parent execution",
+            ));
+        }
+        Ok(Arc::new(AdmittedInvocation {
+            dispatch_state: std::sync::atomic::AtomicU8::new(2),
+            processes: self.processes.clone(),
+            state: self.state.clone(),
+            agent: self.agent.clone(),
+            mode: self.mode.clone(),
+            session_id: self.session_id.clone(),
+            call_id: self.call_id.clone(),
+            execution_id: Some(sub_id),
+            subject: self.subject.clone(),
+            tool: self.tool.clone(),
+            component: self.component.clone(),
+            arguments: self.arguments.clone(),
+            file_version_policy_arguments: self.file_version_policy_arguments.clone(),
+            cancellation: sub_cancel,
+            grants: std::sync::Mutex::new(Vec::new()),
+            interactions: Vec::new(),
+            witness: self.witness.clone(),
+        }))
     }
     pub(crate) fn validate(
         &self,
@@ -455,12 +488,6 @@ impl PermissionController {
         if request.subject.is_tool()
             && !lineage.is_empty()
             && request.tool != "escalate"
-            && !(request.tool == "send_message"
-                && request
-                    .arguments
-                    .get("intent")
-                    .and_then(serde_json::Value::as_str)
-                    == Some("send"))
             && actions.iter().take(2).any(|action| *action == Action::Ask)
         {
             let child_project = self.project_id();

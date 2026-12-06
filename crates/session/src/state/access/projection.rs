@@ -301,6 +301,28 @@ pub(super) fn current_projection(
         }
         values.insert("correspondents".into(), json!(correspondents));
         values.insert("external_speakers".into(), json!(speakers));
+        let open_dialogues: Vec<_> = live
+            .snapshot
+            .active_external_dialogues
+            .iter()
+            .filter(|entry| {
+                !entry.finalized && entry.admitted_epoch == live.snapshot.epoch_id
+            })
+            .map(|entry| {
+                let same_turn = live.snapshot.turn_id == Some(entry.admitted_turn);
+                let cross_turn_remaining = u8::from(entry.cross_turn_replies < 1);
+                json!({
+                    "dialogue_id": entry.alias,
+                    "speaker": entry.speaker,
+                    "admitted_turn": entry.admitted_turn,
+                    "same_turn": same_turn,
+                    "cross_turn_remaining": cross_turn_remaining,
+                })
+            })
+            .collect();
+        if !open_dialogues.is_empty() {
+            values.insert("active_external_dialogues".into(), json!(open_dialogues));
+        }
     }
     if let Some(witness) = witness {
         witness()?;

@@ -104,6 +104,7 @@ impl ConversationIdentity {
 pub enum CorrespondentRelation {
     Parent,
     Child,
+    Peer,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -112,6 +113,8 @@ pub struct Correspondent {
     pub agent: String,
     pub relation: CorrespondentRelation,
     pub interaction: SessionInteraction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -140,6 +143,8 @@ impl ExternalSpeaker {
 #[serde(deny_unknown_fields)]
 pub struct CommunicationState {
     pub identity: ConversationIdentity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub correspondents: Vec<Correspondent>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -153,24 +158,39 @@ impl CommunicationState {
     pub(crate) fn fresh(depth: u8, interaction: SessionInteraction) -> Self {
         Self {
             identity: ConversationIdentity::fresh(depth, interaction),
+            role: None,
             correspondents: vec![],
             external_speakers: vec![],
             focus: vec![],
             inbox: inbox::DurableInbox::default(),
         }
     }
+    pub(crate) fn validate_role(role: &str) -> Result<(), Error> {
+        let trimmed = role.trim();
+        if trimmed.is_empty() || role.len() > 64 || role.chars().any(|ch| ch.is_control()) {
+            return Err(Error::config("communication role must be 1..=64 non-control bytes"));
+        }
+        Ok(())
+    }
     pub(crate) fn validate(&self) -> Result<(), Error> {
         self.identity.validate()?;
+        if let Some(role) = &self.role {
+            Self::validate_role(role)?;
+        }
         self.inbox.validate()?;
         super::reference::focus::validate_snapshots(&self.focus)?;
         let mut agents = std::collections::BTreeSet::new();
-        if self.correspondents.len() > 128 || self.external_speakers.len() > 128 {
+        if self.correspondents.len() > 64 || self.external_speakers.len() > 128 {
             return Err(Error::config("communication disclosure capacity exceeded"));
         }
         for correspondent in &self.correspondents {
             if correspondent.agent_id == self.identity.agent_id
                 || !agents.insert(&correspondent.agent_id)
                 || correspondent.agent.len() > 256
+                || correspondent
+                    .role
+                    .as_deref()
+                    .is_some_and(|role| Self::validate_role(role).is_err())
             {
                 return Err(Error::config("invalid or duplicate correspondent"));
             }

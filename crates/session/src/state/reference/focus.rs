@@ -18,6 +18,13 @@ pub const MAX_FOCUS_BYTES: usize = 1024 * 1024;
 pub enum FocusSelection {
     Section { section_id: String },
     File { path: String },
+    LibraryRef { ref_id: String },
+}
+
+#[derive(Clone, Default)]
+pub struct CapturedFocus {
+    pub snapshots: Vec<FocusSnapshot>,
+    pub shared_refs: Vec<(String, crate::state::reference::DynReference)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,6 +132,104 @@ impl Reference for FocusedReferences {
             .iter()
             .find(|row| row.info.id == id)
             .map(|row| ReferenceContent::text(row.info.id.clone(), row.body.clone())))
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct SharedReadOnlyReference {
+    entries: std::collections::BTreeMap<String, crate::state::reference::DynReference>,
+}
+
+impl SharedReadOnlyReference {
+    pub(crate) fn new(items: Vec<(String, crate::state::reference::DynReference)>) -> Self {
+        let mut entries = std::collections::BTreeMap::new();
+        for (id, owner) in items {
+            entries.insert(id, owner);
+        }
+        Self { entries }
+    }
+}
+
+#[async_trait]
+impl Reference for SharedReadOnlyReference {
+    fn kind(&self) -> &str {
+        "shared_references"
+    }
+
+    fn capabilities(&self) -> ReferenceCapabilities {
+        ReferenceCapabilities::read_only()
+    }
+
+    async fn load(&self, cancel: CancellationToken) -> Result<(), ReferenceError> {
+        if cancel.is_cancelled() {
+            return Err(ReferenceError::cancelled());
+        }
+        Ok(())
+    }
+
+    fn list(&self) -> Result<Vec<ReferenceEntry>, ReferenceError> {
+        let mut seen_owners = Vec::<crate::state::reference::DynReference>::new();
+        for owner in self.entries.values() {
+            if !seen_owners.iter().any(|prior| prior.kind() == owner.kind()) {
+                seen_owners.push(owner.clone());
+            }
+        }
+        let mut rows = Vec::new();
+        for owner in seen_owners {
+            for mut entry in owner.list()? {
+                if self.entries.contains_key(&entry.id) {
+                    entry.writable = false;
+                    rows.push(entry);
+                }
+            }
+        }
+        rows.sort_by(|left, right| left.id.cmp(&right.id));
+        Ok(rows)
+    }
+
+    fn projections(&self) -> Result<ReferenceProjection, ReferenceError> {
+        let rows = self.list()?;
+        if rows.is_empty() {
+            return Ok(ReferenceProjection {
+                exact: None,
+                short_model: None,
+            });
+        }
+        let projected: Vec<_> = rows
+            .into_iter()
+            .map(|entry| {
+                json!({
+                    "id": entry.id,
+                    "title": entry.title,
+                    "media_type": entry.media_type,
+                    "location": entry.location,
+                    "revision": entry.revision,
+                    "writable": false,
+                })
+            })
+            .collect();
+        Ok(ReferenceProjection {
+            exact: Some(json!(projected)),
+            short_model: None,
+        })
+    }
+
+    async fn owns(&self, id: &str, cancel: CancellationToken) -> Result<bool, ReferenceError> {
+        let Some(owner) = self.entries.get(id) else {
+            return Ok(false);
+        };
+        owner.owns(id, cancel).await
+    }
+
+    async fn expand(
+        &self,
+        id: &str,
+        cancel: CancellationToken,
+    ) -> Result<Option<ReferenceContent>, ReferenceError> {
+        let Some(owner) = self.entries.get(id) else {
+            return Ok(None);
+        };
+        owner.expand(id, cancel).await
     }
 }
 

@@ -514,6 +514,7 @@ impl ExecutionRegistry {
                     result_delivered: false,
                     notice_observation: None,
                     terminal_observer: None,
+                    delegate_adopted: None,
                 },
             );
         }

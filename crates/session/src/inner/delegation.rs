@@ -126,7 +126,19 @@ impl DelegateExecutor for OwnedDelegateExecutor {
         child_id: &str,
         target: &str,
         input: Option<&str>,
-        _invocation: ToolContext,
+        invocation: ToolContext,
+    ) -> Result<crate::runtime::execution::ToolOutput, Error> {
+        self.control_with_references(action, child_id, target, input, vec![], invocation)
+            .await
+    }
+    async fn control_with_references(
+        &self,
+        action: &str,
+        child_id: &str,
+        target: &str,
+        input: Option<&str>,
+        references: Vec<crate::state::reference::focus::FocusSelection>,
+        invocation: ToolContext,
     ) -> Result<crate::runtime::execution::ToolOutput, Error> {
         let parent = self
             .parent
@@ -143,18 +155,24 @@ impl DelegateExecutor for OwnedDelegateExecutor {
         crate::budget::check(
             crate::LimitKind::ToolOutput,
             preview.to_string().len(),
-            _invocation.state.snapshot().limits.max_tool_output_bytes,
+            invocation.state.snapshot().limits.max_tool_output_bytes,
         )?;
         let receipt = match action {
             "follow_up" => {
+                let focus = if references.is_empty() {
+                    crate::state::reference::focus::CapturedFocus::default()
+                } else {
+                    parent.capture_focus(references, &invocation).await?
+                };
                 let _outcome = parent
-                    .submit_child(
+                    .submit_child_with_focus(
                         child_id,
                         target,
                         input
                             .filter(|s| !s.trim().is_empty())
                             .ok_or_else(|| Error::tool("follow_up requires input"))?
                             .to_owned(),
+                        focus,
                     )
                     .await?;
                 json!({"child_id":child_id,"submitted":true,"reply_channel":"reply","closed":false})
@@ -173,6 +191,39 @@ impl DelegateExecutor for OwnedDelegateExecutor {
             receipt.to_string(),
         ))
     }
+    async fn link_peers(
+        &self,
+        action: &str,
+        source_child_id: Option<&str>,
+        source_agent_id: Option<&str>,
+        peer_agent_id: &str,
+        direction: &str,
+        invocation: ToolContext,
+    ) -> Result<crate::runtime::execution::ToolOutput, Error> {
+        let parent = self
+            .parent
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .ok_or(Error::Closed)?;
+        let receipt = parent.link_child_peers(
+            action,
+            source_child_id,
+            source_agent_id,
+            peer_agent_id,
+            direction,
+            &invocation,
+        )?;
+        crate::budget::check(
+            crate::LimitKind::ToolOutput,
+            receipt.to_string().len(),
+            invocation.state.snapshot().limits.max_tool_output_bytes,
+        )?;
+        Ok(crate::runtime::execution::ToolOutput::text(
+            receipt.to_string(),
+        ))
+    }
     async fn execute_focused_output(
         &self,
         target: &str,
@@ -182,6 +233,31 @@ impl DelegateExecutor for OwnedDelegateExecutor {
         timeout_ms: Option<u64>,
         interaction: crate::state::communication::SessionInteraction,
         references: Vec<crate::state::reference::focus::FocusSelection>,
+        invocation: ToolContext,
+    ) -> Result<crate::runtime::execution::ToolOutput, Error> {
+        self.execute_team_output(
+            target,
+            input,
+            mode,
+            context_mode,
+            timeout_ms,
+            interaction,
+            references,
+            crate::runtime::tool::delegate::DelegateStartOptions::default(),
+            invocation,
+        )
+        .await
+    }
+    async fn execute_team_output(
+        &self,
+        target: &str,
+        input: &str,
+        mode: Option<&str>,
+        context_mode: &str,
+        timeout_ms: Option<u64>,
+        interaction: crate::state::communication::SessionInteraction,
+        references: Vec<crate::state::reference::focus::FocusSelection>,
+        options: crate::runtime::tool::delegate::DelegateStartOptions,
         invocation: ToolContext,
     ) -> Result<crate::runtime::execution::ToolOutput, Error> {
         let parent = self
@@ -201,6 +277,7 @@ impl DelegateExecutor for OwnedDelegateExecutor {
             timeout_ms,
             interaction,
             focus,
+            options,
             invocation,
         )
         .await
@@ -222,7 +299,8 @@ impl DelegateExecutor for OwnedDelegateExecutor {
             context_mode,
             timeout_ms,
             crate::state::communication::SessionInteraction::Persistent,
-            vec![],
+            crate::state::reference::focus::CapturedFocus::default(),
+            crate::runtime::tool::delegate::DelegateStartOptions::default(),
             invocation,
         )
         .await

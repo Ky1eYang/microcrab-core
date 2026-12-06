@@ -184,3 +184,87 @@ async fn reattachment_applies_default_and_explicit_image_ceilings_before_binding
         );
     }
 }
+
+#[tokio::test]
+async fn reattach_restores_mutual_peer_edges() {
+    let root = parent_builder().build().unwrap();
+    let child_a = builder()
+        .session_id("peer-child-a")
+        .agent(modes())
+        .kind(crate::SessionKind::Delegated)
+        .processes_parent(root.process_control())
+        .build()
+        .unwrap();
+    let child_b = builder()
+        .session_id("peer-child-b")
+        .agent(modes())
+        .kind(crate::SessionKind::Delegated)
+        .processes_parent(root.process_control())
+        .build()
+        .unwrap();
+    root.inner.bind_child_communication(&child_a).unwrap();
+    root.inner.bind_child_communication(&child_b).unwrap();
+    for (id, child) in [("peer-child-a", &child_a), ("peer-child-b", &child_b)] {
+        let relationship = crate::DelegationRelationship {
+            parent_session_id: root.process_control().session_id().into(),
+            parent_execution_id: crate::runtime::execution::ExecutionId(88),
+            issuer_epoch: 0,
+            target: "agent".into(),
+            mode: "both".into(),
+        };
+        *child.inner.delegation.parent_relationship.lock().unwrap() = Some(relationship.clone());
+        child
+            .inner
+            .state
+            .update(|state| state.parent_relationship = Some(relationship));
+        root.inner.delegation.children.lock().unwrap().insert(
+            id.into(),
+            crate::inner::delegation::ChildRecord {
+                target: "agent".into(),
+                child: child.clone(),
+            },
+        );
+    }
+    let id_a = child_a.communication_identity().unwrap().agent_id;
+    let id_b = child_b.communication_identity().unwrap().agent_id;
+    root.inner
+        .apply_peer_link(None, Some(id_a.as_str()), id_b.as_str(), "bidirectional", true)
+        .unwrap();
+
+    root.start().await.unwrap();
+    child_a.start().await.unwrap();
+    child_b.start().await.unwrap();
+    let parent_recover = root.checkpoint().await.unwrap();
+    let recover_a = child_a.checkpoint().await.unwrap();
+    let recover_b = child_b.checkpoint().await.unwrap();
+    drop(child_a);
+    drop(child_b);
+
+    let root_id = root.process_control().session_id().to_owned();
+    let root = crate::Session::restore(parent_builder().session_id(root_id), parent_recover)
+        .await
+        .unwrap();
+    let child_a = crate::Session::restore(
+        builder()
+            .session_id("peer-child-a")
+            .agent(modes())
+            .processes_parent(root.process_control()),
+        recover_a,
+    )
+    .await
+    .unwrap();
+    let child_b = crate::Session::restore(
+        builder()
+            .session_id("peer-child-b")
+            .agent(modes())
+            .processes_parent(root.process_control()),
+        recover_b,
+    )
+    .await
+    .unwrap();
+    root.attach_recovered_child(&child_a).await.unwrap();
+    root.attach_recovered_child(&child_b).await.unwrap();
+    use crate::runtime::messaging::AgentDirectory;
+    assert!(root.inner.communication_directory().resolve(&id_a, &id_b).is_ok());
+    assert!(root.inner.communication_directory().resolve(&id_b, &id_a).is_ok());
+}

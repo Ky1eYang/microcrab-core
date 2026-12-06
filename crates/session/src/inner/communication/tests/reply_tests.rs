@@ -848,3 +848,75 @@ async fn large_reply_chunks_keep_exact_acknowledgements_beyond_former_aggregate_
         DialogueTerminalReason::Completed
     );
 }
+
+#[tokio::test]
+async fn cross_turn_reply_allows_plus_one_update_and_explicit_final_or_close() {
+    let model = Arc::new(Script::default());
+    let session = with_memory(model.clone(), MemoryJournal::new());
+    prepare(&session).await;
+
+    // Turn 1: two non-final chunks leave the dialogue open across Turns.
+    let (one, key_one) = enqueue(&session, "topic-1").await;
+    model.batch(vec![
+        call("t1-a", &one.dialogue_id, "part 1", false),
+        call("t1-b", &one.dialogue_id, "part 2", false),
+    ]);
+    model.batch(vec![]);
+    session.resume().await.unwrap();
+
+    let after_t1 = record(&session, &key_one).await;
+    assert_eq!(after_t1.chunks().len(), 2);
+    assert!(after_t1.terminal().is_none());
+    assert_eq!(
+        session.state().active_external_dialogues[0].cross_turn_replies,
+        0
+    );
+    assert!(!session.state().active_external_dialogues[0].finalized);
+
+    // Turn 2 (user turn): allows +1 cross-turn reply (non-final here).
+    model.batch(vec![call("t2-plus1", &one.dialogue_id, "follow-up", false)]);
+    model.batch(vec![]);
+    session.submit("user checks progress").await.unwrap();
+    let after_t2 = record(&session, &key_one).await;
+    assert_eq!(after_t2.chunks().len(), 3);
+    assert_eq!(
+        session.state().active_external_dialogues[0].cross_turn_replies,
+        1
+    );
+
+    // Turn 3: a second cross-turn reply on the same dialogue_id is rejected cleanly.
+    model.batch(vec![call("t3-too-many", &one.dialogue_id, "extra", false)]);
+    model.batch(vec![]);
+    session.submit("another turn").await.unwrap();
+    let after_t3 = record(&session, &key_one).await;
+    assert_eq!(after_t3.chunks().len(), 3);
+
+    // Explicit close settles the open dialogue.
+    session
+        .close_external_dialogue(&one.dialogue_id, DialogueTerminalReason::Completed)
+        .await
+        .unwrap();
+    let closed = record(&session, &key_one).await;
+    assert_eq!(
+        closed.terminal().unwrap().reason(),
+        DialogueTerminalReason::Completed
+    );
+    assert!(session.state().active_external_dialogues[0].finalized);
+
+    // Second dialogue: is_final=true on cross-turn +1 settles immediately.
+    session.inner.inbox.state.lock().unwrap().paused = true;
+    let (two, key_two) = enqueue(&session, "topic-2").await;
+    model.batch(vec![call("t4-open", &two.dialogue_id, "initial", false)]);
+    model.batch(vec![]);
+    session.resume().await.unwrap();
+
+    model.batch(vec![call("t5-close", &two.dialogue_id, "finalized", true)]);
+    model.batch(vec![]);
+    session.submit("finish topic-2").await.unwrap();
+    let settled = record(&session, &key_two).await;
+    assert_eq!(settled.chunks().len(), 2);
+    assert_eq!(
+        settled.terminal().unwrap().reason(),
+        DialogueTerminalReason::Completed
+    );
+}

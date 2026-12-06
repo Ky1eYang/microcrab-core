@@ -22,6 +22,7 @@ impl SessionInner {
         let mut snapshot = preview.snapshot();
         let mut communication = snapshot.communication.take();
         let mut admissions = Vec::new();
+        let mut speakers = std::collections::BTreeMap::new();
         let mut carriers = Vec::with_capacity(run.len());
         for carrier in run {
             let (input, source) = carrier.input()?;
@@ -49,6 +50,9 @@ impl SessionInner {
                     envelope = CarrierEnvelopeVersion::ExternalDialogue {
                         alias: alias.into(),
                     };
+                    if let Some(speaker) = &entry.speaker {
+                        speakers.insert(entry.operation_id.clone(), speaker.identity.clone());
+                    }
                     admissions.push(receipt.clone());
                 }
             }
@@ -75,9 +79,20 @@ impl SessionInner {
         } else {
             None
         };
+        let active_entries = witness
+            .as_ref()
+            .map(|w| w.active_dialogues(&speakers))
+            .transpose()?
+            .unwrap_or_default();
         preview.update(|snapshot| {
             snapshot.communication = communication;
             snapshot.dialogue_turn = witness;
+            for entry in active_entries {
+                crate::state::communication::turn::ActiveExternalDialogue::upsert_into(
+                    &mut snapshot.active_external_dialogues,
+                    entry,
+                );
+            }
         });
         Ok(carriers)
     }

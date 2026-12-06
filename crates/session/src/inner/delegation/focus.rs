@@ -3,18 +3,20 @@ use super::*;
 use crate::runtime::tool::ToolContext;
 use crate::state::reference::ReferenceInfo;
 use crate::state::reference::focus::{
-    FocusSelection, FocusSnapshot, MAX_FOCUS_BYTES, MAX_FOCUS_REFERENCES,
+    CapturedFocus, FocusSelection, FocusSnapshot, MAX_FOCUS_BYTES, MAX_FOCUS_REFERENCES,
 };
 use sha2::{Digest, Sha256};
 
 impl crate::inner::SessionInner {
-    pub(super) async fn capture_delegation_focus(
+    pub(in crate::inner) async fn capture_delegation_focus(
         &self,
         selections: Vec<FocusSelection>,
         invocation: &ToolContext,
-    ) -> Result<Vec<FocusSnapshot>, Error> {
+    ) -> Result<CapturedFocus, Error> {
         self.ensure_open()?;
-        self.require_derivation()?;
+        if self.kind == crate::SessionKind::OneShot {
+            return Err(Error::denied("functional Sessions cannot capture focus"));
+        }
         invocation
             .ensure_admitted(None)
             .map_err(|error| error.into_runtime_error())?;
@@ -30,13 +32,14 @@ impl crate::inner::SessionInner {
         let disclosed = self.state.view()?;
         let limit = MAX_FOCUS_BYTES.min(self.state().limits.max_context_bytes);
         let mut snapshots = Vec::new();
+        let mut shared_refs = Vec::new();
         let mut bytes = 0usize;
         let mut selected = std::collections::BTreeSet::new();
         for selection in selections {
             if invocation.cancellation.is_cancelled() {
                 return Err(Error::Cancelled);
             }
-            let snapshot = match selection {
+            match selection {
                 FocusSelection::Section { section_id } => {
                     if !selected.insert(format!("section:{section_id}")) {
                         return Err(Error::config("duplicate focus selection"));
@@ -62,7 +65,7 @@ impl crate::inner::SessionInner {
                     let body = content.as_text().ok_or_else(|| {
                         Error::config("focused section reference must be UTF-8 text")
                     })?;
-                    FocusSnapshot::capture(
+                    let snapshot = FocusSnapshot::capture(
                         ReferenceInfo {
                             id: row.entry.id.clone(),
                             title: row.entry.title.clone(),
@@ -70,7 +73,12 @@ impl crate::inner::SessionInner {
                             description: row.entry.description.clone().unwrap_or_default(),
                         },
                         body.to_owned(),
-                    )
+                    );
+                    bytes = bytes.checked_add(snapshot.body.len()).ok_or_else(|| {
+                        crate::budget::reject(crate::LimitKind::Arithmetic, "focus byte overflow")
+                    })?;
+                    crate::budget::check(crate::LimitKind::ReferenceBytes, bytes, limit)?;
+                    snapshots.push(snapshot);
                 }
                 FocusSelection::File { path } => {
                     if path.is_empty() || path.len() > 4096 || path.contains('\0') {
@@ -140,7 +148,7 @@ impl crate::inner::SessionInner {
                         .map_err(|error| error.into_runtime_error())?;
                     let digest = format!("{:x}", Sha256::digest(normalized.as_bytes()));
                     let id = format!("focus_{}", &digest[..16]);
-                    FocusSnapshot::capture(
+                    let snapshot = FocusSnapshot::capture(
                         ReferenceInfo {
                             id,
                             title: normalized.clone(),
@@ -148,17 +156,74 @@ impl crate::inner::SessionInner {
                             description: "Immutable selected file snapshot".into(),
                         },
                         output.content,
-                    )
+                    );
+                    bytes = bytes.checked_add(snapshot.body.len()).ok_or_else(|| {
+                        crate::budget::reject(crate::LimitKind::Arithmetic, "focus byte overflow")
+                    })?;
+                    crate::budget::check(crate::LimitKind::ReferenceBytes, bytes, limit)?;
+                    snapshots.push(snapshot);
                 }
-            };
-            bytes = bytes.checked_add(snapshot.body.len()).ok_or_else(|| {
-                crate::budget::reject(crate::LimitKind::Arithmetic, "focus byte overflow")
-            })?;
-            crate::budget::check(crate::LimitKind::ReferenceBytes, bytes, limit)?;
-            snapshots.push(snapshot);
+                FocusSelection::LibraryRef { ref_id } => {
+                    if ref_id.is_empty() || ref_id.len() > 256 || ref_id.contains('\0') {
+                        return Err(Error::config("invalid selected reference id"));
+                    }
+                    if !selected.insert(format!("ref:{ref_id}")) {
+                        return Err(Error::config("duplicate focus selection"));
+                    }
+                    let row = listed
+                        .iter()
+                        .find(|row| row.entry.id == ref_id)
+                        .ok_or_else(|| {
+                            Error::denied("selected library reference is absent from catalog")
+                        })?;
+                    let projection = disclosed
+                        .get(&row.kind)
+                        .ok_or_else(|| Error::denied("selected reference kind is undisclosed"))?;
+                    if !contains_id(projection, &ref_id) {
+                        return Err(Error::denied(
+                            "selected library reference id is absent from effective State",
+                        ));
+                    }
+                    let owner = crate::state::reference::owner_of_id(
+                        &self.state.snapshot().references,
+                        &ref_id,
+                        invocation.cancellation.clone(),
+                    )
+                    .await?
+                    .ok_or_else(|| Error::denied("selected reference owner was not found"))?;
+                    if owner.kind() == "focused_references" {
+                        let content = self
+                            .state
+                            .read_reference_async(&ref_id, invocation.cancellation.clone())
+                            .await?;
+                        let body = content.as_text().ok_or_else(|| {
+                            Error::config("focused section reference must be UTF-8 text")
+                        })?;
+                        let snapshot = FocusSnapshot::capture(
+                            ReferenceInfo {
+                                id: row.entry.id.clone(),
+                                title: row.entry.title.clone(),
+                                location: row.entry.location.clone().unwrap_or_default(),
+                                description: row.entry.description.clone().unwrap_or_default(),
+                            },
+                            body.to_owned(),
+                        );
+                        bytes = bytes.checked_add(snapshot.body.len()).ok_or_else(|| {
+                            crate::budget::reject(crate::LimitKind::Arithmetic, "focus byte overflow")
+                        })?;
+                        crate::budget::check(crate::LimitKind::ReferenceBytes, bytes, limit)?;
+                        snapshots.push(snapshot);
+                    } else {
+                        shared_refs.push((ref_id, owner));
+                    }
+                }
+            }
         }
         crate::state::reference::focus::validate_snapshots(&snapshots)?;
-        Ok(snapshots)
+        Ok(CapturedFocus {
+            snapshots,
+            shared_refs,
+        })
     }
 }
 fn contains_id(value: &serde_json::Value, id: &str) -> bool {

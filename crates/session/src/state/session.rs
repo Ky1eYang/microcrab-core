@@ -44,6 +44,7 @@ pub struct SessionState {
     pub communication: Option<super::communication::CommunicationState>,
     pub(crate) dialogue_turn: Option<super::communication::turn::DialogueTurnWitness>,
     pub(crate) dialogue_turn_live: bool,
+    pub(crate) active_external_dialogues: Vec<super::communication::turn::ActiveExternalDialogue>,
     pub limits: Limits,
     pub variables: Variables,
     /// Bounded observations only. Pending rows restore as interrupted, never replayed futures.
@@ -93,6 +94,8 @@ impl Serialize for SessionState {
             communication: &'a Option<super::communication::CommunicationState>,
             #[serde(skip_serializing_if = "Option::is_none")]
             dialogue_turn: &'a Option<super::communication::turn::DialogueTurnWitness>,
+            #[serde(skip_serializing_if = "Vec::is_empty")]
+            active_external_dialogues: &'a Vec<super::communication::turn::ActiveExternalDialogue>,
             limits: LimitsEncoding<'a>,
             variables: &'a Variables,
             #[serde(skip_serializing_if = "serde_json::Map::is_empty")]
@@ -128,6 +131,7 @@ impl Serialize for SessionState {
             parent_relationship: &self.parent_relationship,
             communication: &self.communication,
             dialogue_turn: &self.dialogue_turn,
+            active_external_dialogues: &self.active_external_dialogues,
             limits,
             variables: &self.variables,
             invisible_variables: self.variables.persisted_invisible(),
@@ -162,6 +166,8 @@ impl<'de> Deserialize<'de> for SessionState {
             communication: Option<super::communication::CommunicationState>,
             #[serde(default)]
             dialogue_turn: Option<super::communication::turn::DialogueTurnWitness>,
+            #[serde(default)]
+            active_external_dialogues: Vec<super::communication::turn::ActiveExternalDialogue>,
             limits: serde_json::Value,
             variables: Variables,
             #[serde(default)]
@@ -210,6 +216,7 @@ impl<'de> Deserialize<'de> for SessionState {
             communication: wire.communication,
             dialogue_turn: wire.dialogue_turn,
             dialogue_turn_live: false,
+            active_external_dialogues: wire.active_external_dialogues,
             limits,
             variables: wire.variables,
             executions: wire.executions,
@@ -256,6 +263,7 @@ impl SessionState {
             communication: None,
             dialogue_turn: None,
             dialogue_turn_live: false,
+            active_external_dialogues: Vec::new(),
             limits,
             variables: Variables::default(),
             executions: Vec::new(),

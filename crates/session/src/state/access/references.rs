@@ -327,12 +327,14 @@ impl State {
     ) -> Result<(), Error> {
         reference::focus::validate_snapshots(&snapshots)?;
         let references = References::new(vec![reference::DynReference::new(
-            reference::focus::FocusedReferences(snapshots),
+            reference::focus::FocusedReferences(snapshots.clone()),
         )?])?;
         let mut state = lock_unpoisoned(&self.inner);
         references.validate_variables(&state.snapshot.variables)?;
         state.snapshot.references = references;
         state.references.default_writable = None;
+        state.references.focused_snapshots = snapshots;
+        state.references.shared_entries.clear();
         state.references.projection.clear();
         state.references.loaded = false;
         state.references.revision = state.references.revision.checked_add(1).ok_or_else(|| {
@@ -342,6 +344,112 @@ impl State {
             )
         })?;
         state.capabilities.catalog.clear();
+        Ok(())
+    }
+
+    pub(crate) fn merge_focused_references(
+        &self,
+        snapshots: Vec<reference::focus::FocusSnapshot>,
+        shared: Vec<(String, reference::DynReference)>,
+    ) -> Result<(), Error> {
+        if snapshots.is_empty() && shared.is_empty() {
+            return Ok(());
+        }
+        let mut state = lock_unpoisoned(&self.inner);
+        let mut existing_ids = std::collections::BTreeSet::new();
+        for kind in state.snapshot.references.iter() {
+            if matches!(kind.kind(), "focused_references" | "shared_references") {
+                continue;
+            }
+            for entry in kind.list()? {
+                existing_ids.insert(entry.id);
+            }
+        }
+        if !snapshots.is_empty() {
+            let mut merged = state.references.focused_snapshots.clone();
+            for incoming in snapshots {
+                incoming.validate()?;
+                if existing_ids.contains(&incoming.info.id) {
+                    continue;
+                }
+                if let Some(prior) = merged.iter().find(|row| row.info.id == incoming.info.id) {
+                    if prior.digest != incoming.digest {
+                        return Err(Error::config(
+                            "conflicting delegated focus snapshot for existing reference id",
+                        ));
+                    }
+                } else {
+                    merged.push(incoming);
+                }
+            }
+            reference::focus::validate_snapshots(&merged)?;
+            let focused =
+                reference::DynReference::new(reference::focus::FocusedReferences(merged.clone()))?;
+            if state.snapshot.variables.get_all(focused.kind()).is_some() {
+                return Err(Error::config_with_private(
+                    "custom variable key collides with an installed reference kind",
+                    format!(
+                        "custom variable key `{}` collides with an installed reference kind",
+                        focused.kind()
+                    ),
+                ));
+            }
+            state.snapshot.references.upsert(focused);
+            state.references.focused_snapshots = merged.clone();
+            if let Some(communication) = &mut state.snapshot.communication {
+                communication.focus = merged;
+            }
+        }
+        if !shared.is_empty() {
+            let mut merged_shared = state.references.shared_entries.clone();
+            for (id, owner) in shared {
+                if existing_ids.contains(&id)
+                    || state
+                        .references
+                        .focused_snapshots
+                        .iter()
+                        .any(|row| row.info.id == id)
+                {
+                    continue;
+                }
+                if let Some((_, slot)) = merged_shared.iter_mut().find(|(prior, _)| prior == &id) {
+                    *slot = owner;
+                } else {
+                    merged_shared.push((id, owner));
+                }
+            }
+            crate::budget::check(
+                crate::LimitKind::ReferenceCount,
+                merged_shared.len(),
+                reference::focus::MAX_FOCUS_REFERENCES,
+            )?;
+            let shared_ref = reference::DynReference::new(
+                reference::focus::SharedReadOnlyReference::new(merged_shared.clone()),
+            )?;
+            if state
+                .snapshot
+                .variables
+                .get_all(shared_ref.kind())
+                .is_some()
+            {
+                return Err(Error::config_with_private(
+                    "custom variable key collides with an installed reference kind",
+                    format!(
+                        "custom variable key `{}` collides with an installed reference kind",
+                        shared_ref.kind()
+                    ),
+                ));
+            }
+            state.snapshot.references.upsert(shared_ref);
+            state.references.shared_entries = merged_shared;
+        }
+        state.references.projection = capture_reference_projections(&state.snapshot.references)?;
+        state.references.revision = state.references.revision.checked_add(1).ok_or_else(|| {
+            crate::budget::reject(
+                crate::LimitKind::Arithmetic,
+                "reference generation overflow",
+            )
+        })?;
         Ok(())
     }
 

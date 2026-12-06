@@ -79,6 +79,8 @@ pub(super) struct ReferenceState {
     pub(super) loaded: bool,
     pub(super) dynamic_mounts_applied: bool,
     pub(super) default_writable: Option<String>,
+    pub(super) focused_snapshots: Vec<super::reference::focus::FocusSnapshot>,
+    pub(super) shared_entries: Vec<(String, super::reference::DynReference)>,
     /// Last projection returned by each reference kind. Not a custom variable.
     pub(super) projection: Vec<(String, super::reference::ReferenceProjection)>,
 }
@@ -843,6 +845,7 @@ impl State {
             || live.snapshot.communication != original.snapshot.communication
             || live.snapshot.dialogue_turn != original.snapshot.dialogue_turn
             || live.snapshot.dialogue_turn_live != original.snapshot.dialogue_turn_live
+            || live.snapshot.active_external_dialogues != original.snapshot.active_external_dialogues
             || live.snapshot.selected_mode != original.snapshot.selected_mode
             || live.snapshot.epoch_id != original.snapshot.epoch_id
             || live.snapshot.last_turn_id != original.snapshot.last_turn_id
@@ -855,6 +858,7 @@ impl State {
         live.snapshot.communication = candidate.snapshot.communication;
         live.snapshot.dialogue_turn = candidate.snapshot.dialogue_turn;
         live.snapshot.dialogue_turn_live = candidate.snapshot.dialogue_turn_live;
+        live.snapshot.active_external_dialogues = candidate.snapshot.active_external_dialogues;
         live.snapshot.variables = candidate.snapshot.variables;
         live.variables_revision = candidate.variables_revision;
         live.snapshot.turn_id = candidate.snapshot.turn_id;

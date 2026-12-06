@@ -56,7 +56,7 @@ impl ExecutionController for ChildController {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Delegation preserves separate target, mode, authority, focus and invocation owners"
+    reason = "Delegation preserves separate target, mode, authority, focus, topology options and invocation owners"
 )]
 pub(super) async fn start(
     executor: &OwnedDelegateExecutor,
@@ -66,7 +66,8 @@ pub(super) async fn start(
     context_mode: &str,
     timeout_ms: Option<u64>,
     interaction: crate::state::communication::SessionInteraction,
-    focus: Vec<crate::state::reference::focus::FocusSnapshot>,
+    focus: crate::state::reference::focus::CapturedFocus,
+    options: crate::runtime::tool::delegate::DelegateStartOptions,
     invocation: ToolContext,
 ) -> Result<ToolOutput, Error> {
     // Capture authority before child registration or assembly can yield.
@@ -170,7 +171,8 @@ pub(super) async fn start(
                 && let Some(mut communication) = child.session.state().communication
             {
                 communication.identity.interaction = interaction;
-                communication.focus = focus;
+                communication.role = options.role.clone();
+                communication.focus = focus.snapshots;
                 communication.validate()?;
                 child.session.inner.configure_unstarted_conversation_tools(
                     Some(&communication.identity),
@@ -181,16 +183,26 @@ pub(super) async fn start(
                     .inner
                     .state
                     .install_focused_references(communication.focus.clone())?;
+                if !focus.shared_refs.is_empty() {
+                    child
+                        .session
+                        .inner
+                        .state
+                        .merge_focused_references(vec![], focus.shared_refs)?;
+                }
                 child
                     .session
                     .inner
                     .state
                     .update(|snapshot| snapshot.communication = Some(communication));
             } else if interaction != crate::state::communication::SessionInteraction::Persistent
-                || !focus.is_empty()
+                || !focus.snapshots.is_empty()
+                || !focus.shared_refs.is_empty()
+                || options.role.is_some()
+                || !options.peers.is_empty()
             {
                 return Err(Error::denied(
-                    "legacy child cannot accept new focused interaction",
+                    "legacy child cannot accept new focused or peer interaction",
                 ));
             }
             parent.adopt_child(
@@ -198,8 +210,23 @@ pub(super) async fn start(
                 mode.as_deref(),
                 issuer_epoch,
                 &child.session,
+                &options,
                 &invocation,
             )?;
+            let agent_id = child
+                .session
+                .communication_identity()
+                .map(|identity| identity.agent_id.to_string());
+            if let Some(progress) = &invocation.execution_progress {
+                progress.mark_delegate_adopted(agent_id.clone());
+            }
+            let started = serde_json::to_string(&json!({
+                "child_id": child.id,
+                "agent_id": agent_id,
+                "role": options.role,
+                "started": true
+            }))?;
+            writer.append(Some("update"), &format!("{started}\n"))?;
             child.session.start().await.inspect_err(|error| {
                 let mut diagnostic = error.tool_diagnostic();
                 if diagnostic.phase == crate::observation::diagnostics::DiagnosticPhase::Unknown {

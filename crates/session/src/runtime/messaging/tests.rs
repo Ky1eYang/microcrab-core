@@ -123,3 +123,48 @@ fn wrong_lineage_wrong_parent_session_and_return_are_denied() {
         );
     }
 }
+
+#[test]
+fn peer_edges_link_unlink_directed_reply_and_unregister_purge() {
+    let parent = ConversationIdentity::fresh(0, SessionInteraction::Persistent);
+    let mut child_a = ConversationIdentity::fresh(1, SessionInteraction::Persistent);
+    child_a.lineage = parent.lineage.clone();
+    child_a.parent_agent_id = Some(parent.agent_id.clone());
+    child_a.parent_session_id = Some("parent".into());
+    let mut child_b = child_a.clone();
+    child_b.agent_id = AgentId::fresh();
+
+    let peer_a = peer(child_a.clone(), "child-a");
+    let peer_b = peer(child_b.clone(), "child-b");
+    let directory = LineageDirectory::default();
+    directory.register(Arc::downgrade(&peer_a)).unwrap();
+    directory.register(Arc::downgrade(&peer_b)).unwrap();
+
+    assert!(directory.resolve(&child_a.agent_id, &child_b.agent_id).is_err());
+    assert!(directory.link_peers(child_a.agent_id.clone(), child_a.agent_id.clone(), true).is_err());
+
+    // Directed edge A -> B: A can send to B, B cannot proactively send to A,
+    // but B can resolve A for closing an open reply.
+    directory
+        .link_peers(child_a.agent_id.clone(), child_b.agent_id.clone(), false)
+        .unwrap();
+    assert!(directory.resolve(&child_a.agent_id, &child_b.agent_id).is_ok());
+    assert!(directory.resolve(&child_b.agent_id, &child_a.agent_id).is_err());
+    assert!(
+        directory
+            .resolve_with_reply(&child_b.agent_id, &child_a.agent_id, true)
+            .is_ok()
+    );
+
+    directory.unlink_peers(&child_a.agent_id, &child_b.agent_id, false);
+    assert!(directory.resolve(&child_a.agent_id, &child_b.agent_id).is_err());
+
+    directory
+        .link_peers(child_a.agent_id.clone(), child_b.agent_id.clone(), true)
+        .unwrap();
+    assert!(directory.has_peer_edge(&child_a.agent_id, &child_b.agent_id));
+    assert!(directory.has_peer_edge(&child_b.agent_id, &child_a.agent_id));
+    directory.unregister(&child_b.agent_id);
+    assert!(!directory.has_peer_edge(&child_a.agent_id, &child_b.agent_id));
+    assert!(!directory.has_peer_edge(&child_b.agent_id, &child_a.agent_id));
+}

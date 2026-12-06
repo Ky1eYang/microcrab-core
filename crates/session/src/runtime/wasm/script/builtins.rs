@@ -651,11 +651,101 @@ pub(super) fn register_session(module: &mut Module) {
         with_ctx(CapabilityGroup::SessionControlBuiltin, |ctx| {
             let tc = invocation_context(ctx)?;
             let executor = tc.state.delegate_executor();
-            let args_json: Value =
-                from_dynamic(&Dynamic::from_map(args)).map_err(|e| ScriptFault::invalid(e.to_string()))?;
-            let output = block_on_session(ctx, "session::delegate", |_cancel| async move {
-                delegate::execute_admitted(executor.as_deref(), &args_json, tc).await
-            })?;
+            let mut args_json: Value = from_dynamic(&Dynamic::from_map(args))
+                .map_err(|e| ScriptFault::invalid(e.to_string()))?;
+            let is_start = args_json
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("start")
+                == "start";
+            let output = if is_start && tc.state.is_attached() {
+                let target_opt = args_json
+                    .get("target")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let mode_opt = args_json
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                if let Some(target) = target_opt.as_deref() {
+                    let (resolved_target, resolved_mode) = tc
+                        .state
+                        .resolve_delegate(target, mode_opt.as_deref())
+                        .map_err(ScriptFault::from_session_error)?;
+                    if let Some(obj) = args_json.as_object_mut() {
+                        obj.insert("target".into(), Value::String(resolved_target));
+                        obj.insert("mode".into(), Value::String(resolved_mode));
+                    }
+                }
+                block_on_session(ctx, "session::delegate", |cancel| async move {
+                    let registry = tc.state.executions();
+                    let (sub_id, sub_progress, sub_cancel) =
+                        registry.admit_subordinate_delegate(&tc, &args_json)?;
+                    let sub_admission = match tc
+                        .admission
+                        .as_ref()
+                        .ok_or_else(|| Error::denied("subordinate delegate requires admitted invocation"))
+                        .and_then(|admission| {
+                            admission
+                                .derive_subordinate(&tc, sub_id, sub_cancel.clone())
+                                .map_err(|e| e.into_runtime_error())
+                        }) {
+                        Ok(admission) => admission,
+                        Err(err) => {
+                            registry.finish_error(sub_id, &err).await;
+                            return Err(err);
+                        }
+                    };
+                    let mut sub_tc = tc.clone();
+                    sub_tc.admission = Some(sub_admission);
+                    sub_tc.clear_resolved_arguments();
+                    sub_tc.execution_id = Some(sub_id);
+                    sub_tc.execution_progress = Some(sub_progress);
+                    sub_tc.cancellation = sub_cancel;
+                    match delegate::execute_admitted(executor.as_deref(), &args_json, sub_tc).await {
+                        Err(err) => {
+                            registry.finish_error(sub_id, &err).await;
+                            Err(err)
+                        }
+                        Ok(crate::runtime::tool::ToolOutput::Final(f)) => {
+                            registry.complete_detached(sub_id, f.clone()).await?;
+                            Ok(crate::runtime::tool::ToolOutput::Final(f))
+                        }
+                        Ok(crate::runtime::tool::ToolOutput::Buffered(buffered)) => {
+                            let receipt_str =
+                                registry.adopt_subordinate_buffered(sub_id, buffered).await?;
+                            let timeout = std::time::Duration::from_millis(
+                                tc.state.snapshot().limits.lifecycle_timeout_ms,
+                            );
+                            let (child_id, agent_id) =
+                                registry.wait_for_delegate_adopted(sub_id, timeout, cancel).await?;
+                            let mut receipt: Value = serde_json::from_str(&receipt_str)
+                                .unwrap_or_else(|_| json!({ "raw": receipt_str }));
+                            if let Some(obj) = receipt.as_object_mut() {
+                                if let Some(handle_id) = obj.get("id").cloned() {
+                                    obj.insert("handle_id".into(), handle_id);
+                                }
+                                obj.insert("child_id".into(), Value::String(child_id));
+                                obj.insert(
+                                    "agent_id".into(),
+                                    agent_id.map_or(Value::Null, Value::String),
+                                );
+                                if let Some(t) = args_json.get("target") {
+                                    obj.insert("target".into(), t.clone());
+                                }
+                                if let Some(m) = args_json.get("mode") {
+                                    obj.insert("mode".into(), m.clone());
+                                }
+                            }
+                            Ok(crate::runtime::tool::ToolOutput::text(receipt.to_string()))
+                        }
+                    }
+                })?
+            } else {
+                block_on_session(ctx, "session::delegate", |_cancel| async move {
+                    delegate::execute_admitted(executor.as_deref(), &args_json, tc).await
+                })?
+            };
             tool_output_to_dynamic(output)
         })
     });

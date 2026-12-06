@@ -271,6 +271,7 @@ impl Session {
                 request.mode.as_deref(),
                 request.issuer_epoch,
                 &prepared,
+                &crate::runtime::tool::delegate::DelegateStartOptions::default(),
                 &invocation,
             ) {
                 prepared.close().await?;
@@ -293,6 +294,13 @@ impl Session {
         self.inner
             .submit_child(child_id, target, input.into())
             .await
+    }
+    pub async fn close_external_dialogue(
+        &self,
+        alias: &str,
+        reason: crate::state::communication::reply::DialogueTerminalReason,
+    ) -> Result<(), Error> {
+        self.inner.settle_external_dialogue(alias, reason).await
     }
     pub async fn resume_child(&self, child_id: &str, target: &str) -> Result<TurnOutcome, Error> {
         use crate::runtime::tool::delegate::DelegateParent;

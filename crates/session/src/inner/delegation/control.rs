@@ -14,7 +14,7 @@ impl DelegateParent for SessionInner {
         &self,
         selections: Vec<crate::state::reference::focus::FocusSelection>,
         invocation: &ToolContext,
-    ) -> Result<Vec<crate::state::reference::focus::FocusSnapshot>, Error> {
+    ) -> Result<crate::state::reference::focus::CapturedFocus, Error> {
         self.capture_delegation_focus(selections, invocation).await
     }
     fn adopt_child(
@@ -23,6 +23,7 @@ impl DelegateParent for SessionInner {
         mode: Option<&str>,
         issuer_epoch: u64,
         child: &crate::Session,
+        options: &crate::runtime::tool::delegate::DelegateStartOptions,
         invocation: &ToolContext,
     ) -> Result<(), Error> {
         self.ensure_open()?;
@@ -105,18 +106,27 @@ impl DelegateParent for SessionInner {
             .execution_id
             .ok_or_else(|| Error::tool("delegation requires its admitted execution identity"))?;
         let row = invocation.state.executions().get(execution_id)?;
-        let arguments = invocation
-            .admitted_arguments()
-            .map_err(|e| e.into_runtime_error())?;
-        if invocation.tool != "delegate"
-            || !row.status.is_pending()
-            || arguments.get("target").and_then(Value::as_str) != Some(agent.as_str())
-            || arguments.get("mode").and_then(Value::as_str) != Some(selected_mode.as_str())
-            || arguments
-                .get("action")
-                .and_then(Value::as_str)
-                .is_some_and(|action| action != "start")
-        {
+        let wasm_origin = matches!(
+            self.runtime.origin(&invocation.tool),
+            Some(crate::runtime::ToolOrigin::Wasm)
+        );
+        if invocation.tool == "delegate" {
+            let arguments = invocation
+                .admitted_arguments()
+                .map_err(|e| e.into_runtime_error())?;
+            if !row.status.is_pending()
+                || arguments.get("target").and_then(Value::as_str) != Some(agent.as_str())
+                || arguments.get("mode").and_then(Value::as_str) != Some(selected_mode.as_str())
+                || arguments
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .is_some_and(|action| action != "start")
+            {
+                return Err(Error::tool(
+                    "prepared child does not match the original admitted delegate invocation",
+                ));
+            }
+        } else if !wasm_origin || !row.status.is_pending() {
             return Err(Error::tool(
                 "prepared child does not match the original admitted delegate invocation",
             ));
@@ -128,82 +138,160 @@ impl DelegateParent for SessionInner {
             return Err(Error::tool("prepared child execution binding mismatch"));
         }
         let id = child.process_control().session_id().to_owned();
-        let mut children = self
-            .delegation.children
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        self.ensure_open()?;
-        self.require_derivation()?;
-        crate::budget::check(
-            crate::LimitKind::PendingExecutions,
-            children.len().saturating_add(1),
-            self.state().limits.max_pending_executions,
-        )?;
-        if children.contains_key(&id)
-            || self
-                .delegation.closed_children
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .iter()
-                .any(|(closed, _, _)| closed == &id)
         {
-            return Err(Error::config(
-                "prepared child identity is already registered",
-            ));
-        }
-        child
-            .permission_controller()
-            .bind_project_id(self.permission_controller().project_id().as_deref())
-            .map_err(|e| Error::config_with_private(e.public_reason(), e.to_string()))?;
-        let auto_allow_rules = crate::runtime::tool::delegate::parse_auto_allow(&arguments)?;
-        if !auto_allow_rules.is_empty() {
-            let parent_controller = self.permission_controller();
-            let parent_revision = invocation
-                .admission
-                .as_ref()
-                .map(|a| a.admitted_revision())
-                .unwrap_or_else(|| parent_controller.snapshot().map_or(0, |s| s.revision));
-            let grant = crate::policy::DelegatedGrant {
-                grant_id: uuid::Uuid::new_v4().to_string(),
-                delegate_call_id: invocation.call_id.clone(),
-                child_session_id: id.clone(),
-                target_agent: agent.clone(),
-                target_mode: selected_mode.clone(),
-                project_id: parent_controller.project_id(),
-                parent_controller_id: parent_controller.identity(),
-                parent_revision,
-                rules: auto_allow_rules,
-                revoked: false,
-            };
+            let mut children = self
+                .delegation.children
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.ensure_open()?;
+            self.require_derivation()?;
+            crate::budget::check(
+                crate::LimitKind::PendingExecutions,
+                children.len().saturating_add(1),
+                self.state().limits.max_pending_executions,
+            )?;
+            if children.contains_key(&id)
+                || self
+                    .delegation.closed_children
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .any(|(closed, _, _)| closed == &id)
+            {
+                return Err(Error::config(
+                    "prepared child identity is already registered",
+                ));
+            }
             child
                 .permission_controller()
-                .install_delegated_grant(grant)
+                .bind_project_id(self.permission_controller().project_id().as_deref())
                 .map_err(|e| Error::config_with_private(e.public_reason(), e.to_string()))?;
+            let auto_allow_rules = if invocation.tool == "delegate" {
+                let arguments = invocation
+                    .admitted_arguments()
+                    .map_err(|e| e.into_runtime_error())?;
+                crate::runtime::tool::delegate::parse_auto_allow(&arguments)?
+            } else {
+                options.auto_allow.clone()
+            };
+            if !auto_allow_rules.is_empty() {
+                let parent_controller = self.permission_controller();
+                let parent_revision = invocation
+                    .admission
+                    .as_ref()
+                    .map(|a| a.admitted_revision())
+                    .unwrap_or_else(|| parent_controller.snapshot().map_or(0, |s| s.revision));
+                let grant = crate::policy::DelegatedGrant {
+                    grant_id: uuid::Uuid::new_v4().to_string(),
+                    delegate_call_id: invocation.call_id.clone(),
+                    child_session_id: id.clone(),
+                    target_agent: agent.clone(),
+                    target_mode: selected_mode.clone(),
+                    project_id: parent_controller.project_id(),
+                    parent_controller_id: parent_controller.identity(),
+                    parent_revision,
+                    rules: auto_allow_rules,
+                    revoked: false,
+                };
+                child
+                    .permission_controller()
+                    .install_delegated_grant(grant)
+                    .map_err(|e| Error::config_with_private(e.public_reason(), e.to_string()))?;
+            }
+            *child
+                .inner
+                .delegation.parent_relationship
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(crate::DelegationRelationship {
+                parent_session_id: self.state.processes().session_id().to_owned(),
+                parent_execution_id: execution_id,
+                issuer_epoch,
+                target: agent.clone(),
+                mode: selected_mode,
+            });
+            child
+                .inner
+                .state
+                .update(|state| state.parent_relationship = child.parent_relationship());
+            self.bind_child_communication(child)?;
+            children.insert(
+                id.clone(),
+                ChildRecord {
+                    target: agent,
+                    child: child.clone(),
+                },
+            );
         }
-        *child
-            .inner
-            .delegation.parent_relationship
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(crate::DelegationRelationship {
-            parent_session_id: self.state.processes().session_id().to_owned(),
-            parent_execution_id: execution_id,
-            issuer_epoch,
-            target: agent.clone(),
-            mode: selected_mode,
-        });
-        child
-            .inner
-            .state
-            .update(|state| state.parent_relationship = child.parent_relationship());
-        self.bind_child_communication(child)?;
-        children.insert(
-            id,
-            ChildRecord {
-                target: agent,
-                child: child.clone(),
-            },
-        );
+        for spec in &options.peers {
+            use crate::runtime::tool::delegate::PeerDirection;
+            let (source_child_id, source_agent_id, peer_agent_id, direction) =
+                match spec.direction {
+                    PeerDirection::Bidirectional => (
+                        Some(id.as_str()),
+                        None,
+                        spec.agent_id.as_str(),
+                        "bidirectional",
+                    ),
+                    PeerDirection::Outbound => (
+                        Some(id.as_str()),
+                        None,
+                        spec.agent_id.as_str(),
+                        "directed",
+                    ),
+                    PeerDirection::Inbound => {
+                        let child_agent_id = child
+                            .communication_identity()
+                            .ok_or_else(|| Error::denied("child lacks communication identity"))?
+                            .agent_id;
+                        self.apply_peer_link(
+                            None,
+                            Some(spec.agent_id.as_str()),
+                            child_agent_id.as_str(),
+                            "directed",
+                            true,
+                        )?;
+                        continue;
+                    }
+                };
+            self.apply_peer_link(
+                source_child_id,
+                source_agent_id,
+                peer_agent_id,
+                direction,
+                true,
+            )?;
+        }
         Ok(())
+    }
+    fn link_child_peers(
+        &self,
+        action: &str,
+        source_child_id: Option<&str>,
+        source_agent_id: Option<&str>,
+        peer_agent_id: &str,
+        direction: &str,
+        invocation: &ToolContext,
+    ) -> Result<Value, Error> {
+        self.ensure_open()?;
+        self.require_derivation()?;
+        invocation
+            .ensure_admitted(None)
+            .map_err(|e| e.into_runtime_error())?;
+        if invocation.session_id != self.state.processes().session_id() {
+            return Err(Error::denied("peer topology link belongs to another Session"));
+        }
+        let link = match action {
+            "link" => true,
+            "unlink" => false,
+            _ => return Err(Error::tool("unknown delegate peer topology action")),
+        };
+        self.apply_peer_link(
+            source_child_id,
+            source_agent_id,
+            peer_agent_id,
+            direction,
+            link,
+        )
     }
     fn child_settled(
         &self,
@@ -231,6 +319,21 @@ impl DelegateParent for SessionInner {
         target: &str,
         input: String,
     ) -> Result<TurnOutcome, Error> {
+        self.submit_child_with_focus(
+            child_id,
+            target,
+            input,
+            crate::state::reference::focus::CapturedFocus::default(),
+        )
+        .await
+    }
+    async fn submit_child_with_focus(
+        &self,
+        child_id: &str,
+        target: &str,
+        input: String,
+        focus: crate::state::reference::focus::CapturedFocus,
+    ) -> Result<TurnOutcome, Error> {
         self.ensure_open()?;
         self.require_derivation()?;
         let child = self.owned_child(child_id, target)?;
@@ -239,6 +342,10 @@ impl DelegateParent for SessionInner {
         }) {
             return Err(Error::denied("return child cannot receive follow-up input"));
         }
+        child
+            .inner
+            .state
+            .merge_focused_references(focus.snapshots, focus.shared_refs)?;
         child
             .inner
             .submit(crate::SessionInput::text(input), None)

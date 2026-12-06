@@ -36,6 +36,13 @@ impl AgentPeer for SessionInner {
             .enqueue_carrier(carrier)
             .await
     }
+    async fn attach_shared_focus(
+        &self,
+        focus: crate::state::reference::focus::CapturedFocus,
+    ) -> Result<(), Error> {
+        self.state
+            .merge_focused_references(focus.snapshots, focus.shared_refs)
+    }
     fn communication_identity(&self) -> Option<ConversationIdentity> {
         self.state().communication.map(|value| value.identity)
     }
@@ -218,12 +225,14 @@ impl SessionInner {
             agent: self.agent_name(),
             relation: CorrespondentRelation::Parent,
             interaction: parent.identity.interaction,
+            role: parent.role.clone(),
         }];
         parent.correspondents.push(Correspondent {
             agent_id: derived.identity.agent_id.clone(),
             agent: child.inner.agent_name(),
             relation: CorrespondentRelation::Child,
             interaction: derived.identity.interaction,
+            role: derived.role.clone(),
         });
         parent.validate()?;
         derived.validate()?;
@@ -246,18 +255,204 @@ impl SessionInner {
             .update(|snapshot| snapshot.communication = Some(parent));
         Ok(())
     }
+    pub(super) fn apply_peer_link(
+        &self,
+        source_child_id: Option<&str>,
+        source_agent_id: Option<&str>,
+        peer_agent_id: &str,
+        direction: &str,
+        link: bool,
+    ) -> Result<Value, Error> {
+        self.require_derivation()?;
+        let peer_agent = crate::state::communication::AgentId::try_from(peer_agent_id.to_owned())?;
+        let source_agent = source_agent_id
+            .map(|id| crate::state::communication::AgentId::try_from(id.to_owned()))
+            .transpose()?;
+        let bidirectional = match direction {
+            "bidirectional" => true,
+            "directed" => false,
+            _ => {
+                return Err(Error::tool(
+                    "delegate link/unlink direction must be bidirectional or directed",
+                ));
+            }
+        };
+        let (source, target) = {
+            let children = self
+                .delegation
+                .children
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let source = if let Some(child_id) = source_child_id {
+                children
+                    .get(child_id)
+                    .map(|entry| entry.child.clone())
+                    .ok_or_else(|| {
+                        Error::denied("source child is not owned by this live parent Session")
+                    })?
+            } else if let Some(agent_id) = &source_agent {
+                children
+                    .values()
+                    .find(|entry| {
+                        entry
+                            .child
+                            .communication_identity()
+                            .is_some_and(|identity| &identity.agent_id == agent_id)
+                    })
+                    .map(|entry| entry.child.clone())
+                    .ok_or_else(|| {
+                        Error::denied("source agent_id is not a live child of this Session")
+                    })?
+            } else {
+                return Err(Error::tool(
+                    "delegate link/unlink requires child_id or source_agent_id",
+                ));
+            };
+            let target = children
+                .values()
+                .find(|entry| {
+                    entry
+                        .child
+                        .communication_identity()
+                        .is_some_and(|identity| identity.agent_id == peer_agent)
+                })
+                .map(|entry| entry.child.clone())
+                .ok_or_else(|| {
+                    Error::denied("peer_agent_id is not a live child of this Session")
+                })?;
+            (source, target)
+        };
+        let mut source_comm = source
+            .state()
+            .communication
+            .ok_or_else(|| Error::denied("legacy child has no communication identity"))?;
+        let mut target_comm = target
+            .state()
+            .communication
+            .ok_or_else(|| Error::denied("legacy peer has no communication identity"))?;
+        if source_comm.identity.agent_id == target_comm.identity.agent_id {
+            return Err(Error::denied("self peer link is forbidden"));
+        }
+        if source_comm.identity.interaction != SessionInteraction::Persistent
+            || target_comm.identity.interaction != SessionInteraction::Persistent
+        {
+            return Err(Error::denied(
+                "peer topology requires persistent child Sessions",
+            ));
+        }
+        let parent_comm = self
+            .state()
+            .communication
+            .ok_or_else(|| Error::denied("legacy parent has no communication identity"))?;
+        if source_comm.identity.lineage != parent_comm.identity.lineage
+            || target_comm.identity.lineage != parent_comm.identity.lineage
+        {
+            return Err(Error::denied("peer topology requires exact same lineage"));
+        }
+        let directory = self.communication_directory();
+        let source_id = source_comm.identity.agent_id.clone();
+        let target_id = target_comm.identity.agent_id.clone();
+        if link {
+            directory.link_peers(source_id.clone(), target_id.clone(), bidirectional)?;
+            upsert_peer_correspondent(
+                &mut source_comm,
+                Correspondent {
+                    agent_id: target_id.clone(),
+                    agent: target.inner.agent_name(),
+                    relation: CorrespondentRelation::Peer,
+                    interaction: SessionInteraction::Persistent,
+                    role: target_comm.role.clone(),
+                },
+            )?;
+            upsert_peer_correspondent(
+                &mut target_comm,
+                Correspondent {
+                    agent_id: source_id.clone(),
+                    agent: source.inner.agent_name(),
+                    relation: CorrespondentRelation::Peer,
+                    interaction: SessionInteraction::Persistent,
+                    role: source_comm.role.clone(),
+                },
+            )?;
+            source
+                .inner
+                .state
+                .set_correspondent_active(target_id.clone(), true);
+            target
+                .inner
+                .state
+                .set_correspondent_active(source_id.clone(), true);
+            source
+                .inner
+                .state
+                .update(|snapshot| snapshot.communication = Some(source_comm));
+            target
+                .inner
+                .state
+                .update(|snapshot| snapshot.communication = Some(target_comm));
+        } else {
+            directory.unlink_peers(&source_id, &target_id, bidirectional);
+            let still_linked =
+                directory.has_peer_edge(&source_id, &target_id) || directory.has_peer_edge(&target_id, &source_id);
+            if !still_linked {
+                source
+                    .inner
+                    .state
+                    .set_correspondent_active(target_id.clone(), false);
+                target
+                    .inner
+                    .state
+                    .set_correspondent_active(source_id.clone(), false);
+                source_comm.correspondents.retain(|row| {
+                    !(row.agent_id == target_id && row.relation == CorrespondentRelation::Peer)
+                });
+                target_comm.correspondents.retain(|row| {
+                    !(row.agent_id == source_id && row.relation == CorrespondentRelation::Peer)
+                });
+                source
+                    .inner
+                    .state
+                    .update(|snapshot| snapshot.communication = Some(source_comm));
+                target
+                    .inner
+                    .state
+                    .update(|snapshot| snapshot.communication = Some(target_comm));
+            }
+        }
+        Ok(serde_json::json!({
+            "action": if link { "link" } else { "unlink" },
+            "source_agent_id": source_id,
+            "peer_agent_id": target_id,
+            "direction": direction,
+        }))
+    }
     pub(super) fn remove_child_communication(&self, child_id: &str) {
         // Accepted carriers retain their own authenticated disclosure witness.
-        let child = self
-            .delegation.children
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .get(child_id)
-            .and_then(|entry| entry.child.communication_identity());
+        let (child, siblings) = {
+            let children = self
+                .delegation.children
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let child = children
+                .get(child_id)
+                .and_then(|entry| entry.child.communication_identity());
+            let siblings = children
+                .iter()
+                .filter(|(id, _)| id.as_str() != child_id)
+                .map(|(_, entry)| entry.child.clone())
+                .collect::<Vec<_>>();
+            (child, siblings)
+        };
         if let Some(child) = child {
             self.communication_directory().unregister(&child.agent_id);
             self.state
                 .set_correspondent_active(child.agent_id.clone(), false);
+            for sibling in siblings {
+                sibling
+                    .inner
+                    .state
+                    .set_correspondent_active(child.agent_id.clone(), false);
+            }
             self.state.update(|snapshot| {
                 if let Some(communication) = &mut snapshot.communication {
                     communication.correspondents.retain(|row| {
@@ -296,3 +491,19 @@ impl SessionInner {
 
 #[cfg(test)]
 mod tests;
+
+fn upsert_peer_correspondent(
+    communication: &mut crate::state::communication::CommunicationState,
+    entry: Correspondent,
+) -> Result<(), Error> {
+    if let Some(existing) = communication
+        .correspondents
+        .iter_mut()
+        .find(|row| row.agent_id == entry.agent_id)
+    {
+        *existing = entry;
+    } else {
+        communication.correspondents.push(entry);
+    }
+    communication.validate()
+}
