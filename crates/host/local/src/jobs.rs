@@ -233,6 +233,7 @@ impl LocalHost {
         } else {
             std::ffi::OsStr::new(&spec.program)
         };
+        let detach_descendants = spec.detach_descendants;
         let mut command = Command::new(program);
         command
             .args(&spec.args)
@@ -241,8 +242,9 @@ impl LocalHost {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        let (mut child, tree) = process::spawn(command, &self.resource_pool).inspect_err(|error| {
+            .kill_on_drop(!detach_descendants);
+        let (mut child, tree) =
+            process::spawn(command, &self.resource_pool, detach_descendants).inspect_err(|error| {
             tracing::error!(
                 operation = "process.spawn", phase = "native_spawn",
                 process_handle = handle.0.0,
@@ -312,7 +314,7 @@ impl LocalHost {
             active: Some(self.jobs.active.clone()),
             finished: false,
         };
-        tokio::spawn(supervise(child, tree, captured, completion));
+        tokio::spawn(supervise(child, tree, captured, completion, detach_descendants));
         drop(workspace);
         if let Err(error) = ctx.check() {
             entry.cancel.cancel();
@@ -695,6 +697,7 @@ async fn supervise(
     tree: process::ProcessTree,
     captured: Option<(ChildStdout, ChildStderr)>,
     mut completion: Completion,
+    detach_descendants: bool,
 ) {
     let entry = completion.entry.clone();
     // Capture readers run independently so cancellation/leader exit can always
@@ -734,10 +737,15 @@ async fn supervise(
         "local process cleanup started"
     );
     let cleanup_started = tokio::time::Instant::now();
-    let mut cleanup_error = tree.terminate().err().map(|error| {
-        entry.native_failure("terminate_tree", &error);
-        error.to_string()
-    });
+    let keep_descendants = !owner_terminated && detach_descendants;
+    let mut cleanup_error = if keep_descendants {
+        None
+    } else {
+        tree.terminate().err().map(|error| {
+            entry.native_failure("terminate_tree", &error);
+            error.to_string()
+        })
+    };
     let status = match outcome {
         Some(Ok(status)) => Some(status),
         Some(Err(error)) => {
@@ -782,13 +790,18 @@ async fn supervise(
         status
     };
     #[cfg(windows)]
-    if let Err(error) = tree.wait_empty().await {
+    if !keep_descendants && let Err(error) = tree.wait_empty().await {
         entry.native_failure("wait_job_empty", &error);
         cleanup_error = Some(error.to_string());
     }
     if let Some(mut capture) = capture {
         let pipes_started = tokio::time::Instant::now();
-        match tokio::time::timeout(Duration::from_secs(2), &mut capture).await {
+        let drain_budget = if keep_descendants {
+            Duration::from_millis(250)
+        } else {
+            Duration::from_secs(2)
+        };
+        match tokio::time::timeout(drain_budget, &mut capture).await {
             Ok(Ok(Ok(()))) => {}
             // The native pipe failure is logged at the read before try_join!
             // drops the other reader; do not mistake that drop for caller cancel.
@@ -807,18 +820,20 @@ async fn supervise(
                 cleanup_error = Some(error.to_string());
             }
             Err(_) => {
-                tracing::error!(
-                    operation = "shell.capture", phase = "wait_pipes_closed",
-                    process_handle = entry.handle.0.0, pid = entry.pid,
-                    error_kind = ?std::io::ErrorKind::TimedOut,
-                    timeout_ms = 2000_u64,
-                    elapsed_ms = pipes_started.elapsed().as_millis() as u64,
-                    cleanup_step = "abort_capture_task",
-                    "local shell capture pipes did not close before timeout"
-                );
+                if !keep_descendants {
+                    tracing::error!(
+                        operation = "shell.capture", phase = "wait_pipes_closed",
+                        process_handle = entry.handle.0.0, pid = entry.pid,
+                        error_kind = ?std::io::ErrorKind::TimedOut,
+                        timeout_ms = 2000_u64,
+                        elapsed_ms = pipes_started.elapsed().as_millis() as u64,
+                        cleanup_step = "abort_capture_task",
+                        "local shell capture pipes did not close before timeout"
+                    );
+                    cleanup_error = Some("output pipes did not close within 2000 ms".into());
+                }
                 capture.abort();
                 let _ = capture.await;
-                cleanup_error = Some("output pipes did not close within 2000 ms".into());
             }
         }
     }

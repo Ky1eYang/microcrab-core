@@ -494,6 +494,15 @@ impl<T: Send> process::HostWithStore<T> for HostProcessData {
                     return Err(fail(state, err));
                 }
                 let private_mime = if is_private {
+                    if spec.detach_descendants {
+                        return Err(fail(
+                            state,
+                            error(
+                                types::ErrorCategory::Conflict,
+                                "Private capture does not support detached descendants",
+                            ),
+                        ));
+                    }
                     if spec.pty.is_some() {
                         return Err(fail(
                             state,
@@ -577,6 +586,7 @@ impl<T: Send> process::HostWithStore<T> for HostProcessData {
                         rows: s.rows,
                         cols: s.cols,
                     }),
+                    detach_descendants: spec.detach_descendants,
                 };
                 Ok((prep, private_mime, cwd_str, native_spec))
             },

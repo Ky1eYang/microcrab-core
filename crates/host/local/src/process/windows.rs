@@ -29,7 +29,8 @@ use windows_sys::Win32::{
             TerminateJobObject,
         },
         Threading::{
-            CREATE_NO_WINDOW, CREATE_SUSPENDED, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
+            CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED, OpenThread,
+            ResumeThread, THREAD_SUSPEND_RESUME,
         },
     },
 };
@@ -258,24 +259,26 @@ pub(crate) struct ProcessTree {
     job: Option<Arc<OwnedHandle>>,
     pid: Option<u32>,
     pool: Arc<HostResourcePool>,
+    enrolled_in_pool: bool,
 }
 
 impl Drop for ProcessTree {
     fn drop(&mut self) {
         // Release our strong reference to the Job handle first, then rebalance siblings.
         self.job.take();
-        self.pool.unregister_and_rebalance();
+        if self.enrolled_in_pool {
+            self.pool.unregister_and_rebalance();
+        }
     }
 }
 
 impl ProcessTree {
-    fn raw_job(&self) -> HANDLE {
-        self.job.as_ref().expect("live job handle").raw()
-    }
-
     pub(crate) fn terminate(&self) -> io::Result<()> {
+        let Some(job) = self.job.as_ref() else {
+            return Ok(());
+        };
         // SAFETY: the Job handle is valid for the entire call and remains owned.
-        if unsafe { TerminateJobObject(self.raw_job(), 1) } == 0 {
+        if unsafe { TerminateJobObject(job.raw(), 1) } == 0 {
             let error = io::Error::last_os_error();
             native_failure("process.terminate", "terminate_job", &error, self.pid);
             return Err(error);
@@ -286,6 +289,9 @@ impl ProcessTree {
     /// Termination is asynchronous in Windows. Do not release admission until
     /// accounting confirms the enrolled tree is empty, or report cleanup failure.
     pub(crate) async fn wait_empty(&self) -> io::Result<()> {
+        let Some(job) = self.job.as_ref() else {
+            return Ok(());
+        };
         let started = Instant::now();
         let mut last_active_processes = None;
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
@@ -295,7 +301,7 @@ impl ProcessTree {
                 // initialized buffer exactly matches the selected information class.
                 if unsafe {
                     QueryInformationJobObject(
-                        self.raw_job(),
+                        job.raw(),
                         JobObjectBasicAccountingInformation,
                         (&mut accounting as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
                         size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
@@ -334,7 +340,24 @@ impl ProcessTree {
 pub(crate) fn spawn(
     mut command: Command,
     pool: &Arc<HostResourcePool>,
+    detach_descendants: bool,
 ) -> io::Result<(Child, ProcessTree)> {
+    if detach_descendants {
+        command.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+        let child = command.spawn().inspect_err(|error| {
+            native_failure("process.spawn", "spawn_detached", error, None);
+        })?;
+        let pid = child.id();
+        return Ok((
+            child,
+            ProcessTree {
+                job: None,
+                pid,
+                pool: Arc::clone(pool),
+                enrolled_in_pool: false,
+            },
+        ));
+    }
     // SAFETY: null security attributes and name create a private non-inherited Job.
     let job = Arc::new(
         OwnedHandle::new(unsafe { CreateJobObjectW(null(), null()) }).inspect_err(|error| {
@@ -409,6 +432,7 @@ pub(crate) fn spawn(
             job: Some(job),
             pid,
             pool: Arc::clone(pool),
+            enrolled_in_pool: true,
         },
     ))
 }

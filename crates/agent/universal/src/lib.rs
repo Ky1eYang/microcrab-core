@@ -329,6 +329,7 @@ mod component {
                 } else {
                     process::CaptureMode::Pipes
                 },
+                detach_descendants: false,
             };
             let outcome = runner::run(
                 spec,

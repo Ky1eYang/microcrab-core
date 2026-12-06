@@ -56,12 +56,14 @@ impl HostResourcePool {
 pub(crate) struct ProcessTree {
     pid: u32,
     pool: Arc<HostResourcePool>,
+    detach_descendants: bool,
 }
 
 #[cfg(unix)]
 pub(crate) fn spawn(
     mut command: tokio::process::Command,
     pool: &Arc<HostResourcePool>,
+    detach_descendants: bool,
 ) -> std::io::Result<(tokio::process::Child, ProcessTree)> {
     command.process_group(0);
     let active = pool.active.fetch_add(1, Ordering::AcqRel) + 1;
@@ -128,6 +130,7 @@ pub(crate) fn spawn(
         ProcessTree {
             pid: id,
             pool: Arc::clone(pool),
+            detach_descendants,
         },
     ))
 }
@@ -156,7 +159,9 @@ impl ProcessTree {
 #[cfg(unix)]
 impl Drop for ProcessTree {
     fn drop(&mut self) {
-        let _ = self.terminate();
+        if !self.detach_descendants {
+            let _ = self.terminate();
+        }
         self.pool.active.fetch_sub(1, Ordering::AcqRel);
         self.pool.monitor.notify_released();
     }

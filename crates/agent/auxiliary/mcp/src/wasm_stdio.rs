@@ -24,6 +24,7 @@ impl WasmStdioTransport {
             env: cfg.env.clone(),
             pty: None,
             capture: CaptureMode::Pipes,
+            detach_descendants: false,
         };
         let handle = process::spawn(spec).await.map_err(map_host_error)?;
         Ok(Self {

@@ -32,6 +32,7 @@ interface process {
     env: list<tuple<string, string>>,
     pty: option<pty-size>,
     capture: capture-mode,
+    detach-descendants: bool,
   }
   record exit-status { code: option<s32>, signal: option<process-signal> }
   /// The scoped handle remains authoritative when no native OS PID exists.

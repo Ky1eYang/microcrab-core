@@ -370,3 +370,122 @@ async fn dropping_last_host_stops_owned_process_tree() {
     tokio::time::sleep(Duration::from_millis(1100)).await;
     assert!(!root.path().join("survived").exists());
 }
+
+#[tokio::test]
+async fn detached_descendants_survive_normal_leader_exit() {
+    let root = tempfile::tempdir().unwrap();
+    let host = LocalHost::new(root.path(), ResourceLimits::default()).unwrap();
+    let ctx = OpContext::default();
+    let mut spec = ProcessApi::shell_spec(
+        &host,
+        #[cfg(windows)]
+        "Start-Process -NoNewWindow -FilePath pwsh -ArgumentList '-NoLogo','-NoProfile','-NonInteractive','-Command','Start-Sleep -Milliseconds 350; Set-Content -Path survived -Value yes'",
+        #[cfg(unix)]
+        "nohup sh -c 'sleep 0.35; touch survived' >/dev/null 2>&1 &",
+    )
+    .unwrap();
+    spec.detach_descendants = true;
+    let handle = ProcessApi::spawn(&host, &ctx, spec).await.unwrap();
+    settled(&host, handle).await;
+    let status = ProcessApi::status(&host, &ctx, handle).await.unwrap();
+    assert!(matches!(status.state, ProcessState::Exited { status } if status.code == Some(0)));
+    ProcessApi::release(&host, &ctx, handle).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !root.path().join("survived").exists() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("detached descendant must survive leader exit and create marker");
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn zellij_background_session_survives_localhost_spawn() {
+    if std::process::Command::new("zellij")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let host = LocalHost::new(root.path(), ResourceLimits::default()).unwrap();
+    let ctx = OpContext::default();
+    let sid = format!("comux-lh-e2e-{}", std::process::id());
+    let _ = std::process::Command::new("zellij")
+        .args(["delete-session", "--force", &sid])
+        .output();
+
+    let create_spec = microcrab_host_api::process::ProcessSpec {
+        program: "zellij".into(),
+        args: vec![
+            "attach".into(),
+            "--create-background".into(),
+            sid.clone(),
+        ],
+        cwd: None,
+        env: Default::default(),
+        pty: None,
+        detach_descendants: true,
+    };
+    let h_create = ProcessApi::spawn(&host, &ctx, create_spec).await.unwrap();
+    settled(&host, h_create).await;
+    ProcessApi::release(&host, &ctx, h_create).await.unwrap();
+
+    // Verify background daemon stays alive and accepts live RPC queries.
+    let mut panes_stdout = Vec::new();
+    let mut list_ok = false;
+    for _ in 0..8 {
+        let list_spec = microcrab_host_api::process::ProcessSpec {
+            program: "zellij".into(),
+            args: vec![
+                "--session".into(),
+                sid.clone(),
+                "action".into(),
+                "list-panes".into(),
+                "--tab".into(),
+                "--command".into(),
+                "--state".into(),
+                "--json".into(),
+            ],
+            ..Default::default()
+        };
+        let h_list = ProcessApi::spawn(&host, &ctx, list_spec).await.unwrap();
+        let out_stream = ProcessApi::stdout(&host, h_list).unwrap();
+        settled(&host, h_list).await;
+        let st = ProcessApi::status(&host, &ctx, h_list).await.unwrap();
+        panes_stdout = collect(out_stream).await;
+        ProcessApi::release(&host, &ctx, h_list).await.unwrap();
+        if matches!(st.state, ProcessState::Exited { status } if status.code == Some(0)) {
+            list_ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    assert!(list_ok, "zellij daemon must remain alive after create");
+    let text = String::from_utf8_lossy(&panes_stdout);
+    assert!(text.contains("\"is_plugin\": false") || text.contains("\"is_plugin\":false"), "{text}");
+
+    let dump_spec = microcrab_host_api::process::ProcessSpec {
+        program: "zellij".into(),
+        args: vec![
+            "--session".into(),
+            sid.clone(),
+            "action".into(),
+            "dump-screen".into(),
+            "-p".into(),
+            "terminal_0".into(),
+        ],
+        ..Default::default()
+    };
+    let h_dump = ProcessApi::spawn(&host, &ctx, dump_spec).await.unwrap();
+    settled(&host, h_dump).await;
+    let dump_st = ProcessApi::status(&host, &ctx, h_dump).await.unwrap();
+    ProcessApi::release(&host, &ctx, h_dump).await.unwrap();
+    assert!(matches!(dump_st.state, ProcessState::Exited { status } if status.code == Some(0)));
+
+    let _ = std::process::Command::new("zellij")
+        .args(["delete-session", "--force", &sid])
+        .output();
+}
