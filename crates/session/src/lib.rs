@@ -31,7 +31,7 @@ pub use microcrab_auditor::{
 };
 pub use microcrab_protocol as protocol;
 pub use microcrab_protocol::{ImageSource, InputPart, SessionInput, VariablesChange};
-pub use microcrab_transport::{Client, ImportantInput, ModelEvent};
+pub use microcrab_transport::{Client, ImportantInput, ModelEvent, UserSource};
 pub use observation::activity::{
     CompletedTurn, InboxFailure, InboxFailureKind, RoundLimitStop, SessionActivity,
 };

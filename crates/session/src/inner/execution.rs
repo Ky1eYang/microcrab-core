@@ -407,19 +407,21 @@ impl SessionInner {
             return Err(error);
         }
         self.inbox_validation_failed.store(false, Ordering::SeqCst);
-        let (submission_operation_id, admission_resolver) =
+        let (submission_operation_id, admission_resolver, user_source) =
             if let Some(id) = queued.filter(|_| !framework) {
                 let inbox = self.inbox.state.lock().unwrap_or_else(|e| e.into_inner());
-                inbox.claimed_user(id).map_or((None, None), |entry| {
+                inbox.claimed_user(id).map_or((None, None, None), |entry| {
                     (
                         entry.submission_operation_id.clone(),
                         entry.admission_resolver.clone(),
+                        entry.source.clone(),
                     )
                 })
             } else {
                 (
                     inbox_turn.operation.submission_operation_id.clone(),
                     inbox_turn.operation.admission_resolver.clone(),
+                    None,
                 )
             };
         let inner = self.clone();
@@ -446,6 +448,7 @@ impl SessionInner {
                 framework,
                 submission_operation_id,
                 admission_resolver.as_deref(),
+                user_source,
                 user_target,
                 carrier_run.clone(),
                 inbox_turn.operation.model_admission.as_ref(),
@@ -617,6 +620,7 @@ impl SessionInner {
         framework: bool,
         submission_operation_id: Option<String>,
         admission_resolver: Option<&dyn crate::InputAdmissionResolver>,
+        user_source: Option<microcrab_transport::UserSource>,
         user_target: Option<bool>,
         carrier_run: Vec<crate::admission::inbox::IdleCarrier>,
         model_admission: Option<&crate::PreparedModelAdmission>,
@@ -769,7 +773,12 @@ impl SessionInner {
             if framework {
                 preview_context.admit_framework(input.clone(), &preview.model_variables()?)?;
             } else {
-                preview_context.admit_user(input.clone(), &preview.model_variables()?)?;
+                preview_context.admit_user_with_source_and_important(
+                    input.clone(),
+                    &preview.model_variables()?,
+                    user_source.clone(),
+                    None,
+                )?;
             }
             preview.update(|state| state.round_id = Some(1));
             preview.refresh_preview(Boundary::RoundStarted)?;
@@ -946,9 +955,10 @@ impl SessionInner {
                 } else if framework {
                     candidate.admit_framework(input.clone(), &values)?;
                 } else {
-                    candidate.admit_user_with_important(
+                    candidate.admit_user_with_source_and_important(
                         input.clone(),
                         &values,
+                        user_source.clone(),
                         prepared.important.clone(),
                     )?;
                 }

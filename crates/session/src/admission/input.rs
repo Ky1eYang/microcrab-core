@@ -92,12 +92,16 @@ async fn resolve_image(
 pub(crate) fn stage_step(
     context: &crate::context::Context,
     preview: &crate::State,
-    prepared: &[(SessionInput, Option<crate::ImportantInput>)],
+    prepared: &[(
+        SessionInput,
+        Option<microcrab_transport::UserSource>,
+        Option<crate::ImportantInput>,
+    )],
     notices: Option<serde_json::Value>,
     max_output_tokens: u32,
 ) -> Result<(crate::context::Context, VariablesChange), Error> {
     let mut merged = VariablesChange::default();
-    for (input, _) in prepared {
+    for (input, _, _) in prepared {
         preview.apply_change(input.variables.clone())?;
         merged.overlay(&input.variables);
     }
@@ -108,8 +112,8 @@ pub(crate) fn stage_step(
     let mut candidate = context.clone();
     // One State suffix precedes all user parts admitted at this boundary.
     candidate.synchronize_state(&values)?;
-    for (input, important) in prepared.iter().cloned() {
-        candidate.admit_user_with_important(input, &values, important)?;
+    for (input, source, important) in prepared.iter().cloned() {
+        candidate.admit_user_with_source_and_important(input, &values, source, important)?;
     }
     candidate.content(max_output_tokens)?;
     Ok((candidate, merged))

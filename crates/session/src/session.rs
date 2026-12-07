@@ -712,6 +712,24 @@ impl Session {
             Some(resolver),
         )
     }
+    /// Queue a trusted embedding submission carrying explicit origin provenance
+    /// without enrolling the sender into `active_external_dialogues`.
+    pub fn queue_sourced_submission(
+        &self,
+        input: crate::SessionInput,
+        operation_id: String,
+        source: microcrab_transport::UserSource,
+        activate_if_idle: bool,
+    ) -> Result<(), Error> {
+        self.queue_submission_with_resolver_and_source(
+            input,
+            operation_id,
+            false,
+            activate_if_idle,
+            None,
+            Some(source),
+        )
+    }
     fn queue_submission_with_resolver(
         &self,
         input: crate::SessionInput,
@@ -720,13 +738,31 @@ impl Session {
         activate_if_idle: bool,
         resolver: Option<Arc<dyn crate::InputAdmissionResolver>>,
     ) -> Result<(), Error> {
+        self.queue_submission_with_resolver_and_source(
+            input,
+            operation_id,
+            steer,
+            activate_if_idle,
+            resolver,
+            None,
+        )
+    }
+    fn queue_submission_with_resolver_and_source(
+        &self,
+        input: crate::SessionInput,
+        operation_id: String,
+        steer: bool,
+        activate_if_idle: bool,
+        resolver: Option<Arc<dyn crate::InputAdmissionResolver>>,
+        source: Option<microcrab_transport::UserSource>,
+    ) -> Result<(), Error> {
         self.require_interactive()?;
         if activate_if_idle {
             self.inner
-                .enqueue_and_activate(input, Some(operation_id), resolver)
+                .enqueue_and_activate_with_source(input, Some(operation_id), resolver, source)
         } else {
             self.inner
-                .enqueue(input, steer, Some(operation_id), resolver)
+                .enqueue_with_source(input, steer, Some(operation_id), resolver, source)
         }
     }
     pub async fn stream(

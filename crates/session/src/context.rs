@@ -348,10 +348,39 @@ impl Context {
         state: &Value,
         important: Option<ImportantInput>,
     ) -> Result<(), Error> {
+        self.admit_user_with_source_and_important(input, state, None, important)
+    }
+
+    pub(crate) fn admit_user_with_source_and_important(
+        &mut self,
+        input: SessionInput,
+        state: &Value,
+        source: Option<UserSource>,
+        important: Option<ImportantInput>,
+    ) -> Result<(), Error> {
         let envelope = important.map_or(CarrierEnvelopeVersion::V1, |notice| {
             CarrierEnvelopeVersion::Important { notice }
         });
-        self.admit_input_run([(input, None, envelope)], state)
+        if let Some(UserSource::External { identity }) = &source {
+            let mut disclosed = state.clone();
+            if let Some(obj) = disclosed.as_object_mut() {
+                let speakers = obj
+                    .entry("external_speakers")
+                    .or_insert_with(|| Value::Array(Vec::new()));
+                if !speakers.is_array() {
+                    *speakers = Value::Array(Vec::new());
+                }
+                if let Some(arr) = speakers.as_array_mut()
+                    && !arr.iter().any(|row| {
+                        row.get("identity").and_then(Value::as_str) == Some(identity.as_str())
+                    })
+                {
+                    arr.push(serde_json::json!({ "identity": identity }));
+                }
+            }
+            return self.admit_input_run([(input, source, envelope)], &disclosed);
+        }
+        self.admit_input_run([(input, source, envelope)], state)
     }
 
     pub(crate) fn admit_framework(
