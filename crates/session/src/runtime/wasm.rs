@@ -46,6 +46,7 @@ use communication::host_info_import;
 use microcrab_agent_types::AgentInfo;
 use microcrab_host_api::Host;
 use microcrab_protocol::ToolDefinition;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
@@ -275,12 +276,68 @@ pub struct WasmAgent {
     tools: Vec<Arc<dyn Tool>>,
     mutation_travel: bool,
 }
+/// Structured read-only probe report for uploaded or shared Agent WASM components.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WasmProbeReport {
+    pub healthy: bool,
+    pub digest: String,
+    pub bytes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abi_version: Option<String>,
+    #[serde(default)]
+    pub declared_imports: Vec<String>,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub agents: Vec<AgentInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_phase: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic: Option<String>,
+}
+
 impl WasmAgent {
     /// Load administrator-provisioned bytes and discover the catalog without
     /// executing Host capabilities. Callers may run this synchronous work on a
     /// worker; no Tokio runtime is needed.
     pub fn load(bytes: &[u8], limits: WasmLimits, host: Arc<dyn Host>) -> Result<Self, Error> {
-        load_agent(bytes, limits, host)
+        inspect_component(bytes, limits, host)
+            .map(|inspected| inspected.agent)
+            .map_err(|failure| failure.error)
+    }
+
+    /// Read-only bounded probe inspecting component compilation, WIT imports,
+    /// linker instantiation, and `describe()` catalog without calling `init()`.
+    pub fn probe(bytes: &[u8], limits: WasmLimits, host: Arc<dyn Host>) -> WasmProbeReport {
+        let digest = crate::observation::wasm::digest(bytes);
+        match inspect_component(bytes, limits, host) {
+            Ok(inspected) => WasmProbeReport {
+                healthy: true,
+                digest,
+                bytes: bytes.len(),
+                abi_version: Some(inspected.abi_version),
+                declared_imports: inspected.declared_imports,
+                capabilities: inspected.capabilities,
+                agents: inspected.agent.agents,
+                failure_phase: None,
+                failure_code: None,
+                diagnostic: None,
+            },
+            Err(failure) => WasmProbeReport {
+                healthy: false,
+                digest,
+                bytes: bytes.len(),
+                abi_version: failure.abi_version,
+                declared_imports: failure.declared_imports,
+                capabilities: failure.capabilities,
+                agents: Vec::new(),
+                failure_phase: Some(failure.phase.into()),
+                failure_code: Some(failure.code.into()),
+                diagnostic: Some(failure.diagnostic),
+            },
+        }
     }
     /// The component exports the versioned mutation travel interface.
     /// File recovery still requires authorized evidence for the exact invocation.
@@ -359,8 +416,46 @@ fn get_or_compile_component(bytes: &[u8]) -> Result<(Engine, Component), Error> 
     Ok((engine.clone(), component))
 }
 
-fn load_agent(bytes: &[u8], limits: WasmLimits, host: Arc<dyn Host>) -> Result<WasmAgent, Error> {
-    limits.validate()?;
+struct InspectedComponent {
+    agent: WasmAgent,
+    abi_version: String,
+    declared_imports: Vec<String>,
+    capabilities: Vec<String>,
+}
+
+struct ProbeFailure {
+    error: Error,
+    phase: &'static str,
+    code: &'static str,
+    abi_version: Option<String>,
+    declared_imports: Vec<String>,
+    capabilities: Vec<String>,
+    diagnostic: String,
+}
+
+impl ProbeFailure {
+    fn simple(phase: &'static str, code: &'static str, error: Error) -> Self {
+        let diagnostic = error.diagnostic_reason();
+        Self {
+            error,
+            phase,
+            code,
+            abi_version: None,
+            declared_imports: Vec::new(),
+            capabilities: Vec::new(),
+            diagnostic,
+        }
+    }
+}
+
+fn inspect_component(
+    bytes: &[u8],
+    limits: WasmLimits,
+    host: Arc<dyn Host>,
+) -> Result<InspectedComponent, ProbeFailure> {
+    limits
+        .validate()
+        .map_err(|err| ProbeFailure::simple("size", "size_exceeded", err))?;
     crate::budget::check(
         crate::LimitKind::WasmBytes,
         bytes.len(),
@@ -369,16 +464,22 @@ fn load_agent(bytes: &[u8], limits: WasmLimits, host: Arc<dyn Host>) -> Result<W
     .map_err(|error| match error {
         Error::Limit(limit) => Error::Limit(limit.with_label("WASM artifact bytes")),
         error => error,
-    })?;
+    })
+    .map_err(|err| ProbeFailure::simple("size", "size_exceeded", err))?;
     let evidence_component = crate::observation::wasm::digest(bytes);
-    let (engine, component) = get_or_compile_component(bytes)?;
+    let (engine, component) = get_or_compile_component(bytes)
+        .map_err(|err| ProbeFailure::simple("compile", "compile_failed", err))?;
     let component_type = component.component_type();
     match component_type.get_export(&engine, "describe").map(|item| item.ty) {
         Some(ComponentItem::ComponentFunc(func))
             if !func.async_() && func.params().len() == 0 && func.results().len() == 1 => {}
         _ => {
-            return Err(Error::wasm(
-                "unsupported Agent ABI: required zero-argument describe export (0.11.0)",
+            return Err(ProbeFailure::simple(
+                "abi",
+                "unsupported_abi",
+                Error::wasm(
+                    "unsupported Agent ABI: required zero-argument describe export (0.11.0)",
+                ),
             ));
         }
     }
@@ -386,8 +487,12 @@ fn load_agent(bytes: &[u8], limits: WasmLimits, host: Arc<dyn Host>) -> Result<W
         Some(ComponentItem::ComponentFunc(func))
             if func.async_() && func.params().len() == 0 && func.results().len() == 1 => {}
         _ => {
-            return Err(Error::wasm(
-                "unsupported Agent ABI: required async init export is absent (expected 0.11.0)",
+            return Err(ProbeFailure::simple(
+                "abi",
+                "unsupported_abi",
+                Error::wasm(
+                    "unsupported Agent ABI: required async init export is absent (expected 0.11.0)",
+                ),
             ));
         }
     }
@@ -395,8 +500,12 @@ fn load_agent(bytes: &[u8], limits: WasmLimits, host: Arc<dyn Host>) -> Result<W
         Some(ComponentItem::ComponentFunc(func))
             if func.async_() && func.params().len() == 2 && func.results().len() == 1 => {}
         _ => {
-            return Err(Error::wasm(
-                "unsupported Agent ABI: required async invoke export is absent (expected 0.11.0)",
+            return Err(ProbeFailure::simple(
+                "abi",
+                "unsupported_abi",
+                Error::wasm(
+                    "unsupported Agent ABI: required async invoke export is absent (expected 0.11.0)",
+                ),
             ));
         }
     }
@@ -405,8 +514,35 @@ fn load_agent(bytes: &[u8], limits: WasmLimits, host: Arc<dyn Host>) -> Result<W
     } else {
         AgentAbi::Current
     };
-    let framed_invoke = framed::discover(&component_type, &engine)?;
-    let mutation_travel = mutation_travel::discover(&component_type, &engine, abi.mutation())?;
+    let abi_version = match abi {
+        AgentAbi::Legacy => "0.11.0".to_owned(),
+        AgentAbi::Current => "0.11.1".to_owned(),
+    };
+    let declared_imports: Vec<String> = component_type
+        .imports(&engine)
+        .map(|(name, _)| name.to_owned())
+        .collect();
+    let framed_invoke = framed::discover(&component_type, &engine).map_err(|err| ProbeFailure {
+        diagnostic: err.diagnostic_reason(),
+        error: err,
+        phase: "abi",
+        code: "unsupported_abi",
+        abi_version: Some(abi_version.clone()),
+        declared_imports: declared_imports.clone(),
+        capabilities: Vec::new(),
+    })?;
+    let mutation_travel =
+        mutation_travel::discover(&component_type, &engine, abi.mutation()).map_err(|err| {
+            ProbeFailure {
+                diagnostic: err.diagnostic_reason(),
+                error: err,
+                phase: "abi",
+                code: "unsupported_abi",
+                abi_version: Some(abi_version.clone()),
+                declared_imports: declared_imports.clone(),
+                capabilities: Vec::new(),
+            }
+        })?;
     let mut capabilities = Vec::new();
     let mut linked_operations = HashSet::new();
     let mut host_info_linked = false;
@@ -419,9 +555,18 @@ fn load_agent(bytes: &[u8], limits: WasmLimits, host: Arc<dyn Host>) -> Result<W
         if name == HOST_INFO_INTERFACE {
             host_info_linked = true;
         } else if name.starts_with("microcrab:agent/") {
-            return Err(Error::wasm(
+            let err = Error::wasm(
                 "unsupported Agent ABI: execution requires 0.11.0; historical Component pins must be migrated explicitly",
-            ));
+            );
+            return Err(ProbeFailure {
+                diagnostic: err.diagnostic_reason(),
+                error: err,
+                phase: "abi",
+                code: "unsupported_abi",
+                abi_version: Some(abi_version.clone()),
+                declared_imports: declared_imports.clone(),
+                capabilities,
+            });
         }
         let owner = match name {
             HOST_INFO_INTERFACE | "microcrab:host/types@0.2.0" => None,
@@ -440,9 +585,18 @@ fn load_agent(bytes: &[u8], limits: WasmLimits, host: Arc<dyn Host>) -> Result<W
             }
             name if name == abi.session() && script::valid_import(name, &import.ty, &engine) => None,
             _ => {
-                return Err(Error::wasm(
+                let err = Error::wasm(
                     "unsupported component import; only current explicitly supported agent/Host/Session interfaces are allowed; WASI is disabled",
-                ));
+                );
+                return Err(ProbeFailure {
+                    diagnostic: err.diagnostic_reason(),
+                    error: err,
+                    phase: "imports",
+                    code: "unsupported_import",
+                    abi_version: Some(abi_version.clone()),
+                    declared_imports: declared_imports.clone(),
+                    capabilities,
+                });
             }
         };
         if let (Some(owner), ComponentItem::ComponentInstance(interface)) = (owner, import.ty) {
@@ -503,9 +657,18 @@ fn load_agent(bytes: &[u8], limits: WasmLimits, host: Arc<dyn Host>) -> Result<W
         }
     }
     if !host_info_linked {
-        return Err(Error::wasm(
+        let err = Error::wasm(
             "unsupported Agent ABI: missing 0.2.0 host-info interface; historical Component pins must be migrated explicitly",
-        ));
+        );
+        return Err(ProbeFailure {
+            diagnostic: err.diagnostic_reason(),
+            error: err,
+            phase: "imports",
+            code: "unsupported_import",
+            abi_version: Some(abi_version.clone()),
+            declared_imports,
+            capabilities,
+        });
     }
     if has_process02 {
         if [
@@ -528,6 +691,7 @@ fn load_agent(bytes: &[u8], limits: WasmLimits, host: Arc<dyn Host>) -> Result<W
     }
     capabilities.sort_unstable();
     capabilities.dedup();
+    let reported_capabilities = capabilities.clone();
     let host_info_json = host
         .info()
         .map(|mut info| {
@@ -565,6 +729,15 @@ fn load_agent(bytes: &[u8], limits: WasmLimits, host: Arc<dyn Host>) -> Result<W
         .map_err(|error| match error {
             Error::Limit(limit) => Error::Limit(limit.with_label("WASM Host info bytes")),
             error => error,
+        })
+        .map_err(|err| ProbeFailure {
+            diagnostic: err.diagnostic_reason(),
+            error: err,
+            phase: "instantiate",
+            code: "instantiate_failed",
+            abi_version: Some(abi_version.clone()),
+            declared_imports: declared_imports.clone(),
+            capabilities: reported_capabilities.clone(),
         })?;
     }
     static NEXT_ADMISSION_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -572,7 +745,15 @@ fn load_agent(bytes: &[u8], limits: WasmLimits, host: Arc<dyn Host>) -> Result<W
         .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
             value.checked_add(1)
         })
-        .map_err(|_| Error::wasm("component admission identities exhausted"))?;
+        .map_err(|_| ProbeFailure {
+            diagnostic: "component admission identities exhausted".into(),
+            error: Error::wasm("component admission identities exhausted"),
+            phase: "instantiate",
+            code: "instantiate_failed",
+            abi_version: Some(abi_version.clone()),
+            declared_imports: declared_imports.clone(),
+            capabilities: reported_capabilities.clone(),
+        })?;
     let session_script = component_type
         .imports(&engine)
         .any(|(name, _)| name == abi.session());
@@ -593,22 +774,82 @@ fn load_agent(bytes: &[u8], limits: WasmLimits, host: Arc<dyn Host>) -> Result<W
         glob_paths_linked,
         mutation_travel,
     });
-    let catalog = compiled.discover()?;
+    let catalog = compiled.discover().map_err(|err| {
+        let (phase, code) = match &err {
+            Error::Diagnostic(diag)
+                if diag.layer == crate::observation::diagnostics::DiagnosticLayer::Runtime
+                    && diag.phase == crate::observation::diagnostics::DiagnosticPhase::Unknown =>
+            {
+                if diag.wasm_failure.is_none() {
+                    ("instantiate", "incompatible_wit")
+                } else {
+                    ("instantiate", "instantiate_failed")
+                }
+            }
+            _ => ("describe", "describe_failed"),
+        };
+        ProbeFailure {
+            diagnostic: err.diagnostic_reason(),
+            error: err,
+            phase,
+            code,
+            abi_version: Some(abi_version.clone()),
+            declared_imports: declared_imports.clone(),
+            capabilities: reported_capabilities.clone(),
+        }
+    })?;
     compiled
         .host_info_json
         .as_ref()
-        .map_err(|error| Error::Wasm(error.clone().into()))?;
+        .map_err(|error| {
+            let err = Error::Wasm(error.clone().into());
+            ProbeFailure {
+                diagnostic: err.diagnostic_reason(),
+                error: err,
+                phase: "instantiate",
+                code: "instantiate_failed",
+                abi_version: Some(abi_version.clone()),
+                declared_imports: declared_imports.clone(),
+                capabilities: reported_capabilities.clone(),
+            }
+        })?;
     let agents: Vec<AgentInfo> = match abi {
-        AgentAbi::Current => serde_json::from_str(&catalog)?,
+        AgentAbi::Current => serde_json::from_str(&catalog),
         AgentAbi::Legacy => {
-            let mut rows: Vec<serde_json::Map<String, Value>> = serde_json::from_str(&catalog)?;
+            let mut rows: Vec<serde_json::Map<String, Value>> =
+                serde_json::from_str(&catalog).map_err(|err| ProbeFailure {
+                    diagnostic: err.to_string(),
+                    error: Error::from(err),
+                    phase: "validate",
+                    code: "invalid_catalog",
+                    abi_version: Some(abi_version.clone()),
+                    declared_imports: declared_imports.clone(),
+                    capabilities: reported_capabilities.clone(),
+                })?;
             rows.iter_mut().for_each(|row| {
                 row.remove("tool_media_output_bytes");
             });
-            serde_json::from_value(serde_json::to_value(rows)?)?
+            serde_json::to_value(rows).and_then(serde_json::from_value)
         }
-    };
-    validate_agents(&agents)?;
+    }
+    .map_err(|err| ProbeFailure {
+        diagnostic: err.to_string(),
+        error: Error::from(err),
+        phase: "validate",
+        code: "invalid_catalog",
+        abi_version: Some(abi_version.clone()),
+        declared_imports: declared_imports.clone(),
+        capabilities: reported_capabilities.clone(),
+    })?;
+    validate_agents(&agents).map_err(|err| ProbeFailure {
+        diagnostic: err.diagnostic_reason(),
+        error: err,
+        phase: "validate",
+        code: "invalid_catalog",
+        abi_version: Some(abi_version.clone()),
+        declared_imports: declared_imports.clone(),
+        capabilities: reported_capabilities.clone(),
+    })?;
     let definitions: Vec<ToolDefinition> = agents
         .iter()
         .flat_map(|agent| agent.tools.iter().cloned())
@@ -624,7 +865,16 @@ fn load_agent(bytes: &[u8], limits: WasmLimits, host: Arc<dyn Host>) -> Result<W
     // A valid agent can expose no Host tools (for example Chat Only). External
     // tools retain their own registration and admission; catalog limits still apply.
     if definitions.len() > 128 {
-        return Err(Error::wasm("catalog must contain at most 128 tools"));
+        let err = Error::wasm("catalog must contain at most 128 tools");
+        return Err(ProbeFailure {
+            diagnostic: err.diagnostic_reason(),
+            error: err,
+            phase: "validate",
+            code: "invalid_catalog",
+            abi_version: Some(abi_version.clone()),
+            declared_imports: declared_imports.clone(),
+            capabilities: reported_capabilities.clone(),
+        });
     }
     let mut names = HashSet::new();
     for definition in &definitions {
@@ -636,7 +886,16 @@ fn load_agent(bytes: &[u8], limits: WasmLimits, host: Arc<dyn Host>) -> Result<W
                 .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
             || !names.insert(definition.name.clone())
         {
-            return Err(Error::wasm("invalid or duplicate catalog tool name"));
+            let err = Error::wasm("invalid or duplicate catalog tool name");
+            return Err(ProbeFailure {
+                diagnostic: err.diagnostic_reason(),
+                error: err,
+                phase: "validate",
+                code: "invalid_catalog",
+                abi_version: Some(abi_version.clone()),
+                declared_imports: declared_imports.clone(),
+                capabilities: reported_capabilities.clone(),
+            });
         }
     }
     let _ = compiled
@@ -644,16 +903,34 @@ fn load_agent(bytes: &[u8], limits: WasmLimits, host: Arc<dyn Host>) -> Result<W
         .set(names.into_iter().collect());
     for definition in &definitions {
         if definition.parameters.get("type").and_then(Value::as_str) != Some("object") {
-            return Err(Error::wasm("tool parameters must declare type object"));
+            let err = Error::wasm("tool parameters must declare type object");
+            return Err(ProbeFailure {
+                diagnostic: err.diagnostic_reason(),
+                error: err,
+                phase: "validate",
+                code: "invalid_catalog",
+                abi_version: Some(abi_version.clone()),
+                declared_imports: declared_imports.clone(),
+                capabilities: reported_capabilities.clone(),
+            });
         }
         jsonschema::validator_for(&definition.parameters).map_err(|e| {
-            Error::Wasm(
+            let err = Error::Wasm(
                 format!(
                     "invalid tool schema: {}",
                     microcrab_protocol::diagnostic::describe(&e.masked(), 1800)
                 )
                 .into(),
-            )
+            );
+            ProbeFailure {
+                diagnostic: err.diagnostic_reason(),
+                error: err,
+                phase: "validate",
+                code: "invalid_catalog",
+                abi_version: Some(abi_version.clone()),
+                declared_imports: declared_imports.clone(),
+                capabilities: reported_capabilities.clone(),
+            }
         })?;
     }
     let tools = definitions
@@ -665,11 +942,16 @@ fn load_agent(bytes: &[u8], limits: WasmLimits, host: Arc<dyn Host>) -> Result<W
             }) as Arc<dyn Tool>
         })
         .collect();
-    Ok(WasmAgent {
-        agents,
-        modes,
-        tools,
-        mutation_travel,
+    Ok(InspectedComponent {
+        agent: WasmAgent {
+            agents,
+            modes,
+            tools,
+            mutation_travel,
+        },
+        abi_version,
+        declared_imports,
+        capabilities: reported_capabilities,
     })
 }
 
@@ -2022,5 +2304,32 @@ pub(super) mod tests {
             input_bytes_remaining: 1024,
             output_bytes_remaining: 1024,
         }
+    }
+
+    struct DummyProbeHost;
+    impl microcrab_host_api::ProcessApi for DummyProbeHost {}
+    impl microcrab_host_api::FsApi for DummyProbeHost {}
+    impl microcrab_host_api::NetApi for DummyProbeHost {}
+    impl microcrab_host_api::ShellApi for DummyProbeHost {}
+    impl microcrab_host_api::HostAPI for DummyProbeHost {}
+    impl microcrab_host_api::Host for DummyProbeHost {}
+
+    #[test]
+    fn probe_reports_compile_failed_and_size_exceeded() {
+        let host = Arc::new(DummyProbeHost);
+        let invalid = WasmAgent::probe(b"not-a-wasm-component", WasmLimits::default(), host.clone());
+        assert!(!invalid.healthy);
+        assert_eq!(invalid.failure_phase.as_deref(), Some("compile"));
+        assert_eq!(invalid.failure_code.as_deref(), Some("compile_failed"));
+        assert!(!invalid.digest.is_empty());
+
+        let tiny_limit = WasmLimits {
+            max_component_bytes: 4,
+            ..WasmLimits::default()
+        };
+        let too_large = WasmAgent::probe(b"\0asm\x01\0\0\0extra", tiny_limit, host);
+        assert!(!too_large.healthy);
+        assert_eq!(too_large.failure_phase.as_deref(), Some("size"));
+        assert_eq!(too_large.failure_code.as_deref(), Some("size_exceeded"));
     }
 }
