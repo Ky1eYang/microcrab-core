@@ -39,8 +39,8 @@ pub use content::{
 };
 pub use dispatcher::{TransportClient, create_client};
 pub use error::{
-    EmptyCompletionFacts, EmptyCompletionFinish, Error, IdleTimeout, OutputLimitFacts,
-    ProtocolError, ProviderError, ProviderFailure,
+    DegenerateLoopFacts, EmptyCompletionFacts, EmptyCompletionFinish, Error, IdleTimeout,
+    OutputLimitFacts, ProtocolError, ProviderError, ProviderFailure,
 };
 pub use google::{Google, GoogleConfig};
 use microcrab_protocol::{Response, ToolDefinition};

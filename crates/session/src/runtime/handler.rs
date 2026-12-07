@@ -782,50 +782,69 @@ impl Runtime {
             // elapsed-turn ceiling, but caller cancellation must interrupt a model
             // wait even when an embedding Client does not observe its token.
             // Only this model wait and pure response validation certify no admitted batch.
-            let candidate: Result<_, Error> = async {
-                let outcome = tokio::select! { biased;
-                    _ = cancellation.cancelled() => Err(microcrab_transport::Error::Cancelled),
-                    result = client.stream_admitted_outcome(&content, &usage_auditor, state, cancellation.clone(), events.clone()) => result,
-                }.map_err(Error::from)?;
-                let response = outcome.response;
-                if cancellation.is_cancelled() {
-                    return Err(Error::Cancelled);
-                }
-                context.validate_response_candidate(&response)?;
-                Ok((response, outcome.attempt))
-            }
-            .await;
-            let (response, attempt) = match candidate {
-                Ok(outcome) => outcome,
-                Err(error) => {
-                    if matches!(
-                        &error,
-                        Error::Cancelled
-                            | Error::ProviderStatus { .. }
-                            | Error::Transport
-                            | Error::TransportFailure(_)
-                            | Error::ProviderTimeout
-                            | Error::ProviderIdleTimeout(_)
-                            | Error::Provider(_)
-                            | Error::Protocol(_)
-                            | Error::Json(_)
-                    ) || matches!(&error, Error::Limit(limit) if limit.is_pre_effect())
-                    {
-                        recorder
-                            .record(
-                                context,
-                                Some(RoundContinuation {
-                                    next_round: round,
-                                    unattended_rounds: unattended - 1,
-                                    usage: usage.clone(),
-                                    request_prepared: true,
-                                    state_observation_pending: false,
-                                }),
-                            )
-                            .await?;
-                        recorder.set_model_retry_ready(true);
+            const MAX_DOOM_RETRIES: u8 = 2;
+            let mut doom_retry_count: u8 = 0;
+            let (response, attempt) = loop {
+                let candidate: Result<_, Error> = async {
+                    let outcome = tokio::select! { biased;
+                        _ = cancellation.cancelled() => Err(microcrab_transport::Error::Cancelled),
+                        result = client.stream_admitted_outcome(&content, &usage_auditor, state, cancellation.clone(), events.clone()) => result,
+                    }.map_err(Error::from)?;
+                    let response = outcome.response;
+                    if cancellation.is_cancelled() {
+                        return Err(Error::Cancelled);
                     }
-                    return Err(error);
+                    context.validate_response_candidate(&response)?;
+                    Ok((response, outcome.attempt))
+                }
+                .await;
+                match candidate {
+                    Ok(outcome) => break outcome,
+                    Err(error) => {
+                        let resample_eligible = !cancellation.is_cancelled()
+                            && matches!(&error, Error::Provider(cause) if cause.is_resample_eligible());
+                        if resample_eligible && doom_retry_count < MAX_DOOM_RETRIES {
+                            doom_retry_count = doom_retry_count.saturating_add(1);
+                            tracing::warn!(
+                                outcome = "resampled",
+                                attempt = doom_retry_count,
+                                max_attempts = MAX_DOOM_RETRIES,
+                                epoch = content.epoch,
+                                round,
+                                reason = %error,
+                                "Resampling model response at pre-commit step boundary"
+                            );
+                            continue;
+                        }
+                        if matches!(
+                            &error,
+                            Error::Cancelled
+                                | Error::ProviderStatus { .. }
+                                | Error::Transport
+                                | Error::TransportFailure(_)
+                                | Error::ProviderTimeout
+                                | Error::ProviderIdleTimeout(_)
+                                | Error::Provider(_)
+                                | Error::Protocol(_)
+                                | Error::Json(_)
+                        ) || matches!(&error, Error::Limit(limit) if limit.is_pre_effect())
+                        {
+                            recorder
+                                .record(
+                                    context,
+                                    Some(RoundContinuation {
+                                        next_round: round,
+                                        unattended_rounds: unattended - 1,
+                                        usage: usage.clone(),
+                                        request_prepared: true,
+                                        state_observation_pending: false,
+                                    }),
+                                )
+                                .await?;
+                            recorder.set_model_retry_ready(true);
+                        }
+                        return Err(error);
+                    }
                 }
             };
             if cancellation.is_cancelled() {

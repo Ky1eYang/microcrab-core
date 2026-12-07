@@ -342,7 +342,9 @@ async fn all_protocols_measure_the_exact_rewritten_body_on_helper_calls() {
 
 #[tokio::test]
 async fn complete_display_thinking_cannot_change_initial_or_next_actual_wire_request() {
-    let thought = "synthetic private thought 界🦀\n".repeat(12_000);
+    let thought: String = (0..9_000)
+        .map(|index| format!("synthetic private thought {index} 界🦀\n"))
+        .collect();
     assert!(thought.len() > 256 * 1024);
     for protocol in [
         Protocol::OpenaiCompatible,
@@ -375,16 +377,25 @@ async fn complete_display_thinking_cannot_change_initial_or_next_actual_wire_req
             "full display stream: {protocol:?}"
         );
         let next: serde_json::Value = serde_json::from_slice(&recorded.0[1]).unwrap();
-        assert!(
-            next.to_string().contains("synthetic private thought"),
-            "neutral semantic reasoning must survive next request: {protocol:?}"
-        );
+        if protocol == Protocol::OpenaiCompatible {
+            assert!(
+                !next.to_string().contains("synthetic private thought"),
+                "chat replay excludes prior thinking: {protocol:?}"
+            );
+        } else {
+            assert!(
+                next.to_string().contains("synthetic private thought"),
+                "neutral semantic reasoning must survive next request: {protocol:?}"
+            );
+        }
     }
 }
 
 #[tokio::test]
 async fn json_fallback_display_thinking_cannot_change_initial_or_next_actual_wire_request() {
-    let thought = "synthetic private thought 界🦀\n".repeat(12_000);
+    let thought: String = (0..9_000)
+        .map(|index| format!("synthetic private thought {index} 界🦀\n"))
+        .collect();
     assert!(thought.len() > 256 * 1024);
     for protocol in [
         Protocol::OpenaiCompatible,
@@ -417,10 +428,17 @@ async fn json_fallback_display_thinking_cannot_change_initial_or_next_actual_wir
             "full display stream: {protocol:?}"
         );
         let next: serde_json::Value = serde_json::from_slice(&recorded.0[1]).unwrap();
-        assert!(
-            next.to_string().contains("synthetic private thought"),
-            "neutral semantic reasoning must survive next request: {protocol:?}"
-        );
+        if protocol == Protocol::OpenaiCompatible {
+            assert!(
+                !next.to_string().contains("synthetic private thought"),
+                "chat replay excludes prior thinking: {protocol:?}"
+            );
+        } else {
+            assert!(
+                next.to_string().contains("synthetic private thought"),
+                "neutral semantic reasoning must survive next request: {protocol:?}"
+            );
+        }
     }
 }
 

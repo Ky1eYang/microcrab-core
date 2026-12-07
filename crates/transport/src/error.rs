@@ -90,6 +90,15 @@ pub struct OutputLimitFacts {
     pub output_tokens: Option<u64>,
 }
 
+/// Bounded streaming repetition facts when transport aborts a degenerate loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DegenerateLoopFacts {
+    pub channel: &'static str,
+    pub pattern_bytes: usize,
+    pub repeats: u32,
+    pub aborted_bytes: usize,
+}
+
 /// Provider failures preserve their recovery classification while retaining an
 /// optional protocol cause and bounded response facts. Dynamic descriptions use
 /// the canonical sanitizer.
@@ -100,6 +109,7 @@ pub struct ProviderError {
     failure: Option<ProviderFailure>,
     empty_completion: Option<EmptyCompletionFacts>,
     output_limit: Option<OutputLimitFacts>,
+    degenerate_loop: Option<DegenerateLoopFacts>,
     remote_image_fetch_rejected: bool,
 }
 
@@ -111,6 +121,7 @@ impl ProviderError {
             failure: None,
             empty_completion: None,
             output_limit: None,
+            degenerate_loop: None,
             remote_image_fetch_rejected: false,
         }
     }
@@ -122,6 +133,7 @@ impl ProviderError {
             failure: None,
             empty_completion: Some(facts),
             output_limit: None,
+            degenerate_loop: None,
             remote_image_fetch_rejected: false,
         }
     }
@@ -133,6 +145,22 @@ impl ProviderError {
             failure: None,
             empty_completion: None,
             output_limit: Some(facts),
+            degenerate_loop: None,
+            remote_image_fetch_rejected: false,
+        }
+    }
+
+    pub fn degenerate_loop(facts: DegenerateLoopFacts) -> Self {
+        Self {
+            private_reason: format!(
+                "provider stream aborted after degenerate {} repetition ({} repeats of {}B)",
+                facts.channel, facts.repeats, facts.pattern_bytes
+            ),
+            protocol: None,
+            failure: None,
+            empty_completion: None,
+            output_limit: None,
+            degenerate_loop: Some(facts),
             remote_image_fetch_rejected: false,
         }
     }
@@ -145,6 +173,16 @@ impl ProviderError {
         self.empty_completion
     }
 
+    pub fn degenerate_loop_details(&self) -> Option<DegenerateLoopFacts> {
+        self.degenerate_loop
+    }
+
+    /// True when the failed response happened cleanly at the step boundary due
+    /// to model pathology rather than caller/config errors or hard output limits.
+    pub fn is_resample_eligible(&self) -> bool {
+        self.degenerate_loop.is_some() || self.empty_completion.is_some()
+    }
+
     pub fn failure(failure: ProviderFailure) -> Self {
         Self {
             private_reason: failure.public_reason().into(),
@@ -152,6 +190,7 @@ impl ProviderError {
             failure: Some(failure),
             empty_completion: None,
             output_limit: None,
+            degenerate_loop: None,
             remote_image_fetch_rejected: false,
         }
     }
@@ -183,6 +222,7 @@ impl From<String> for ProviderError {
             failure: None,
             empty_completion: None,
             output_limit: None,
+            degenerate_loop: None,
             remote_image_fetch_rejected: false,
         }
     }
@@ -201,6 +241,7 @@ impl std::fmt::Debug for ProviderError {
             .field("protocol", &self.protocol)
             .field("empty_completion", &self.empty_completion)
             .field("output_limit", &self.output_limit)
+            .field("degenerate_loop", &self.degenerate_loop)
             .finish_non_exhaustive()
     }
 }
@@ -266,6 +307,7 @@ impl Error {
             failure: None,
             empty_completion: None,
             output_limit: None,
+            degenerate_loop: None,
             remote_image_fetch_rejected: true,
         })
     }
@@ -278,6 +320,14 @@ impl Error {
 
     pub fn is_remote_image_fetch_rejection(&self) -> bool {
         matches!(self, Self::Provider(cause) if cause.remote_image_fetch_rejected)
+    }
+
+    pub fn is_degenerate_loop(&self) -> bool {
+        matches!(self, Self::Provider(cause) if cause.degenerate_loop.is_some())
+    }
+
+    pub fn is_resample_eligible(&self) -> bool {
+        matches!(self, Self::Provider(cause) if cause.is_resample_eligible())
     }
 
     pub fn diagnostic_reason(&self) -> String {

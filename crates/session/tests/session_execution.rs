@@ -40,5 +40,7 @@ mod tool_job_batches;
 mod tool_jobs;
 #[path = "tool_metadata_v019.rs"]
 mod tool_metadata_v019;
+#[path = "step_boundary_recovery.rs"]
+mod step_boundary_recovery;
 #[path = "yield_concurrency_sleep.rs"]
 mod yield_concurrency_sleep;

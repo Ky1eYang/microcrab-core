@@ -367,7 +367,16 @@ mod tests {
                     )
                 };
                 let wire = projected.to_string();
-                assert!(wire.contains("portable thought"), "{origin}->{target}");
+                if target == "chat" {
+                    assert!(
+                        !wire.contains("portable thought")
+                            && !wire.contains("[Reasoning]")
+                            && !wire.contains("reasoning_content"),
+                        "{origin}->{target}: reasoning must be excluded from chat replay"
+                    );
+                } else {
+                    assert!(wire.contains("portable thought"), "{origin}->{target}");
+                }
                 assert!(wire.contains("echo"));
                 assert!(wire.contains("before"));
                 assert!(wire.contains("after"));
