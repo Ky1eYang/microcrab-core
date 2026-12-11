@@ -14,8 +14,8 @@ categories = ["asynchronous", "development-tools"]
 default = ["storage-file"]
 storage-file = ["microcrab-storage/storage-file"]
 storage-sqlite = ["microcrab-storage/storage-sqlite"]
-storage-sqlite-system = ["microcrab-storage/storage-sqlite-system"]
-storage-sqlite-bundled = ["microcrab-storage/storage-sqlite-bundled"]
+storage-sqlite-system = ["storage-sqlite", "microcrab-storage/storage-sqlite-system"]
+storage-sqlite-bundled = ["storage-sqlite", "microcrab-storage/storage-sqlite-bundled"]
 
 [dependencies]
 async-trait.workspace = true
