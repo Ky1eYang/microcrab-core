@@ -1,0 +1,62 @@
+[package]
+name = "microcrab-embed"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+description = "FFI-ready narrow embedder layer for MicroCrab with owned-DTO async bridges for Python and TypeScript bindings"
+keywords = ["ai", "agent", "embed", "ffi", "microcrab"]
+categories = ["asynchronous", "api-bindings"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[features]
+default = ["storage-file", "storage-sqlite-bundled", "tls-rustls"]
+storage-file = ["microcrab-storage/storage-file"]
+storage-sqlite-bundled = ["microcrab-storage/storage-sqlite-bundled"]
+storage-sqlite-system = ["microcrab-storage/storage-sqlite-system"]
+tls-rustls = [
+    "microcrab-transport-common/tls-rustls",
+    "microcrab-generate-transport/tls-rustls",
+    "microcrab-decision-transport/tls-rustls",
+]
+tls-native = [
+    "microcrab-transport-common/tls-native",
+    "microcrab-generate-transport/tls-native",
+    "microcrab-decision-transport/tls-native",
+]
+
+[dependencies]
+async-trait.workspace = true
+futures-util.workspace = true
+microcrab-agent-types.workspace = true
+microcrab-auditor.workspace = true
+microcrab-decision-transport.workspace = true
+microcrab-generate-transport.workspace = true
+microcrab-host-api.workspace = true
+microcrab-host-native.workspace = true
+microcrab-permission.workspace = true
+microcrab-protocol.workspace = true
+microcrab-session = { workspace = true, features = ["wasm"] }
+microcrab-storage.workspace = true
+microcrab-transport-common.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

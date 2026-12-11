@@ -9,6 +9,8 @@ pub use microcrab_auditor as auditor;
 #[cfg(feature = "creator")]
 pub use microcrab_creator as creator;
 pub use microcrab_decision_transport as decision;
+#[cfg(feature = "embed")]
+pub use microcrab_embed as embed;
 pub use microcrab_permission as permission;
 pub use microcrab_protocol as protocol;
 pub use microcrab_session as session;

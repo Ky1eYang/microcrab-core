@@ -18,25 +18,30 @@ rustdoc-args = ["--cfg", "docsrs"]
 default = ["wasm", "native-host", "storage-file", "creator"]
 wasm = ["microcrab-session/wasm", "dep:sha2"]
 native-host = ["dep:microcrab-host-native"]
-storage-file = ["microcrab-storage/storage-file", "microcrab-creator?/storage-file"]
+storage-file = ["microcrab-storage/storage-file", "microcrab-creator?/storage-file", "microcrab-embed?/storage-file"]
 storage-sqlite-bundled = [
     "microcrab-storage/storage-sqlite-bundled",
     "microcrab-creator?/storage-sqlite-bundled",
+    "microcrab-embed?/storage-sqlite-bundled",
 ]
 storage-sqlite-system = [
     "microcrab-storage/storage-sqlite-system",
     "microcrab-creator?/storage-sqlite-system",
+    "microcrab-embed?/storage-sqlite-system",
 ]
 creator = ["dep:microcrab-creator"]
+embed = ["dep:microcrab-embed"]
 tls-rustls = [
     "microcrab-transport-common/tls-rustls",
     "microcrab-generate-transport/tls-rustls",
     "microcrab-decision-transport/tls-rustls",
+    "microcrab-embed?/tls-rustls",
 ]
 tls-native = [
     "microcrab-transport-common/tls-native",
     "microcrab-generate-transport/tls-native",
     "microcrab-decision-transport/tls-native",
+    "microcrab-embed?/tls-native",
 ]
 
 [dependencies]
@@ -52,6 +57,7 @@ microcrab-session.workspace = true
 microcrab-storage.workspace = true
 microcrab-host-native = { workspace = true, optional = true }
 microcrab-creator = { workspace = true, optional = true }
+microcrab-embed = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 
 [dev-dependencies]

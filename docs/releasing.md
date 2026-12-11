@@ -2,7 +2,7 @@
 
 Publishing the `microcrab` core workspace requires topological ordering because intra-workspace crates pin matching `0.6.x` versions. Internal tooling crates (`microcrab-xtask` and `microcrab-agent-universal`) have `publish = false` and are excluded.
 
-## Topological Publish Order (15 Crates)
+## Topological Publish Order (16 Crates)
 
 Wait briefly between stages (e.g. `sleep 15` or verify `cargo info`) so the `crates.io` sparse index propagates before publishing dependent layers.
 
@@ -34,9 +34,10 @@ Wait briefly between stages (e.g. `sleep 15` or verify `cargo info`) so the `cra
    ```sh
    cargo publish -p microcrab-storage --locked
    ```
-6. **Stage 6 (Creator Assembly):**
+6. **Stage 6 (Creator Assembly & FFI-Ready Narrow Embed Layer):**
    ```sh
    cargo publish -p microcrab-creator --locked
+   cargo publish -p microcrab-embed --locked
    ```
 7. **Stage 7 (Facade Entry Point):**
    ```sh
@@ -46,7 +47,7 @@ Wait briefly between stages (e.g. `sleep 15` or verify `cargo info`) so the `cra
 ## Pre-Publish Verification Checklist
 
 1. **Offline Packaging & Isolated Smoke Build:**
-   Unpack all 15 `.crate` tarballs produced by `cargo package --workspace --exclude microcrab-xtask --exclude microcrab-agent-universal --no-verify --locked --offline`, patch `[patch.crates-io]` in a standalone consumer crate outside the workspace, and verify `features = ["storage-sqlite-bundled"]` and examples build and execute.
+   Unpack all 16 `.crate` tarballs produced by `cargo package --workspace --exclude microcrab-xtask --exclude microcrab-agent-universal --no-verify --locked --offline`, patch `[patch.crates-io]` in a standalone consumer crate outside the workspace, and verify `features = ["storage-sqlite-bundled"]` and examples build and execute.
 2. **Documentation & Public API Check:**
    Run `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --locked --offline` and verify no `wasmtime` types appear in `microcrab`'s public signatures.
 3. **Dry-Run Topological Validation (at publish time, once dependencies exist on `crates.io` or via `--no-verify` before Stage 1):**

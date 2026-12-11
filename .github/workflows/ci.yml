@@ -24,7 +24,7 @@ jobs:
         run: cargo fetch --locked
       - name: Check formatting (new crates) and Session ownership
         run: |
-          cargo fmt -p microcrab -p microcrab-decision-transport -p microcrab-agent-sdk -- --check
+          cargo fmt -p microcrab -p microcrab-decision-transport -p microcrab-agent-sdk -p microcrab-embed -- --check
           cargo xtask check-session
       - name: Verify examples, wasm32 SDK target & docs (no broken intra-doc links)
         env:
@@ -32,7 +32,7 @@ jobs:
         run: |
           cargo check -p microcrab --examples --all-features --locked --offline
           cargo check -p microcrab-agent-sdk --target wasm32-unknown-unknown --locked --offline
-          cargo doc -p microcrab -p microcrab-agent-sdk --no-deps --all-features --locked --offline
+          cargo doc -p microcrab -p microcrab-agent-sdk -p microcrab-embed --no-deps --all-features --locked --offline
 
   cross-platform-features:
     name: Features & Tests (${{ matrix.os }})
@@ -65,5 +65,6 @@ jobs:
         run: |
           cargo test -p microcrab-transport-common -p microcrab-generate-transport -p microcrab-decision-transport --all-features --locked --offline -- --test-threads=1
           cargo test -p microcrab-agent-sdk --locked --offline -- --test-threads=1
+          cargo test -p microcrab-embed --all-features --locked --offline -- --test-threads=1
           cargo test -p microcrab-session --lib --all-features --locked --offline -- --test-threads=1
           cargo test -p microcrab-creator --all-features --locked --offline -- --test-threads=1

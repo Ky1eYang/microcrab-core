@@ -1,0 +1,493 @@
+//! Embedded session configuration, streaming turn handle, and lifecycle controls.
+
+use crate::auditor::{EmbedAuditor, EmbedAuditorBridge, EmbedAuditorConfig};
+use crate::client::{EmbedModelClient, EmbedModelClientAdapter};
+use crate::error::EmbedError;
+use crate::permission::{EmbedPermissionAdapter, EmbedPermissionReviewer};
+use crate::tool::{EmbedExternalTool, EmbedToolAdapter};
+use crate::types::{
+    BoxStream, CancellationToken, ContentItem, EmbedEvent, EmbedStorageConfig, Limits,
+    PermissionConfig, ResourceLimits, SessionInput, TransportConfig, Travel, WasmAgentConfig,
+};
+use futures_util::stream;
+use microcrab_generate_transport::Client;
+use microcrab_host_native::NativeHost;
+use microcrab_session::runtime::tool::Tool;
+use microcrab_session::runtime::wasm::WasmAgent;
+use microcrab_session::runtime::{Runtime, ToolRegistration, builtin_tools};
+use microcrab_session::{Journal, Session, SessionStream, TravelOutcome, TravelPlan};
+use microcrab_storage::CreatorJournal;
+use sha2::{Digest, Sha256};
+use std::fs::File;
+use std::io::Read;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use uuid::Uuid;
+
+/// Model provider source for an embedded session.
+#[derive(Clone)]
+pub enum EmbedModelSource {
+    /// Built-in HTTP/SSE provider client configured via [`TransportConfig`].
+    Transport(TransportConfig),
+    /// Dynamic custom model implementation (e.g. Python/TS gateway or mock transport).
+    Custom(Arc<dyn EmbedModelClient>),
+}
+
+/// Owned configuration for constructing an [`EmbedSession`].
+pub struct EmbedSessionConfig {
+    pub session_id: String,
+    pub workspace_root: PathBuf,
+    pub host_limits: ResourceLimits,
+    pub model: EmbedModelSource,
+    pub storage: EmbedStorageConfig,
+    pub wasm_agent: Option<WasmAgentConfig>,
+    pub initial_mode: Option<String>,
+    pub permissions: PermissionConfig,
+    pub permission_reviewer: Option<Arc<dyn EmbedPermissionReviewer>>,
+    pub review_timeout_ms: u64,
+    pub auditor: Option<Arc<dyn EmbedAuditor>>,
+    pub auditor_config: EmbedAuditorConfig,
+    pub external_tools: Vec<Arc<dyn EmbedExternalTool>>,
+    pub include_builtin_tools: bool,
+    pub system_prompt: Option<String>,
+    pub limits: Limits,
+    pub auto_start: bool,
+}
+
+impl EmbedSessionConfig {
+    /// Construct a minimal configuration targeting `workspace_root` and `model`.
+    pub fn new(workspace_root: PathBuf, model: EmbedModelSource) -> Self {
+        Self {
+            session_id: format!("embed-{}", Uuid::new_v4()),
+            workspace_root,
+            host_limits: ResourceLimits::default(),
+            model,
+            storage: EmbedStorageConfig::default(),
+            wasm_agent: None,
+            initial_mode: None,
+            permissions: PermissionConfig::default(),
+            permission_reviewer: None,
+            review_timeout_ms: 120_000,
+            auditor: None,
+            auditor_config: EmbedAuditorConfig::default(),
+            external_tools: Vec::new(),
+            include_builtin_tools: true,
+            system_prompt: None,
+            limits: Limits::default(),
+            auto_start: false,
+        }
+    }
+}
+
+static NEXT_TURN_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+struct ActiveTurnSlot {
+    active: Arc<Mutex<Option<(u64, CancellationToken)>>>,
+    turn_id: u64,
+}
+
+impl ActiveTurnSlot {
+    fn clear(&self) {
+        let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((current_id, _)) = guard.as_ref()
+            && *current_id == self.turn_id
+        {
+            *guard = None;
+        }
+    }
+}
+
+impl Drop for ActiveTurnSlot {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+/// Streaming handle for an active embedded turn. Dropping it cancels any in-flight work.
+pub struct EmbedTurn {
+    stream: SessionStream,
+    cancel: CancellationToken,
+    guard: ActiveTurnSlot,
+}
+
+impl EmbedTurn {
+    /// Cooperatively cancel this turn.
+    pub fn cancel(&self) {
+        self.cancel.cancel();
+    }
+
+    /// Receive the next owned event from the turn, or `None` once settled.
+    pub async fn next(&mut self) -> Option<Result<EmbedEvent, EmbedError>> {
+        let next = self
+            .stream
+            .recv()
+            .await
+            .map(|res| res.map(EmbedEvent::from).map_err(EmbedError::from));
+        if next.is_none() || matches!(next, Some(Err(_))) {
+            self.guard.clear();
+        }
+        next
+    }
+
+    /// Consume this turn handle into an owned `'static` [`BoxStream`] of [`EmbedEvent`]s.
+    pub fn events(self) -> BoxStream<Result<EmbedEvent, EmbedError>> {
+        Box::pin(stream::unfold(self, |mut turn| async move {
+            turn.next().await.map(|item| (item, turn))
+        }))
+    }
+}
+
+/// Narrow, owned-DTO handle wrapping a live `Session` + `CreatorJournal` + bridge adapters.
+pub struct EmbedSession {
+    session_id: String,
+    session: Session,
+    journal: Arc<CreatorJournal>,
+    auditor_bridge: Option<Arc<EmbedAuditorBridge>>,
+    external_tools: Vec<Arc<dyn Tool>>,
+    initial_mode: Option<String>,
+    wasm_agent_digest: Option<String>,
+    active_turn: Arc<Mutex<Option<(u64, CancellationToken)>>>,
+    started: AtomicBool,
+    closed: AtomicBool,
+}
+
+impl EmbedSession {
+    pub(crate) async fn open(
+        config: EmbedSessionConfig,
+        handle: tokio::runtime::Handle,
+    ) -> Result<Self, EmbedError> {
+        let session_id = config.session_id.clone();
+        if session_id.trim().is_empty() {
+            return Err(EmbedError::Config("session_id must not be empty".into()));
+        }
+
+        let host = Arc::new(
+            NativeHost::new(&config.workspace_root, config.host_limits)
+                .map_err(|err| EmbedError::Config(err.to_string()))?,
+        );
+
+        let mut registrations: Vec<ToolRegistration> = if config.include_builtin_tools {
+            builtin_tools().into_iter().collect()
+        } else {
+            Vec::new()
+        };
+
+        let mut loaded_agent_info = None;
+        let mut wasm_agent_digest = None;
+        if let Some(wasm_cfg) = &config.wasm_agent {
+            let (bytes, digest) =
+                read_bounded_wasm(&wasm_cfg.path, wasm_cfg.limits.max_component_bytes)?;
+            if let Some(expected) = &wasm_cfg.expected_sha256 {
+                let normalized = expected.trim().to_ascii_lowercase();
+                if normalized != digest {
+                    return Err(EmbedError::Wasm(format!(
+                        "WASM SHA-256 mismatch for {}: expected {normalized}, got {digest}",
+                        wasm_cfg.path.display()
+                    )));
+                }
+            }
+            let agent = WasmAgent::load(&bytes, wasm_cfg.limits.clone(), host.clone())?;
+            loaded_agent_info = agent.agents().first().cloned();
+            for tool in agent.tools() {
+                registrations.push(ToolRegistration::Wasm(tool));
+            }
+            wasm_agent_digest = Some(digest);
+        }
+
+        let mut external_tools: Vec<Arc<dyn Tool>> =
+            Vec::with_capacity(config.external_tools.len());
+        for ext in config.external_tools {
+            let adapted = EmbedToolAdapter::into_tool(ext);
+            registrations.push(ToolRegistration::External(Arc::clone(&adapted)));
+            external_tools.push(adapted);
+        }
+
+        let permission_adapter = Arc::new(EmbedPermissionAdapter::new(
+            config.permission_reviewer,
+            Duration::from_millis(config.review_timeout_ms.max(1)),
+        ));
+        let runtime = Runtime::new(registrations, permission_adapter)?;
+
+        let client: Arc<dyn Client> = match config.model {
+            EmbedModelSource::Transport(transport_cfg) => Arc::new(
+                microcrab_generate_transport::TransportClient::new(transport_cfg)?,
+            ),
+            EmbedModelSource::Custom(custom) => Arc::new(EmbedModelClientAdapter::new(custom)),
+        };
+
+        let (journal, recover) = open_journal(&config.storage, &session_id).await?;
+        let journal = Arc::new(journal);
+
+        let auditor_bridge = config
+            .auditor
+            .map(|auditor| EmbedAuditorBridge::new(auditor, config.auditor_config, handle));
+
+        let mut builder = Session::builder_arc(client, runtime)
+            .session_id(session_id.clone())
+            .host(host)
+            .limits(config.limits)
+            .permissions(config.permissions)
+            .journal_arc(journal.clone());
+
+        if let Some(agent) = loaded_agent_info {
+            builder = builder.agent(agent);
+        }
+        if let Some(system_prompt) = config.system_prompt {
+            builder = builder.system(system_prompt);
+        }
+        if let Some(bridge) = &auditor_bridge {
+            builder = builder.auditor(Arc::clone(bridge));
+        }
+
+        let session = match recover {
+            Some(recover) => Session::restore(builder, recover).await?,
+            None => builder.build()?,
+        };
+
+        let embed_session = Self {
+            session_id,
+            session,
+            journal,
+            auditor_bridge,
+            external_tools,
+            initial_mode: config.initial_mode,
+            wasm_agent_digest,
+            active_turn: Arc::new(Mutex::new(None)),
+            started: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+        };
+
+        if config.auto_start
+            && let Err(err) = embed_session.start().await
+        {
+            let _ = embed_session.close().await;
+            return Err(err);
+        }
+
+        Ok(embed_session)
+    }
+
+    /// Stable session identifier.
+    pub fn session_id(&self) -> String {
+        self.session_id.clone()
+    }
+
+    /// Lowercase SHA-256 hex digest of the loaded WASM agent snapshot, if configured.
+    pub fn wasm_agent_digest(&self) -> Option<String> {
+        self.wasm_agent_digest.clone()
+    }
+
+    /// Start the underlying runtime (and select `initial_mode` if configured).
+    pub async fn start(&self) -> Result<(), EmbedError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(EmbedError::Closed);
+        }
+        if self.started.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        self.session.start().await?;
+        if let Some(mode) = &self.initial_mode {
+            self.session.select_mode(mode.clone()).await?;
+        }
+        self.started.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Submit a structured [`SessionInput`] and receive a streaming [`EmbedTurn`] handle.
+    pub async fn submit(&self, input: SessionInput) -> Result<EmbedTurn, EmbedError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(EmbedError::Closed);
+        }
+        let cancel = CancellationToken::new();
+        let turn_id = NEXT_TURN_ID.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut active = self.active_turn.lock().unwrap_or_else(|e| e.into_inner());
+            if active.is_some() {
+                return Err(EmbedError::Session("a turn is already active".into()));
+            }
+            *active = Some((turn_id, cancel.clone()));
+        }
+
+        let guard = ActiveTurnSlot {
+            active: Arc::clone(&self.active_turn),
+            turn_id,
+        };
+
+        let stream = self
+            .session
+            .stream_with_cancellation(input, cancel.clone())
+            .await?;
+
+        Ok(EmbedTurn {
+            stream,
+            cancel,
+            guard,
+        })
+    }
+
+    /// Convenience helper submitting plain UTF-8 user text.
+    pub async fn submit_text(&self, text: String) -> Result<EmbedTurn, EmbedError> {
+        self.submit(SessionInput::from(text)).await
+    }
+
+    /// Cancel the currently active turn, returning `true` if a turn was running.
+    pub fn cancel_turn(&self) -> bool {
+        let active = self.active_turn.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, token)) = active.as_ref() {
+            token.cancel();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Switch agent mode at a safe boundary.
+    pub async fn select_mode(&self, mode: String) -> Result<(), EmbedError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(EmbedError::Closed);
+        }
+        self.session.select_mode(mode).await?;
+        Ok(())
+    }
+
+    /// Persist a durable recovery checkpoint in the session's journal.
+    pub async fn checkpoint(&self) -> Result<(), EmbedError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(EmbedError::Closed);
+        }
+        let recover = self.session.checkpoint().await?;
+        self.journal.commit(recover).await?;
+        Ok(())
+    }
+
+    /// Navigate conversation and verified file history via `Travel`.
+    pub async fn travel(&self, via: Travel) -> Result<(), EmbedError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(EmbedError::Closed);
+        }
+        let plan = self.journal.prepare_travel_plan(via).await?;
+        let session_plan = TravelPlan {
+            operation_id: Uuid::new_v4().to_string(),
+            recover: plan.recover,
+            direction: plan.direction,
+            expected_head: plan.expected.checkpoint_id,
+            target_head: plan.target.checkpoint_id,
+            mutations: plan.mutations,
+            crosses_barrier: plan.crosses_barrier,
+        };
+        match self
+            .session
+            .recover_with_travel(session_plan, Some(self.external_tools.clone()))
+            .await
+        {
+            Ok(TravelOutcome::Committed) => Ok(()),
+            Ok(TravelOutcome::RejectedPreEffect { reason }) => {
+                self.journal.cancel_pending().await;
+                Err(EmbedError::Session(format!("travel rejected: {reason}")))
+            }
+            Ok(TravelOutcome::RejectedCompensated { reason }) => {
+                self.journal.cancel_pending().await;
+                Err(EmbedError::Session(format!(
+                    "travel compensated after failure: {reason}"
+                )))
+            }
+            Ok(TravelOutcome::FailedUnverified(failure)) => {
+                self.journal.cancel_pending().await;
+                Err(EmbedError::Session(format!(
+                    "travel failed unverified: {}",
+                    failure.failure_message
+                )))
+            }
+            Err(err) => {
+                self.journal.cancel_pending().await;
+                Err(EmbedError::from(err))
+            }
+        }
+    }
+
+    /// Owned snapshot of admitted conversation items in the active epoch.
+    pub fn messages(&self) -> Vec<ContentItem> {
+        self.session.messages()
+    }
+
+    /// Flush queued audit records and surface any sticky backpressure or sink error.
+    pub async fn flush_audit(&self) -> Result<(), EmbedError> {
+        let Some(bridge) = &self.auditor_bridge else {
+            return Ok(());
+        };
+        use microcrab_auditor::Auditor;
+        bridge.flush().await.map_err(EmbedError::from)
+    }
+
+    /// Number of audit records dropped because the bounded audit queue overflowed.
+    pub fn audit_dropped_count(&self) -> u64 {
+        self.auditor_bridge
+            .as_ref()
+            .map_or(0, |bridge| bridge.dropped_count())
+    }
+
+    /// Close the session and flush/settle the bounded audit bridge cleanly.
+    pub async fn close(&self) -> Result<(), EmbedError> {
+        self.closed.store(true, Ordering::Release);
+        let _ = self.cancel_turn();
+        let session_result = self.session.close().await.map_err(EmbedError::from);
+        let audit_result = match &self.auditor_bridge {
+            Some(bridge) => {
+                use microcrab_auditor::Auditor;
+                bridge.settle_terminal().await.map_err(EmbedError::from)
+            }
+            None => Ok(()),
+        };
+        match (session_result, audit_result) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Ok(()), Err(audit_err)) => Err(audit_err),
+            (Err(EmbedError::Session(_)), Err(audit_err)) => Err(audit_err),
+            (Err(session_err), _) => Err(session_err),
+        }
+    }
+}
+
+fn read_bounded_wasm(
+    path: &std::path::Path,
+    max_component_bytes: usize,
+) -> Result<(Vec<u8>, String), EmbedError> {
+    let mut bytes = Vec::new();
+    let limit = (max_component_bytes as u64).saturating_add(1);
+    File::open(path)?.take(limit).read_to_end(&mut bytes)?;
+    let digest = format!("{:x}", Sha256::digest(&bytes));
+    Ok((bytes, digest))
+}
+
+async fn open_journal(
+    storage: &EmbedStorageConfig,
+    session_id: &str,
+) -> Result<
+    (
+        CreatorJournal,
+        Option<microcrab_session::runtime::journal::Recover>,
+    ),
+    EmbedError,
+> {
+    match storage {
+        EmbedStorageConfig::Memory => CreatorJournal::open("", session_id.to_owned(), false, false)
+            .await
+            .map_err(EmbedError::from),
+        #[cfg(feature = "storage-file")]
+        EmbedStorageConfig::File { directory, restore } => {
+            let dir_str = directory.to_str().ok_or_else(|| {
+                EmbedError::Storage("storage directory path is not valid UTF-8".into())
+            })?;
+            CreatorJournal::open(dir_str, session_id.to_owned(), true, *restore)
+                .await
+                .map_err(EmbedError::from)
+        }
+        #[cfg(any(feature = "storage-sqlite-bundled", feature = "storage-sqlite-system"))]
+        EmbedStorageConfig::Sqlite { database, restore } => {
+            CreatorJournal::open_sqlite(database, session_id.to_owned(), *restore)
+                .await
+                .map_err(EmbedError::from)
+        }
+    }
+}

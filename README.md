@@ -9,6 +9,7 @@ WebAssembly agents.
 | Area | Responsibility |
 | --- | --- |
 | [`microcrab`](crates/microcrab) | Thin public facade crate re-exporting the minimal embedder loop, WASM loader, and dual transports |
+| [`embed`](crates/embed) | FFI-ready narrow embedder layer (`microcrab-embed`) with owned-DTO async bridges for Python/TypeScript |
 | [`session`](crates/session) | Session lifecycle, context, budgets, execution and policy |
 | [`creator`](crates/creator), [`storage`](crates/storage) | Session assembly, persistence (`storage-file`, `storage-sqlite-bundled`, `storage-sqlite-system`) and recovery |
 | [`transport`](crates/transport) | Shared HTTP/TLS (`common`), System 2 streaming (`generate`), and System 1 decision (`decision`) model transports |
@@ -25,12 +26,12 @@ Add the `microcrab` facade crate (from `crates.io` once published, or via Git wh
 
 ```toml
 [dependencies]
-microcrab = { version = "0.6.4", features = ["storage-sqlite-bundled", "tls-rustls"] }
+microcrab = { version = "0.6.5", features = ["storage-sqlite-bundled", "tls-rustls"] }
 # Or while tracking unreleased commits:
 # microcrab = { git = "https://github.com/Ky1eYang/microcrab-core", branch = "main", features = ["storage-sqlite-bundled", "tls-rustls"] }
 ```
 
-Select `storage-sqlite-bundled` for zero-system-dependency builds (embedders, Python/Node native extensions) or `storage-sqlite-system` for OS-managed SQLite linkage (`winsqlite3` / system `libsqlite3`). Select `tls-rustls` or `tls-native` depending on your certificate store requirements. Advanced consumers can also depend on individual sub-crates (`microcrab-session`, `microcrab-generate-transport`, `microcrab-decision-transport`, etc.) using the exact same revision or published `0.6.4` series. See [docs/releasing.md](docs/releasing.md) for the topological `crates.io` release order.
+Select `storage-sqlite-bundled` for zero-system-dependency builds (embedders, Python/Node native extensions) or `storage-sqlite-system` for OS-managed SQLite linkage (`winsqlite3` / system `libsqlite3`). Select `tls-rustls` or `tls-native` depending on your certificate store requirements. Advanced consumers can also depend on individual sub-crates (`microcrab-embed`, `microcrab-session`, `microcrab-generate-transport`, `microcrab-decision-transport`, etc.) using the exact same revision or published `0.6.5` series. See [docs/releasing.md](docs/releasing.md) for the topological `crates.io` release order.
 
 ## Development
 
