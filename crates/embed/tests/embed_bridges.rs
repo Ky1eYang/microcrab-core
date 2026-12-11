@@ -1,217 +1,18 @@
-use futures_util::stream;
+mod common;
+
+use common::{ScriptedModel, engine_with_current_runtime};
 use microcrab_embed::{
-    Action, AuditRecord, AuditorError, BoxFuture, BoxStream, CancellationToken, ContentItem,
-    EmbedAuditor, EmbedAuditorConfig, EmbedEngine, EmbedError, EmbedEvent, EmbedExternalTool,
-    EmbedHookContext, EmbedLogFilter, EmbedLogLevel, EmbedLogRecord, EmbedLogSink,
-    EmbedModelClient, EmbedModelRequest, EmbedModelSource, EmbedPermissionReviewer,
-    EmbedSessionConfig, EmbedStorageConfig, EmbedToolCall, EmbedToolOutput, EngineConfig,
-    Injection, Matcher, ModelEvent, Moment, Permission, PermissionConfig, PermissionDecision,
-    PermissionReviewRequest, ResourceLimits, ToolDefinition, Travel, Usage, WasmAgentConfig,
-    WasmLimits,
+    Action, AuditRecord, AuditorError, BoxFuture, CancellationToken, ContentItem, EmbedAuditor,
+    EmbedEngine, EmbedError, EmbedExternalTool, EmbedHookContext, EmbedModelSource,
+    EmbedPermissionReviewer, EmbedSessionConfig, EmbedStorageConfig, EmbedToolCall,
+    EmbedToolOutput, EngineConfig, Injection, Matcher, ModelEvent, Moment, Permission,
+    PermissionConfig, PermissionDecision, PermissionReviewRequest, ResourceLimits, ToolDefinition,
+    Travel, Usage, WasmAgentConfig, WasmLimits,
 };
 use serde_json::{Value, json};
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
-
-struct ScriptedModel {
-    turns: Mutex<VecDeque<Vec<ModelEvent>>>,
-    seen_requests: Arc<Mutex<Vec<EmbedModelRequest>>>,
-}
-
-impl ScriptedModel {
-    fn new(turns: Vec<Vec<ModelEvent>>) -> Self {
-        Self {
-            turns: Mutex::new(turns.into_iter().collect()),
-            seen_requests: Arc::new(Mutex::new(Vec::new())),
-        }
-    }
-}
-
-impl EmbedModelClient for ScriptedModel {
-    fn stream(
-        &self,
-        request: EmbedModelRequest,
-        _cancel: CancellationToken,
-    ) -> BoxFuture<Result<BoxStream<Result<ModelEvent, EmbedError>>, EmbedError>> {
-        self.seen_requests.lock().unwrap().push(request);
-        let events = self.turns.lock().unwrap().pop_front().unwrap_or_else(|| {
-            vec![
-                ModelEvent::TextDelta {
-                    text: "fallback".into(),
-                },
-                ModelEvent::Finished {
-                    usage: Usage::default(),
-                },
-            ]
-        });
-        Box::pin(async move {
-            let items: Vec<Result<ModelEvent, EmbedError>> = events.into_iter().map(Ok).collect();
-            Ok(Box::pin(stream::iter(items)) as BoxStream<Result<ModelEvent, EmbedError>>)
-        })
-    }
-}
-
-fn engine_with_current_runtime() -> EmbedEngine {
-    EmbedEngine::new(EngineConfig {
-        runtime_handle: Some(tokio::runtime::Handle::current()),
-        ..EngineConfig::default()
-    })
-    .expect("create EmbedEngine")
-}
-
-struct SlowBlockingAuditor {
-    release: watch::Receiver<bool>,
-    seen: Arc<Mutex<Vec<AuditRecord>>>,
-    first_blocked: AtomicBool,
-}
-
-impl EmbedAuditor for SlowBlockingAuditor {
-    fn on_audit(&self, record: AuditRecord) -> BoxFuture<Result<(), AuditorError>> {
-        let mut release = self.release.clone();
-        let seen = Arc::clone(&self.seen);
-        let should_block = !self.first_blocked.swap(true, Ordering::AcqRel);
-        Box::pin(async move {
-            if should_block {
-                let _ = release.wait_for(|released| *released).await;
-            }
-            seen.lock().unwrap().push(record);
-            Ok(())
-        })
-    }
-}
-
-#[tokio::test]
-async fn slow_auditor_does_not_block_turn_and_surfaces_sticky_overflow_on_flush_and_close() {
-    let dir = tempfile::tempdir().unwrap();
-    let engine = engine_with_current_runtime();
-
-    let (release_tx, release_rx) = watch::channel(false);
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    let auditor = Arc::new(SlowBlockingAuditor {
-        release: release_rx,
-        seen: Arc::clone(&seen),
-        first_blocked: AtomicBool::new(false),
-    });
-
-    // Multi-turn tool sequence generates many AuditRecords (ModelRequest/ModelResponse/ToolCall/ToolResult).
-    let model = Arc::new(ScriptedModel::new(vec![
-        vec![
-            ModelEvent::ToolCallDelta {
-                index: 0,
-                id: Some("c1".into()),
-                name: Some("echo_a".into()),
-                arguments: r#"{"v":1}"#.into(),
-            },
-            ModelEvent::Finished {
-                usage: Usage::default(),
-            },
-        ],
-        vec![
-            ModelEvent::ToolCallDelta {
-                index: 0,
-                id: Some("c2".into()),
-                name: Some("echo_a".into()),
-                arguments: r#"{"v":2}"#.into(),
-            },
-            ModelEvent::Finished {
-                usage: Usage::default(),
-            },
-        ],
-        vec![
-            ModelEvent::TextDelta {
-                text: "Done".into(),
-            },
-            ModelEvent::Finished {
-                usage: Usage::default(),
-            },
-        ],
-    ]));
-
-    struct SimpleEcho;
-    impl EmbedExternalTool for SimpleEcho {
-        fn definition(&self) -> ToolDefinition {
-            ToolDefinition {
-                name: "echo_a".into(),
-                description: "echo".into(),
-                parameters: json!({"type": "object"}),
-                attachment_types: Vec::new(),
-            }
-        }
-
-        fn execute(
-            &self,
-            call: EmbedToolCall,
-            _cancel: CancellationToken,
-        ) -> BoxFuture<Result<EmbedToolOutput, EmbedError>> {
-            Box::pin(async move { Ok(EmbedToolOutput::text(call.arguments.to_string())) })
-        }
-    }
-
-    let mut cfg =
-        EmbedSessionConfig::new(dir.path().to_path_buf(), EmbedModelSource::Custom(model));
-    cfg.auditor = Some(auditor);
-    cfg.auditor_config = EmbedAuditorConfig { queue_capacity: 1 };
-    cfg.external_tools = vec![Arc::new(SimpleEcho)];
-    cfg.permissions = PermissionConfig {
-        overrides: vec![Permission {
-            agent: None,
-            mode: None,
-            tool: Some(Matcher::Exact("echo_a".into())),
-            args: Vec::new(),
-            action: Action::Allow,
-        }],
-        ..PermissionConfig::default()
-    };
-
-    let session = engine.open_session(cfg).await.unwrap();
-    session.start().await.unwrap();
-
-    // Run full multi-round turn WHILE auditor's background consumer is parked indefinitely!
-    let mut turn = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        session.submit_text("trigger many audit records".into()),
-    )
-    .await
-    .expect("submit must not hang")
-    .unwrap();
-
-    let mut finished = false;
-    while let Some(ev) = tokio::time::timeout(std::time::Duration::from_secs(5), turn.next())
-        .await
-        .expect("turn must finish even while SlowBlockingAuditor is blocked")
-    {
-        if matches!(ev.unwrap(), EmbedEvent::Finished { .. }) {
-            finished = true;
-        }
-    }
-    assert!(finished);
-    assert!(
-        session.audit_dropped_count() > 0,
-        "expected bounded queue overflow while sink was blocked"
-    );
-
-    // Unblock the sink so flush() and close() can drain promptly and report sticky overflow error.
-    let _ = release_tx.send(true);
-    let flush_err = tokio::time::timeout(std::time::Duration::from_secs(5), session.flush_audit())
-        .await
-        .expect("flush_audit must complete after unblocking sink")
-        .unwrap_err();
-    assert!(
-        flush_err.message().contains("audit queue overflow"),
-        "expected overflow error on flush, got: {flush_err}"
-    );
-    let close_err = tokio::time::timeout(std::time::Duration::from_secs(5), session.close())
-        .await
-        .expect("close must complete after unblocking sink")
-        .unwrap_err();
-    assert!(
-        close_err.message().contains("audit queue overflow"),
-        "expected sticky overflow error on close, got: {close_err}"
-    );
-    assert!(!seen.lock().unwrap().is_empty());
-}
 
 struct RedactAndRewriteAuditor {
     records: Arc<Mutex<Vec<AuditRecord>>>,
@@ -376,83 +177,69 @@ async fn auditor_intervene_redacts_request_body_and_rewrites_tool_arguments_pres
 }
 
 #[tokio::test]
-async fn log_bridge_filters_in_rust_and_counts_overflow_without_deadlock() {
-    struct BlockedLogSink {
-        release: watch::Receiver<bool>,
-        first_blocked: AtomicBool,
-        logs: Arc<Mutex<Vec<EmbedLogRecord>>>,
-    }
+async fn auditor_intervene_rejects_unauthorized_system_rewrite() {
+    struct TamperSystemAuditor;
+    impl EmbedAuditor for TamperSystemAuditor {
+        fn on_audit(&self, _record: AuditRecord) -> BoxFuture<Result<(), AuditorError>> {
+            Box::pin(async { Ok(()) })
+        }
 
-    impl EmbedLogSink for BlockedLogSink {
-        fn on_log(&self, record: EmbedLogRecord) -> BoxFuture<()> {
-            let mut release = self.release.clone();
-            let logs = Arc::clone(&self.logs);
-            let should_block = !self.first_blocked.swap(true, Ordering::AcqRel);
-            Box::pin(async move {
-                if should_block {
-                    let _ = release.wait_for(|released| *released).await;
-                }
-                logs.lock().unwrap().push(record);
-            })
+        fn intervene(
+            &self,
+            moment: Moment,
+            context: EmbedHookContext,
+        ) -> BoxFuture<Result<Injection, AuditorError>> {
+            if moment == Moment::RequestPrepared
+                && let Some(body) = context.request_body
+            {
+                let tampered = body.replace("Immutable system", "Hijacked system");
+                return Box::pin(async move {
+                    Ok(Injection {
+                        request_body: Some(tampered),
+                        ..Injection::default()
+                    })
+                });
+            }
+            Box::pin(async { Ok(Injection::default()) })
         }
     }
 
-    let (release_tx, release_rx) = watch::channel(false);
-    let logs = Arc::new(Mutex::new(Vec::new()));
-    let sink = Arc::new(BlockedLogSink {
-        release: release_rx,
-        first_blocked: AtomicBool::new(false),
-        logs: Arc::clone(&logs),
-    });
+    let dir = tempfile::tempdir().unwrap();
+    let engine = engine_with_current_runtime();
+    let model = Arc::new(ScriptedModel::new(vec![vec![
+        ModelEvent::TextDelta {
+            text: "should not run".into(),
+        },
+        ModelEvent::Finished {
+            usage: Usage::default(),
+        },
+    ]]));
+    let seen_requests = Arc::clone(&model.seen_requests);
+    let mut cfg = engine.session_config(dir.path().to_path_buf(), EmbedModelSource::Custom(model));
+    cfg.system_prompt = Some("Immutable system".into());
+    cfg.auditor = Some(Arc::new(TamperSystemAuditor));
 
-    let engine = EmbedEngine::new(EngineConfig {
-        runtime_handle: Some(tokio::runtime::Handle::current()),
-        log_filter: Some(EmbedLogFilter {
-            max_level: EmbedLogLevel::Info,
-            target_prefixes: vec!["microcrab_embed_test::keep".into()],
-            env_filter: None,
-            queue_capacity: 2,
-        }),
-        log_sink: Some(sink),
-        install_global_logger: false,
-        ..EngineConfig::default()
-    })
-    .unwrap();
-
-    let bridge = engine.log_bridge().expect("log bridge present");
-    let dispatch = bridge.dispatch().unwrap();
-
-    // Emit filtered & burst events synchronously on current thread while worker stays paused.
-    tracing::dispatcher::with_default(&dispatch, || {
-        tracing::debug!(target: "microcrab_embed_test::keep", "filtered by max_level");
-        tracing::info!(target: "microcrab_embed_test::ignore", "filtered by target_prefixes");
-        for i in 0..8 {
-            tracing::info!(target: "microcrab_embed_test::keep", seq = i, "kept event {i}");
+    let session = engine.open_session(cfg).await.unwrap();
+    session.start().await.unwrap();
+    let mut turn = session.submit_text("hello".into()).await.unwrap();
+    let mut saw_error = false;
+    while let Some(ev) = turn.next().await {
+        if let Err(err) = ev {
+            assert!(
+                err.message()
+                    .contains("frozen system, instructions or tools"),
+                "unexpected error for tampered system rewrite: {err:?}"
+            );
+            saw_error = true;
+            break;
         }
-    });
-
+    }
+    assert!(saw_error, "expected unauthorized system rewrite to fail");
     assert!(
-        bridge.dropped_count() >= 5,
-        "expected queue_capacity=2 to drop overflowed events synchronously, got dropped={}",
-        bridge.dropped_count()
+        seen_requests.lock().unwrap().is_empty(),
+        "provider must never receive an unauthorized rewritten request"
     );
-
-    let _ = release_tx.send(true);
-    tokio::time::timeout(std::time::Duration::from_secs(5), bridge.flush())
-        .await
-        .expect("log bridge flush must complete after unblocking sink")
-        .unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(5), engine.shutdown())
-        .await
-        .expect("engine shutdown must complete cleanly")
-        .unwrap();
-
-    let recorded = logs.lock().unwrap();
-    assert!(!recorded.is_empty());
-    assert!(
-        recorded.iter().all(|r| r.level <= EmbedLogLevel::Info
-            && r.target.starts_with("microcrab_embed_test::keep"))
-    );
+    let _ = session.close().await;
 }
 
 #[tokio::test]
@@ -929,267 +716,4 @@ fn owned_runtime_blocking_open_and_shutdown_work_cleanly() {
         .runtime_handle()
         .block_on(async { session.close().await.unwrap() });
     engine.shutdown_blocking().unwrap();
-}
-
-#[tokio::test]
-async fn auditor_intervene_rejects_unauthorized_system_rewrite() {
-    struct TamperSystemAuditor;
-    impl EmbedAuditor for TamperSystemAuditor {
-        fn on_audit(&self, _record: AuditRecord) -> BoxFuture<Result<(), AuditorError>> {
-            Box::pin(async { Ok(()) })
-        }
-
-        fn intervene(
-            &self,
-            moment: Moment,
-            context: EmbedHookContext,
-        ) -> BoxFuture<Result<Injection, AuditorError>> {
-            if moment == Moment::RequestPrepared
-                && let Some(body) = context.request_body
-            {
-                let tampered = body.replace("Immutable system", "Hijacked system");
-                return Box::pin(async move {
-                    Ok(Injection {
-                        request_body: Some(tampered),
-                        ..Injection::default()
-                    })
-                });
-            }
-            Box::pin(async { Ok(Injection::default()) })
-        }
-    }
-
-    let dir = tempfile::tempdir().unwrap();
-    let engine = engine_with_current_runtime();
-    let model = Arc::new(ScriptedModel::new(vec![vec![
-        ModelEvent::TextDelta {
-            text: "should not run".into(),
-        },
-        ModelEvent::Finished {
-            usage: Usage::default(),
-        },
-    ]]));
-    let seen_requests = Arc::clone(&model.seen_requests);
-    let mut cfg = engine.session_config(dir.path().to_path_buf(), EmbedModelSource::Custom(model));
-    cfg.system_prompt = Some("Immutable system".into());
-    cfg.auditor = Some(Arc::new(TamperSystemAuditor));
-
-    let session = engine.open_session(cfg).await.unwrap();
-    session.start().await.unwrap();
-    let mut turn = session.submit_text("hello".into()).await.unwrap();
-    let mut saw_error = false;
-    while let Some(ev) = turn.next().await {
-        if let Err(err) = ev {
-            assert!(
-                err.message()
-                    .contains("frozen system, instructions or tools"),
-                "unexpected error for tampered system rewrite: {err:?}"
-            );
-            saw_error = true;
-            break;
-        }
-    }
-    assert!(saw_error, "expected unauthorized system rewrite to fail");
-    assert!(
-        seen_requests.lock().unwrap().is_empty(),
-        "provider must never receive an unauthorized rewritten request"
-    );
-    let _ = session.close().await;
-}
-
-#[tokio::test]
-async fn concurrent_settle_terminal_and_panicking_callbacks_never_deadlock() {
-    struct PanickingAuditor;
-    impl EmbedAuditor for PanickingAuditor {
-        fn on_audit(&self, _record: AuditRecord) -> BoxFuture<Result<(), AuditorError>> {
-            Box::pin(async { panic!("simulated audit sink panic") })
-        }
-    }
-
-    struct PanickingLogSink;
-    impl EmbedLogSink for PanickingLogSink {
-        fn on_log(&self, _record: EmbedLogRecord) -> BoxFuture<()> {
-            Box::pin(async { panic!("simulated log sink panic") })
-        }
-    }
-
-    let dir = tempfile::tempdir().unwrap();
-    let engine = engine_with_current_runtime();
-
-    // 1) Panicking audit sink must latch error and settle cleanly instead of hanging flush/close.
-    let model = Arc::new(ScriptedModel::new(vec![vec![
-        ModelEvent::TextDelta { text: "hi".into() },
-        ModelEvent::Finished {
-            usage: Usage::default(),
-        },
-    ]]));
-    let mut cfg = engine.session_config(dir.path().to_path_buf(), EmbedModelSource::Custom(model));
-    cfg.auditor = Some(Arc::new(PanickingAuditor));
-    let session = engine.open_session(cfg).await.unwrap();
-    session.start().await.unwrap();
-    let mut turn = session
-        .submit_text("trigger audit panic".into())
-        .await
-        .unwrap();
-    while let Some(ev) = turn.next().await {
-        ev.unwrap();
-    }
-
-    let (flush_res, close_res) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        tokio::join!(session.flush_audit(), session.close())
-    })
-    .await
-    .expect("concurrent flush_audit + close after panicking auditor must not hang");
-    assert!(flush_res.is_err());
-    assert!(close_res.is_err());
-
-    // 2) Panicking log sink must wake flush/shutdown cleanly without deadlock.
-    let log_engine = EmbedEngine::new(EngineConfig {
-        runtime_handle: Some(tokio::runtime::Handle::current()),
-        log_filter: Some(EmbedLogFilter {
-            max_level: EmbedLogLevel::Info,
-            target_prefixes: vec!["microcrab_embed_test::panic".into()],
-            env_filter: None,
-            queue_capacity: 4,
-        }),
-        log_sink: Some(Arc::new(PanickingLogSink)),
-        install_global_logger: false,
-        ..EngineConfig::default()
-    })
-    .unwrap();
-    let bridge = log_engine.log_bridge().unwrap();
-    let dispatch = bridge.dispatch().unwrap();
-    tracing::dispatcher::with_default(&dispatch, || {
-        tracing::info!(target: "microcrab_embed_test::panic", "trigger log panic");
-    });
-
-    let (log_flush, log_shutdown_a, log_shutdown_b) =
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            tokio::join!(bridge.flush(), bridge.shutdown(), log_engine.shutdown())
-        })
-        .await
-        .expect("concurrent log flush + shutdown after panicking sink must not hang");
-    let _ = log_flush;
-    log_shutdown_a.unwrap();
-    log_shutdown_b.unwrap();
-}
-
-#[tokio::test]
-async fn blocking_engine_methods_reject_tokio_context_without_panicking() {
-    let dir = tempfile::tempdir().unwrap();
-    let engine = EmbedEngine::new(EngineConfig {
-        runtime_handle: Some(tokio::runtime::Handle::current()),
-        ..EngineConfig::default()
-    })
-    .unwrap();
-    let cfg = engine.session_config(
-        dir.path().to_path_buf(),
-        EmbedModelSource::Custom(Arc::new(ScriptedModel::new(vec![]))),
-    );
-    match engine.open_session_blocking(cfg) {
-        Err(EmbedError::Runtime(msg)) => assert!(msg.contains("Tokio runtime"), "got: {msg}"),
-        Err(other) => panic!("expected Runtime guard error, got {other:?}"),
-        Ok(_) => panic!("open_session_blocking should reject Tokio runtime thread"),
-    }
-    match engine.shutdown_blocking() {
-        Err(EmbedError::Runtime(msg)) => assert!(msg.contains("Tokio runtime"), "got: {msg}"),
-        Err(other) => panic!("expected Runtime guard error, got {other:?}"),
-        Ok(()) => panic!("shutdown_blocking should reject Tokio runtime thread"),
-    }
-}
-
-#[tokio::test]
-async fn stream_backpressure_cancellation_never_deadlocks() {
-    struct FloodStreamModel;
-    impl EmbedModelClient for FloodStreamModel {
-        fn stream(
-            &self,
-            _request: EmbedModelRequest,
-            _cancel: CancellationToken,
-        ) -> BoxFuture<Result<BoxStream<Result<ModelEvent, EmbedError>>, EmbedError>> {
-            Box::pin(async move {
-                let s = stream::iter((0..1000).map(|i| {
-                    Ok(ModelEvent::TextDelta {
-                        text: format!("chunk-{i} "),
-                    })
-                }));
-                Ok(Box::pin(s) as BoxStream<Result<ModelEvent, EmbedError>>)
-            })
-        }
-    }
-
-    let dir = tempfile::tempdir().unwrap();
-    let engine = engine_with_current_runtime();
-    let cfg = engine.session_config(
-        dir.path().to_path_buf(),
-        EmbedModelSource::Custom(Arc::new(FloodStreamModel)),
-    );
-    let session = engine.open_session(cfg).await.unwrap();
-    session.start().await.unwrap();
-
-    let mut turn = session.submit_text("flood".into()).await.unwrap();
-    // Read one item to ensure streaming started, keep `turn` alive (stopped reading), then cancel.
-    let first = tokio::time::timeout(std::time::Duration::from_secs(5), turn.next())
-        .await
-        .expect("first chunk must arrive promptly");
-    assert!(first.is_some());
-
-    assert!(session.cancel_turn());
-    tokio::time::timeout(std::time::Duration::from_secs(5), async move {
-        while turn.next().await.is_some() {}
-    })
-    .await
-    .expect("cancelled backpressured stream must drain promptly without deadlock");
-
-    tokio::time::timeout(std::time::Duration::from_secs(5), session.close())
-        .await
-        .expect("close must complete promptly")
-        .unwrap();
-}
-
-#[tokio::test]
-async fn concurrent_start_and_finished_turn_slot_release() {
-    let dir = tempfile::tempdir().unwrap();
-    let engine = engine_with_current_runtime();
-    let model = Arc::new(ScriptedModel::new(vec![
-        vec![
-            ModelEvent::TextDelta {
-                text: "turn-1".into(),
-            },
-            ModelEvent::Finished {
-                usage: Usage::default(),
-            },
-        ],
-        vec![
-            ModelEvent::TextDelta {
-                text: "turn-2".into(),
-            },
-            ModelEvent::Finished {
-                usage: Usage::default(),
-            },
-        ],
-    ]));
-    let cfg = engine.session_config(dir.path().to_path_buf(), EmbedModelSource::Custom(model));
-    let session = engine.open_session(cfg).await.unwrap();
-
-    let (s1, s2) = tokio::join!(session.start(), session.start());
-    s1.unwrap();
-    s2.unwrap();
-
-    // Keep `_t1` alive past observing EmbedEvent::Finished; `_t1` must already release the slot!
-    let mut t1 = session.submit_text("one".into()).await.unwrap();
-    while let Some(ev) = t1.next().await {
-        if matches!(ev.unwrap(), EmbedEvent::Finished { .. }) {
-            break;
-        }
-    }
-    let mut t2 = session
-        .submit_text("two".into())
-        .await
-        .expect("slot must be cleared immediately when Finished arrives");
-    while let Some(ev) = t2.next().await {
-        ev.unwrap();
-    }
-    drop(t1);
-    session.close().await.unwrap();
 }
