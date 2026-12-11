@@ -2,8 +2,13 @@
 name = "microcrab-auditor"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
+description = "Nonblocking observation and bounded intervention auditor contracts for MicroCrab agent sessions"
+keywords = ["ai", "agent", "audit", "observability", "microcrab"]
+categories = ["development-tools", "asynchronous"]
 
 [dependencies]
 microcrab-protocol.workspace = true

@@ -2,8 +2,21 @@
 name = "microcrab-transport"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
+description = "Model provider transport, SSE validation, and request rewrite verification for MicroCrab"
+keywords = ["ai", "llm", "transport", "streaming", "microcrab"]
+categories = ["web-programming::http-client", "asynchronous"]
+
+# Explicit runtime TLS backend selectors. Platform-default reqwest TLS deps remain
+# active below so Windows keeps Schannel and Unix keeps Rustls when neither or both
+# features are set; dependency-tree pruning aligns with v0.6.1 transport split.
+[features]
+default = []
+tls-rustls = ["reqwest/rustls-tls"]
+tls-native = ["reqwest/native-tls"]
 
 [dependencies]
 async-trait.workspace = true

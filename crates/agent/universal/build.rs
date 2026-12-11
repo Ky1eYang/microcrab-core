@@ -1,15 +1,21 @@
-#[path = "../wit/build_support.rs"]
-mod wit_support;
+use std::path::PathBuf;
 
 fn main() -> std::io::Result<()> {
     let manifest =
-        std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").ok_or_else(|| {
+        PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::NotFound, "CARGO_MANIFEST_DIR")
         })?);
-    let staged = wit_support::stage(&manifest, "world.wit", false)?;
+    let out = PathBuf::from(
+        std::env::var_os("OUT_DIR")
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "OUT_DIR"))?,
+    );
+    let staged = microcrab_agent_wit::stage_from_file(&manifest.join("wit/world.wit"), &out)?;
     let root = manifest
         .ancestors()
-        .find(|path| path.join("crates/agent/auxiliary/process/wit/world.wit").is_file())
+        .find(|path| {
+            path.join("crates/agent/auxiliary/process/wit/world.wit")
+                .is_file()
+        })
         .ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::NotFound,
@@ -26,10 +32,6 @@ fn main() -> std::io::Result<()> {
     if std::fs::read(&aux_wit_dst).ok().as_deref() != Some(aux_wit_bytes.as_slice()) {
         std::fs::write(&aux_wit_dst, aux_wit_bytes)?;
     }
-    let out = std::path::PathBuf::from(
-        std::env::var_os("OUT_DIR")
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "OUT_DIR"))?,
-    );
     std::fs::write(
         out.join("guest-bindings.rs"),
         format!(

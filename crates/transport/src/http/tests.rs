@@ -378,7 +378,13 @@ async fn assert_certificate_rejected(version: TlsVersion, trust_fixture: bool) {
         "TLS rejection must not be a timeout: {error}"
     );
     let chain = error_chain(&error);
-    #[cfg(not(windows))]
+    #[cfg(any(
+        all(feature = "tls-rustls", not(feature = "tls-native")),
+        all(
+            not(windows),
+            not(all(feature = "tls-native", not(feature = "tls-rustls")))
+        )
+    ))]
     {
         let expected = if trust_fixture {
             "certificate not valid for name"
@@ -387,7 +393,27 @@ async fn assert_certificate_rejected(version: TlsVersion, trust_fixture: bool) {
         };
         assert!(chain.contains(expected), "expected {expected}, got {chain}");
     }
-    #[cfg(windows)]
+    #[cfg(all(not(windows), feature = "tls-native", not(feature = "tls-rustls")))]
+    {
+        let chain_lower = chain.to_ascii_lowercase();
+        if trust_fixture {
+            assert!(
+                chain_lower.contains("ip address mismatch")
+                    || chain_lower.contains("hostname")
+                    || chain_lower.contains("mismatch"),
+                "expected native-tls hostname/IP mismatch failure, got {chain}"
+            );
+        } else {
+            assert!(
+                chain_lower.contains("self-signed")
+                    || chain_lower.contains("certificate verify failed")
+                    || chain_lower.contains("not trusted")
+                    || chain_lower.contains("trust"),
+                "expected native-tls untrusted-certificate failure, got {chain}"
+            );
+        }
+    }
+    #[cfg(all(windows, not(all(feature = "tls-rustls", not(feature = "tls-native")))))]
     {
         // Match Schannel's numeric validation statuses rather than localized OS
         // messages. Both SSPI and certificate-chain APIs can report the error.

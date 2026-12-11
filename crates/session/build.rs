@@ -1,17 +1,18 @@
-#[path = "../agent/wit/build_support.rs"]
-mod wit_support;
+use std::path::PathBuf;
 
 fn main() -> std::io::Result<()> {
-    println!("cargo:rerun-if-changed=../agent/wit/build_support.rs");
+    if std::env::var_os("CARGO_FEATURE_WASM").is_none() {
+        return Ok(());
+    }
     let manifest =
-        std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").ok_or_else(|| {
+        PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::NotFound, "CARGO_MANIFEST_DIR")
         })?);
-    let staged = wit_support::stage(&manifest, "runtime.wit", true)?;
-    let out = std::path::PathBuf::from(
+    let out = PathBuf::from(
         std::env::var_os("OUT_DIR")
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "OUT_DIR"))?,
     );
+    let staged = microcrab_agent_wit::stage_from_file(&manifest.join("wit/runtime.wit"), &out)?;
     println!("cargo:rustc-env=MICROCRAB_WIT_DIR={}", staged.display());
     std::fs::write(
         out.join("runtime-bindings.rs"),

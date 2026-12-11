@@ -1185,6 +1185,7 @@ version = "0.30.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2e99fb7a497b1e3339bc746195567ed8d3e24945ecd636e3619d20b9de9e9149"
 dependencies = [
+ "cc",
  "pkg-config",
  "vcpkg",
 ]
@@ -1256,7 +1257,7 @@ dependencies = [
 
 [[package]]
 name = "microcrab-agent-types"
-version = "0.5.19"
+version = "0.6.0"
 dependencies = [
  "microcrab-permission",
  "microcrab-protocol",
@@ -1266,9 +1267,10 @@ dependencies = [
 
 [[package]]
 name = "microcrab-agent-universal"
-version = "0.5.19"
+version = "0.6.0"
 dependencies = [
  "microcrab-agent-types",
+ "microcrab-agent-wit",
  "microcrab-protocol",
  "serde_json",
  "wit-bindgen",
@@ -1276,11 +1278,11 @@ dependencies = [
 
 [[package]]
 name = "microcrab-agent-wit"
-version = "0.5.19"
+version = "0.6.0"
 
 [[package]]
 name = "microcrab-auditor"
-version = "0.5.19"
+version = "0.6.0"
 dependencies = [
  "microcrab-protocol",
  "serde",
@@ -1291,7 +1293,7 @@ dependencies = [
 
 [[package]]
 name = "microcrab-creator"
-version = "0.5.19"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -1316,7 +1318,7 @@ dependencies = [
 
 [[package]]
 name = "microcrab-host-api"
-version = "0.5.19"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1335,7 +1337,7 @@ dependencies = [
 
 [[package]]
 name = "microcrab-host-native"
-version = "0.5.19"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1354,7 +1356,7 @@ dependencies = [
 
 [[package]]
 name = "microcrab-permission"
-version = "0.5.19"
+version = "0.6.0"
 dependencies = [
  "regex",
  "serde",
@@ -1364,7 +1366,7 @@ dependencies = [
 
 [[package]]
 name = "microcrab-protocol"
-version = "0.5.19"
+version = "0.6.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1372,7 +1374,7 @@ dependencies = [
 
 [[package]]
 name = "microcrab-session"
-version = "0.5.19"
+version = "0.6.0"
 dependencies = [
  "aho-corasick",
  "async-trait",
@@ -1407,7 +1409,7 @@ dependencies = [
 
 [[package]]
 name = "microcrab-storage"
-version = "0.5.19"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "microcrab-permission",
@@ -1423,7 +1425,7 @@ dependencies = [
 
 [[package]]
 name = "microcrab-transport"
-version = "0.5.19"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1448,7 +1450,7 @@ dependencies = [
 
 [[package]]
 name = "microcrab-xtask"
-version = "0.5.19"
+version = "0.6.0"
 dependencies = [
  "serde_json",
  "wasm-encoder 0.247.0",

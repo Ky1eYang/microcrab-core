@@ -2,8 +2,13 @@
 name = "microcrab-agent-types"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
+description = "Shared agent metadata, modes, roles, and structured host descriptions for MicroCrab"
+keywords = ["ai", "agent", "wasm", "types", "microcrab"]
+categories = ["data-structures", "wasm"]
 
 [dependencies]
 microcrab-protocol.workspace = true

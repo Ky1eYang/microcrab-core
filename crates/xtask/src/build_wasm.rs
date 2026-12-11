@@ -335,8 +335,8 @@ fn compose_guest_component(
         &root.join("crates/agent/wit/framed/agent.wit"),
         "deps/agent-framed/agent.wit",
     )?;
-    copy_wit(&root.join("crates/host/wit/host.wit"), "deps/host/host.wit")?;
-    copy_wit(&root.join("crates/session/wit/session.wit"), "deps/session/session.wit")?;
+    copy_wit(&root.join("crates/agent/wit/host/host.wit"), "deps/host/host.wit")?;
+    copy_wit(&root.join("crates/agent/wit/session/session.wit"), "deps/session/session.wit")?;
     copy_wit(
         &root
             .join("crates/agent/auxiliary")

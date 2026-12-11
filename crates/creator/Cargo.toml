@@ -2,13 +2,20 @@
 name = "microcrab-creator"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
+description = "Embedder assembly layer for MicroCrab sessions, recovery, auditing, usage accounting, and auto-naming"
+keywords = ["ai", "agent", "session", "runtime", "microcrab"]
+categories = ["asynchronous", "development-tools"]
 
 [features]
 default = ["storage-file"]
 storage-file = ["microcrab-storage/storage-file"]
 storage-sqlite = ["microcrab-storage/storage-sqlite"]
+storage-sqlite-system = ["microcrab-storage/storage-sqlite-system"]
+storage-sqlite-bundled = ["microcrab-storage/storage-sqlite-bundled"]
 
 [dependencies]
 async-trait.workspace = true

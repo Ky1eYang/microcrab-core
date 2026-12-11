@@ -2,8 +2,13 @@
 name = "microcrab-session"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
+description = "Embeddable, session-owned AI agent runtime with budgets, policy gates, context epochs, and WASM Component Model execution"
+keywords = ["ai", "agent", "wasm", "runtime", "microcrab"]
+categories = ["asynchronous", "wasm"]
 # Existing case files are modules of the explicit suites below, not separate binaries.
 autotests = false
 
@@ -28,7 +33,7 @@ default = ["wasm"]
 wasm = ["dep:wasmtime", "dep:microcrab-agent-wit"]
 
 [dependencies]
-aho-corasick = "=1.1.5"
+aho-corasick = "1.1.5"
 microcrab-protocol.workspace = true
 microcrab-permission.workspace = true
 microcrab-auditor.workspace = true
@@ -53,6 +58,9 @@ base64.workspace = true
 jsonschema.workspace = true
 wasmtime = { workspace = true, optional = true }
 microcrab-agent-wit = { workspace = true, optional = true }
+
+[build-dependencies]
+microcrab-agent-wit.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

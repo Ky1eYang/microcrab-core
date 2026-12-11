@@ -2,8 +2,13 @@
 name = "microcrab-host-api"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
+description = "Composable host capability interfaces for filesystem, shell, process, network, and references in MicroCrab"
+keywords = ["ai", "agent", "host", "sandbox", "microcrab"]
+categories = ["asynchronous", "os"]
 
 [dependencies]
 microcrab-protocol.workspace = true

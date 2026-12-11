@@ -53,7 +53,7 @@ explicitly require prepared guest components identify their prerequisites in the
 ignore messages or artifact loader errors. Use `MICROCRAB_CODING_WASM` with the
 current Zig Coding component from the sibling `microcrab-agents` repository.
 Use `MICROCRAB_UNIVERSAL_WASM` and `MICROCRAB_BROWSER_WASM` for the corresponding
-prepared Universal and Browser components. LocalHost provides authenticated
+prepared Universal and Browser components. `NativeHost` provides authenticated
 file-version authority on Linux. The Coding catalog fixture uses the real Host
 on every platform, and the buffered read fixture supplies an isolated test
 identity if the Host has no such authority.
@@ -67,8 +67,6 @@ cargo xtask build-wasm --release --validate --install
 
 Components are installed under `.microcrab/agents` relative to the calling working
 directory. Use `--install-dir PATH` to choose another deployment directory.
-Browser Host JavaScript sources are included; packaged browser runtimes and UI
-assets are prepared by their consuming application.
 
 ## Contributing
 

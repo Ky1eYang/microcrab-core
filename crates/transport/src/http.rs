@@ -5,16 +5,31 @@
 #[cfg(test)]
 mod tests;
 
-/// Start an HTTP client with Schannel on Windows and Rustls elsewhere.
+/// Start an HTTP client using an explicit TLS feature if selected, otherwise
+/// defaulting to Schannel on Windows and Rustls elsewhere.
 /// Callers retain ownership of redirects, timeouts, proxies and connection pools.
 pub fn client_builder() -> reqwest::ClientBuilder {
-    #[cfg(windows)]
+    #[cfg(all(feature = "tls-rustls", not(feature = "tls-native")))]
+    {
+        reqwest::Client::builder().use_rustls_tls()
+    }
+    #[cfg(all(feature = "tls-native", not(feature = "tls-rustls")))]
     {
         reqwest::Client::builder().use_native_tls()
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(
+        all(feature = "tls-rustls", not(feature = "tls-native")),
+        all(feature = "tls-native", not(feature = "tls-rustls"))
+    )))]
     {
-        reqwest::Client::builder().use_rustls_tls()
+        #[cfg(windows)]
+        {
+            reqwest::Client::builder().use_native_tls()
+        }
+        #[cfg(not(windows))]
+        {
+            reqwest::Client::builder().use_rustls_tls()
+        }
     }
 }
 

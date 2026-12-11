@@ -2,13 +2,20 @@
 name = "microcrab-storage"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
+description = "Immutable CAS journal history, directory metadata, and usage persistence for MicroCrab (File and SQLite backends)"
+keywords = ["ai", "agent", "storage", "sqlite", "microcrab"]
+categories = ["database-implementations", "asynchronous"]
 
 [features]
 default = ["storage-file"]
 storage-file = []
 storage-sqlite = ["dep:rusqlite"]
+storage-sqlite-system = ["storage-sqlite"]
+storage-sqlite-bundled = ["storage-sqlite", "rusqlite/bundled"]
 
 [dependencies]
 rusqlite = { version = "0.32.1", optional = true }

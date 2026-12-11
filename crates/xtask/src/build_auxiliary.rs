@@ -18,23 +18,29 @@ fn aux_spec(name: &str) -> Result<AuxSpec, Box<dyn Error>> {
         "net-transport" => Ok(AuxSpec {
             wasm_name: "microcrab_net_transport.wasm",
             mirrors: &[
-                ("crates/host/wit/host.wit", "wit/deps/host/host.wit"),
-                ("crates/session/wit/session.wit", "wit/deps/session/session.wit"),
+                ("crates/agent/wit/host/host.wit", "wit/deps/host/host.wit"),
+                (
+                    "crates/agent/wit/session/session.wit",
+                    "wit/deps/session/session.wit",
+                ),
             ],
         }),
         "process" => Ok(AuxSpec {
             wasm_name: "microcrab_process.wasm",
-            mirrors: &[("crates/host/wit/host.wit", "wit/deps/host/host.wit")],
+            mirrors: &[("crates/agent/wit/host/host.wit", "wit/deps/host/host.wit")],
         }),
         "fs-lister" => Ok(AuxSpec {
             wasm_name: "microcrab_fs_lister.wasm",
-            mirrors: &[("crates/host/wit/host.wit", "wit/deps/host/host.wit")],
+            mirrors: &[("crates/agent/wit/host/host.wit", "wit/deps/host/host.wit")],
         }),
         "mcp" => Ok(AuxSpec {
             wasm_name: "microcrab_mcp.wasm",
             mirrors: &[
-                ("crates/host/wit/host.wit", "wit/deps/host/host.wit"),
-                ("crates/session/wit/session.wit", "wit/deps/session/session.wit"),
+                ("crates/agent/wit/host/host.wit", "wit/deps/host/host.wit"),
+                (
+                    "crates/agent/wit/session/session.wit",
+                    "wit/deps/session/session.wit",
+                ),
             ],
         }),
         _ => Err(format!("unknown Agent auxiliary {name:?}").into()),
@@ -85,7 +91,9 @@ pub(crate) fn build_to(name: &str, output: &Path) -> Result<PathBuf, Box<dyn Err
             .arg(&target),
         "Agent auxiliary Cargo build",
     )?;
-    let module = target.join("wasm32-unknown-unknown/release").join(spec.wasm_name);
+    let module = target
+        .join("wasm32-unknown-unknown/release")
+        .join(spec.wasm_name);
     let destination = output.join(format!("{name}.component.wasm"));
     let staged = Staged::new(&destination)?;
     execute(
@@ -115,15 +123,18 @@ pub(crate) fn build_to(name: &str, output: &Path) -> Result<PathBuf, Box<dyn Err
 }
 
 pub(crate) fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
-    let name = args
-        .next()
-        .ok_or("build-auxiliary requires <net-transport|process|fs-lister|mcp> and an output directory")?;
+    let name = args.next().ok_or(
+        "build-auxiliary requires <net-transport|process|fs-lister|mcp> and an output directory",
+    )?;
     let _ = aux_spec(&name)?;
     let output = args
         .next()
         .ok_or("build-auxiliary requires an output directory")?;
     if output.is_empty() || args.next().is_some() {
-        return Err("usage: cargo xtask build-auxiliary <net-transport|process|fs-lister|mcp> OUTPUT_DIR".into());
+        return Err(
+            "usage: cargo xtask build-auxiliary <net-transport|process|fs-lister|mcp> OUTPUT_DIR"
+                .into(),
+        );
     }
     let output = env::current_dir()?.join(output);
     let _lock = lock_output(&output)?;
