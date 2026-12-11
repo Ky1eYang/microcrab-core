@@ -33,7 +33,7 @@ microcrab-permission.workspace = true
 microcrab-host-api.workspace = true
 microcrab-agent-types.workspace = true
 microcrab-auditor.workspace = true
-microcrab-transport.workspace = true
+microcrab-generate-transport.workspace = true
 sha2.workspace = true
 
 [dev-dependencies]

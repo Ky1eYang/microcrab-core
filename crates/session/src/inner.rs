@@ -706,7 +706,7 @@ mod self_compact_tests {
             _: &dyn Auditor,
             _: &dyn VariableView,
             _: CancellationToken,
-        ) -> Result<Response, microcrab_transport::Error> {
+        ) -> Result<Response, microcrab_generate_transport::Error> {
             Ok(Response {
                 provider_metadata: None,
                 content: "ok".into(),

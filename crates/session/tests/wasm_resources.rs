@@ -320,7 +320,7 @@ async fn linked_target_boundary_and_policy_denial_remain_distinct_in_context_and
             _: &dyn Auditor,
             _: &dyn microcrab_session::VariableView,
             _: CancellationToken,
-        ) -> Result<Response, microcrab_transport::Error> {
+        ) -> Result<Response, microcrab_generate_transport::Error> {
             let mut called = self.0.lock().unwrap();
             let first = !*called;
             *called = true;

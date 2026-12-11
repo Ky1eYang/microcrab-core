@@ -36,7 +36,7 @@ impl Client for Script {
         _: &dyn Auditor,
         _: &dyn microcrab_auditor::VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         let first = self.calls.fetch_add(1, Ordering::SeqCst) == 0;
         Ok(Response {
             provider_metadata: None,
@@ -551,7 +551,7 @@ async fn caller_cancellation_releases_model_wait_after_a_settled_tool_without_a_
             auditor: &dyn Auditor,
             variables: &dyn microcrab_auditor::VariableView,
             cancellation: CancellationToken,
-        ) -> Result<Response, microcrab_transport::Error> {
+        ) -> Result<Response, microcrab_generate_transport::Error> {
             if self.script.calls.load(Ordering::SeqCst) == 0 {
                 return self
                     .script

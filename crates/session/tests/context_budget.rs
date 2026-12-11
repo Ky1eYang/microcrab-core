@@ -41,11 +41,11 @@ impl Client for Model {
         _: &dyn Auditor,
         _: &dyn microcrab_auditor::VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         let mut seen = self.seen.lock().unwrap();
         seen.push(serde_json::to_value(content).unwrap());
         if self.reject_first_request && seen.len() == 1 {
-            return Err(microcrab_transport::Error::RequestTooLarge {
+            return Err(microcrab_generate_transport::Error::RequestTooLarge {
                 required: 1001,
                 budget: 1000,
                 sent: false,

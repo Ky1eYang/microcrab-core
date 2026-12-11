@@ -171,7 +171,7 @@ async fn directed_exchanges_reply_once_reverse_pair_independent_and_caller_asks(
     let exchange = child.state().communication.unwrap().inbox.pending[0]
         .source
         .clone();
-    let microcrab_transport::UserSource::Agent {
+    let microcrab_generate_transport::UserSource::Agent {
         exchange: Some(exchange),
         ..
     } = exchange
@@ -214,7 +214,7 @@ async fn directed_exchanges_reply_once_reverse_pair_independent_and_caller_asks(
             .last()
             .unwrap()
             .source,
-        microcrab_transport::UserSource::Agent { exchange: None, .. }
+        microcrab_generate_transport::UserSource::Agent { exchange: None, .. }
     ));
 }
 
@@ -336,7 +336,7 @@ async fn sibling_peer_messaging_with_references_and_delegate_auto_allow() {
     );
 
     let exchange = match &pending.source {
-        microcrab_transport::UserSource::Agent {
+        microcrab_generate_transport::UserSource::Agent {
             exchange: Some(ex), ..
         } => ex.clone(),
         _ => panic!("expected peer exchange"),

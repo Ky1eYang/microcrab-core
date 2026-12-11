@@ -10,7 +10,7 @@ WebAssembly agents.
 | --- | --- |
 | [`session`](crates/session) | Session lifecycle, context, budgets, execution and policy |
 | [`creator`](crates/creator), [`storage`](crates/storage) | Session assembly, persistence and recovery |
-| [`transport`](crates/transport) | OpenAI-compatible, OpenAI Responses, Anthropic and Google model transport |
+| [`transport`](crates/transport) | Shared HTTP/TLS (`common`), System 2 streaming (`generate`), and System 1 decision (`decision`) model transports |
 | [`host`](crates/host) | Host interfaces and cross-platform native OS implementation (`microcrab-host-api`, `microcrab-host-native`) |
 | [`agent`](crates/agent) | Shared agent types, WIT contracts and the Universal WASM agent |
 | [`shared`](crates/shared), [`auditor`](crates/auditor) | Protocol, permission and audit contracts |

@@ -94,7 +94,7 @@ pub(crate) fn stage_step(
     preview: &crate::State,
     prepared: &[(
         SessionInput,
-        Option<microcrab_transport::UserSource>,
+        Option<microcrab_generate_transport::UserSource>,
         Option<crate::ImportantInput>,
     )],
     notices: Option<serde_json::Value>,

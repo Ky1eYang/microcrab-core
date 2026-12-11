@@ -64,7 +64,7 @@ fn project(items: &[ContentItem]) -> Result<Projection, Error> {
                     let state = state
                         .as_mut()
                         .ok_or_else(|| Error::protocol("undo State patch precedes snapshot"))?;
-                    microcrab_transport::apply_state_patch(Arc::make_mut(state), frame)
+                    microcrab_generate_transport::apply_state_patch(Arc::make_mut(state), frame)
                         .map_err(Error::protocol)?;
                 }
             }
@@ -329,7 +329,7 @@ mod tests {
         assert!(source.undo_input_index(&live, 2, &live.items[2]).is_err());
         live = source.clone();
         if let ContentItem::User { source, .. } = &mut live.items[1] {
-            *source = Some(microcrab_transport::UserSource::Framework);
+            *source = Some(microcrab_generate_transport::UserSource::Framework);
         }
         assert!(source.undo_input_index(&live, 2, &live.items[2]).is_err());
     }

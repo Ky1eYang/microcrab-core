@@ -98,7 +98,7 @@ impl Client for RecordingClient {
         _auditor: &dyn Auditor,
         _vars: &dyn VariableView,
         _cancel: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         self.requests.lock().unwrap().push(content.clone());
         let idx = self.calls.fetch_add(1, Ordering::SeqCst);
         let reply = self

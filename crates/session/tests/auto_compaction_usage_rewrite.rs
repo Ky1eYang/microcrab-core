@@ -92,7 +92,7 @@ impl Client for RewritingModel {
         auditor: &dyn Auditor,
         variables: &dyn VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         if content.subagent.as_deref() == Some("auto_compact") {
             self.helpers.fetch_add(1, Ordering::SeqCst);
             return Ok(reply(SUMMARY));

@@ -22,8 +22,8 @@ use microcrab_protocol::{
 use microcrab_session::context::{Content, ContentItem, Context};
 use microcrab_session::runtime::{Runtime, tool::AllowTools};
 use microcrab_session::{Error, Session};
-use microcrab_transport::{Client, render_ast};
-use microcrab_transport::{OpenAiCompatible, OpenAiCompatibleConfig};
+use microcrab_generate_transport::{Client, render_ast};
+use microcrab_generate_transport::{OpenAiCompatible, OpenAiCompatibleConfig};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -52,7 +52,7 @@ impl Client for Capture {
         _: &dyn Auditor,
         _: &dyn microcrab_auditor::VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         self.0.lock().unwrap().push(content.clone());
         Ok(Response {
             provider_metadata: None,
@@ -107,7 +107,7 @@ fn context_preserves_order_and_rejects_unresolved_paths_atomically() {
     assert_eq!(
         context.items()[1],
         ContentItem::User {
-            envelope: Some(microcrab_transport::CarrierEnvelopeVersion::V1),
+            envelope: Some(microcrab_generate_transport::CarrierEnvelopeVersion::V1),
             source: None,
             parts: parts.clone()
         }
@@ -182,8 +182,8 @@ async fn session_round_state_precedes_image_input_in_one_framed_user_carrier() {
             state_suffix.push_str(&rendered);
         }
         match frame {
-            microcrab_transport::StateFrame::StateSnapshot { state } => projected = state.clone(),
-            _ => microcrab_transport::apply_state_patch(&mut projected, frame).unwrap(),
+            microcrab_generate_transport::StateFrame::StateSnapshot { state } => projected = state.clone(),
+            _ => microcrab_generate_transport::apply_state_patch(&mut projected, frame).unwrap(),
         }
     }
     assert_eq!(projected["session"]["round"], 1);

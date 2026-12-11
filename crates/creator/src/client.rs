@@ -1,8 +1,8 @@
 //! Retries one provider request only; a published stream event forbids replay.
 use microcrab_auditor::{Auditor, VariableView};
 use microcrab_session::protocol::Response;
-use microcrab_transport::Content;
-use microcrab_transport::{
+use microcrab_generate_transport::Content;
+use microcrab_generate_transport::{
     Client, Error, ImageHostingConfig, ImageHostingGrant, ImageHostingScope, ImageUrlResolver,
     MediaProjection, ModelEvent, OpenAiCompatibleConfig, ProjectedMedia, Protocol, ResponseOutcome,
     ToolImagePosition, TransportClient, TransportConfig,
@@ -166,7 +166,7 @@ impl RetryingClient {
 
     pub fn with_request_options(
         mut self,
-        options: microcrab_transport::OpenAiCompatibleRequestOptions,
+        options: microcrab_generate_transport::OpenAiCompatibleRequestOptions,
     ) -> Result<Self, Error> {
         self.inner = Arc::new(self.inner.as_ref().clone().with_request_options(options)?);
         Ok(self)
@@ -174,13 +174,13 @@ impl RetryingClient {
 
     pub fn with_recording(
         mut self,
-        recording: Arc<dyn microcrab_transport::ModelRecording>,
+        recording: Arc<dyn microcrab_generate_transport::ModelRecording>,
     ) -> Self {
         self.inner = Arc::new(self.inner.as_ref().clone().with_recording(recording));
         self
     }
 
-    pub fn with_observer(mut self, observer: Arc<dyn microcrab_transport::ModelObserver>) -> Self {
+    pub fn with_observer(mut self, observer: Arc<dyn microcrab_generate_transport::ModelObserver>) -> Self {
         self.inner = Arc::new(self.inner.as_ref().clone().with_observer(observer));
         self
     }

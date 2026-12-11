@@ -128,11 +128,11 @@ impl Client for ControlledModel {
         _: &dyn Auditor,
         _: &dyn microcrab_auditor::VariableView,
         token: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.entered.add_permits(1);
         tokio::select! {
-            _ = token.cancelled() => return Err(microcrab_transport::Error::Cancelled),
+            _ = token.cancelled() => return Err(microcrab_generate_transport::Error::Cancelled),
             permit = self.release.acquire() => permit.unwrap().forget(),
         }
         Ok(Response {

@@ -53,9 +53,9 @@ pub enum Error {
     #[error("provider response became inactive")]
     ProviderIdleTimeout(ProviderTimeoutDetails),
     #[error("provider error: {0}")]
-    Provider(microcrab_transport::ProviderError),
+    Provider(microcrab_generate_transport::ProviderError),
     #[error("invalid model response: {0}")]
-    Protocol(microcrab_transport::ProtocolError),
+    Protocol(microcrab_generate_transport::ProtocolError),
     #[error("{0}")]
     Diagnostic(Box<crate::observation::diagnostics::ToolDiagnostic>),
     #[error("{0}")]
@@ -206,14 +206,14 @@ impl Error {
     }
 
     pub fn protocol_with_private_reason(reason: &'static str, private_reason: String) -> Self {
-        Self::Protocol(microcrab_transport::ProtocolError::with_private_reason(
+        Self::Protocol(microcrab_generate_transport::ProtocolError::with_private_reason(
             reason,
             private_reason,
         ))
     }
 
     pub fn protocol(reason: &'static str) -> Self {
-        Self::Protocol(microcrab_transport::ProtocolError::known(reason))
+        Self::Protocol(microcrab_generate_transport::ProtocolError::known(reason))
     }
 
     pub fn from_host_error(error: microcrab_host_api::ToolError) -> Self {
@@ -286,9 +286,9 @@ impl Error {
     }
 }
 
-impl From<microcrab_transport::Error> for Error {
-    fn from(error: microcrab_transport::Error) -> Self {
-        use microcrab_transport::Error as TransportError;
+impl From<microcrab_generate_transport::Error> for Error {
+    fn from(error: microcrab_generate_transport::Error) -> Self {
+        use microcrab_generate_transport::Error as TransportError;
         match error {
             TransportError::Config(cause) => Self::Config(match cause.public_reason() {
                 Some(reason) => ErrorReason::with_private(reason, cause.to_string()),
@@ -330,7 +330,7 @@ impl From<microcrab_transport::Error> for Error {
             }
             TransportError::Provider(message) => Self::Provider(message),
             TransportError::ProviderUnavailable(failure) => {
-                Self::Provider(microcrab_transport::ProviderError::failure(failure))
+                Self::Provider(microcrab_generate_transport::ProviderError::failure(failure))
             }
             TransportError::Protocol(message) => Self::Protocol(message),
             TransportError::Audit(cause) => Self::Lifecycle(match cause.public_reason() {

@@ -67,7 +67,7 @@ impl Client for WaitClient {
         _: &dyn Auditor,
         _: &dyn microcrab_auditor::VariableView,
         cancellation: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         let index = {
             let mut seen = self.seen.lock().unwrap();
             seen.push(content.clone());
@@ -75,7 +75,7 @@ impl Client for WaitClient {
         };
         self.entered.add_permits(1);
         tokio::select! { biased;
-            _ = cancellation.cancelled() => return Err(microcrab_transport::Error::Cancelled),
+            _ = cancellation.cancelled() => return Err(microcrab_generate_transport::Error::Cancelled),
             permit = self.release.acquire() => permit.unwrap().forget(),
         }
         let tool_calls = match index {

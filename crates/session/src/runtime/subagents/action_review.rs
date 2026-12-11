@@ -243,7 +243,7 @@ mod tests {
             _: &dyn Auditor,
             _: &dyn microcrab_auditor::VariableView,
             _: CancellationToken,
-        ) -> Result<microcrab_protocol::Response, microcrab_transport::Error> {
+        ) -> Result<microcrab_protocol::Response, microcrab_generate_transport::Error> {
             assert_eq!(request.subagent.as_deref(), Some("action_review"));
             assert_eq!(request.max_output_tokens, 128);
             assert!(request.tools.is_empty());
@@ -381,7 +381,7 @@ mod tests {
             input(None, "old"),
             input(None, "latest"),
             input(
-                Some(microcrab_transport::UserSource::Framework),
+                Some(microcrab_generate_transport::UserSource::Framework),
                 "framework",
             ),
             ContentItem::Tool {

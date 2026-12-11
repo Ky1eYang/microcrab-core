@@ -381,7 +381,7 @@ async fn initial_session_init_releases_its_real_process_before_ready() {
             _: &dyn microcrab_session::Auditor,
             _: &dyn microcrab_auditor::VariableView,
             _: CancellationToken,
-        ) -> Result<microcrab_protocol::Response, microcrab_transport::Error> {
+        ) -> Result<microcrab_protocol::Response, microcrab_generate_transport::Error> {
             self.0.fetch_add(1, Ordering::SeqCst);
             Ok(microcrab_protocol::Response {
                 provider_metadata: None,
@@ -930,7 +930,7 @@ async fn session_permission_denial_never_reaches_wasm_host() {
             _: &dyn Auditor,
             _: &dyn microcrab_auditor::VariableView,
             _: CancellationToken,
-        ) -> Result<Response, microcrab_transport::Error> {
+        ) -> Result<Response, microcrab_generate_transport::Error> {
             if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
                 return Ok(Response {
                     provider_metadata: None,

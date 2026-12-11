@@ -120,7 +120,7 @@ impl SessionInner {
         steer: bool,
         submission_operation_id: Option<String>,
         admission_resolver: Option<Arc<dyn crate::InputAdmissionResolver>>,
-        source: Option<microcrab_transport::UserSource>,
+        source: Option<microcrab_generate_transport::UserSource>,
     ) -> Result<(), Error> {
         self.ensure_model_open()?;
         {
@@ -159,7 +159,7 @@ impl SessionInner {
         input: crate::SessionInput,
         submission_operation_id: Option<String>,
         admission_resolver: Option<Arc<dyn crate::InputAdmissionResolver>>,
-        source: Option<microcrab_transport::UserSource>,
+        source: Option<microcrab_generate_transport::UserSource>,
     ) -> Result<(), Error> {
         self.ensure_model_open()?;
         // Foreground is the execution/recovery owner, including pre-worker

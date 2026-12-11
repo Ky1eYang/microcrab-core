@@ -89,7 +89,7 @@ impl Client for Model {
         _: &dyn Auditor,
         _: &dyn microcrab_auditor::VariableView,
         cancellation: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         let index = {
             let mut seen = self.seen.lock().unwrap();
             seen.push(content.clone());
@@ -97,7 +97,7 @@ impl Client for Model {
         };
         self.entered.add_permits(1);
         tokio::select! { biased;
-            _ = cancellation.cancelled() => return Err(microcrab_transport::Error::Cancelled),
+            _ = cancellation.cancelled() => return Err(microcrab_generate_transport::Error::Cancelled),
             permit = self.release.acquire() => permit.unwrap().forget(),
         }
         Ok(Response {
@@ -600,7 +600,7 @@ impl Client for SteadyModel {
         auditor: &dyn Auditor,
         variables: &dyn microcrab_auditor::VariableView,
         cancellation: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         self.stream(content, auditor, variables, cancellation, None)
             .await
     }
@@ -611,20 +611,20 @@ impl Client for SteadyModel {
         _: &dyn Auditor,
         _: &dyn microcrab_auditor::VariableView,
         cancellation: CancellationToken,
-        events: Option<mpsc::Sender<microcrab_transport::ModelEvent>>,
-    ) -> Result<Response, microcrab_transport::Error> {
+        events: Option<mpsc::Sender<microcrab_generate_transport::ModelEvent>>,
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         for _ in 0..4 {
             tokio::select! { biased;
-                _ = cancellation.cancelled() => return Err(microcrab_transport::Error::Cancelled),
+                _ = cancellation.cancelled() => return Err(microcrab_generate_transport::Error::Cancelled),
                 _ = tokio::time::sleep(Duration::from_millis(20)) => {},
             }
             if let Some(events) = &events {
                 events
-                    .send(microcrab_transport::ModelEvent::TextDelta {
+                    .send(microcrab_generate_transport::ModelEvent::TextDelta {
                         text: "progress ".into(),
                     })
                     .await
-                    .map_err(|_| microcrab_transport::Error::Cancelled)?;
+                    .map_err(|_| microcrab_generate_transport::Error::Cancelled)?;
             }
         }
         let round = content.round.unwrap();
@@ -666,7 +666,7 @@ async fn steady_stream_across_multiple_rounds_outlasts_the_legacy_turn_limit() {
     while let Some(event) = stream.recv().await {
         match event.unwrap() {
             microcrab_session::SessionEvent::Model {
-                event: microcrab_transport::ModelEvent::TextDelta { .. },
+                event: microcrab_generate_transport::ModelEvent::TextDelta { .. },
             } => deltas += 1,
             microcrab_session::SessionEvent::Finished { outcome } => finished = Some(outcome),
             _ => {}
@@ -725,7 +725,7 @@ async fn large_batch_and_response_cross_legacy_caps_without_prompt() {
             _: &dyn Auditor,
             _: &dyn microcrab_auditor::VariableView,
             _: CancellationToken,
-        ) -> Result<Response, microcrab_transport::Error> {
+        ) -> Result<Response, microcrab_generate_transport::Error> {
             let mut sent = self.sent.lock().unwrap();
             if *sent {
                 Ok(self.done.clone())

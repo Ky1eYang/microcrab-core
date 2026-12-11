@@ -56,10 +56,10 @@ impl Client for Model {
         _: &dyn Auditor,
         _: &dyn microcrab_auditor::VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         self.requests.fetch_add(1, Ordering::SeqCst);
         if self.fail.load(Ordering::SeqCst) {
-            return Err(microcrab_transport::Error::Transport);
+            return Err(microcrab_generate_transport::Error::Transport);
         }
         Ok(Response {
             provider_metadata: None,

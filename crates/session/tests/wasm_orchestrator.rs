@@ -57,7 +57,7 @@ impl Client for ScriptedClient {
         _: &dyn Auditor,
         _: &dyn VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         let tool_calls = self
             .turns
             .lock()

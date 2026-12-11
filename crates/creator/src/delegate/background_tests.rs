@@ -25,7 +25,7 @@ impl Client for Script {
         _: &dyn Auditor,
         _: &dyn VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         let mut first = self.first.lock().unwrap();
         let calls = if std::mem::take(&mut *first) {
             vec![ToolCall {

@@ -9,7 +9,7 @@ use microcrab_session::{
     Auditor, Client, DynReference, Error, Reference, ReferenceCapabilities, ReferenceContent,
     ReferenceEntry, ReferenceError, ReferenceProjection, Session, SessionInput, State,
 };
-use microcrab_transport::StateFrame;
+use microcrab_generate_transport::StateFrame;
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -106,7 +106,7 @@ impl Client for Capture {
         _: &dyn Auditor,
         _: &dyn microcrab_auditor::VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         self.0.lock().unwrap().push(content.clone());
         Ok(Response {
             provider_metadata: None,

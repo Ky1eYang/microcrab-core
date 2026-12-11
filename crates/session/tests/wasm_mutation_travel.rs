@@ -222,7 +222,7 @@ impl Client for ScriptedModel {
         _: &dyn Auditor,
         _: &dyn microcrab_auditor::VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         for item in &content.items {
             if let ContentItem::Tool { content, .. } = item {
                 self.tool_outputs.lock().unwrap().push(content.clone());
@@ -732,7 +732,7 @@ impl Client for MultiTurnToolModel {
         _: &dyn Auditor,
         _: &dyn microcrab_auditor::VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         for item in &content.items {
             if let ContentItem::Tool { content, .. } = item {
                 self.outputs.lock().unwrap().push(content.clone());
@@ -1443,7 +1443,7 @@ async fn real_coding_wasm_round_trips_write_edit_patch_apply_patch_and_rejection
             _: &dyn Auditor,
             _: &dyn microcrab_auditor::VariableView,
             _: CancellationToken,
-        ) -> Result<Response, microcrab_transport::Error> {
+        ) -> Result<Response, microcrab_generate_transport::Error> {
             let mut latest_hash = None;
             let mut recorded_outputs = Vec::new();
             for item in &content.items {

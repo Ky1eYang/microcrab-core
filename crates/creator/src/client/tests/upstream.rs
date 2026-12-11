@@ -265,7 +265,7 @@ fn protocol_client(endpoint: String, protocol: Protocol) -> RetryingClient {
 
 fn request() -> Content {
     let mut request = content();
-    request.items.push(microcrab_transport::ContentItem::User {
+    request.items.push(microcrab_generate_transport::ContentItem::User {
         envelope: None,
         source: None,
         parts: vec![microcrab_protocol::InputPart::Text {

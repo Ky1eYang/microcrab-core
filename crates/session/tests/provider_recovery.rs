@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
 
 struct OnceFailed(
-    Mutex<Option<microcrab_transport::Error>>,
+    Mutex<Option<microcrab_generate_transport::Error>>,
     Arc<Mutex<Vec<serde_json::Value>>>,
 );
 #[async_trait::async_trait]
@@ -18,7 +18,7 @@ impl Client for OnceFailed {
         _: &dyn Auditor,
         _: &dyn microcrab_auditor::VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         self.1
             .lock()
             .unwrap()
@@ -37,12 +37,12 @@ impl Client for OnceFailed {
 #[tokio::test]
 async fn typed_provider_failure_settles_input_and_allows_the_next_user_turn() {
     for failure in [
-        microcrab_transport::Error::ProviderStatus { status: 502 },
-        microcrab_transport::Error::Transport,
-        microcrab_transport::Error::TransportFailure("DNS lookup failed; token=secret".into()),
-        microcrab_transport::Error::Protocol("invalid SSE UTF-8 at offset 8".into()),
-        microcrab_transport::Error::ProviderTimeout,
-        microcrab_transport::Error::Provider("provider unavailable".into()),
+        microcrab_generate_transport::Error::ProviderStatus { status: 502 },
+        microcrab_generate_transport::Error::Transport,
+        microcrab_generate_transport::Error::TransportFailure("DNS lookup failed; token=secret".into()),
+        microcrab_generate_transport::Error::Protocol("invalid SSE UTF-8 at offset 8".into()),
+        microcrab_generate_transport::Error::ProviderTimeout,
+        microcrab_generate_transport::Error::Provider("provider unavailable".into()),
     ] {
         let journal = Arc::new(MemoryJournal::new());
         let session = Session::builder(
@@ -86,7 +86,7 @@ async fn retry_and_restore_reuse_the_exact_first_request() {
     let journal = Arc::new(MemoryJournal::new());
     let session = Session::builder(
         OnceFailed(
-            Mutex::new(Some(microcrab_transport::Error::Protocol(
+            Mutex::new(Some(microcrab_generate_transport::Error::Protocol(
                 "response JSON expected colon at line 1 column 8".into(),
             ))),
             seen.clone(),
@@ -150,7 +150,7 @@ impl Client for CancelledRetry {
         _: &dyn Auditor,
         _: &dyn microcrab_auditor::VariableView,
         token: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if call >= 2 {
             return Ok(Response {
@@ -161,11 +161,11 @@ impl Client for CancelledRetry {
             });
         }
         if call == 0 {
-            return Err(microcrab_transport::Error::Transport);
+            return Err(microcrab_generate_transport::Error::Transport);
         }
         self.entered.notify_one();
         token.cancelled().await;
-        Err(microcrab_transport::Error::Cancelled)
+        Err(microcrab_generate_transport::Error::Cancelled)
     }
 }
 #[tokio::test]
@@ -201,7 +201,7 @@ async fn cancelling_retry_before_worker_start_settles_without_a_provider_call() 
     let journal = Arc::new(MemoryJournal::new());
     let session = Session::builder(
         OnceFailed(
-            Mutex::new(Some(microcrab_transport::Error::Protocol(
+            Mutex::new(Some(microcrab_generate_transport::Error::Protocol(
                 "response JSON expected colon at line 1 column 8".into(),
             ))),
             seen.clone(),
@@ -292,7 +292,7 @@ impl Client for SettlementClient {
         _: &dyn Auditor,
         _: &dyn microcrab_auditor::VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if call >= 2 {
             return Ok(Response {
@@ -371,7 +371,7 @@ async fn client_protocol_failure_retries_the_exact_unadmitted_request() {
     let journal = Arc::new(MemoryJournal::new());
     let session = Session::builder(
         OnceFailed(
-            Mutex::new(Some(microcrab_transport::Error::Protocol(
+            Mutex::new(Some(microcrab_generate_transport::Error::Protocol(
                 "invalid response".into(),
             ))),
             seen.clone(),

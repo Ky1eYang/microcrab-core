@@ -1,9 +1,9 @@
 use microcrab_auditor::{AuditOutcome, ChannelAuditor};
 use microcrab_protocol::ToolDefinition;
 use microcrab_session::context::Context;
-use microcrab_transport::Error;
-use microcrab_transport::{Client, ModelEvent};
-use microcrab_transport::{OpenAiCompatible, OpenAiCompatibleConfig};
+use microcrab_generate_transport::Error;
+use microcrab_generate_transport::{Client, ModelEvent};
+use microcrab_generate_transport::{OpenAiCompatible, OpenAiCompatibleConfig};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;

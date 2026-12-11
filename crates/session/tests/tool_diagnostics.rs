@@ -107,7 +107,7 @@ impl Client for Model {
         _: &dyn Auditor,
         _: &dyn microcrab_session::VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         let mut once = self.once.lock().unwrap();
         let calls = if !*once {
             *once = true;

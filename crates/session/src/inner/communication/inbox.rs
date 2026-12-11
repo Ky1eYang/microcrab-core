@@ -7,7 +7,7 @@ use crate::state::communication::inbox::{
 };
 use crate::state::communication::{ExternalSpeaker, SessionInteraction, turn::DialogueTurnWitness};
 use microcrab_protocol::SessionInput;
-use microcrab_transport::{CarrierEnvelopeVersion, UserSource};
+use microcrab_generate_transport::{CarrierEnvelopeVersion, UserSource};
 
 impl SessionInner {
     /// Stage exact carrier evidence under the communication fence in the same

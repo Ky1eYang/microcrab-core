@@ -30,7 +30,7 @@ impl Client for Answer {
         _: &dyn Auditor,
         _: &dyn microcrab_auditor::VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         Ok(Response {
             provider_metadata: None,
             content: "answer".into(),
@@ -121,7 +121,7 @@ impl Client for WithTool {
         _: &dyn Auditor,
         _: &dyn microcrab_auditor::VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         let first = !self.0.swap(true, std::sync::atomic::Ordering::SeqCst);
         Ok(Response {
             provider_metadata: None,

@@ -8,7 +8,7 @@ use microcrab_session::{
         tool::{DenyAll, builtin_tools},
     },
 };
-use microcrab_transport::StateFrame;
+use microcrab_generate_transport::StateFrame;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
@@ -27,7 +27,7 @@ impl Client for Model {
         _: &dyn Auditor,
         _: &dyn microcrab_session::VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         self.requests.lock().unwrap().push(request.clone());
         let tool_calls = self
             .calls

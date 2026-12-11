@@ -47,9 +47,9 @@ pub enum InboxFailureKind {
     Provider {
         protocol_reason: Option<String>,
         reason: String,
-        failure: Option<microcrab_transport::ProviderFailure>,
-        empty_completion: Option<microcrab_transport::EmptyCompletionFacts>,
-        output_limit: Option<microcrab_transport::OutputLimitFacts>,
+        failure: Option<microcrab_generate_transport::ProviderFailure>,
+        empty_completion: Option<microcrab_generate_transport::EmptyCompletionFacts>,
+        output_limit: Option<microcrab_generate_transport::OutputLimitFacts>,
     },
     Protocol(Option<String>),
     Limit(crate::LimitError),
@@ -333,11 +333,11 @@ mod tests {
 
     #[test]
     fn empty_completion_inbox_projection_preserves_closed_facts() {
-        let facts = microcrab_transport::EmptyCompletionFacts {
+        let facts = microcrab_generate_transport::EmptyCompletionFacts {
             reasoning_present: true,
-            finish: microcrab_transport::EmptyCompletionFinish::Stop,
+            finish: microcrab_generate_transport::EmptyCompletionFinish::Stop,
         };
-        let error = Error::Provider(microcrab_transport::ProviderError::empty_completion(facts));
+        let error = Error::Provider(microcrab_generate_transport::ProviderError::empty_completion(facts));
         match inbox_failure(&error) {
             InboxFailureKind::Provider {
                 empty_completion,
@@ -393,8 +393,8 @@ mod tests {
         let private = "response_body=private-call-id";
         let failures = [
             Error::protocol_with_private_reason(reason, private.into()),
-            Error::Provider(microcrab_transport::ProviderError::protocol(
-                microcrab_transport::ProtocolError::with_private_reason(reason, private.into()),
+            Error::Provider(microcrab_generate_transport::ProviderError::protocol(
+                microcrab_generate_transport::ProtocolError::with_private_reason(reason, private.into()),
             )),
             Error::Protocol(private.into()),
             Error::Provider(private.into()),

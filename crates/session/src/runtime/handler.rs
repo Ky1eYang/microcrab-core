@@ -849,7 +849,7 @@ impl Runtime {
             let (response, attempt) = loop {
                 let candidate: Result<_, Error> = async {
                     let outcome = tokio::select! { biased;
-                        _ = cancellation.cancelled() => Err(microcrab_transport::Error::Cancelled),
+                        _ = cancellation.cancelled() => Err(microcrab_generate_transport::Error::Cancelled),
                         result = client.stream_admitted_outcome(&content, &usage_auditor, state, cancellation.clone(), events.clone()) => result,
                     }.map_err(Error::from)?;
                     let response = outcome.response;

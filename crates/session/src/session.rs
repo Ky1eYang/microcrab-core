@@ -723,7 +723,7 @@ impl Session {
         &self,
         input: crate::SessionInput,
         operation_id: String,
-        source: microcrab_transport::UserSource,
+        source: microcrab_generate_transport::UserSource,
         activate_if_idle: bool,
     ) -> Result<(), Error> {
         self.queue_submission_with_resolver_and_source(
@@ -759,7 +759,7 @@ impl Session {
         steer: bool,
         activate_if_idle: bool,
         resolver: Option<Arc<dyn crate::InputAdmissionResolver>>,
-        source: Option<microcrab_transport::UserSource>,
+        source: Option<microcrab_generate_transport::UserSource>,
     ) -> Result<(), Error> {
         self.require_interactive()?;
         if activate_if_idle {

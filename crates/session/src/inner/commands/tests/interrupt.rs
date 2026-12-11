@@ -228,7 +228,7 @@ async fn crash_after_route_admission_keeps_input_once_without_fabricating_an_unp
                 .context
                 .items
                 .iter()
-                .any(|item| matches!(item, microcrab_transport::ContentItem::User { .. }))
+                .any(|item| matches!(item, microcrab_generate_transport::ContentItem::User { .. }))
             {
                 Err(Error::lifecycle(
                     "injected stop after admission Journal acknowledgement",
@@ -261,9 +261,9 @@ async fn crash_after_route_admission_keeps_input_once_without_fabricating_an_unp
     assert!(saved.continuation.is_none(), "no request has been prepared");
     assert_eq!(saved.state.last_turn_id, 1);
     assert!(saved.state.turn_id.is_none() && saved.state.round_id.is_none());
-    let input_count = |items: &[microcrab_transport::ContentItem]| {
+    let input_count = |items: &[microcrab_generate_transport::ContentItem]| {
         items.iter().filter(|item| matches!(item,
-        microcrab_transport::ContentItem::User { parts, .. } if parts.iter().any(|part| matches!(part, microcrab_protocol::InputPart::Text { text } if text == "durable first input"))
+        microcrab_generate_transport::ContentItem::User { parts, .. } if parts.iter().any(|part| matches!(part, microcrab_protocol::InputPart::Text { text } if text == "durable first input"))
     )).count()
     };
     assert_eq!(input_count(&saved.context.items), 1);

@@ -1480,8 +1480,8 @@ fn persisted_response_completion(record: &Value) -> Option<u64> {
             start.checked_add(elapsed)?
         }
     };
-    microcrab_transport::ResponseCompletedAt::new(unix_ms)
-        .map(microcrab_transport::ResponseCompletedAt::get)
+    microcrab_generate_transport::ResponseCompletedAt::new(unix_ms)
+        .map(microcrab_generate_transport::ResponseCompletedAt::get)
 }
 
 fn completion(record: Option<&Value>) -> &'static str {

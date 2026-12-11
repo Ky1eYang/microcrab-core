@@ -413,7 +413,7 @@ impl Client for Script {
         _: &dyn Auditor,
         _: &dyn microcrab_auditor::VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         let step = self.step.fetch_add(1, Ordering::SeqCst);
         if step > 0 {
             let expected = format!("communication-{step}");

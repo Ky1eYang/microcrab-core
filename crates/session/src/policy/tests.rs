@@ -36,7 +36,7 @@ impl crate::Client for ReviewProbe {
         _: &dyn crate::Auditor,
         _: &dyn microcrab_auditor::VariableView,
         _: CancellationToken,
-    ) -> Result<microcrab_protocol::Response, microcrab_transport::Error> {
+    ) -> Result<microcrab_protocol::Response, microcrab_generate_transport::Error> {
         assert_eq!(content.subagent.as_deref(), Some("action_review"));
         assert!(content.tools.is_empty());
         self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -68,7 +68,7 @@ impl crate::Client for DelayedReview {
         auditor: &dyn crate::Auditor,
         state: &dyn microcrab_auditor::VariableView,
         cancellation: CancellationToken,
-    ) -> Result<microcrab_protocol::Response, microcrab_transport::Error> {
+    ) -> Result<microcrab_protocol::Response, microcrab_generate_transport::Error> {
         tokio::time::sleep(std::time::Duration::from_secs(6)).await;
         crate::Client::complete(self.0.as_ref(), content, auditor, state, cancellation).await
     }

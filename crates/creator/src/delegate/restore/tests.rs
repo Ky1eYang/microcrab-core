@@ -16,7 +16,7 @@ impl Client for Answer {
         _: &dyn Auditor,
         _: &dyn VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         Ok(Response {
             content: "child answer".into(),
             tool_calls: vec![],
@@ -34,7 +34,7 @@ impl Client for DelegateOnce {
         _: &dyn Auditor,
         _: &dyn VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         let first = std::mem::take(&mut *self.0.lock().unwrap());
         Ok(Response {
             content: "parent answer".into(),

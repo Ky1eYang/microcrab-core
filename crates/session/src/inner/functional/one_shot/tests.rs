@@ -41,7 +41,7 @@ impl Client for InspectRequest {
         auditor: &dyn Auditor,
         variables: &dyn VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         assert_eq!(
             serde_json::to_value(content).unwrap(),
             serde_json::to_value(&self.expected).unwrap(),
@@ -157,11 +157,11 @@ impl Client for CancelledOperation {
         _: &dyn Auditor,
         _: &dyn VariableView,
         token: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         self.entered.notify_one();
         token.cancelled().await;
         self.cancelled.notify_one();
-        Err(microcrab_transport::Error::Cancelled)
+        Err(microcrab_generate_transport::Error::Cancelled)
     }
 }
 struct ClosedAudit(Arc<tokio::sync::Notify>);

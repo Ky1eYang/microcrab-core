@@ -1,7 +1,7 @@
 //! Durable accepted carrier and idempotency receipts. No authentication secrets.
 use super::{Correspondent, ExternalSpeaker};
 use crate::Error;
-use microcrab_transport::UserSource;
+use microcrab_generate_transport::UserSource;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 

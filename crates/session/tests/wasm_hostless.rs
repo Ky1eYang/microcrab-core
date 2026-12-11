@@ -195,7 +195,7 @@ impl Client for Model {
         _: &dyn Auditor,
         _: &dyn VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         assert_eq!(
             content.tools,
             vec![
@@ -206,7 +206,7 @@ impl Client for Model {
         let mut state = json!({});
         for item in &content.items {
             if let ContentItem::State(frame) = item {
-                microcrab_transport::apply_state_patch(&mut state, frame).unwrap();
+                microcrab_generate_transport::apply_state_patch(&mut state, frame).unwrap();
             }
         }
         let groups = state["permission"].as_array().unwrap();

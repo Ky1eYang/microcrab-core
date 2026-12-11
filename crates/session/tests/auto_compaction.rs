@@ -70,13 +70,13 @@ impl Journal for Log {
     }
 }
 struct Model {
-    replies: Mutex<VecDeque<Result<Response, microcrab_transport::Error>>>,
+    replies: Mutex<VecDeque<Result<Response, microcrab_generate_transport::Error>>>,
     seen: Mutex<Vec<Content>>,
     block: AtomicBool,
     entered: tokio::sync::Notify,
 }
 impl Model {
-    fn new(replies: Vec<Result<Response, microcrab_transport::Error>>) -> Arc<Self> {
+    fn new(replies: Vec<Result<Response, microcrab_generate_transport::Error>>) -> Arc<Self> {
         Arc::new(Self {
             replies: Mutex::new(replies.into()),
             seen: Mutex::new(vec![]),
@@ -93,13 +93,13 @@ impl Client for Model {
         _: &dyn Auditor,
         _: &dyn microcrab_auditor::VariableView,
         token: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         self.seen.lock().unwrap().push(content.clone());
         if content.subagent.as_deref() == Some("auto_compact") && self.block.load(Ordering::SeqCst)
         {
             self.entered.notify_one();
             token.cancelled().await;
-            return Err(microcrab_transport::Error::Cancelled);
+            return Err(microcrab_generate_transport::Error::Cancelled);
         }
         self.replies
             .lock()
@@ -376,7 +376,7 @@ async fn storage_rejection_never_publishes_compacted_context() {
 #[tokio::test]
 async fn prepared_failed_request_retry_keeps_exact_issued_content() {
     let model = Model::new(vec![
-        Err(microcrab_transport::Error::Transport),
+        Err(microcrab_generate_transport::Error::Transport),
         Ok(response("recovered")),
     ]);
     let session = builder(model.clone(), Arc::new(Log::default()), true, true)

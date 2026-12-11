@@ -33,7 +33,7 @@ impl Client for Once {
         _: &dyn Auditor,
         _: &dyn VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         let mut first = self.0.lock().unwrap();
         let calls = if *first {
             *first = false;
@@ -63,7 +63,7 @@ impl Client for ResolvedGlobTurns {
         _: &dyn Auditor,
         variables: &dyn VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         let mut step = self.0.lock().unwrap();
         if *step == 0 {
             assert_eq!(
@@ -592,7 +592,7 @@ async fn maintained_coding_layered_fs_async_prunes_target_and_nested_git_across_
             _: &dyn Auditor,
             _: &dyn VariableView,
             _: CancellationToken,
-        ) -> Result<Response, microcrab_transport::Error> {
+        ) -> Result<Response, microcrab_generate_transport::Error> {
             let mut turn = self.0.lock().unwrap();
             let calls = match *turn {
                 0 => vec![ToolCall {

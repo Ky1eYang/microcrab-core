@@ -27,10 +27,10 @@ impl Client for Answer {
         _: &dyn Auditor,
         _: &dyn VariableView,
         token: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         self.requests.lock().unwrap().push(content.clone());
         self.entered.notify_one();
-        tokio::select! {_=token.cancelled()=>return Err(microcrab_transport::Error::Cancelled),_=self.release.notified()=>{}}
+        tokio::select! {_=token.cancelled()=>return Err(microcrab_generate_transport::Error::Cancelled),_=self.release.notified()=>{}}
         Ok(Response {
             provider_metadata: None,
             content: "done".into(),
@@ -90,7 +90,7 @@ async fn non_mut_state_commands_work_before_start_and_during_an_active_model_cal
         let mut values = json!({});
         for item in &content.items {
             if let microcrab_session::context::ContentItem::State(frame) = item {
-                microcrab_transport::apply_state_patch(&mut values, frame).unwrap();
+                microcrab_generate_transport::apply_state_patch(&mut values, frame).unwrap();
             }
         }
         values
@@ -313,7 +313,7 @@ async fn ordered_hooks_can_update_the_same_key_and_remove_other_keys_without_con
     let mut admitted = json!({});
     for item in &client.requests.lock().unwrap()[0].items {
         if let microcrab_session::context::ContentItem::State(frame) = item {
-            microcrab_transport::apply_state_patch(&mut admitted, frame).unwrap();
+            microcrab_generate_transport::apply_state_patch(&mut admitted, frame).unwrap();
         }
     }
     assert_eq!(admitted["shared"], 2);
@@ -534,9 +534,9 @@ async fn retry_keeps_live_ephemeral_without_reauditing_or_reapplying_admitted_in
             _: &dyn Auditor,
             _: &dyn VariableView,
             _: CancellationToken,
-        ) -> Result<Response, microcrab_transport::Error> {
+        ) -> Result<Response, microcrab_generate_transport::Error> {
             if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
-                return Err(microcrab_transport::Error::ProviderTimeout);
+                return Err(microcrab_generate_transport::Error::ProviderTimeout);
             }
             Ok(Response {
                 provider_metadata: None,
@@ -802,7 +802,7 @@ async fn live_ephemeral_survives_turn_round_compaction_and_environment_boundarie
             _: &dyn Auditor,
             variables: &dyn VariableView,
             _: CancellationToken,
-        ) -> Result<Response, microcrab_transport::Error> {
+        ) -> Result<Response, microcrab_generate_transport::Error> {
             assert!(variables.get("lifecycle_private").is_none());
             assert_eq!(
                 variables.get_all("lifecycle_private"),

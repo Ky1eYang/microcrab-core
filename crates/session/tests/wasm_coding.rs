@@ -186,7 +186,7 @@ impl microcrab_session::Client for InitEffectsModel {
         _: &dyn microcrab_session::Auditor,
         _: &dyn microcrab_auditor::VariableView,
         _: CancellationToken,
-    ) -> Result<microcrab_protocol::Response, microcrab_transport::Error> {
+    ) -> Result<microcrab_protocol::Response, microcrab_generate_transport::Error> {
         self.0.fetch_add(1, Ordering::SeqCst);
         Ok(microcrab_protocol::Response {
             provider_metadata: None,
@@ -395,7 +395,7 @@ async fn runtime_tool_denial_prevents_guest_and_host_effects() {
             _: &dyn Auditor,
             _: &dyn microcrab_auditor::VariableView,
             _: CancellationToken,
-        ) -> Result<Response, microcrab_transport::Error> {
+        ) -> Result<Response, microcrab_generate_transport::Error> {
             let first = self.0.fetch_add(1, Ordering::SeqCst) == 0;
             if !first {
                 let outputs: Vec<_> = content
@@ -499,7 +499,7 @@ async fn known_validation_reasons_override_guest_failure_in_context_and_audit_af
             _: &dyn Auditor,
             _: &dyn microcrab_session::VariableView,
             _: CancellationToken,
-        ) -> Result<Response, microcrab_transport::Error> {
+        ) -> Result<Response, microcrab_generate_transport::Error> {
             let first = self.0.fetch_add(1, Ordering::SeqCst) == 0;
             Ok(Response {
                 provider_metadata: None,
@@ -772,7 +772,7 @@ mod coding_git_and_rg_regressions {
             _: &dyn Auditor,
             _: &dyn VariableView,
             _: CancellationToken,
-        ) -> Result<Response, microcrab_transport::Error> {
+        ) -> Result<Response, microcrab_generate_transport::Error> {
             self.observed_tools
                 .lock()
                 .unwrap()

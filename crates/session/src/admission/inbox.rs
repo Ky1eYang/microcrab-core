@@ -111,7 +111,7 @@ pub(crate) struct UserEntry {
     pub claimed: bool,
     pub lane: Lane,
     pub input: SessionInput,
-    pub source: Option<microcrab_transport::UserSource>,
+    pub source: Option<microcrab_generate_transport::UserSource>,
     pub submission_operation_id: Option<String>,
     pub admission_resolver: Option<Arc<dyn InputAdmissionResolver>>,
     bytes: usize,
@@ -134,8 +134,8 @@ fn is_tag_safe_token(value: &str) -> bool {
         })
 }
 
-fn validate_submission_source(source: Option<&microcrab_transport::UserSource>) -> Result<(), Error> {
-    if let Some(microcrab_transport::UserSource::External { identity }) = source
+fn validate_submission_source(source: Option<&microcrab_generate_transport::UserSource>) -> Result<(), Error> {
+    if let Some(microcrab_generate_transport::UserSource::External { identity }) = source
         && !is_tag_safe_token(identity)
     {
         return Err(Error::config(
@@ -337,11 +337,11 @@ impl IdleCarrier {
             Self::Accepted(entry) => entry.ordinal,
         }
     }
-    pub fn input(&self) -> Result<(SessionInput, microcrab_transport::UserSource), Error> {
+    pub fn input(&self) -> Result<(SessionInput, microcrab_generate_transport::UserSource), Error> {
         match self {
             Self::Framework(entry) => Ok((
                 TurnEntry::Framework(entry.clone()).input()?,
-                microcrab_transport::UserSource::Framework,
+                microcrab_generate_transport::UserSource::Framework,
             )),
             Self::Accepted(entry) => {
                 Ok((SessionInput::text(entry.body.clone()), entry.source.clone()))
@@ -443,7 +443,7 @@ impl InboxState {
         steer: bool,
         submission_operation_id: Option<String>,
         admission_resolver: Option<Arc<dyn InputAdmissionResolver>>,
-        source: Option<microcrab_transport::UserSource>,
+        source: Option<microcrab_generate_transport::UserSource>,
     ) -> Result<(), Error> {
         if self.retired || self.retiring {
             return Err(Error::config("Session conversation is retired or retiring"));
@@ -878,7 +878,7 @@ mod carrier_order_tests {
             operation_id: format!("operation{id}"),
             ordinal: id,
             body: format!("body{id}"),
-            source: microcrab_transport::UserSource::External {
+            source: microcrab_generate_transport::UserSource::External {
                 identity: "speaker".into(),
             },
             correspondent: None,

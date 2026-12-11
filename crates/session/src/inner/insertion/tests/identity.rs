@@ -38,14 +38,14 @@ impl Client for IdentityClient {
         _: &dyn Auditor,
         _: &dyn microcrab_auditor::VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         self.requests.lock().unwrap().push(content.clone());
         if self.wait_once.swap(false, Ordering::SeqCst) {
             self.entered.notify_one();
             self.release.notified().await;
         }
         if self.fail_once.swap(false, Ordering::SeqCst) {
-            return Err(microcrab_transport::Error::Transport);
+            return Err(microcrab_generate_transport::Error::Transport);
         }
         Ok(Response {
             content: "answer".into(),
@@ -163,7 +163,7 @@ async fn important_resolves_only_after_validation_and_is_not_readmitted_on_retry
         let calls = client.requests.lock().unwrap();
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0].items, calls[1].items);
-        let wire = microcrab_transport::render_ast(&calls[1]).unwrap();
+        let wire = microcrab_generate_transport::render_ast(&calls[1]).unwrap();
         let rendered = serde_json::to_string(&wire).unwrap();
         assert!(
             rendered.contains("<important>\\ntrusted Turn\\n</important>\\n<user>\\nadmit once")
@@ -205,7 +205,7 @@ async fn rendered_notice_larger_than_the_legacy_wire_budget_commits_once() {
     {
         let requests = client.requests.lock().unwrap();
         assert_eq!(requests.len(), 1);
-        let wire = microcrab_transport::render_ast(&requests[0]).unwrap();
+        let wire = microcrab_generate_transport::render_ast(&requests[0]).unwrap();
         let wire = serde_json::to_string(&wire).unwrap();
         assert!(wire.contains(&"&amp;".repeat(ImportantInput::MAX_BYTES)));
         assert!(wire.len() > 16384);

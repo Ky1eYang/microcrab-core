@@ -1,6 +1,6 @@
 //! Explicit route-hosting calls intentionally keep provider attempt metadata only.
 use microcrab_auditor::{AuditBody, Auditor, Moment};
-use microcrab_transport::{Content, ProjectedMedia};
+use microcrab_generate_transport::{Content, ProjectedMedia};
 
 pub(super) fn attempt_content<'a>(
     canonical: &'a Content,

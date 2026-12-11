@@ -662,7 +662,7 @@ impl SessionInner {
         framework: bool,
         submission_operation_id: Option<String>,
         admission_resolver: Option<&dyn crate::InputAdmissionResolver>,
-        user_source: Option<microcrab_transport::UserSource>,
+        user_source: Option<microcrab_generate_transport::UserSource>,
         user_target: Option<bool>,
         carrier_run: Vec<crate::admission::inbox::IdleCarrier>,
         model_admission: Option<&crate::PreparedModelAdmission>,
@@ -1040,7 +1040,7 @@ impl SessionInner {
                     round_preview.update(|state| state.round_id = Some(1));
                     round_preview.refresh_preview(Boundary::RoundStarted)?;
                     request_preview.synchronize_state(&round_preview.model_variables()?)?;
-                    microcrab_transport::render_ast(
+                    microcrab_generate_transport::render_ast(
                         &request_preview
                             .content(round_preview.snapshot().limits.max_output_tokens)?,
                     )?;

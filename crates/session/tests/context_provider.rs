@@ -3,10 +3,10 @@ use microcrab_auditor::{AuditOutcome, AuditRecord, ChannelAuditor as Auditor};
 use microcrab_protocol::Moment;
 use microcrab_protocol::{InputPart, Message, Response, ToolCall, ToolDefinition, Usage};
 use microcrab_session::context::{ContentItem, Context};
-use microcrab_transport::Error;
-use microcrab_transport::StateFrame;
-use microcrab_transport::{Client, render_ast};
-use microcrab_transport::{OpenAiCompatible, OpenAiCompatibleConfig};
+use microcrab_generate_transport::Error;
+use microcrab_generate_transport::StateFrame;
+use microcrab_generate_transport::{Client, render_ast};
+use microcrab_generate_transport::{OpenAiCompatible, OpenAiCompatibleConfig};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
@@ -65,7 +65,7 @@ fn state_epochs_keep_system_and_tools_and_preserve_text() {
     assert_eq!(
         content.items[1],
         ContentItem::User {
-            envelope: Some(microcrab_transport::CarrierEnvelopeVersion::V1),
+            envelope: Some(microcrab_generate_transport::CarrierEnvelopeVersion::V1),
             source: None,
             parts: vec![InputPart::Text {
                 text: "hello\n  world".into()
@@ -119,7 +119,7 @@ fn restored_framework_notice_keeps_source_and_state_first_batch() {
     else {
         panic!("notice user item")
     };
-    *source = Some(microcrab_transport::UserSource::Framework);
+    *source = Some(microcrab_generate_transport::UserSource::Framework);
     *envelope = None;
     let mut restored = Context::from_snapshot(snapshot).unwrap();
     restored.synchronize_state(&json!({"cwd":"b"})).unwrap();
@@ -132,7 +132,7 @@ fn restored_framework_notice_keeps_source_and_state_first_batch() {
     assert!(matches!(
         &content.items[1],
         ContentItem::User {
-            source: Some(microcrab_transport::UserSource::Framework),
+            source: Some(microcrab_generate_transport::UserSource::Framework),
             ..
         }
     ));
@@ -187,7 +187,7 @@ fn retains_large_tool_descriptions_and_system_in_provider_ast() {
     let mut definitions = tools();
     definitions[0].description = "x".repeat(2000);
     let context = Context::new(system.clone(), definitions.clone(), 1).unwrap();
-    let request = microcrab_transport::render_ast(&context.content(10).unwrap()).unwrap();
+    let request = microcrab_generate_transport::render_ast(&context.content(10).unwrap()).unwrap();
     assert_eq!(request.messages[0], Message::System { content: system });
     assert_eq!(request.tools[0].description, definitions[0].description);
 }

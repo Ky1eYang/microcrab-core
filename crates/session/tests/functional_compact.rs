@@ -8,7 +8,7 @@ use microcrab_session::runtime::{
     tool::{AllowTools, Tool, ToolContext},
 };
 use microcrab_session::{Auditor, Client, Error, Limits, Session};
-use microcrab_transport::render_ast;
+use microcrab_generate_transport::render_ast;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::sync::{
@@ -20,14 +20,14 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 struct Script {
-    responses: Mutex<VecDeque<Result<Response, microcrab_transport::Error>>>,
+    responses: Mutex<VecDeque<Result<Response, microcrab_generate_transport::Error>>>,
     seen: Mutex<Vec<Content>>,
     pause: bool,
     entered: Notify,
     release: Notify,
 }
 impl Script {
-    fn new(responses: Vec<Result<Response, microcrab_transport::Error>>, pause: bool) -> Self {
+    fn new(responses: Vec<Result<Response, microcrab_generate_transport::Error>>, pause: bool) -> Self {
         Self {
             responses: Mutex::new(responses.into()),
             seen: Mutex::new(vec![]),
@@ -45,7 +45,7 @@ impl Client for Script {
         _: &dyn Auditor,
         _: &dyn microcrab_auditor::VariableView,
         token: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         let index = {
             let mut seen = self.seen.lock().unwrap();
             seen.push(content.clone());
@@ -54,7 +54,7 @@ impl Client for Script {
         if self.pause && index == 2 {
             self.entered.notify_one();
             tokio::select! {
-                _ = token.cancelled() => return Err(microcrab_transport::Error::Cancelled),
+                _ = token.cancelled() => return Err(microcrab_generate_transport::Error::Cancelled),
                 _ = self.release.notified() => {},
             }
         }
@@ -144,7 +144,7 @@ impl Client for ConcurrentRename {
         auditor: &dyn Auditor,
         variables: &dyn microcrab_auditor::VariableView,
         token: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         use microcrab_auditor::{AuditBody, HookContext, Moment};
         let helper = content.subagent.as_deref() == Some("rename");
         let call = if helper { "rename-call" } else { "main-call" };
@@ -164,7 +164,7 @@ impl Client for ConcurrentRename {
                 },
             )
             .await
-            .map_err(|_| microcrab_transport::Error::Transport)?;
+            .map_err(|_| microcrab_generate_transport::Error::Transport)?;
         if helper {
             let _dropped = ProviderDropped(self.dropped.clone());
             self.helper_views
@@ -173,7 +173,7 @@ impl Client for ConcurrentRename {
                 .push((variables.get("session"), variables.get("marker")));
             self.entered.notify_one();
             tokio::select! {
-                _ = token.cancelled() => return Err(microcrab_transport::Error::Cancelled),
+                _ = token.cancelled() => return Err(microcrab_generate_transport::Error::Cancelled),
                 permit = self.release.acquire() => permit.unwrap().forget(),
             }
             self.helper_views
@@ -181,7 +181,7 @@ impl Client for ConcurrentRename {
                 .unwrap()
                 .push((variables.get("session"), variables.get("marker")));
             if self.fail {
-                return Err(microcrab_transport::Error::Transport);
+                return Err(microcrab_generate_transport::Error::Transport);
             }
         } else if self.block_main {
             // A real transport publishes before returning; keep that witness
@@ -199,7 +199,7 @@ impl Client for ConcurrentRename {
             );
             self.main_entered.notify_one();
             tokio::select! {
-                _ = token.cancelled() => return Err(microcrab_transport::Error::Cancelled),
+                _ = token.cancelled() => return Err(microcrab_generate_transport::Error::Cancelled),
                 permit = self.main_release.acquire() => permit.unwrap().forget(),
             }
         }
@@ -566,7 +566,7 @@ async fn invalid_rename_responses_preserve_context_and_never_dispatch_tools() {
         Ok(answer("line\u{2028}separator")),
         Ok(answer(&"x".repeat(161))),
         Ok(answer(&"x".repeat(1025))),
-        Err(microcrab_transport::Error::Transport),
+        Err(microcrab_generate_transport::Error::Transport),
     ] {
         let client = Arc::new(Script::new(
             vec![Ok(answer("first")), rejected, Ok(answer("next"))],
@@ -601,7 +601,7 @@ async fn rename_caller_drop_and_transport_timeout_cancel_only_the_helper() {
         } else {
             vec![
                 Ok(answer("first")),
-                Err(microcrab_transport::Error::ProviderTimeout),
+                Err(microcrab_generate_transport::Error::ProviderTimeout),
                 Ok(answer("next")),
             ]
         };
@@ -767,7 +767,7 @@ async fn rejected_results_do_not_change_context_variables_or_commit_history() {
     for rejected in [
         Ok(tool),
         Ok(answer(" \n")),
-        Err(microcrab_transport::Error::Transport),
+        Err(microcrab_generate_transport::Error::Transport),
     ] {
         let client = Arc::new(Script::new(
             vec![Ok(answer("first")), rejected, Ok(answer("still usable"))],
@@ -892,7 +892,7 @@ async fn interrupt_and_transport_timeout_leave_functional_context_usable() {
         } else {
             vec![
                 Ok(answer("first")),
-                Err(microcrab_transport::Error::ProviderTimeout),
+                Err(microcrab_generate_transport::Error::ProviderTimeout),
                 Ok(answer("next")),
             ]
         };

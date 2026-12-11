@@ -18,7 +18,7 @@ impl Client for Answer {
         _: &dyn Auditor,
         _: &dyn microcrab_auditor::VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         Ok(Response {
             provider_metadata: None,
             content: "done".into(),
@@ -41,7 +41,7 @@ impl Client for WaitThenAnswer {
         _: &dyn Auditor,
         _: &dyn microcrab_auditor::VariableView,
         cancellation: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         self.seen
             .lock()
             .unwrap()
@@ -49,7 +49,7 @@ impl Client for WaitThenAnswer {
         if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
             self.entered.notify_one();
             cancellation.cancelled().await;
-            return Err(microcrab_transport::Error::Cancelled);
+            return Err(microcrab_generate_transport::Error::Cancelled);
         }
         Ok(Response {
             provider_metadata: None,
@@ -145,7 +145,7 @@ impl Client for DelegateClient {
         _: &dyn Auditor,
         _: &dyn microcrab_auditor::VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         let mut seen = self.seen.lock().unwrap();
         seen.push(content.clone());
         Ok(Response {
@@ -385,7 +385,7 @@ impl Client for DeadlineDelegateClient {
         _: &dyn Auditor,
         _: &dyn microcrab_session::VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         let first = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
         if content.items.iter().any(|item| {
             let microcrab_session::context::ContentItem::Tool { content, .. } = item else {

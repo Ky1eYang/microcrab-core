@@ -24,7 +24,7 @@ impl Client for Script {
         _: &dyn Auditor,
         _: &dyn microcrab_auditor::VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         self.seen.lock().unwrap().push(content.clone());
         Ok(self.responses.lock().unwrap().remove(0))
     }
@@ -146,7 +146,7 @@ async fn hook_injection_is_visible_in_each_round_without_repeating_snapshot() {
             .filter(|item| {
                 matches!(
                     item,
-                    ContentItem::State(microcrab_transport::StateFrame::StatePatch { .. })
+                    ContentItem::State(microcrab_generate_transport::StateFrame::StatePatch { .. })
                 )
             })
             .count();
@@ -157,7 +157,7 @@ async fn hook_injection_is_visible_in_each_round_without_repeating_snapshot() {
                 .iter()
                 .filter(|item| matches!(
                     item,
-                    ContentItem::State(microcrab_transport::StateFrame::StateSnapshot { .. })
+                    ContentItem::State(microcrab_generate_transport::StateFrame::StateSnapshot { .. })
                 ))
                 .count(),
             1

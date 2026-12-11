@@ -72,12 +72,12 @@ impl Client for Model {
         _: &dyn Auditor,
         _: &dyn VariableView,
         cancel: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         self.requests.lock().unwrap().push(content.clone());
         if content.subagent.as_deref() == Some("action_review") {
             if self.pause {
                 self.entered.notify_one();
-                tokio::select! { _=cancel.cancelled()=>return Err(microcrab_transport::Error::Cancelled),_=self.release.notified()=>{} }
+                tokio::select! { _=cancel.cancelled()=>return Err(microcrab_generate_transport::Error::Cancelled),_=self.release.notified()=>{} }
             }
             return Ok(response(&self.review));
         }
@@ -320,7 +320,7 @@ async fn conditional_review_runs_only_after_failed_predicates_with_ask_fallback(
             assert!(review.system.contains(
                 "<untrusted_user_input>\nrun conditional operation\n</untrusted_user_input>"
             ));
-            let rendered = microcrab_transport::render_ast(review).unwrap();
+            let rendered = microcrab_generate_transport::render_ast(review).unwrap();
             assert_eq!(rendered.messages.len(), 2);
             assert!(
                 matches!(&rendered.messages[1], microcrab_protocol::Message::User { parts } if parts.as_slice() == [microcrab_protocol::InputPart::Text { text: text.clone() }])

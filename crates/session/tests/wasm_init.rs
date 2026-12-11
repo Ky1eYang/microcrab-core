@@ -35,7 +35,7 @@ impl Client for Model {
         _: &dyn Auditor,
         _: &dyn microcrab_auditor::VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         for item in &content.items {
             if let ContentItem::Tool { call_id, content, .. } = item
                 && call_id.starts_with(&format!("{}-", self.prefix))

@@ -859,7 +859,7 @@ async fn owned_resource_cleanup_failure_is_reported_without_skipping_other_resou
 #[tokio::test]
 async fn current_state_removes_each_released_buffer_then_final_key_and_replays_exactly() {
     use microcrab_session::context::ContentItem;
-    use microcrab_transport::{StateFrame, apply_state_patch};
+    use microcrab_generate_transport::{StateFrame, apply_state_patch};
     let root = tempfile::tempdir().unwrap();
     let f = fixture(
         &root,

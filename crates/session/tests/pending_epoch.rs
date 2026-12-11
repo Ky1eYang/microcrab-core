@@ -4,7 +4,7 @@ use microcrab_protocol::{ImageSource, InputPart, Response};
 use microcrab_session::context::{Content, ContentItem, Context};
 use microcrab_session::runtime::{Runtime, tool::DenyAll};
 use microcrab_session::{Auditor, Client, Error, Limits, Session, SessionInput};
-use microcrab_transport::StateFrame;
+use microcrab_generate_transport::StateFrame;
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
@@ -19,7 +19,7 @@ impl Client for Capture {
         _: &dyn Auditor,
         _: &dyn microcrab_auditor::VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         self.0.lock().unwrap().push(content.clone());
         Ok(Response {
             provider_metadata: None,
@@ -193,7 +193,7 @@ async fn invalid_variable_change_leaves_pending_epoch_and_large_valid_change_mat
         assert_eq!(requests.len(), 1);
         for item in &requests[0].items {
             if let ContentItem::State(frame) = item {
-                microcrab_transport::apply_state_patch(&mut model_state, frame).unwrap();
+                microcrab_generate_transport::apply_state_patch(&mut model_state, frame).unwrap();
             }
         }
     }

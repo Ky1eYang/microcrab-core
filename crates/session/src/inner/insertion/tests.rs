@@ -40,7 +40,7 @@ impl Client for Notices {
         _: &dyn Auditor,
         _: &dyn microcrab_auditor::VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         let first = {
             let mut seen = self.seen.lock().unwrap();
             seen.push(content.clone());
@@ -218,7 +218,7 @@ async fn idle_wake_is_a_typed_framework_turn_and_retired_notices_only_forward() 
         assert!(seen[1].items.iter().any(|item| matches!(
             item,
             ContentItem::User {
-                source: Some(microcrab_transport::UserSource::Framework),
+                source: Some(microcrab_generate_transport::UserSource::Framework),
                 ..
             }
         )));
@@ -286,7 +286,7 @@ impl Client for BackgroundModel {
         _: &dyn Auditor,
         _: &dyn microcrab_auditor::VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         let mut seen = self.0.lock().unwrap();
         seen.push(content.clone());
         Ok(Response {
@@ -348,7 +348,7 @@ async fn delivered_buffer_terminal_wakes_after_idle_metadata_downgrade() {
             .any(|item| matches!(
                 item,
                 ContentItem::User {
-                    source: Some(microcrab_transport::UserSource::Framework),
+                    source: Some(microcrab_generate_transport::UserSource::Framework),
                     ..
                 }
             ))
@@ -404,7 +404,7 @@ async fn queue_sourced_submission_preserves_external_source_without_opening_dial
             _: &dyn Auditor,
             _: &dyn microcrab_auditor::VariableView,
             _: CancellationToken,
-        ) -> Result<Response, microcrab_transport::Error> {
+        ) -> Result<Response, microcrab_generate_transport::Error> {
             self.0.lock().unwrap().push(content.clone());
             Ok(Response {
                 provider_metadata: None,
@@ -426,7 +426,7 @@ async fn queue_sourced_submission_preserves_external_source_without_opening_dial
         .queue_sourced_submission(
             "reply from core-comux".into(),
             "op-tw-1".into(),
-            microcrab_transport::UserSource::External {
+            microcrab_generate_transport::UserSource::External {
                 identity: "teamwork_core-comux".into(),
             },
             true,
@@ -445,7 +445,7 @@ async fn queue_sourced_submission_preserves_external_source_without_opening_dial
         assert!(first.items.iter().any(|item| matches!(
             item,
             ContentItem::User {
-                source: Some(microcrab_transport::UserSource::External { identity }),
+                source: Some(microcrab_generate_transport::UserSource::External { identity }),
                 ..
             } if identity == "teamwork_core-comux"
         )));

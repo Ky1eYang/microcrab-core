@@ -1197,7 +1197,7 @@ fn local_time_formats_rfc3339_offsets_and_failure_preserves_unix_millis() {
 #[test]
 fn context_usage_is_reserved_projects_top_level_and_emits_clean_state_patches() {
     use crate::context::{Context, ContextUsageProjection};
-    use microcrab_transport::StateFrame;
+    use microcrab_generate_transport::StateFrame;
 
     assert!(crate::admission::variables::is_reserved_key("context_usage"));
     let state = State::new(Limits::default());

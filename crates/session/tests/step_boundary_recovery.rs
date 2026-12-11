@@ -3,7 +3,7 @@ use microcrab_protocol::{Response, Usage};
 use microcrab_session::context::Content;
 use microcrab_session::runtime::{Runtime, journal::MemoryJournal, tool::DenyAll};
 use microcrab_session::{Auditor, Client, Error, Session};
-use microcrab_transport::{DegenerateLoopFacts, ProviderError};
+use microcrab_generate_transport::{DegenerateLoopFacts, ProviderError};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicUsize, Ordering},
@@ -24,14 +24,14 @@ impl Client for ResampleClient {
         _: &dyn Auditor,
         _: &dyn microcrab_auditor::VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         let index = self.calls.fetch_add(1, Ordering::SeqCst);
         self.seen
             .lock()
             .unwrap()
             .push((content.epoch, serde_json::to_value(content).unwrap()));
         if index < self.fail_times {
-            return Err(microcrab_transport::Error::Provider(
+            return Err(microcrab_generate_transport::Error::Provider(
                 ProviderError::degenerate_loop(DegenerateLoopFacts {
                     channel: "reasoning",
                     pattern_bytes: 48,

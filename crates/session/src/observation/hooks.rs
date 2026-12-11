@@ -142,7 +142,7 @@ impl Auditor for BoundAuditor {
             .map_err(|_| AuditorError("hook completion deadline".into()))??;
             if moment == Moment::RequestPrepared {
                 if let Some(replacement) = &injection.request_body {
-                    microcrab_transport::validate_request_rewrite(
+                    microcrab_generate_transport::validate_request_rewrite(
                         authored.ok_or_else(|| AuditorError("missing authored request".into()))?,
                         replacement,
                     )

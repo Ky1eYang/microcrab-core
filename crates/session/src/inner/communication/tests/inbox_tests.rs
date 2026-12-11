@@ -2,7 +2,7 @@ use super::*;
 use crate::runtime::journal::{Journal, MemoryJournal};
 use crate::state::communication::inbox::{DeliveryStatus, ExternalCredentialIncarnation};
 use crate::state::communication::{ExternalSpeaker, SessionInteraction};
-use microcrab_transport::UserSource;
+use microcrab_generate_transport::UserSource;
 
 #[tokio::test]
 async fn accepted_receipt_survives_restart_deduplicates_and_keeps_revoked_witness() {
