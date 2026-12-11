@@ -18,19 +18,21 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.94.0
         with:
           components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       - name: Fetch locked workspace dependencies
         run: cargo fetch --locked
       - name: Check formatting (new crates) and Session ownership
         run: |
-          cargo fmt -p microcrab -p microcrab-decision-transport -- --check
+          cargo fmt -p microcrab -p microcrab-decision-transport -p microcrab-agent-sdk -- --check
           cargo xtask check-session
-      - name: Verify examples & docs (no broken intra-doc links)
+      - name: Verify examples, wasm32 SDK target & docs (no broken intra-doc links)
         env:
           RUSTDOCFLAGS: "-D warnings"
         run: |
           cargo check -p microcrab --examples --all-features --locked --offline
-          cargo doc -p microcrab --no-deps --all-features --locked --offline
+          cargo check -p microcrab-agent-sdk --target wasm32-unknown-unknown --locked --offline
+          cargo doc -p microcrab -p microcrab-agent-sdk --no-deps --all-features --locked --offline
 
   cross-platform-features:
     name: Features & Tests (${{ matrix.os }})
@@ -62,5 +64,6 @@ jobs:
       - name: Check core library suites (--all-features)
         run: |
           cargo test -p microcrab-transport-common -p microcrab-generate-transport -p microcrab-decision-transport --all-features --locked --offline -- --test-threads=1
+          cargo test -p microcrab-agent-sdk --locked --offline -- --test-threads=1
           cargo test -p microcrab-session --lib --all-features --locked --offline -- --test-threads=1
           cargo test -p microcrab-creator --all-features --locked --offline -- --test-threads=1

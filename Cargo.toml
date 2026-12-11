@@ -16,11 +16,13 @@ members = [
     "crates/host/native",
     "crates/agent/wit",
     "crates/agent/types",
+    "crates/agent/sdk",
     "crates/agent/universal",
 ]
+exclude = ["crates/agent/sdk/examples/hello-guest"]
 
 [workspace.package]
-version = "0.6.2"
+version = "0.6.4"
 edition = "2024"
 rust-version = "1.94.0"
 license = "MIT"
@@ -55,18 +57,18 @@ jsonschema = { version = "0.33", default-features = false }
 libc = "0.2"
 windows-sys = "0.61"
 wasmtime = { version = "47.0.3", default-features = false, features = ["std", "runtime", "cranelift", "component-model", "async", "component-model-async"] }
-microcrab-protocol = { version = "0.6.2", path = "crates/shared/protocol" }
-microcrab-permission = { version = "0.6.2", path = "crates/shared/permission" }
-microcrab-auditor = { version = "0.6.2", path = "crates/auditor" }
-microcrab-transport-common = { version = "0.6.2", path = "crates/transport/common" }
-microcrab-generate-transport = { version = "0.6.2", path = "crates/transport/generate" }
-microcrab-decision-transport = { version = "0.6.2", path = "crates/transport/decision" }
-microcrab-host-api = { version = "0.6.2", path = "crates/host/api" }
-microcrab-host-native = { version = "0.6.2", path = "crates/host/native" }
-microcrab-agent-wit = { version = "0.6.2", path = "crates/agent/wit" }
-microcrab-agent-types = { version = "0.6.2", path = "crates/agent/types" }
-microcrab-session = { version = "0.6.2", path = "crates/session", default-features = false }
-microcrab-storage = { version = "0.6.2", path = "crates/storage", default-features = false }
-microcrab-creator = { version = "0.6.2", path = "crates/creator", default-features = false }
+microcrab-protocol = { version = "0.6.4", path = "crates/shared/protocol" }
+microcrab-permission = { version = "0.6.4", path = "crates/shared/permission" }
+microcrab-auditor = { version = "0.6.4", path = "crates/auditor" }
+microcrab-transport-common = { version = "0.6.4", path = "crates/transport/common" }
+microcrab-generate-transport = { version = "0.6.4", path = "crates/transport/generate" }
+microcrab-decision-transport = { version = "0.6.4", path = "crates/transport/decision" }
+microcrab-host-api = { version = "0.6.4", path = "crates/host/api" }
+microcrab-host-native = { version = "0.6.4", path = "crates/host/native" }
+microcrab-agent-wit = { version = "0.6.4", path = "crates/agent/wit" }
+microcrab-agent-types = { version = "0.6.4", path = "crates/agent/types" }
+microcrab-session = { version = "0.6.4", path = "crates/session", default-features = false }
+microcrab-storage = { version = "0.6.4", path = "crates/storage", default-features = false }
+microcrab-creator = { version = "0.6.4", path = "crates/creator", default-features = false }
 tera = { version = "2.4.0", default-features = false, features = ["preserve_order"] }
 rhai = { version = "1.27.0", features = ["sync", "serde", "internals"] }

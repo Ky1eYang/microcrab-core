@@ -1,0 +1,13 @@
+[package]
+name = "hello-guest"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# In-repo starter points at the workspace crate; external projects use `microcrab-agent-sdk = "0.6.4"`.
+microcrab-agent-sdk = { path = "../.." }
+serde = { version = "1", features = ["derive"] }

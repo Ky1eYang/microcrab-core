@@ -1,0 +1,104 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/Ky1eYang/microcrab-core/main/docs/agent-release-manifest.schema.json",
+  "title": "MicroCrab Agent WASM Release Manifest",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "release_version",
+    "published_at_utc",
+    "source_repository",
+    "source_commit",
+    "core_commit",
+    "wit_compatibility",
+    "artifacts"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "release_version": {
+      "type": "string",
+      "minLength": 1
+    },
+    "published_at_utc": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+    },
+    "source_repository": {
+      "type": "string",
+      "format": "uri",
+      "minLength": 1
+    },
+    "source_commit": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "core_commit": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "wit_compatibility": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["agent", "host", "session"],
+      "properties": {
+        "agent": { "type": "string", "minLength": 1 },
+        "host": { "type": "string", "minLength": 1 },
+        "session": { "type": "string", "minLength": 1 },
+        "framed_invoke": { "type": "string", "minLength": 1 },
+        "tool_content": { "type": "string", "minLength": 1 },
+        "lifecycle": { "type": "string", "minLength": 1 }
+      }
+    },
+    "artifacts": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "filename",
+          "sha256",
+          "size_bytes",
+          "abi_version",
+          "declared_imports",
+          "capabilities"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9-]*$"
+          },
+          "filename": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9._-]+\\.wasm$"
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "size_bytes": {
+            "type": "integer",
+            "minimum": 8
+          },
+          "abi_version": {
+            "type": "string",
+            "minLength": 1
+          },
+          "declared_imports": {
+            "type": "array",
+            "items": { "type": "string", "minLength": 1 }
+          },
+          "capabilities": {
+            "type": "array",
+            "items": { "type": "string", "minLength": 1 }
+          }
+        }
+      }
+    }
+  }
+}
