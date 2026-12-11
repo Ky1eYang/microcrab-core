@@ -84,6 +84,7 @@ fn reviewer_proposal_requires_allow_tool_and_original_arguments_match() {
         tool: "read".into(),
         arguments: json!({"path":"src/main.rs"}),
         revision: 1,
+        confirmation: None,
     };
     let grant = FutureGrant {
         args: vec![ArgumentPredicate {

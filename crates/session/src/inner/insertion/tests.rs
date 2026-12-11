@@ -391,3 +391,66 @@ async fn retirement_keeps_pending_writer_and_quiescence_waits_for_its_terminal()
     );
     session.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn queue_sourced_submission_preserves_external_source_without_opening_dialogue() {
+    #[derive(Default)]
+    struct EchoModel(Mutex<Vec<Content>>);
+    #[async_trait::async_trait]
+    impl Client for EchoModel {
+        async fn complete(
+            &self,
+            content: &Content,
+            _: &dyn Auditor,
+            _: &dyn microcrab_auditor::VariableView,
+            _: CancellationToken,
+        ) -> Result<Response, microcrab_transport::Error> {
+            self.0.lock().unwrap().push(content.clone());
+            Ok(Response {
+                provider_metadata: None,
+                content: "reply".into(),
+                tool_calls: vec![],
+                usage: Usage::default(),
+            })
+        }
+    }
+
+    let model = Arc::new(EchoModel::default());
+    let runtime = Runtime::new(vec![], Arc::new(DenyAll)).unwrap();
+    let session = Session::builder_arc(model.clone(), runtime)
+        .session_id("orch")
+        .build()
+        .unwrap();
+    let mut turns = session.subscribe_turns();
+    session
+        .queue_sourced_submission(
+            "reply from core-comux".into(),
+            "op-tw-1".into(),
+            microcrab_transport::UserSource::External {
+                identity: "teamwork_core-comux".into(),
+            },
+            true,
+        )
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), turns.recv())
+        .await
+        .expect("sourced submission wakes idle session")
+        .expect("turn outcome arrives");
+    let follow_up = session.submit("human follow-up").await.unwrap();
+    assert_eq!(follow_up.rounds, 1);
+    {
+        let contents = model.0.lock().unwrap();
+        assert!(contents.len() >= 2);
+        let first = &contents[0];
+        assert!(first.items.iter().any(|item| matches!(
+            item,
+            ContentItem::User {
+                source: Some(microcrab_transport::UserSource::External { identity }),
+                ..
+            } if identity == "teamwork_core-comux"
+        )));
+    }
+    let state_view = session.state_handle().view().unwrap();
+    assert!(state_view.get("active_external_dialogues").is_none());
+    session.close().await.unwrap();
+}

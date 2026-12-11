@@ -1,6 +1,6 @@
 //! A small, embeddable, session-owned agent runtime.
 //! Context is materialized into a provider-neutral AST before transport.
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 pub mod admission;
 mod boundary;
 pub mod budget;
@@ -31,7 +31,7 @@ pub use microcrab_auditor::{
 };
 pub use microcrab_protocol as protocol;
 pub use microcrab_protocol::{ImageSource, InputPart, SessionInput, VariablesChange};
-pub use microcrab_transport::{Client, ImportantInput, ModelEvent};
+pub use microcrab_transport::{Client, ImportantInput, ModelEvent, UserSource};
 pub use observation::activity::{
     CompletedTurn, InboxFailure, InboxFailureKind, RoundLimitStop, SessionActivity,
 };
@@ -48,7 +48,11 @@ pub use state::{
     VariableWitness,
 };
 
-pub use microcrab_agent_types::{AgentInfo, AgentMode, AgentRole, HostInfo, OsFamily};
+pub use context::system::{PromptProvenance, PromptTemplateSource};
+pub use microcrab_agent_types::{
+    AgentInfo, AgentMode, AgentPromptOverrides, AgentRole, CompactTrigger, EpochReason, HostInfo,
+    LifecycleEventKind, OsFamily,
+};
 pub use runtime::execution;
 pub use runtime::journal::{Journal, NavigationBoundary, Recover, RoundContinuation};
 pub use runtime::tool::delegate::DelegateExecutor;

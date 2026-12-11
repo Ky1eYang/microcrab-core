@@ -33,6 +33,7 @@ pub struct TravelPlan {
 }
 
 /// Outcome returned by `Session::recover_with_travel`.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum TravelOutcome {
@@ -121,7 +122,7 @@ impl SessionInner {
                     .execute_travel_locked(&plan, tools.as_deref(), &token)
                     .await?;
                 match outcome {
-                    TravelStepPlanResult::SkipCommit(outcome) => Ok(outcome),
+                    TravelStepPlanResult::SkipCommit(outcome) => Ok(*outcome),
                     TravelStepPlanResult::ReadyToCommit { pending_clear } => {
                         inner
                             .apply_recovery_locked(plan.recover, inputs, tools)
@@ -149,8 +150,24 @@ impl SessionInner {
 
 #[cfg(feature = "wasm")]
 enum TravelStepPlanResult {
-    SkipCommit(TravelOutcome),
+    SkipCommit(Box<TravelOutcome>),
     ReadyToCommit { pending_clear: bool },
+}
+
+#[cfg(feature = "wasm")]
+impl TravelStepPlanResult {
+    fn skip(outcome: TravelOutcome) -> Self {
+        Self::SkipCommit(Box::new(outcome))
+    }
+}
+
+#[cfg(feature = "wasm")]
+struct TravelStepEnv<'a> {
+    owner: &'a Arc<MutationOwner>,
+    host: &'a Arc<dyn Host>,
+    host_authority: &'a str,
+    direction: MutationDirection,
+    cancel: &'a CancellationToken,
 }
 
 #[cfg(feature = "wasm")]
@@ -252,33 +269,29 @@ impl SessionInner {
 
     async fn run_travel_step(
         &self,
-        owner: &Arc<MutationOwner>,
-        host: &Arc<dyn Host>,
-        host_authority: &str,
+        env: &TravelStepEnv<'_>,
         lifecycle: &AgentLifecycle,
-        direction: MutationDirection,
         record: &AgentMutationRecord,
         base_state: BTreeMap<String, Option<String>>,
         base_state_ref: Option<EvidenceRef>,
-        cancel: &CancellationToken,
     ) -> Result<StepResult, Error> {
         let allowed_paths: BTreeSet<String> = record.affected_paths.iter().cloned().collect();
         let allowed_evidence: BTreeSet<String> =
             record.evidence.iter().map(|e| e.sha256.clone()).collect();
         let scope = MutationScope::for_travel(
-            owner.clone(),
-            host.clone(),
+            env.owner.clone(),
+            env.host.clone(),
             record.invocation.clone(),
             record.component.clone(),
-            host_authority.to_owned(),
-            direction,
+            env.host_authority.to_owned(),
+            env.direction,
             allowed_paths,
             allowed_evidence,
             base_state,
             base_state_ref,
         );
         let request = TravelRequest {
-            direction: direction.into(),
+            direction: env.direction.into(),
             invocation: TravelInvocation {
                 epoch_id: record.invocation.epoch_id,
                 turn_id: record.invocation.turn_id,
@@ -300,7 +313,7 @@ impl SessionInner {
                 .collect(),
         };
         let (expected_before, expected_after, expected_batch_before, expected_batch_after) =
-            match direction {
+            match env.direction {
                 MutationDirection::Undo => (
                     &record.after_sha256,
                     &record.before_sha256,
@@ -315,7 +328,7 @@ impl SessionInner {
                 ),
             };
         let step = lifecycle
-            .travel_mutation(&self.state, scope.clone(), request, cancel.child_token())
+            .travel_mutation(&self.state, scope.clone(), request, env.cancel.child_token())
             .await;
         match step {
             Err(err) => {
@@ -417,7 +430,7 @@ impl SessionInner {
                     pending_clear: false,
                 })
             } else {
-                Ok(TravelStepPlanResult::SkipCommit(rejected(
+                Ok(TravelStepPlanResult::skip(rejected(
                     "Session mutation owner is unavailable for file travel",
                 )))
             };
@@ -428,7 +441,7 @@ impl SessionInner {
                     pending_clear: false,
                 })
             } else {
-                Ok(TravelStepPlanResult::SkipCommit(rejected(
+                Ok(TravelStepPlanResult::skip(rejected(
                     "Session Journal does not support file mutation travel",
                 )))
             };
@@ -465,24 +478,24 @@ impl SessionInner {
                     {
                         already_staged_target_state = true;
                     } else {
-                        return Ok(TravelStepPlanResult::SkipCommit(rejected(
+                        return Ok(TravelStepPlanResult::skip(rejected(
                             "a prior history travel commit ended ambiguously; workspace files do not match expected endpoint",
                         )));
                     }
                 } else {
-                    return Ok(TravelStepPlanResult::SkipCommit(rejected(
+                    return Ok(TravelStepPlanResult::skip(rejected(
                         "a prior history travel commit has unresolved state",
                     )));
                 }
             }
             if let Some(failure) = &guard.ledger().travel_failure {
-                return Ok(TravelStepPlanResult::SkipCommit(rejected(format!(
+                return Ok(TravelStepPlanResult::skip(rejected(format!(
                     "history travel is locked after an unverified failure ({}: {})",
                     failure.failure_code, failure.failure_message
                 ))));
             }
             if plan.crosses_barrier {
-                return Ok(TravelStepPlanResult::SkipCommit(rejected(
+                return Ok(TravelStepPlanResult::skip(rejected(
                     "history travel cannot cross an unverified file mutation barrier",
                 )));
             }
@@ -510,7 +523,7 @@ impl SessionInner {
                     guard.ledger_mut().in_flight = None;
                     guard.commit().await?;
                 } else {
-                    return Ok(TravelStepPlanResult::SkipCommit(rejected(
+                    return Ok(TravelStepPlanResult::skip(rejected(
                         "an interrupted file mutation has unresolved effects on disk",
                     )));
                 }
@@ -534,24 +547,24 @@ impl SessionInner {
 
         // 2. Zero-write pre-effect checks.
         let Some(seed) = seed else {
-            return Ok(TravelStepPlanResult::SkipCommit(rejected(
+            return Ok(TravelStepPlanResult::skip(rejected(
                 "mutation seed is missing from durable Session ledger",
             )));
         };
         if let Some(state_seed) = self.state().agent_seed
             && state_seed != seed
         {
-            return Ok(TravelStepPlanResult::SkipCommit(rejected(
+            return Ok(TravelStepPlanResult::skip(rejected(
                 "Session state mutation seed does not match durable ledger seed",
             )));
         }
         let Some(host) = self.host.clone() else {
-            return Ok(TravelStepPlanResult::SkipCommit(rejected(
+            return Ok(TravelStepPlanResult::skip(rejected(
                 "Host workspace is detached",
             )));
         };
         let Some(host_authority) = host.file_version_authority() else {
-            return Ok(TravelStepPlanResult::SkipCommit(rejected(
+            return Ok(TravelStepPlanResult::skip(rejected(
                 "current Host workspace does not authenticate file versions",
             )));
         };
@@ -559,7 +572,7 @@ impl SessionInner {
         let mut step_lifecycles = Vec::with_capacity(plan.mutations.len());
         for (idx, record) in plan.mutations.iter().enumerate() {
             if record.host_authority != host_authority {
-                return Ok(TravelStepPlanResult::SkipCommit(rejected(
+                return Ok(TravelStepPlanResult::skip(rejected(
                     "file mutations belong to a different Host workspace authority",
                 )));
             }
@@ -568,7 +581,7 @@ impl SessionInner {
                 .find(|lc| lc.component() == record.component && lc.supports_mutation_travel())
                 .cloned()
             else {
-                return Ok(TravelStepPlanResult::SkipCommit(rejected(
+                return Ok(TravelStepPlanResult::skip(rejected(
                     "pinned Agent component does not support mutation travel",
                 )));
             };
@@ -577,12 +590,12 @@ impl SessionInner {
                 .verify_evidence(owner.session(), &record.evidence)
                 .await
             {
-                return Ok(TravelStepPlanResult::SkipCommit(rejected(format!(
+                return Ok(TravelStepPlanResult::skip(rejected(format!(
                     "mutation evidence verification failed: {err}"
                 ))));
             }
             if idx > 0 && plan.mutations[idx - 1].after_sha256 != record.before_sha256 {
-                return Ok(TravelStepPlanResult::SkipCommit(rejected(
+                return Ok(TravelStepPlanResult::skip(rejected(
                     "recorded mutation chain hash continuity check failed",
                 )));
             }
@@ -595,14 +608,14 @@ impl SessionInner {
                 .mutations
                 .iter()
                 .cloned()
-                .zip(step_lifecycles.into_iter())
+                .zip(step_lifecycles)
                 .rev()
                 .collect(),
             MutationDirection::Redo => plan
                 .mutations
                 .iter()
                 .cloned()
-                .zip(step_lifecycles.into_iter())
+                .zip(step_lifecycles)
                 .collect(),
         };
 
@@ -615,19 +628,22 @@ impl SessionInner {
             .read_controlled_state(current_state_ref.as_ref())
             .await?;
         let mut committed: Vec<(AgentMutationRecord, AgentLifecycle)> = Vec::new();
+        let forward_env = TravelStepEnv {
+            owner: &owner,
+            host: &host,
+            host_authority: &host_authority,
+            direction: plan.direction,
+            cancel,
+        };
 
         for (step_index, (record, lifecycle)) in ordered.iter().enumerate() {
             match self
                 .run_travel_step(
-                    &owner,
-                    &host,
-                    &host_authority,
+                    &forward_env,
                     lifecycle,
-                    plan.direction,
                     record,
                     current_state.clone(),
                     current_state_ref.clone(),
-                    cancel,
                 )
                 .await?
             {
@@ -663,7 +679,7 @@ impl SessionInner {
                             guard.ledger_mut().in_flight = None;
                             guard.commit().await?;
                         }
-                        return Ok(TravelStepPlanResult::SkipCommit(rejected(message)));
+                        return Ok(TravelStepPlanResult::SkipCommit(Box::new(rejected(message))));
                     }
 
                     // Compensation phase.
@@ -678,19 +694,22 @@ impl SessionInner {
                         committed.push((record.clone(), lifecycle.clone()));
                     }
                     if compensation_ok {
+                        let comp_env = TravelStepEnv {
+                            owner: &owner,
+                            host: &host,
+                            host_authority: &host_authority,
+                            direction: comp_dir,
+                            cancel,
+                        };
                         let mut final_restored_digest = None;
                         for (comp_record, comp_lifecycle) in committed.iter().rev() {
                             match self
                                 .run_travel_step(
-                                    &owner,
-                                    &host,
-                                    &host_authority,
+                                    &comp_env,
                                     comp_lifecycle,
-                                    comp_dir,
                                     comp_record,
                                     current_state.clone(),
                                     current_state_ref.clone(),
-                                    cancel,
                                 )
                                 .await?
                             {
@@ -724,7 +743,7 @@ impl SessionInner {
                             ledger.controlled_state_ref = initial_state_ref;
                             ledger.in_flight = None;
                             guard.commit().await?;
-                            return Ok(TravelStepPlanResult::SkipCommit(
+                            return Ok(TravelStepPlanResult::skip(
                                 TravelOutcome::RejectedCompensated { reason: message },
                             ));
                         }
@@ -763,7 +782,7 @@ impl SessionInner {
                         ledger.travel_failure = Some(failure_record.clone());
                         guard.commit().await?;
                     }
-                    return Ok(TravelStepPlanResult::SkipCommit(
+                    return Ok(TravelStepPlanResult::skip(
                         TravelOutcome::FailedUnverified(failure_record),
                     ));
                 }

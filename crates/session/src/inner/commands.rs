@@ -158,12 +158,11 @@ impl SessionInner {
             } else {
                 Boundary::SessionCreated
             },
-            None,
             token,
         )
         .await?;
         if !restored {
-            self.boundary(Boundary::EpochStarted, None, token).await?;
+            self.boundary(Boundary::EpochStarted, token).await?;
         }
         let context = self
             .context
@@ -187,6 +186,16 @@ impl SessionInner {
             if status.is_ok() {
                 #[cfg(feature = "wasm")]
                 self.state.wasm_instances().permit_initialized_session();
+                self.dispatch_lifecycle_event(
+                    crate::inner::lifecycle::LifecycleEvent::OnSessionRestored(
+                        crate::inner::lifecycle::SessionRestoredEvent {
+                            epoch_id: self.state().epoch_id,
+                        },
+                    ),
+                    token,
+                    None,
+                )
+                .await?;
                 return Ok(());
             }
             if !retry {
@@ -194,6 +203,19 @@ impl SessionInner {
             }
         }
         self.ensure_agent_ready_impl(token, retry).await?;
+        self.dispatch_pending_mode_changed(token).await?;
+        if restored {
+            self.dispatch_lifecycle_event(
+                crate::inner::lifecycle::LifecycleEvent::OnSessionRestored(
+                    crate::inner::lifecycle::SessionRestoredEvent {
+                        epoch_id: self.state().epoch_id,
+                    },
+                ),
+                token,
+                None,
+            )
+            .await?;
+        }
         if !restored && self.kind != crate::SessionKind::OneShot {
             let context = self
                 .context
@@ -358,6 +380,7 @@ impl SessionInner {
                     tool: String::new(),
                     arguments: serde_json::json!({"component":lifecycle.component(),"imports":lifecycle.import_scope(),"trust":"Approval trusts this component to use its linked Host imports during this initialization attempt."}),
                     revision: snapshot.revision,
+                    confirmation: None,
                 };
                 let issuer =
                     context.initialization_review_issuer(self.state().limits.max_output_tokens)?;
@@ -638,6 +661,7 @@ impl SessionInner {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        self.sync_context_usage(&current)?;
         self.persist(&current, None).await?;
         transition.armed = false;
         Ok(())
@@ -669,14 +693,8 @@ impl SessionInner {
                 {
                     completion.sender.subscribe()
                 } else {
-                    if self.is_main {
-                        self.processes.seal();
-                    } else {
-                        self.processes
-                            .seal_session(self.state.processes().session_id());
-                    }
+                    self.closing.store(true, Ordering::SeqCst);
                     self.navigation.task_persistence_cancel.cancel();
-                    self.closed.store(true, Ordering::SeqCst);
                     self.permission_controller().close_interactions();
                     self.interrupt_with_reason(crate::InterruptReason::SessionClosed);
                     let (sender, receiver) = tokio::sync::watch::channel(None);
@@ -694,6 +712,41 @@ impl SessionInner {
                             )
                             .await;
                             let _operation = inner.operation.lock().await;
+                            if !retry {
+                                let close_epoch_id = inner.state().epoch_id;
+                                let close_timeout = inner.state().limits.lifecycle_timeout_ms;
+                                if let Err(error) = tokio::time::timeout(
+                                    std::time::Duration::from_millis(close_timeout),
+                                    inner.dispatch_lifecycle_event(
+                                        crate::inner::lifecycle::LifecycleEvent::BeforeSessionClose(
+                                            crate::inner::lifecycle::SessionCloseEvent {
+                                                epoch_id: close_epoch_id,
+                                            },
+                                        ),
+                                        &CancellationToken::new(),
+                                        Some(close_timeout),
+                                    ),
+                                )
+                                .await
+                                .unwrap_or_else(|_| {
+                                    Err(Error::lifecycle(
+                                        "before-session-close lifecycle hook timed out",
+                                    ))
+                                }) {
+                                    tracing::warn!(
+                                        reason = %error.diagnostic_reason(),
+                                        "before-session-close lifecycle hook failed; continuing Session close"
+                                    );
+                                }
+                            }
+                            if inner.is_main {
+                                inner.processes.seal();
+                            } else {
+                                inner
+                                    .processes
+                                    .seal_session(inner.state.processes().session_id());
+                            }
+                            inner.closed.store(true, Ordering::SeqCst);
                             let children = inner.close_owned_children().await;
                             let tasks = inner.state.executions().close().await;
                             let processes = if inner.is_main {
@@ -730,7 +783,6 @@ impl SessionInner {
                             let boundary = inner
                                 .boundary(
                                     Boundary::SessionTerminated,
-                                    None,
                                     &CancellationToken::new(),
                                 )
                                 .await;

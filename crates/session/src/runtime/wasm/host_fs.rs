@@ -1383,9 +1383,9 @@ mod tests {
     fn host_fs_adapter_executes_writable_lifecycle_over_local_host() {
         let dir = tempfile::tempdir().unwrap();
         let host = Arc::new(
-            microcrab_host_local::LocalHost::new_filesystem(
+            microcrab_host_native::NativeHost::new_filesystem(
                 dir.path(),
-                microcrab_host_local::ResourceLimits::default(),
+                microcrab_host_native::ResourceLimits::default(),
             )
             .unwrap(),
         );
@@ -1444,9 +1444,9 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let host = Arc::new(
-            microcrab_host_local::LocalHost::new_filesystem(
+            microcrab_host_native::NativeHost::new_filesystem(
                 dir.path(),
-                microcrab_host_local::ResourceLimits::default(),
+                microcrab_host_native::ResourceLimits::default(),
             )
             .unwrap(),
         );
@@ -1573,9 +1573,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(".gitignore"), b"target/\n").unwrap();
         let host = Arc::new(
-            microcrab_host_local::LocalHost::new_filesystem(
+            microcrab_host_native::NativeHost::new_filesystem(
                 dir.path(),
-                microcrab_host_local::ResourceLimits::default(),
+                microcrab_host_native::ResourceLimits::default(),
             )
             .unwrap(),
         );

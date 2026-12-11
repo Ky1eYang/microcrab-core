@@ -1,6 +1,7 @@
 //! Functional calls borrow a frozen request; they never admit a model turn or tools.
 mod auto_compaction;
 pub(crate) mod one_shot;
+mod self_compaction;
 use super::*;
 use crate::runtime::subagents;
 use microcrab_protocol::Response;
@@ -200,10 +201,31 @@ impl SessionInner {
             return Err(Error::Cancelled);
         }
         self.ensure_open()?;
+        let mut summary = response.content.clone();
+        let outcome = self
+            .dispatch_lifecycle_event(
+                crate::inner::lifecycle::LifecycleEvent::AfterCompactSummary(
+                    crate::inner::lifecycle::CompactSummaryEvent {
+                        trigger: microcrab_agent_types::CompactTrigger::User,
+                        summary: summary.clone(),
+                        instructions: (!user_input.trim().is_empty()).then_some(user_input),
+                        hint_json: None,
+                    },
+                ),
+                &token,
+                None,
+            )
+            .await?;
+        if let crate::inner::lifecycle::LifecycleOutcome::Compact(decision) = outcome
+            && let Some(rewritten) = decision.summary
+        {
+            summary = rewritten;
+        }
         // Only successful text reaches the existing mechanical installer. Its
         // validation and guarded publication are shared with manual compaction.
-        self.compact_locked(response.content.clone(), variables)
-            .await?;
+        self.compact_locked(summary.clone(), variables).await?;
+        let mut response = response;
+        response.content = summary;
         Ok(response)
     }
 }

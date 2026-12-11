@@ -204,13 +204,44 @@ impl SessionInner {
         let directory = self.communication_directory();
         let child_peer: std::sync::Weak<dyn AgentPeer> = child.inner.self_weak.clone();
         directory.register(child_peer)?;
-        *write_unpoisoned(&child.inner.communication.directory) = directory;
+        *write_unpoisoned(&child.inner.communication.directory) = directory.clone();
         self.state
             .set_correspondent_active(derived.identity.agent_id.clone(), true);
         child
             .inner
             .state
             .set_correspondent_active(parent.identity.agent_id.clone(), true);
+        for sibling in children.values() {
+            let Some(sibling_comm) = sibling.child.state().communication else {
+                continue;
+            };
+            if sibling_comm.identity.interaction != SessionInteraction::Persistent {
+                continue;
+            }
+            let sibling_id = sibling_comm.identity.agent_id;
+            let child_knows_sibling = derived.correspondents.iter().any(|row| {
+                row.agent_id == sibling_id
+                    && row.relation == CorrespondentRelation::Peer
+                    && row.interaction == SessionInteraction::Persistent
+            });
+            let sibling_knows_child = sibling_comm.correspondents.iter().any(|row| {
+                row.agent_id == derived.identity.agent_id
+                    && row.relation == CorrespondentRelation::Peer
+                    && row.interaction == SessionInteraction::Persistent
+            });
+            if child_knows_sibling && sibling_knows_child {
+                directory.link_peers(derived.identity.agent_id.clone(), sibling_id.clone(), true)?;
+                child
+                    .inner
+                    .state
+                    .set_correspondent_active(sibling_id.clone(), true);
+                sibling
+                    .child
+                    .inner
+                    .state
+                    .set_correspondent_active(derived.identity.agent_id.clone(), true);
+            }
+        }
         children.insert(
             child_id,
             ChildRecord {

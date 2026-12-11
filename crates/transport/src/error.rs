@@ -90,84 +90,121 @@ pub struct OutputLimitFacts {
     pub output_tokens: Option<u64>,
 }
 
+/// Bounded streaming repetition facts when transport aborts a degenerate loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DegenerateLoopFacts {
+    pub channel: &'static str,
+    pub pattern_bytes: usize,
+    pub repeats: u32,
+    pub aborted_bytes: usize,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum ProviderErrorDetail {
+    Protocol(ProtocolError),
+    Failure(ProviderFailure),
+    EmptyCompletion(EmptyCompletionFacts),
+    OutputLimit(OutputLimitFacts),
+    DegenerateLoop(DegenerateLoopFacts),
+    RemoteImageFetchRejected,
+}
+
 /// Provider failures preserve their recovery classification while retaining an
 /// optional protocol cause and bounded response facts. Dynamic descriptions use
 /// the canonical sanitizer.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ProviderError {
     private_reason: String,
-    protocol: Option<ProtocolError>,
-    failure: Option<ProviderFailure>,
-    empty_completion: Option<EmptyCompletionFacts>,
-    output_limit: Option<OutputLimitFacts>,
-    remote_image_fetch_rejected: bool,
+    detail: Option<Box<ProviderErrorDetail>>,
 }
 
 impl ProviderError {
     pub fn protocol(cause: ProtocolError) -> Self {
         Self {
             private_reason: "provider returned an invalid response".into(),
-            protocol: Some(cause),
-            failure: None,
-            empty_completion: None,
-            output_limit: None,
-            remote_image_fetch_rejected: false,
+            detail: Some(Box::new(ProviderErrorDetail::Protocol(cause))),
         }
     }
 
     pub fn empty_completion(facts: EmptyCompletionFacts) -> Self {
         Self {
             private_reason: "provider completed without an assistant answer".into(),
-            protocol: None,
-            failure: None,
-            empty_completion: Some(facts),
-            output_limit: None,
-            remote_image_fetch_rejected: false,
+            detail: Some(Box::new(ProviderErrorDetail::EmptyCompletion(facts))),
         }
     }
 
     pub fn output_limit(facts: OutputLimitFacts) -> Self {
         Self {
             private_reason: "provider reached the model output token limit".into(),
-            protocol: None,
-            failure: None,
-            empty_completion: None,
-            output_limit: Some(facts),
-            remote_image_fetch_rejected: false,
+            detail: Some(Box::new(ProviderErrorDetail::OutputLimit(facts))),
+        }
+    }
+
+    pub fn degenerate_loop(facts: DegenerateLoopFacts) -> Self {
+        Self {
+            private_reason: format!(
+                "provider stream aborted after degenerate {} repetition ({} repeats of {}B)",
+                facts.channel, facts.repeats, facts.pattern_bytes
+            ),
+            detail: Some(Box::new(ProviderErrorDetail::DegenerateLoop(facts))),
         }
     }
 
     pub fn output_limit_details(&self) -> Option<OutputLimitFacts> {
-        self.output_limit
+        match self.detail.as_deref() {
+            Some(ProviderErrorDetail::OutputLimit(facts)) => Some(*facts),
+            _ => None,
+        }
     }
 
     pub fn empty_completion_details(&self) -> Option<EmptyCompletionFacts> {
-        self.empty_completion
+        match self.detail.as_deref() {
+            Some(ProviderErrorDetail::EmptyCompletion(facts)) => Some(*facts),
+            _ => None,
+        }
+    }
+
+    pub fn degenerate_loop_details(&self) -> Option<DegenerateLoopFacts> {
+        match self.detail.as_deref() {
+            Some(ProviderErrorDetail::DegenerateLoop(facts)) => Some(*facts),
+            _ => None,
+        }
+    }
+
+    /// True when the failed response happened cleanly at the step boundary due
+    /// to model pathology rather than caller/config errors or hard output limits.
+    pub fn is_resample_eligible(&self) -> bool {
+        matches!(
+            self.detail.as_deref(),
+            Some(ProviderErrorDetail::DegenerateLoop(_) | ProviderErrorDetail::EmptyCompletion(_))
+        )
     }
 
     pub fn failure(failure: ProviderFailure) -> Self {
         Self {
             private_reason: failure.public_reason().into(),
-            protocol: None,
-            failure: Some(failure),
-            empty_completion: None,
-            output_limit: None,
-            remote_image_fetch_rejected: false,
+            detail: Some(Box::new(ProviderErrorDetail::Failure(failure))),
         }
     }
 
     pub fn failure_details(&self) -> Option<&ProviderFailure> {
-        self.failure.as_ref()
+        match self.detail.as_deref() {
+            Some(ProviderErrorDetail::Failure(failure)) => Some(failure),
+            _ => None,
+        }
     }
 
     pub fn public_reason(&self) -> Option<&str> {
         self.public_protocol_reason()
-            .or_else(|| self.failure.as_ref().map(ProviderFailure::public_reason))
+            .or_else(|| self.failure_details().map(ProviderFailure::public_reason))
             .or(Some(self.private_reason.as_str()))
     }
 
     pub fn protocol_error(&self) -> Option<&ProtocolError> {
-        self.protocol.as_ref()
+        match self.detail.as_deref() {
+            Some(ProviderErrorDetail::Protocol(protocol)) => Some(protocol),
+            _ => None,
+        }
     }
 
     pub fn public_protocol_reason(&self) -> Option<&str> {
@@ -179,11 +216,7 @@ impl From<String> for ProviderError {
     fn from(private_reason: String) -> Self {
         Self {
             private_reason: microcrab_protocol::diagnostic::sanitize(&private_reason, 2048),
-            protocol: None,
-            failure: None,
-            empty_completion: None,
-            output_limit: None,
-            remote_image_fetch_rejected: false,
+            detail: None,
         }
     }
 }
@@ -198,9 +231,10 @@ impl std::fmt::Debug for ProviderError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("ProviderError")
-            .field("protocol", &self.protocol)
-            .field("empty_completion", &self.empty_completion)
-            .field("output_limit", &self.output_limit)
+            .field("protocol", &self.protocol_error())
+            .field("empty_completion", &self.empty_completion_details())
+            .field("output_limit", &self.output_limit_details())
+            .field("degenerate_loop", &self.degenerate_loop_details())
             .finish_non_exhaustive()
     }
 }
@@ -262,11 +296,7 @@ impl Error {
     pub(crate) fn remote_image_fetch_rejected() -> Self {
         Self::Provider(ProviderError {
             private_reason: "provider rejected remote image fetch".into(),
-            protocol: None,
-            failure: None,
-            empty_completion: None,
-            output_limit: None,
-            remote_image_fetch_rejected: true,
+            detail: Some(Box::new(ProviderErrorDetail::RemoteImageFetchRejected)),
         })
     }
 
@@ -277,7 +307,25 @@ impl Error {
     }
 
     pub fn is_remote_image_fetch_rejection(&self) -> bool {
-        matches!(self, Self::Provider(cause) if cause.remote_image_fetch_rejected)
+        matches!(
+            self,
+            Self::Provider(cause)
+                if matches!(
+                    cause.detail.as_deref(),
+                    Some(ProviderErrorDetail::RemoteImageFetchRejected)
+                )
+        )
+    }
+
+    pub fn is_degenerate_loop(&self) -> bool {
+        matches!(
+            self,
+            Self::Provider(cause) if cause.degenerate_loop_details().is_some()
+        )
+    }
+
+    pub fn is_resample_eligible(&self) -> bool {
+        matches!(self, Self::Provider(cause) if cause.is_resample_eligible())
     }
 
     pub fn diagnostic_reason(&self) -> String {

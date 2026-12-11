@@ -16,11 +16,11 @@ use std::{
 
 #[derive(Clone, Serialize, Deserialize)]
 enum DirectoryWalEntry {
-    Session(SessionRecord),
-    Operation(OperationRecord),
+    Session(Box<SessionRecord>),
+    Operation(Box<OperationRecord>),
     Settle {
-        session: SessionRecord,
-        operation: OperationRecord,
+        session: Box<SessionRecord>,
+        operation: Box<OperationRecord>,
     },
     Removed {
         session_id: String,
@@ -75,12 +75,12 @@ impl Records {
         self.operations.insert(record.id.clone(), record);
     }
     fn unindex_session(&mut self, id: &str) {
-        if let Some(removed) = self.sessions.remove(id) {
-            if let Some(ids) = self.sessions_by_owner.get_mut(&removed.owner) {
-                ids.remove(id);
-                if ids.is_empty() {
-                    self.sessions_by_owner.remove(&removed.owner);
-                }
+        if let Some(removed) = self.sessions.remove(id)
+            && let Some(ids) = self.sessions_by_owner.get_mut(&removed.owner)
+        {
+            ids.remove(id);
+            if ids.is_empty() {
+                self.sessions_by_owner.remove(&removed.owner);
             }
         }
         self.frozen_sessions.remove(id);
@@ -304,11 +304,11 @@ impl FileDirectory {
                 match entry {
                     DirectoryWalEntry::Session(record) => {
                         record.validate()?;
-                        records.index_session(record);
+                        records.index_session(*record);
                     }
                     DirectoryWalEntry::Operation(record) => {
                         record.validate()?;
-                        records.index_operation(record);
+                        records.index_operation(*record);
                     }
                     DirectoryWalEntry::Settle { session, operation } => {
                         session.validate()?;
@@ -316,8 +316,8 @@ impl FileDirectory {
                         if operation.owner != session.owner || operation.session_id != session.id {
                             return Err(conflict());
                         }
-                        records.index_session(session);
-                        records.index_operation(operation);
+                        records.index_session(*session);
+                        records.index_operation(*operation);
                     }
                     DirectoryWalEntry::Removed {
                         session_id,
@@ -596,7 +596,7 @@ impl Directory for FileDirectory {
                 next.index_session(record.clone());
                 state.compact_publish(next)?;
             } else {
-                state.append_wal(&DirectoryWalEntry::Session(record.clone()))?;
+                state.append_wal(&DirectoryWalEntry::Session(Box::new(record.clone())))?;
                 state.records.index_session(record.clone());
             }
             Ok(record)
@@ -618,7 +618,7 @@ impl Directory for FileDirectory {
                 .get(&record.id)
                 .ok_or_else(conflict)?
                 .replacement(&owner, expected_revision, &record)?;
-            state.append_wal(&DirectoryWalEntry::Session(record.clone()))?;
+            state.append_wal(&DirectoryWalEntry::Session(Box::new(record.clone())))?;
             state.records.index_session(record.clone());
             Ok(record)
         })
@@ -697,7 +697,7 @@ impl Directory for FileDirectory {
             {
                 return Err(conflict());
             }
-            state.append_wal(&DirectoryWalEntry::Operation(record.clone()))?;
+            state.append_wal(&DirectoryWalEntry::Operation(Box::new(record.clone())))?;
             state.records.index_operation(record.clone());
             Ok(record)
         })
@@ -718,7 +718,7 @@ impl Directory for FileDirectory {
                 .get(&record.id)
                 .ok_or_else(conflict)?
                 .replacement(&owner, expected_revision, &record)?;
-            state.append_wal(&DirectoryWalEntry::Operation(record.clone()))?;
+            state.append_wal(&DirectoryWalEntry::Operation(Box::new(record.clone())))?;
             state.records.index_operation(record.clone());
             Ok(record)
         })
@@ -749,8 +749,8 @@ impl Directory for FileDirectory {
                 state.fence(cursor)?;
             }
             state.append_wal(&DirectoryWalEntry::Settle {
-                session: settlement.session.clone(),
-                operation: settlement.operation.clone(),
+                session: Box::new(settlement.session.clone()),
+                operation: Box::new(settlement.operation.clone()),
             })?;
             state.records.index_session(settlement.session.clone());
             state.records.index_operation(settlement.operation.clone());

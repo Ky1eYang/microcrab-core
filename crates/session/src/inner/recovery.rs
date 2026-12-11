@@ -710,6 +710,7 @@ impl SessionInner {
             self.state.install_focused_references(focus)?;
         }
         self.reset_communication_endpoints()?;
+        self.sync_context_usage(&context)?;
         *self
             .context
             .lock()
@@ -1151,6 +1152,12 @@ impl SessionInner {
         }
         self.restore_communication_inbox_locked().await?;
         self.mode_config.applied_tools.store(0, Ordering::Release);
+        *lock_unpoisoned(&self.pending_self_compact) = None;
+        self.self_compacted_this_turn
+            .store(false, Ordering::Release);
+        self.compact_boundary_aborted
+            .store(false, Ordering::Release);
+        self.sync_context_usage(&context)?;
         *self
             .context
             .lock()
@@ -1183,9 +1190,19 @@ impl SessionInner {
             self.commit_model_environment().await?;
         }
         self.load_references(token).await?;
-        self.boundary(Boundary::SessionRestored, None, token).await?;
+        self.boundary(Boundary::SessionRestored, token).await?;
         self.started.store(true, Ordering::SeqCst);
         transition.armed = false;
+        self.dispatch_lifecycle_event(
+            crate::inner::lifecycle::LifecycleEvent::OnSessionRestored(
+                crate::inner::lifecycle::SessionRestoredEvent {
+                    epoch_id: self.state().epoch_id,
+                },
+            ),
+            token,
+            None,
+        )
+        .await?;
         Ok(())
     }
 
@@ -1284,6 +1301,23 @@ impl RoundRecorder for SessionInner {
         output_tokens: u32,
         cancellation: &CancellationToken,
     ) -> Result<(), Error> {
+        let pending_self = self
+            .pending_self_compact
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(pending) = pending_self {
+            return self
+                .self_compact_settled(
+                    pending,
+                    context,
+                    continuation,
+                    final_round,
+                    output_tokens,
+                    cancellation,
+                )
+                .await;
+        }
         self.auto_compact_settled(
             context,
             continuation,
@@ -1322,6 +1356,7 @@ impl RoundRecorder for SessionInner {
     }
     fn observe_context(&self, context: &Context) -> Result<(), Error> {
         let measurement = context.measure()?;
+        self.sync_context_usage(context)?;
         {
             // The foreground owns mutation of its local Context. Publish only
             // admitted material, together with its measurement, for live reads.

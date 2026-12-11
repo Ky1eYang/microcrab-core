@@ -31,6 +31,8 @@ pub struct ProcessSpec {
     pub cwd: Option<PathBuf>,
     pub env: BTreeMap<String, String>,
     pub pty: Option<PtySize>,
+    #[serde(default)]
+    pub detach_descendants: bool,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExitStatus {

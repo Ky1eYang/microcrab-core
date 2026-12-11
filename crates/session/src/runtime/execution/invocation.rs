@@ -9,7 +9,7 @@ impl ToolContext {
         if self.execution_id.is_some() {
             return Ok(());
         }
-        if self.state.is_attached() {
+        if self.state.is_attached() && self.subject.is_tool() {
             return Err(Error::tool(
                 "attached tool invocation requires an execution owner",
             ));
@@ -39,7 +39,7 @@ impl ToolContext {
             .execution_id
             .ok_or_else(|| Error::tool("cleanup requires an admitted execution"))?;
         let registry = self.state.executions();
-        if self.state.is_attached() {
+        if self.state.is_attached() && self.subject.is_tool() {
             let progress = self.execution_progress.as_ref().ok_or_else(|| {
                 Error::tool("attached cleanup requires authoritative execution progress")
             })?;
@@ -60,7 +60,7 @@ impl ToolContext {
     }
 
     pub async fn complete_detached_output(&self, output: &ToolOutput) -> Result<(), Error> {
-        if self.state.is_attached() {
+        if self.state.is_attached() && self.subject.is_tool() {
             return Err(Error::tool("attached executions are completed by Runtime"));
         }
         let id = self
@@ -75,7 +75,7 @@ impl ToolContext {
         Ok(())
     }
     pub async fn fail_detached_execution(&self, error: &Error) -> Result<(), Error> {
-        if self.state.is_attached() {
+        if self.state.is_attached() && self.subject.is_tool() {
             return Err(Error::tool("attached executions are completed by Runtime"));
         }
         let id = self
@@ -167,12 +167,14 @@ impl ToolContext {
             .registry()
             .attach_process_job_output(
                 &self.session_id,
-                handle,
-                channels,
-                writer,
-                initial_stdout,
-                initial_stderr,
-                epoch,
+                super::process::ProcessJobOutputAttachment {
+                    handle,
+                    channels,
+                    writer,
+                    initial_stdout,
+                    initial_stderr,
+                    epoch,
+                },
             )
             .await
     }

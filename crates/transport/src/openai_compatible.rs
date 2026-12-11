@@ -1,5 +1,7 @@
 //! Bounded, cancellable OpenAI-compatible Chat Completions transport.
+mod loop_detect;
 mod sse;
+mod thinking;
 use crate::Content;
 use crate::call::ProviderCallAudit;
 use crate::error::Error;
@@ -285,11 +287,22 @@ impl OpenAiCompatible {
                             emit(&events, observation, delta).await?;
                         }
                     }
-                    Err(error) => decode_error = Some(error),
+                    Err(error) => {
+                        let abort_early = error.is_degenerate_loop();
+                        decode_error = Some(error);
+                        if abort_early {
+                            break;
+                        }
+                    }
                 }
             }
         }
-        audit.received_complete();
+        if decode_error
+            .as_ref()
+            .is_none_or(|error| !error.is_degenerate_loop())
+        {
+            audit.received_complete();
+        }
         if !status.is_success() {
             if let Some(error) = crate::media::remote_image_fetch_rejection(status, &audit.received)
             {
@@ -356,29 +369,62 @@ impl OpenAiCompatible {
                     .and_then(Value::as_str)
                     && !text.is_empty()
                 {
-                    emit(
-                        &events,
-                        observation,
-                        ModelEvent::TextDelta { text: text.into() },
-                    )
-                    .await?;
+                    let mut splitter = thinking::ThinkingTagSplitter::default();
+                    for segment in splitter.push(text, true) {
+                        match segment {
+                            thinking::ThinkingSegment::Reasoning(text) => {
+                                emit(&events, observation, ModelEvent::ReasoningDelta { text })
+                                    .await?;
+                            }
+                            thinking::ThinkingSegment::Text(text) => {
+                                emit(&events, observation, ModelEvent::TextDelta { text }).await?;
+                            }
+                            thinking::ThinkingSegment::ThinkingClosed => {}
+                        }
+                    }
                 }
                 return Err(output_limit(request.max_output_tokens, value.get("usage")));
             }
             let response = decode_response(value, request, None, false)?;
             audit.normalized();
-            for text in reasoning {
-                emit(&events, observation, ModelEvent::ReasoningDelta { text }).await?;
-            }
-            if !response.content.is_empty() {
-                emit(
-                    &events,
-                    observation,
-                    ModelEvent::TextDelta {
-                        text: response.content.clone(),
-                    },
-                )
-                .await?;
+            if let Some(microcrab_protocol::AssistantProviderMetadata::Neutral { parts, .. }) =
+                &response.provider_metadata
+            {
+                for part in parts {
+                    match part {
+                        microcrab_protocol::AssistantPart::Reasoning { text } if !text.is_empty() => {
+                            emit(
+                                &events,
+                                observation,
+                                ModelEvent::ReasoningDelta { text: text.clone() },
+                            )
+                            .await?;
+                        }
+                        microcrab_protocol::AssistantPart::Text { text } if !text.is_empty() => {
+                            emit(
+                                &events,
+                                observation,
+                                ModelEvent::TextDelta { text: text.clone() },
+                            )
+                            .await?;
+                        }
+                        _ => {}
+                    }
+                }
+            } else {
+                for text in reasoning {
+                    emit(&events, observation, ModelEvent::ReasoningDelta { text }).await?;
+                }
+                if !response.content.is_empty() {
+                    emit(
+                        &events,
+                        observation,
+                        ModelEvent::TextDelta {
+                            text: response.content.clone(),
+                        },
+                    )
+                    .await?;
+                }
             }
             for (index, call) in response.tool_calls.iter().enumerate() {
                 emit(
@@ -574,7 +620,7 @@ fn decode_response(
         .get("message")
         .filter(|message| message.get("role").and_then(Value::as_str) == Some("assistant"))
         .ok_or_else(|| Error::protocol("missing assistant message"))?;
-    let content = match message.get("content") {
+    let raw_content = match message.get("content") {
         Some(Value::String(content)) => content.clone(),
         None | Some(Value::Null) => String::new(),
         _ => return Err(Error::protocol("unsupported assistant content")),
@@ -617,6 +663,53 @@ fn decode_response(
             });
         }
     }
+    let usage_details_were_streamed = usage_details.is_some();
+    use microcrab_protocol::{AssistantPart, AssistantProviderMetadata, AssistantReplayHint};
+    let mut parts = Vec::new();
+    let content = if usage_details_were_streamed {
+        if let Some(native) = message.get("__microcrab_parts") {
+            parts = serde_json::from_value(native.clone()).map_err(Error::decode)?;
+        }
+        raw_content
+    } else {
+        for key in ["reasoning_content", "reasoning"] {
+            if message
+                .get(key)
+                .is_some_and(|v| !v.is_null() && !v.is_string())
+            {
+                return Err(Error::protocol("unsupported assistant reasoning content"));
+            }
+        }
+        if let Some(text) = message
+            .get("reasoning_content")
+            .filter(|v| !v.is_null())
+            .or_else(|| message.get("reasoning"))
+            .and_then(Value::as_str)
+            && !text.is_empty()
+        {
+            parts.push(AssistantPart::Reasoning { text: text.into() });
+        }
+        let mut clean_text = String::new();
+        if !raw_content.is_empty() {
+            let mut splitter = thinking::ThinkingTagSplitter::default();
+            for segment in splitter.push(&raw_content, true) {
+                match segment {
+                    thinking::ThinkingSegment::Reasoning(text) => {
+                        parts.push(AssistantPart::Reasoning { text });
+                    }
+                    thinking::ThinkingSegment::Text(text) => {
+                        clean_text.push_str(&text);
+                        parts.push(AssistantPart::Text { text });
+                    }
+                    thinking::ThinkingSegment::ThinkingClosed => {}
+                }
+            }
+        }
+        parts.extend(calls.iter().map(|call| AssistantPart::ToolCall {
+            call_id: call.id.clone(),
+        }));
+        clean_text
+    };
     let mut usage = decode_usage(value.get("usage"))?;
     let finish = match choice.get("finish_reason") {
         None | Some(Value::Null)
@@ -646,42 +739,8 @@ fn decode_response(
     } else if !matches!(finish, Some("tool_calls" | "function_call" | "stop")) {
         return Err(Error::protocol("incompatible finish reason for tool calls"));
     }
-    let usage_details_were_streamed = usage_details.is_some();
     if let Some(details) = usage_details {
         usage.provider_details = details;
-    }
-    use microcrab_protocol::{AssistantPart, AssistantProviderMetadata, AssistantReplayHint};
-    let mut parts = Vec::new();
-    if usage_details_were_streamed {
-        if let Some(native) = message.get("__microcrab_parts") {
-            parts = serde_json::from_value(native.clone()).map_err(Error::decode)?;
-        }
-    } else {
-        for key in ["reasoning_content", "reasoning"] {
-            if message
-                .get(key)
-                .is_some_and(|v| !v.is_null() && !v.is_string())
-            {
-                return Err(Error::protocol("unsupported assistant reasoning content"));
-            }
-        }
-        if let Some(text) = message
-            .get("reasoning_content")
-            .filter(|v| !v.is_null())
-            .or_else(|| message.get("reasoning"))
-            .and_then(Value::as_str)
-            && !text.is_empty()
-        {
-            parts.push(AssistantPart::Reasoning { text: text.into() });
-        }
-        if !content.is_empty() {
-            parts.push(AssistantPart::Text {
-                text: content.clone(),
-            });
-        }
-        parts.extend(calls.iter().map(|call| AssistantPart::ToolCall {
-            call_id: call.id.clone(),
-        }));
     }
     let replay_hints = parts
         .iter()
@@ -734,35 +793,19 @@ pub(crate) fn chat_replay(
     metadata: &Option<microcrab_protocol::AssistantProviderMetadata>,
 ) -> Result<Value, Error> {
     use microcrab_protocol::{AssistantPart, AssistantProviderMetadata};
-    let AssistantProviderMetadata::Neutral {
-        parts,
-        replay_hints,
-    } = crate::replay::normalized(content, calls, metadata)?
+    let AssistantProviderMetadata::Neutral { parts, .. } =
+        crate::replay::normalized(content, calls, metadata)?
     else {
         unreachable!("normalized replay")
     };
     let mut text = String::new();
-    let mut reasoning = String::new();
-    for (index, part) in parts.iter().enumerate() {
-        match part {
-            AssistantPart::Text { text: value } => text.push_str(value),
-            AssistantPart::Reasoning { text: value } => {
-                if crate::replay::hint(&replay_hints, index, "chat", "reasoning_field").is_some() {
-                    reasoning.push_str(value);
-                } else {
-                    text.push_str(&crate::replay::fallback_reasoning(value));
-                }
-            }
-            AssistantPart::RedactedReasoning => {
-                text.push_str("[Reasoning unavailable: provider withheld plaintext]")
-            }
-            _ => {}
+    for part in &parts {
+        // v0.5.9: exclude Reasoning / RedactedReasoning from subsequent Context replay.
+        if let AssistantPart::Text { text: value } = part {
+            text.push_str(value);
         }
     }
     let mut message = json!({"role":"assistant","content":text});
-    if !reasoning.is_empty() {
-        message["reasoning_content"] = json!(reasoning);
-    }
     if !calls.is_empty() {
         message["tool_calls"]=json!(calls.iter().map(|call|json!({"id":call.id,"type":"function","function":{"name":call.name,"arguments":call.arguments.to_string()}})).collect::<Vec<_>>());
     }
@@ -1036,5 +1079,117 @@ mod request_options_tests {
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn non_streaming_decode_isolates_inline_thinking_and_chat_replay_excludes_it() {
+        let client = OpenAiCompatible::new(OpenAiCompatibleConfig {
+            endpoint: "http://127.0.0.1:1/chat/completions".into(),
+            model: "fixture".into(),
+            api_key: None,
+            timeout_ms: 1000,
+            max_request_bytes: None,
+        })
+        .unwrap();
+        let request = Request {
+            epoch: 1,
+            messages: vec![Message::System {
+                content: "frozen".into(),
+            }],
+            tools: vec![],
+            max_output_tokens: 128,
+        };
+        let wire = json!({
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {
+                    "role": "assistant",
+                    "content": "<thinking>hidden chain</thinking>Visible answer"
+                }
+            }]
+        });
+        let response = decode_response(wire, &request, None, false).unwrap();
+        assert_eq!(response.content, "Visible answer");
+        let replayed = client
+            .adapt(&Request {
+                epoch: 1,
+                messages: vec![Message::Assistant {
+                    content: response.content.clone(),
+                    tool_calls: vec![],
+                    provider_metadata: response.provider_metadata.clone(),
+                }],
+                tools: vec![],
+                max_output_tokens: 128,
+            })
+            .unwrap();
+        let dumped = replayed.to_string();
+        assert!(dumped.contains("Visible answer"));
+        assert!(!dumped.contains("hidden chain"));
+        assert!(!dumped.contains("reasoning_content"));
+        assert!(!dumped.contains("[Reasoning]"));
+    }
+
+    #[tokio::test]
+    async fn streaming_doom_loop_aborts_before_eof_without_waiting_for_done() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+        let (tx_done, mut rx_done) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = std::io::Read::read(&mut socket, &mut buf);
+            let _ = write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
+            );
+            let pattern = "Repeated thought segment exceeding twenty four bytes.\n";
+            for _ in 0..10 {
+                let event = format!(
+                    "data: {}\n\n",
+                    json!({"choices":[{"index":0,"delta":{"content":format!("<thinking>{pattern}</thinking>")}}]})
+                );
+                let chunk = format!("{:x}\r\n{event}\r\n", event.len());
+                if socket.write_all(chunk.as_bytes()).is_err() {
+                    break;
+                }
+                let _ = socket.flush();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            // Hold open until test finishes if not aborted cleanly; dropping client closes socket.
+            let _ = tx_done.send(());
+        });
+        let client = OpenAiCompatible::new(OpenAiCompatibleConfig {
+            endpoint,
+            model: "fixture".into(),
+            api_key: None,
+            timeout_ms: 5000,
+            max_request_bytes: None,
+        })
+        .unwrap();
+        let content = Content {
+            epoch: 1,
+            subagent: None,
+            system: "sys".into(),
+            items: vec![],
+            tools: vec![],
+            max_output_tokens: 128,
+            max_bytes: 1024 * 1024,
+            turn_id: Some(1),
+            round: Some(1),
+        };
+        let err = client
+            .stream(
+                &content,
+                &microcrab_auditor::NoopAuditor,
+                &microcrab_auditor::EmptyVariableView,
+                CancellationToken::new(),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.is_degenerate_loop(), "expected degenerate loop abort, got: {err:?}");
+        let _ = rx_done.try_recv();
     }
 }

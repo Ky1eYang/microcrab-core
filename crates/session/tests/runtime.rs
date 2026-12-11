@@ -551,6 +551,8 @@ async fn invalid_delegate_schema_records_failed_call_without_dispatch() {
                 }],
                 tools: vec![],
                 variables: Default::default(),
+                prompt_overrides: None,
+                lifecycle_events: vec![],
             }])
             .build()
             .unwrap();
@@ -676,6 +678,7 @@ async fn allow_tools_job_conveniences_compile_to_whole_call_action_predicates() 
         tool: call.name,
         arguments: call.arguments,
         revision: 1,
+        confirmation: None,
     };
     for (grants, expected) in [
         (vec!["job"], vec!["status", "read", "wait"]),

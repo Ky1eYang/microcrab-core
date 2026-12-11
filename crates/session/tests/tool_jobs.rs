@@ -2,7 +2,7 @@
 use crate::execution_fixture;
 use execution_fixture::{Fixture, channel, id, sleeping, waiting};
 use microcrab_host_api::{Host, ShellRequest};
-use microcrab_host_local::{LocalHost, ResourceLimits};
+use microcrab_host_native::{NativeHost, ResourceLimits};
 use microcrab_session::{
     Error, Limits,
     execution::process::{ProcessControl, ProcessRegistry},
@@ -70,8 +70,8 @@ fn request(command: &str) -> ShellRequest {
         output_bytes: ResourceLimits::default().capture_ring_bytes,
     }
 }
-fn host(root: &TempDir) -> Arc<LocalHost> {
-    Arc::new(LocalHost::new(root.path(), ResourceLimits::default()).unwrap())
+fn host(root: &TempDir) -> Arc<NativeHost> {
+    Arc::new(NativeHost::new(root.path(), ResourceLimits::default()).unwrap())
 }
 fn fixture(root: &TempDir, owner: &str, limits: Limits) -> Arc<Fixture> {
     Arc::new(Fixture::new(owner, host(root), limits))
@@ -648,7 +648,7 @@ async fn owned_resource_cleanup_failure_is_reported_without_skipping_other_resou
         atomic::{AtomicU64, Ordering},
     };
     struct FailingCleanup {
-        inner: Arc<LocalHost>,
+        inner: Arc<NativeHost>,
         fail: AtomicU64,
         killed: Mutex<Vec<u64>>,
         released: Mutex<Vec<u64>>,

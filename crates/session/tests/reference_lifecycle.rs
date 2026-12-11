@@ -523,7 +523,7 @@ async fn recovered_custom_variable_cannot_collide_with_installed_kind_or_publish
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("retained.txt");
     let host = Arc::new(
-        microcrab_host_local::LocalHost::new(directory.path(), Default::default()).unwrap(),
+        microcrab_host_native::NativeHost::new(directory.path(), Default::default()).unwrap(),
     );
     let probe = Arc::new(Probe::default());
     let journal = Arc::new(PublicationJournal::default());

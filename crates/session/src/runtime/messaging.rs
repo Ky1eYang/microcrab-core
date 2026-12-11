@@ -1,7 +1,7 @@
 //! Lineage-local runtime address resolution. Directory entries carry no authority from text.
 use crate::Error;
 use crate::state::communication::{AgentId, ConversationIdentity, SessionInteraction};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, RwLock, Weak};
 
 /// Narrow live peer port. Session composition implements it without runtime importing inner.
@@ -21,6 +21,12 @@ pub trait AgentPeer: Send + Sync {
         &self,
         carrier: crate::state::communication::inbox::AcceptedCarrier,
     ) -> Result<crate::state::communication::inbox::QueuedReceipt, Error>;
+    async fn attach_shared_focus(
+        &self,
+        _focus: crate::state::reference::focus::CapturedFocus,
+    ) -> Result<(), Error> {
+        Ok(())
+    }
     fn communication_identity(&self) -> Option<ConversationIdentity>;
     fn session_id(&self) -> String;
     fn agent_name(&self) -> String;
@@ -32,9 +38,52 @@ pub trait AgentDirectory: Send + Sync {
 #[derive(Default)]
 pub(crate) struct LineageDirectory {
     peers: RwLock<BTreeMap<AgentId, Weak<dyn AgentPeer>>>,
+    peer_edges: RwLock<BTreeSet<(AgentId, AgentId)>>,
     pub(crate) exchanges: tokio::sync::Mutex<ExchangeLedger>,
 }
 impl LineageDirectory {
+    pub(crate) fn link_peers(
+        &self,
+        from: AgentId,
+        to: AgentId,
+        bidirectional: bool,
+    ) -> Result<(), Error> {
+        if from == to {
+            return Err(Error::denied("self messaging edge is forbidden"));
+        }
+        let mut edges = self
+            .peer_edges
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        let added = usize::from(!edges.contains(&(from.clone(), to.clone())))
+            + usize::from(bidirectional && !edges.contains(&(to.clone(), from.clone())));
+        crate::budget::check(
+            crate::LimitKind::InboxEntries,
+            edges.len().saturating_add(added),
+            256,
+        )?;
+        edges.insert((from.clone(), to.clone()));
+        if bidirectional {
+            edges.insert((to, from));
+        }
+        Ok(())
+    }
+    pub(crate) fn unlink_peers(&self, from: &AgentId, to: &AgentId, bidirectional: bool) {
+        let mut edges = self
+            .peer_edges
+            .write()
+            .unwrap_or_else(|error| error.into_inner());
+        edges.remove(&(from.clone(), to.clone()));
+        if bidirectional {
+            edges.remove(&(to.clone(), from.clone()));
+        }
+    }
+    pub(crate) fn has_peer_edge(&self, from: &AgentId, to: &AgentId) -> bool {
+        self.peer_edges
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .contains(&(from.clone(), to.clone()))
+    }
     pub(crate) fn register(&self, peer: Weak<dyn AgentPeer>) -> Result<(), Error> {
         let live = peer.upgrade().ok_or(Error::Closed)?;
         let identity = live
@@ -59,10 +108,17 @@ impl LineageDirectory {
             .write()
             .unwrap_or_else(|error| error.into_inner())
             .remove(agent_id);
+        self.peer_edges
+            .write()
+            .unwrap_or_else(|error| error.into_inner())
+            .retain(|(left, right)| left != agent_id && right != agent_id);
     }
-}
-impl AgentDirectory for LineageDirectory {
-    fn resolve(&self, sender: &AgentId, target: &AgentId) -> Result<Arc<dyn AgentPeer>, Error> {
+    pub(crate) fn resolve_with_reply(
+        &self,
+        sender: &AgentId,
+        target: &AgentId,
+        for_reply: bool,
+    ) -> Result<Arc<dyn AgentPeer>, Error> {
         if sender == target {
             return Err(Error::denied("self messaging is forbidden"));
         }
@@ -71,17 +127,17 @@ impl AgentDirectory for LineageDirectory {
             .get(sender)
             .and_then(Weak::upgrade)
             .ok_or_else(|| Error::denied("sender endpoint is not registered"))?;
-        let target = peers
+        let target_peer = peers
             .get(target)
             .and_then(Weak::upgrade)
             .ok_or_else(|| Error::denied("target endpoint is not registered"))?;
-        if !source.is_available() || !target.is_available() {
+        if !source.is_available() || !target_peer.is_available() {
             return Err(Error::Closed);
         }
         let from = source
             .communication_identity()
             .ok_or_else(|| Error::denied("sender has no communication identity"))?;
-        let to = target
+        let to = target_peer
             .communication_identity()
             .ok_or_else(|| Error::denied("target has no communication identity"))?;
         if from.interaction != SessionInteraction::Persistent
@@ -90,15 +146,22 @@ impl AgentDirectory for LineageDirectory {
             return Err(Error::denied("messaging requires persistent Sessions"));
         }
         let direct = (from.parent_agent_id.as_ref() == Some(&to.agent_id)
-            && from.parent_session_id.as_deref() == Some(target.session_id().as_str()))
+            && from.parent_session_id.as_deref() == Some(target_peer.session_id().as_str()))
             || (to.parent_agent_id.as_ref() == Some(&from.agent_id)
                 && to.parent_session_id.as_deref() == Some(source.session_id().as_str()));
-        if from.lineage != to.lineage || !direct {
+        let peer_linked = self.has_peer_edge(sender, target)
+            || (for_reply && self.has_peer_edge(target, sender));
+        if from.lineage != to.lineage || (!direct && !peer_linked) {
             return Err(Error::denied(
-                "messaging requires exact same-lineage parent and child",
+                "messaging requires exact same-lineage parent, child, or linked peer",
             ));
         }
-        Ok(target)
+        Ok(target_peer)
+    }
+}
+impl AgentDirectory for LineageDirectory {
+    fn resolve(&self, sender: &AgentId, target: &AgentId) -> Result<Arc<dyn AgentPeer>, Error> {
+        self.resolve_with_reply(sender, target, false)
     }
 }
 

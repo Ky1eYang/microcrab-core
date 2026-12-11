@@ -58,7 +58,7 @@ pub fn is_normalized_file_path(path: &str, allow_absolute: bool) -> bool {
 }
 
 /// Retained cache evidence preserves its historical relative-path grammar.
-/// Non-Local Hosts may have emitted names forbidden by LocalHost's IO admission;
+/// Non-Local Hosts may have emitted names forbidden by NativeHost's IO admission;
 /// accepting those observations never authorizes IO. New absolute identities use
 /// the strict portable grammar independently of the decoder's operating system.
 pub fn is_normalized_cache_path(path: &str, allow_absolute: bool) -> bool {

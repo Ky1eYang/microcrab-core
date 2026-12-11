@@ -368,24 +368,6 @@ impl SqliteUsageStore {
         };
         Ok(read_after(&key, &connection, 0)?.1)
     }
-
-    pub fn inspect_checkpoint(
-        path: &Path,
-        scope: &AuditScope,
-        name: &str,
-    ) -> Result<Option<(i64, Vec<Vec<u8>>, Option<Vec<u8>>)>, Error> {
-        let key = LedgerKey::new(scope.clone(), name)?;
-        let Some(connection) = open_read_only_table(path, "usage_records")? else {
-            return Ok(None);
-        };
-        let checkpoint = key.checkpoint(&connection)?;
-        let (end, tail) = read_after(
-            &key,
-            &connection,
-            checkpoint.as_ref().map_or(0, |(id, _)| *id),
-        )?;
-        Ok(Some((end, tail, checkpoint.map(|(_, summary)| summary))))
-    }
 }
 
 fn read_after(

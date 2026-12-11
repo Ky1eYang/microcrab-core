@@ -211,7 +211,7 @@ fn init_effect_session(
         &initialization_component_source(probe),
         &init,
     );
-    let host = Arc::new(microcrab_host_local::LocalHost::new(root, Default::default()).unwrap());
+    let host = Arc::new(microcrab_host_native::NativeHost::new(root, Default::default()).unwrap());
     let agent = WasmAgent::load(&bytes, WasmLimits::default(), host.clone()).unwrap();
     assert!(
         !root.join("victim.txt").exists(),
@@ -353,7 +353,7 @@ async fn init_cannot_borrow_an_ordinary_tool_grant() {
 async fn direct_unadmitted_export_and_effectful_discovery_cannot_write() {
     let root = tempfile::tempdir().unwrap();
     let host =
-        Arc::new(microcrab_host_local::LocalHost::new(root.path(), Default::default()).unwrap());
+        Arc::new(microcrab_host_native::NativeHost::new(root.path(), Default::default()).unwrap());
     for discovery in [false, true] {
         let loaded = WasmAgent::load(
             &atomic_write_component(discovery),
@@ -430,7 +430,7 @@ async fn runtime_tool_denial_prevents_guest_and_host_effects() {
     }
     let root = tempfile::tempdir().unwrap();
     let host =
-        Arc::new(microcrab_host_local::LocalHost::new(root.path(), Default::default()).unwrap());
+        Arc::new(microcrab_host_native::NativeHost::new(root.path(), Default::default()).unwrap());
     let agent = WasmAgent::load(
         &atomic_write_component(false),
         WasmLimits::default(),
@@ -462,7 +462,7 @@ async fn runtime_tool_denial_prevents_guest_and_host_effects() {
 fn components_without_current_describe_exports_are_rejected() {
     let root = tempfile::tempdir().unwrap();
     let host =
-        Arc::new(microcrab_host_local::LocalHost::new(root.path(), Default::default()).unwrap());
+        Arc::new(microcrab_host_native::NativeHost::new(root.path(), Default::default()).unwrap());
     for version in ["0.3.0", "0.4.0"] {
         let bytes = wat::parse_str(format!(
             r#"(component (import "microcrab:agent/host@{version}" (instance)))"#
@@ -536,7 +536,7 @@ async fn known_validation_reasons_override_guest_failure_in_context_and_audit_af
     ] {
         let root = tempfile::tempdir().unwrap();
         let host = Arc::new(
-            microcrab_host_local::LocalHost::new(root.path(), Default::default()).unwrap(),
+            microcrab_host_native::NativeHost::new(root.path(), Default::default()).unwrap(),
         );
         let probe = format!(
             "if unreachable end
@@ -614,7 +614,7 @@ async fn known_validation_reasons_override_guest_failure_in_context_and_audit_af
 async fn admitted_component_can_write_from_a_read_named_export() {
     let root = tempfile::tempdir().unwrap();
     let host =
-        Arc::new(microcrab_host_local::LocalHost::new(root.path(), Default::default()).unwrap());
+        Arc::new(microcrab_host_native::NativeHost::new(root.path(), Default::default()).unwrap());
     let bytes = atomic_write_component(false);
     let agent = WasmAgent::load(&bytes, WasmLimits::default(), host).unwrap();
     let output = agent.tools()[0]
@@ -822,7 +822,7 @@ mod coding_git_and_rg_regressions {
         std::fs::write(root.path().join("notes.rs"), "fn needle_alpha() {}\n").unwrap();
         let bytes = coding_wasm_bytes();
         let host = Arc::new(
-            microcrab_host_local::LocalHost::new(root.path(), Default::default()).unwrap(),
+            microcrab_host_native::NativeHost::new(root.path(), Default::default()).unwrap(),
         );
         let agent = WasmAgent::load(&bytes, WasmLimits::default(), host.clone()).unwrap();
         let adapter = Arc::new(PolicyAskAdapter::new());
@@ -1012,7 +1012,7 @@ mod coding_git_and_rg_regressions {
         std::fs::write(root.path().join("sample.txt"), "needle_beta\n").unwrap();
         let bytes = coding_wasm_bytes();
         let host = Arc::new(
-            microcrab_host_local::LocalHost::new(root.path(), Default::default()).unwrap(),
+            microcrab_host_native::NativeHost::new(root.path(), Default::default()).unwrap(),
         );
         let agent = WasmAgent::load(&bytes, WasmLimits::default(), host.clone()).unwrap();
         let adapter = Arc::new(PolicyAskAdapter::new());

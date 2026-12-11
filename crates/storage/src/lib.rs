@@ -19,6 +19,7 @@ mod lease;
 pub mod library;
 #[cfg(feature = "storage-sqlite")]
 mod sqlite;
+pub mod teamwork;
 
 #[cfg(feature = "storage-file")]
 pub use directory::FileDirectory;
@@ -30,6 +31,11 @@ pub use library::FilePersonalLibrary;
 #[cfg(feature = "storage-sqlite")]
 pub use library::SqlitePersonalLibrary;
 pub use library::{LibraryLimits, LibraryObjectRecord, PersonalLibrary};
+#[cfg(feature = "storage-file")]
+pub use teamwork::FileTeamworkStore;
+#[cfg(feature = "storage-sqlite")]
+pub use teamwork::SqliteTeamworkStore;
+pub use teamwork::{TeamworkMember, TeamworkRecord, TeamworkStore};
 
 pub use history::{AuditAnchor, CreatorJournal, JournalCursor, Travel};
 

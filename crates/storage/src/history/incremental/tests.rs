@@ -159,7 +159,7 @@ fn journal_ancestry_undo_and_cold_reopen_cross_4096_in_o_log_n() {
     )
     .unwrap();
     assert!(
-        node_loads.get() <= SKIP_BASELINE_INTERVAL as usize + 1,
+        node_loads.get() <= SKIP_BASELINE_INTERVAL + 1,
         "SkipBaseline cold reopen loaded {} nodes for 4,100-node chain",
         node_loads.get()
     );

@@ -217,3 +217,161 @@ async fn directed_exchanges_reply_once_reverse_pair_independent_and_caller_asks(
         microcrab_transport::UserSource::Agent { exchange: None, .. }
     ));
 }
+
+#[tokio::test]
+async fn sibling_peer_messaging_with_references_and_delegate_auto_allow() {
+    assert!(
+        crate::runtime::tool::delegate::parse_auto_allow(&json!({
+            "auto_allow": [{"tool": "send_message"}]
+        }))
+        .is_ok()
+    );
+    assert!(
+        crate::runtime::tool::delegate::parse_auto_allow(&json!({
+            "auto_allow": [{"tool": "delegate"}]
+        }))
+        .is_err()
+    );
+    assert!(
+        crate::runtime::tool::delegate::parse_auto_allow(&json!({
+            "auto_allow": [{"tool": "escalate"}]
+        }))
+        .is_err()
+    );
+
+    let root = endpoint(Arc::new(Approver::default()), false);
+    let coder = endpoint(Arc::new(Approver::default()), true);
+    let reviewer = endpoint(Arc::new(Approver::default()), true);
+    coder.inner.state.update(|s| {
+        if let Some(c) = &mut s.communication {
+            c.role = Some("coder".into());
+        }
+    });
+    reviewer.inner.state.update(|s| {
+        if let Some(c) = &mut s.communication {
+            c.role = Some("reviewer".into());
+        }
+    });
+    root.inner.bind_child_communication(&coder).unwrap();
+    root.inner.bind_child_communication(&reviewer).unwrap();
+
+    root.inner.delegation.children.lock().unwrap().insert(
+        coder.process_control().session_id().into(),
+        crate::inner::delegation::ChildRecord {
+            target: "agent".into(),
+            child: coder.clone(),
+        },
+    );
+    root.inner.delegation.children.lock().unwrap().insert(
+        reviewer.process_control().session_id().into(),
+        crate::inner::delegation::ChildRecord {
+            target: "agent".into(),
+            child: reviewer.clone(),
+        },
+    );
+
+    let coder_id = coder.communication_identity().unwrap().agent_id;
+    let reviewer_id = reviewer.communication_identity().unwrap().agent_id;
+    root.inner
+        .apply_peer_link(
+            None,
+            Some(coder_id.as_str()),
+            reviewer_id.as_str(),
+            "bidirectional",
+            true,
+        )
+        .unwrap();
+
+    coder
+        .inner
+        .state
+        .install_focused_references(vec![crate::state::reference::focus::FocusSnapshot::capture(
+            microcrab_host_api::ReferenceInfo {
+                id: "spec-1".into(),
+                title: "Spec".into(),
+                location: "spec.md".into(),
+                description: "task spec".into(),
+            },
+            "peer-shared-spec".into(),
+        )])
+        .unwrap();
+    coder
+        .inner
+        .state
+        .load_references(CancellationToken::new())
+        .await
+        .unwrap();
+    coder.inner.state.refresh_reference_projection().unwrap();
+
+    let receipt = call(
+        &coder,
+        "peer-send",
+        "send_message",
+        json!({
+            "agent_id": reviewer_id,
+            "intent": "send",
+            "body": "please review spec-1",
+            "references": [{"ref_id": "spec-1"}]
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        receipt.status,
+        crate::state::communication::inbox::DeliveryStatus::Queued
+    );
+    let pending = &reviewer.state().communication.unwrap().inbox.pending[0];
+    let peer_correspondent = pending.correspondent.as_ref().unwrap();
+    assert_eq!(peer_correspondent.relation, CorrespondentRelation::Peer);
+    assert_eq!(peer_correspondent.role.as_deref(), Some("coder"));
+    assert_eq!(
+        reviewer
+            .inner
+            .state
+            .read_reference_async("spec-1", CancellationToken::new())
+            .await
+            .unwrap()
+            .as_text(),
+        Some("peer-shared-spec")
+    );
+
+    let exchange = match &pending.source {
+        microcrab_transport::UserSource::Agent {
+            exchange: Some(ex), ..
+        } => ex.clone(),
+        _ => panic!("expected peer exchange"),
+    };
+    call(
+        &reviewer,
+        "peer-reply",
+        "send_message",
+        json!({
+            "agent_id": coder_id,
+            "intent": "reply",
+            "exchange_id": exchange.exchange_id,
+            "body": "looks good"
+        }),
+    )
+    .await
+    .unwrap();
+
+    root.inner
+        .apply_peer_link(
+            None,
+            Some(coder_id.as_str()),
+            reviewer_id.as_str(),
+            "bidirectional",
+            false,
+        )
+        .unwrap();
+    assert!(
+        call(
+            &coder,
+            "after-unlink",
+            "send_message",
+            json!({"agent_id": reviewer_id, "intent": "send", "body": "should fail"})
+        )
+        .await
+        .is_err()
+    );
+}

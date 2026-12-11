@@ -6,6 +6,42 @@ use crate::admission::inbox::MAX_IDLE_CARRIERS;
 use serde::{Deserialize, Serialize};
 use uuid::{Uuid, Variant, Version};
 
+pub const MAX_ACTIVE_EXTERNAL_DIALOGUES: usize = 32;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActiveExternalDialogue {
+    pub alias: String,
+    pub speaker: String,
+    pub binding: super::reply::DialogueReplyBinding,
+    pub admitted_epoch: u64,
+    pub admitted_turn: u64,
+    #[serde(default)]
+    pub cross_turn_replies: u8,
+    #[serde(default)]
+    pub finalized: bool,
+}
+
+impl ActiveExternalDialogue {
+    pub(crate) fn upsert_into(
+        list: &mut Vec<Self>,
+        entry: Self,
+    ) {
+        if let Some(existing) = list.iter_mut().find(|row| row.alias == entry.alias) {
+            *existing = entry;
+        } else {
+            if list.len() >= MAX_ACTIVE_EXTERNAL_DIALOGUES {
+                if let Some(pos) = list.iter().position(|row| row.finalized) {
+                    list.remove(pos);
+                } else {
+                    list.remove(0);
+                }
+            }
+            list.push(entry);
+        }
+    }
+}
+
 /// Unique admitted Turn, independent of counters that history travel can reuse.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -76,6 +112,43 @@ impl DialogueTurnWitness {
         &self,
     ) -> (&AgentId, u64, &AdmittedDialogueTurn, &[OperationReceipt]) {
         (&self.agent_id, self.epoch, &self.turn, &self.admissions)
+    }
+
+    pub(crate) fn active_dialogues(
+        &self,
+        speakers: &std::collections::BTreeMap<String, String>,
+    ) -> Result<Vec<ActiveExternalDialogue>, Error> {
+        if !self.reply_store {
+            return Ok(Vec::new());
+        }
+        let mut entries = Vec::with_capacity(self.admissions.len());
+        for admission in &self.admissions {
+            let Some(alias) = admission.dialogue_alias() else {
+                continue;
+            };
+            let Some(binding) = super::reply::DialogueReplyBinding::from_admission(
+                self.agent_id.clone(),
+                admission,
+                self.turn.clone(),
+            )?
+            else {
+                continue;
+            };
+            let speaker = speakers
+                .get(&admission.receipt.operation_id)
+                .cloned()
+                .unwrap_or_default();
+            entries.push(ActiveExternalDialogue {
+                alias: alias.to_owned(),
+                speaker,
+                binding,
+                admitted_epoch: self.epoch,
+                admitted_turn: self.turn.number(),
+                cross_turn_replies: 0,
+                finalized: false,
+            });
+        }
+        Ok(entries)
     }
 
     pub(crate) fn validate(

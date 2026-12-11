@@ -94,6 +94,8 @@ fn agent() -> AgentInfo {
         }],
         tools: vec![],
         variables: Default::default(),
+        prompt_overrides: None,
+        lifecycle_events: vec![],
     }
 }
 #[async_trait]

@@ -127,6 +127,21 @@ impl ExecutionProgress {
         Ok(())
     }
 
+    pub(crate) fn mark_delegate_adopted(&self, agent_id: Option<String>) {
+        if let Some(registry) = self.registry.upgrade() {
+            {
+                let mut state = registry
+                    .state
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                if let Some(entry) = state.entries.get_mut(&self.id) {
+                    entry.delegate_adopted = Some(agent_id);
+                }
+            }
+            registry.notify();
+        }
+    }
+
     pub fn mark_running(&self) {
         if let Some(registry) = self.registry.upgrade() {
             registry.mark(self.id, ExecutionStatus::Running);

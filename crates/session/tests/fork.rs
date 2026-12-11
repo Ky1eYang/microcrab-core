@@ -373,7 +373,7 @@ async fn fork_has_an_empty_process_pool_without_stopping_source_process() {
     use microcrab_host_api::ShellRequest;
     let root = tempfile::tempdir().unwrap();
     let host =
-        Arc::new(microcrab_host_local::LocalHost::new(root.path(), Default::default()).unwrap());
+        Arc::new(microcrab_host_native::NativeHost::new(root.path(), Default::default()).unwrap());
     let source = builder("process-origin", Answers::default(), "echo")
         .host(host.clone())
         .build()
@@ -392,7 +392,7 @@ async fn fork_has_an_empty_process_pool_without_stopping_source_process() {
             ShellRequest {
                 command: command.into(),
                 cwd: None,
-                output_bytes: microcrab_host_local::ResourceLimits::default().capture_ring_bytes,
+                output_bytes: microcrab_host_native::ResourceLimits::default().capture_ring_bytes,
             },
             CancellationToken::new(),
         )

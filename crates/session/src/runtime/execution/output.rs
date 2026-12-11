@@ -97,7 +97,6 @@ impl ExecutionRegistry {
                 nonce,
                 adopted: false,
                 include_output: false,
-                on_adopt: None,
             },
         ))
     }

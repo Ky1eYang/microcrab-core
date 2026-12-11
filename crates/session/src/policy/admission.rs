@@ -24,7 +24,25 @@ pub struct AdmittedInvocation {
     grants: std::sync::Mutex<Vec<super::grants::StagedGrant>>,
     interactions: Vec<Arc<dyn PermissionInteraction>>,
     witness: AdmissionWitness,
+    subordinate: bool,
+    owners: Vec<OwnerAdmission>,
+    confirmation_cache: std::sync::Mutex<std::collections::BTreeMap<(String, String), bool>>,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AdmissionSource {
+    Static,
+    ResolvedAsk,
+    DelegatedGrant,
+    ConditionalBranch,
+}
+#[derive(Clone)]
+struct OwnerAdmission {
+    owner: Arc<PermissionController>,
+    snapshot: PolicySnapshot,
+    action: Action,
+    source: AdmissionSource,
+}
+#[derive(Clone)]
 struct AdmissionWitness {
     root: Arc<PermissionController>,
     revision: u64,
@@ -121,6 +139,138 @@ impl AdmittedInvocation {
             return Err(PermissionError::ProofMismatch("original arguments differ"));
         }
         Ok(())
+    }
+    pub(crate) fn derive_subordinate(
+        &self,
+        parent: &ToolContext,
+        sub_id: crate::runtime::execution::ExecutionId,
+        sub_cancel: CancellationToken,
+    ) -> Result<Arc<AdmittedInvocation>, PermissionError> {
+        self.validate(parent, None)?;
+        if self.execution_id.is_none() {
+            return Err(PermissionError::ProofMismatch(
+                "subordinate execution requires an admitted parent execution",
+            ));
+        }
+        Ok(Arc::new(AdmittedInvocation {
+            dispatch_state: std::sync::atomic::AtomicU8::new(2),
+            processes: self.processes.clone(),
+            state: self.state.clone(),
+            agent: self.agent.clone(),
+            mode: self.mode.clone(),
+            session_id: self.session_id.clone(),
+            call_id: self.call_id.clone(),
+            execution_id: Some(sub_id),
+            subject: self.subject.clone(),
+            tool: self.tool.clone(),
+            component: self.component.clone(),
+            arguments: self.arguments.clone(),
+            file_version_policy_arguments: self.file_version_policy_arguments.clone(),
+            cancellation: sub_cancel,
+            grants: std::sync::Mutex::new(Vec::new()),
+            interactions: Vec::new(),
+            witness: self.witness.clone(),
+            subordinate: true,
+            owners: Vec::new(),
+            confirmation_cache: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+        }))
+    }
+    pub(crate) async fn confirm_conditional(
+        &self,
+        claim: &str,
+        reason: &str,
+        cancel: &CancellationToken,
+    ) -> Result<bool, PermissionError> {
+        if claim.trim().is_empty() || claim.len() > 128 || claim.chars().any(char::is_control) {
+            return Err(PermissionError::InvalidConfiguration(
+                "conditional confirmation claim must be 1..=128 non-control UTF-8 bytes".into(),
+            ));
+        }
+        if reason.trim().is_empty() || reason.len() > 1024 || reason.chars().any(char::is_control) {
+            return Err(PermissionError::InvalidConfiguration(
+                "conditional confirmation reason must be 1..=1024 non-control UTF-8 bytes".into(),
+            ));
+        }
+        if self.subordinate {
+            return Err(PermissionError::Denied);
+        }
+        if self.cancellation.is_cancelled() || cancel.is_cancelled() {
+            return Err(PermissionError::Cancelled);
+        }
+        self.witness
+            .root
+            .ensure_witness(self.witness.revision, &self.witness.lineage)?;
+        let key = (claim.to_owned(), reason.to_owned());
+        if let Some(&cached) = self
+            .confirmation_cache
+            .lock()
+            .map_err(|_| PermissionError::Unavailable)?
+            .get(&key)
+        {
+            return Ok(cached);
+        }
+        let eligible: Vec<&OwnerAdmission> = self
+            .owners
+            .iter()
+            .rev()
+            .filter(|entry| {
+                entry.source == AdmissionSource::ConditionalBranch && entry.action == Action::Allow
+            })
+            .collect();
+        if eligible.is_empty() {
+            self.confirmation_cache
+                .lock()
+                .map_err(|_| PermissionError::Unavailable)?
+                .insert(key, true);
+            return Ok(true);
+        }
+        let confirmation = Some(ConditionalConfirmationContext {
+            claim: claim.to_owned(),
+            reason: reason.to_owned(),
+        });
+        for entry in eligible {
+            if self.cancellation.is_cancelled() || cancel.is_cancelled() {
+                return Err(PermissionError::Cancelled);
+            }
+            let request = PermissionRequest {
+                subject: self.subject.clone(),
+                session_id: self.session_id.clone(),
+                call_id: self.call_id.clone(),
+                agent: entry.snapshot.config.agent.clone(),
+                mode: entry.snapshot.config.mode.clone(),
+                tool: self.tool.clone(),
+                arguments: self.arguments.clone(),
+                revision: entry.snapshot.revision,
+                confirmation: confirmation.clone(),
+            };
+            let approved = entry
+                .owner
+                .resolve_conditional_confirmation(
+                    &entry.snapshot,
+                    &request,
+                    &self.witness.root,
+                    self.witness.revision,
+                    &self.witness.lineage,
+                    &self.cancellation,
+                    cancel,
+                )
+                .await?;
+            if !approved {
+                self.confirmation_cache
+                    .lock()
+                    .map_err(|_| PermissionError::Unavailable)?
+                    .insert(key, false);
+                return Ok(false);
+            }
+        }
+        self.witness
+            .root
+            .ensure_witness(self.witness.revision, &self.witness.lineage)?;
+        self.confirmation_cache
+            .lock()
+            .map_err(|_| PermissionError::Unavailable)?
+            .insert(key, true);
+        Ok(true)
     }
     pub(crate) fn validate(
         &self,
@@ -323,7 +473,7 @@ impl PermissionController {
             match self.admit_once(request, invocation, issuer).await {
                 Err(PermissionError::StalePolicy) => continue,
                 Err(error) => return Err(error),
-                Ok((grants, interactions, witness)) => {
+                Ok((grants, interactions, witness, owners)) => {
                     if invocation.cancellation.is_cancelled() {
                         return Err(PermissionError::Cancelled);
                     }
@@ -355,9 +505,83 @@ impl PermissionController {
                         grants: std::sync::Mutex::new(grants),
                         interactions,
                         witness,
+                        subordinate: false,
+                        owners,
+                        confirmation_cache: std::sync::Mutex::new(
+                            std::collections::BTreeMap::new(),
+                        ),
                     }));
                 }
             }
+        }
+        Err(PermissionError::StalePolicy)
+    }
+
+    /// Admit an internal Agent lifecycle hook invocation without triggering tool-level
+    /// `Ask` prompts, binding its witness and detached execution identity to the host/project.
+    pub(crate) fn admit_lifecycle(
+        self: &Arc<Self>,
+        invocation: &ToolContext,
+        component: String,
+    ) -> Result<Arc<AdmittedInvocation>, PermissionError> {
+        if !invocation.subject.is_lifecycle()
+            || !invocation.tool.is_empty()
+            || invocation.call_id.is_empty()
+        {
+            return Err(PermissionError::InvalidConfiguration(
+                "lifecycle admission requires an AgentLifecycle subject, empty tool name, and non-empty call_id".into(),
+            ));
+        }
+        let execution_id = invocation.execution_id.ok_or_else(|| {
+            PermissionError::InvalidConfiguration(
+                "lifecycle admission requires a reserved execution identity".into(),
+            )
+        })?;
+        for _ in 0..3 {
+            if invocation.cancellation.is_cancelled() {
+                return Err(PermissionError::Cancelled);
+            }
+            let local = self.snapshot()?;
+            let lineage = self.lineage()?;
+            match self.ensure_witness(local.revision, &lineage) {
+                Err(PermissionError::StalePolicy) => continue,
+                Err(error) => return Err(error),
+                Ok(()) => {}
+            }
+            if !invocation
+                .state
+                .executions()
+                .claim_admission(execution_id)
+                .map_err(configuration)?
+            {
+                return Err(PermissionError::AlreadyDispatched);
+            }
+            return Ok(Arc::new(AdmittedInvocation {
+                dispatch_state: std::sync::atomic::AtomicU8::new(0),
+                processes: invocation.processes.clone(),
+                state: invocation.state.clone(),
+                agent: invocation.agent.clone(),
+                mode: invocation.mode.clone(),
+                session_id: invocation.session_id.clone(),
+                call_id: invocation.call_id.clone(),
+                execution_id: invocation.execution_id,
+                subject: invocation.subject.clone(),
+                tool: invocation.tool.clone(),
+                component: Some(component),
+                arguments: serde_json::Value::Null,
+                file_version_policy_arguments: None,
+                cancellation: invocation.cancellation.clone(),
+                grants: std::sync::Mutex::new(Vec::new()),
+                interactions: Vec::new(),
+                witness: AdmissionWitness {
+                    root: self.clone(),
+                    revision: local.revision,
+                    lineage,
+                },
+                subordinate: false,
+                owners: Vec::new(),
+                confirmation_cache: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            }));
         }
         Err(PermissionError::StalePolicy)
     }
@@ -372,6 +596,7 @@ impl PermissionController {
             Vec<super::grants::StagedGrant>,
             Vec<Arc<dyn PermissionInteraction>>,
             AdmissionWitness,
+            Vec<OwnerAdmission>,
         ),
         PermissionError,
     > {
@@ -389,24 +614,38 @@ impl PermissionController {
         );
         // Preserve owner order even when all members are Static. Each Ask belongs
         // to that owner, and matcher work is bounded across the complete chain.
-        let mut actions = if request.subject.is_tool() {
+        let (mut actions, mut sources) = if request.subject.is_tool() {
             let policies = chain
                 .iter()
                 .map(|(_, snapshot)| compile(snapshot, &request.tool).map_err(configuration))
                 .collect::<Result<Vec<_>, _>>()?;
-            microcrab_permission::evaluate_compiled_members(
+            let evaluations = microcrab_permission::evaluate_compiled_members_detailed(
                 &CompiledToolPolicy::AllOf { policies },
                 invocation
                     .file_version_policy_arguments
                     .as_deref()
                     .unwrap_or(&request.arguments),
             )
-            .map_err(configuration)?
+            .map_err(configuration)?;
+            let mut actions = Vec::with_capacity(evaluations.len());
+            let mut sources = Vec::with_capacity(evaluations.len());
+            for eval in evaluations {
+                actions.push(eval.action);
+                sources.push(match eval.match_source {
+                    microcrab_permission::MatchSource::Static => AdmissionSource::Static,
+                    microcrab_permission::MatchSource::ConditionalBranch => {
+                        AdmissionSource::ConditionalBranch
+                    }
+                });
+            }
+            (actions, sources)
         } else {
-            chain
+            let actions: Vec<Action> = chain
                 .iter()
                 .map(|(_, snapshot)| snapshot.config.initialization)
-                .collect()
+                .collect();
+            let sources = vec![AdmissionSource::Static; actions.len()];
+            (actions, sources)
         };
         if request.subject.is_tool()
             && (request.tool == "escalate"
@@ -455,12 +694,6 @@ impl PermissionController {
         if request.subject.is_tool()
             && !lineage.is_empty()
             && request.tool != "escalate"
-            && !(request.tool == "send_message"
-                && request
-                    .arguments
-                    .get("intent")
-                    .and_then(serde_json::Value::as_str)
-                    == Some("send"))
             && actions.iter().take(2).any(|action| *action == Action::Ask)
         {
             let child_project = self.project_id();
@@ -487,16 +720,18 @@ impl PermissionController {
                 && microcrab_permission::matching_override(&local.config, &request.tool, eval_args)
                     .map_err(configuration)? != Some(Action::Ask)
             {
-                for action in actions.iter_mut().take(2) {
+                for (action, source) in actions.iter_mut().zip(sources.iter_mut()).take(2) {
                     if *action == Action::Ask {
                         *action = Action::Allow;
+                        *source = AdmissionSource::DelegatedGrant;
                     }
                 }
             }
         }
         let mut grants = Vec::new();
         let mut interactions = Vec::new();
-        for ((owner, snapshot), action) in chain.into_iter().zip(actions) {
+        let mut owners = Vec::with_capacity(chain.len());
+        for (((owner, snapshot), action), source) in chain.into_iter().zip(actions).zip(sources) {
             if action == Action::Ask {
                 let mut owned = request.clone();
                 owned.revision = snapshot.revision;
@@ -535,6 +770,12 @@ impl PermissionController {
                         user_reason: denial.user_reason,
                     });
                 }
+                owners.push(OwnerAdmission {
+                    owner: owner.clone(),
+                    snapshot: snapshot.clone(),
+                    action: Action::Allow,
+                    source: AdmissionSource::ResolvedAsk,
+                });
                 // Exact predicates saw the canonical version, but this Ask/review
                 // presented authored references. Never promote that view to a reusable grant.
                 if let Some(grant) = grant
@@ -560,6 +801,13 @@ impl PermissionController {
                             .map_err(configuration)?,
                     });
                 }
+            } else {
+                owners.push(OwnerAdmission {
+                    owner,
+                    snapshot: snapshot.clone(),
+                    action,
+                    source,
+                });
             }
         }
         if cancellation.is_cancelled() {
@@ -574,6 +822,7 @@ impl PermissionController {
                 revision: local.revision,
                 lineage,
             },
+            owners,
         ))
     }
 }

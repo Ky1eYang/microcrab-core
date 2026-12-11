@@ -850,7 +850,7 @@ async fn selected_recovery_preserves_files_and_never_runs_the_tool_again() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("effect.txt");
     let host = Arc::new(
-        microcrab_host_local::LocalHost::new(directory.path(), Default::default()).unwrap(),
+        microcrab_host_native::NativeHost::new(directory.path(), Default::default()).unwrap(),
     );
     let effects = Arc::new(AtomicUsize::new(0));
     let journal = Arc::new(MemoryJournal::default());
@@ -940,7 +940,7 @@ async fn failed_recovery_publication_preserves_conversation_and_external_files()
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("effect.txt");
     let host = Arc::new(
-        microcrab_host_local::LocalHost::new(directory.path(), Default::default()).unwrap(),
+        microcrab_host_native::NativeHost::new(directory.path(), Default::default()).unwrap(),
     );
     let journal = Arc::new(RejectPublication::default());
     let session = Session::builder(Script::new(vec![]), empty_runtime())

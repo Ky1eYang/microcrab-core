@@ -690,6 +690,8 @@ async fn sequential_public_operations_await_internal_checkpoint_but_competing_pu
                     .collect(),
                 tools: vec![],
                 variables: Default::default(),
+                prompt_overrides: None,
+                lifecycle_events: vec![],
             };
             let session = Session::builder(
                 Script {
@@ -846,7 +848,7 @@ async fn mode_admitted_during_recovery_io_survives_historical_state_publication(
     let agent = microcrab_agent_types::AgentInfo {
         name:"mode-fixture".into(), modes:["general", "alternate"].into_iter().map(|name| microcrab_agent_types::AgentMode {
             description: String::new(), prompt: String::new(), name:name.into(), role:microcrab_agent_types::AgentRole::MainAgent, permissions:vec![serde_json::from_value(json!({"tool":{"kind":"exact","value":"held"},"action":if name == "general" {"deny"} else {"ask"}})).unwrap()],
-        }).collect(), tools:vec![], variables:Default::default(),
+        }).collect(), tools:vec![], variables:Default::default(), prompt_overrides:None, lifecycle_events:vec![],
     };
     let (tool, _unused_release) = held(HeldMode::Normal);
     let session = Session::builder(

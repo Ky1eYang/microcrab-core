@@ -6,7 +6,7 @@ use microcrab_host_api::{
     CachePointRequest, FileCachePoint, FsApi, Host, HostAPI, HostInfo, NetApi, OpContext,
     Platform, ProcessApi, ReadOutput, ReadRequest, ShellApi, ToolError, WriteOutput, WriteRequest,
 };
-use microcrab_host_local::LocalHost;
+use microcrab_host_native::NativeHost;
 use microcrab_protocol::{Response, ToolCall, Usage};
 use microcrab_session::{
     Auditor, Client, Recover, Session, TravelOutcome, TravelPlan,
@@ -30,7 +30,7 @@ use std::sync::{
 };
 use tokio_util::sync::CancellationToken;
 
-struct AuthorityHost(Arc<LocalHost>);
+struct AuthorityHost(Arc<NativeHost>);
 impl ProcessApi for AuthorityHost {}
 impl ShellApi for AuthorityHost {}
 #[async_trait::async_trait]
@@ -511,7 +511,7 @@ async fn run_mode(
 ) {
     let dir = tempfile::tempdir().unwrap();
     let journal = Arc::new(RecordingMutationJournal::new());
-    let local = Arc::new(LocalHost::new_filesystem(dir.path(), Default::default()).unwrap());
+    let local = Arc::new(NativeHost::new_filesystem(dir.path(), Default::default()).unwrap());
     let host: Arc<dyn Host> = Arc::new(AuthorityHost(local));
     let bytes = wat::parse_str(mutation_component_wat()).unwrap();
     let agent = WasmAgent::load(&bytes, WasmLimits::default(), host.clone()).unwrap();
@@ -608,7 +608,7 @@ async fn mutation_intent_gate_rejects_unregistered_writes_and_traps_mark_ambiguo
 #[test]
 fn historical_component_is_rejected_with_a_migration_diagnostic() {
     let dir = tempfile::tempdir().unwrap();
-    let host = Arc::new(LocalHost::new_filesystem(dir.path(), Default::default()).unwrap());
+    let host = Arc::new(NativeHost::new_filesystem(dir.path(), Default::default()).unwrap());
     let wat = mutation_component_wat().replacen(
         "microcrab:host/host-info@0.2.0",
         "microcrab:agent/host-info@0.9.0",
@@ -1056,7 +1056,7 @@ fn setup_travel_session(
     model: Arc<MultiTurnToolModel>,
     bytes: &[u8],
 ) -> Session {
-    let local = Arc::new(LocalHost::new_filesystem(dir, Default::default()).unwrap());
+    let local = Arc::new(NativeHost::new_filesystem(dir, Default::default()).unwrap());
     let host: Arc<dyn Host> = Arc::new(AuthorityHost(local));
     let agent = WasmAgent::load(bytes, WasmLimits::default(), host.clone()).unwrap();
     let permission: Arc<dyn SessionPermission> = Arc::new(AllowTools::new(["mutate_file"]));
@@ -1186,7 +1186,7 @@ async fn joint_travel_undo_redo_and_cold_recovery_on_session() {
     session.close().await.unwrap();
 
     // Cold recovery: Session::restore WITHOUT init re-running can still travel via ephemeral WASM!
-    let local2 = Arc::new(LocalHost::new_filesystem(dir.path(), Default::default()).unwrap());
+    let local2 = Arc::new(NativeHost::new_filesystem(dir.path(), Default::default()).unwrap());
     let host2: Arc<dyn Host> = Arc::new(AuthorityHost(local2));
     let agent2 = WasmAgent::load(&bytes, WasmLimits::default(), host2.clone()).unwrap();
     let permission2: Arc<dyn SessionPermission> = Arc::new(AllowTools::new(["mutate_file"]));
@@ -1564,7 +1564,7 @@ async fn real_coding_wasm_round_trips_write_edit_patch_apply_patch_and_rejection
         }
     }
 
-    let local = Arc::new(LocalHost::new(dir.path(), Default::default()).unwrap());
+    let local = Arc::new(NativeHost::new(dir.path(), Default::default()).unwrap());
     let host: Arc<dyn Host> = Arc::new(AuthorityHost(local));
     let agent = WasmAgent::load(&bytes, WasmLimits::default(), host.clone()).unwrap();
     let model = Arc::new(CodingScriptedModel {

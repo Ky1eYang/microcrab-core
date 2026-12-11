@@ -288,9 +288,22 @@ impl super::Context {
             return Ok(None);
         }
         // Resolve route/capacity without asking the text heuristic to price a
-        // measured image prefix or any still-unmeasured suffix.
-        let mut probe = self.content(max_output_tokens)?;
-        probe.items.clear();
+        // measured image prefix or any still-unmeasured suffix, and without
+        // requiring settled pending tool calls when projecting after response.
+        if max_output_tokens == 0 {
+            return Err(Error::config("max output tokens must be positive"));
+        }
+        let probe = Content {
+            epoch: self.epoch,
+            subagent: None,
+            system: self.system.clone(),
+            items: Vec::new(),
+            tools: self.tools.clone(),
+            max_output_tokens,
+            max_bytes: self.max_bytes,
+            turn_id: None,
+            round: None,
+        };
         let Some(mut resolved) = estimator.estimate(&probe)? else {
             return Ok(None);
         };
@@ -301,6 +314,40 @@ impl super::Context {
         resolved.provenance = "verified_accepted_main_request_input_tokens_v1".into();
         Ok(Some(resolved))
     }
+
+    /// Resolve the live context-usage projection from verified main-request
+    /// input tokens and verified route capacity, omitting partial estimates.
+    pub fn usage_projection(
+        &self,
+        estimator: &dyn TokenEstimator,
+        max_output_tokens: u32,
+    ) -> Result<Option<ContextUsageProjection>, Error> {
+        let Some(estimate) = self.estimate_tokens(estimator, max_output_tokens)? else {
+            return Ok(None);
+        };
+        if estimate.context_window_tokens == 0 {
+            return Ok(None);
+        }
+        let raw = (estimate.input_tokens as f64 / estimate.context_window_tokens as f64) * 100.0;
+        let occupancy_percent = (raw * 100.0).round() / 100.0;
+        if !occupancy_percent.is_finite() {
+            return Ok(None);
+        }
+        Ok(Some(ContextUsageProjection {
+            current_tokens: estimate.input_tokens,
+            window_tokens: estimate.context_window_tokens,
+            occupancy_percent,
+        }))
+    }
+}
+
+/// Verified context-usage projection exposed in live `State`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContextUsageProjection {
+    pub current_tokens: u64,
+    pub window_tokens: u64,
+    pub occupancy_percent: f64,
 }
 
 /// Explicit core/embedding policy. Server supplies enabled defaults; core and

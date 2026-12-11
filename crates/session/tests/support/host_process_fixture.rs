@@ -53,7 +53,7 @@ pub fn process_component_source(
       (core module $code
         (import "memory" "memory" (memory 1))
         (import "host" "spawn" (func $spawn
-          (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)))
+          (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)))
         (data (i32.const 128) "{escaped}")
         (data (i32.const 2048) "[\22execute\22]")
         (data (i32.const 3000) "{program_data}")
@@ -67,7 +67,7 @@ pub fn process_component_source(
           i32.const 0 i32.const 0 i32.const 0
           i32.const 0 i32.const 0
           i32.const 0 i32.const 0 i32.const 0
-          i32.const 0 i32.const 64 call $spawn
+          i32.const 0 i32.const 0 i32.const 64 call $spawn
           i32.const 64 i32.load8_u)
         (func (export "describe") (param i32 i32) (result i32)
           local.get 1 i32.eqz if unreachable end
@@ -123,7 +123,7 @@ pub fn process_component_source(
           (export "capture-mode" (type $capture_public (eq $capture)))
           (type $spec (record (field "program" string) (field "args" (list string))
             (field "cwd" (option string)) (field "env" (list (tuple string string)))
-            (field "pty" (option $pty_public)) (field "capture" $capture_public)))
+            (field "pty" (option $pty_public)) (field "capture" $capture_public) (field "detach-descendants" bool)))
           (export "process-spec" (type $spec_public (eq $spec)))
           (export "spawn" (func async (param "spec" $spec_public) (result (result $handle_public (error $error_public)))))))"#,
         repeated = "call $execute drop ".repeat(repeat),

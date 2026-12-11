@@ -241,3 +241,140 @@ fn legacy_quarantine_cannot_bypass_structure_or_identity_checks() {
         );
     }
 }
+
+struct WindowEstimator {
+    route: String,
+    window: u64,
+    available: bool,
+}
+impl TokenEstimator for WindowEstimator {
+    fn estimate(&self, _: &Content) -> Result<Option<TokenEstimate>, Error> {
+        if !self.available {
+            return Ok(None);
+        }
+        Ok(Some(TokenEstimate {
+            route: self.route.clone(),
+            provenance: "fixture_window".into(),
+            input_tokens: 999_999,
+            context_window_tokens: self.window,
+        }))
+    }
+}
+
+#[test]
+fn usage_projection_rounds_verified_occupancy_and_omits_incomplete_or_stale_evidence() {
+    let mut context = Context::new("Frozen SYSTEM".into(), vec![], 65_536).unwrap();
+    let estimator = WindowEstimator {
+        route: ROUTE.into(),
+        window: 200_000,
+        available: true,
+    };
+    // Missing current tokens.
+    assert_eq!(context.usage_projection(&estimator, 64).unwrap(), None);
+
+    context.admit_user("hello", &json!({})).unwrap();
+    let evidence = context.capture_usage_request(Some(ROUTE.into())).unwrap();
+    let mut accepted = response("world");
+    accepted.usage.input_tokens = Some(12_345);
+    context.append_response(&accepted).unwrap();
+    context
+        .accept_usage_request(evidence, Some(ROUTE.into()), &accepted.usage)
+        .unwrap();
+
+    // Both verified: 12345 / 200000 * 100 = 6.1725 -> 6.17.
+    let projection = context.usage_projection(&estimator, 64).unwrap().unwrap();
+    assert_eq!(
+        projection,
+        ContextUsageProjection {
+            current_tokens: 12_345,
+            window_tokens: 200_000,
+            occupancy_percent: 6.17,
+        }
+    );
+
+    // Repeating-decimal rounding: 1 / 3 -> 33.33.
+    let mut third_ctx = Context::new("Frozen SYSTEM".into(), vec![], 65_536).unwrap();
+    third_ctx.admit_user("hello", &json!({})).unwrap();
+    let ev = third_ctx.capture_usage_request(Some(ROUTE.into())).unwrap();
+    let mut one_token = response("world");
+    one_token.usage.input_tokens = Some(1);
+    third_ctx.append_response(&one_token).unwrap();
+    third_ctx
+        .accept_usage_request(ev, Some(ROUTE.into()), &one_token.usage)
+        .unwrap();
+    let third_est = WindowEstimator {
+        route: ROUTE.into(),
+        window: 3,
+        available: true,
+    };
+    assert_eq!(
+        third_ctx.usage_projection(&third_est, 64).unwrap().unwrap().occupancy_percent,
+        33.33
+    );
+
+    // Missing window (estimator returns None).
+    let missing_window = WindowEstimator {
+        route: ROUTE.into(),
+        window: 200_000,
+        available: false,
+    };
+    assert_eq!(context.usage_projection(&missing_window, 64).unwrap(), None);
+
+    // Zero window_tokens must omit projection.
+    let zero_window = WindowEstimator {
+        route: ROUTE.into(),
+        window: 0,
+        available: true,
+    };
+    assert_eq!(context.usage_projection(&zero_window, 64).unwrap(), None);
+
+    // Stale route must omit projection.
+    let other_route = WindowEstimator {
+        route: "fixture:other".into(),
+        window: 200_000,
+        available: true,
+    };
+    assert_eq!(context.usage_projection(&other_route, 64).unwrap(), None);
+
+    // Stale prefix/epoch must omit projection.
+    let mut stale_epoch = context.clone();
+    stale_epoch.prepare_protocol_epoch().unwrap();
+    assert_eq!(stale_epoch.usage_projection(&estimator, 64).unwrap(), None);
+
+    // Pending tool calls at unsettled round boundary must still project usage.
+    let mut pending_ctx = Context::with_frozen_tools(
+        "Frozen SYSTEM".into(),
+        vec![ToolDefinition {
+            attachment_types: Vec::new(),
+            name: "echo".into(),
+            description: "Echo".into(),
+            parameters: json!({"type": "object"}),
+        }],
+        65_536,
+    )
+    .unwrap();
+    pending_ctx.admit_user("run echo", &json!({})).unwrap();
+    let pending_ev = pending_ctx
+        .capture_usage_request(Some(ROUTE.into()))
+        .unwrap();
+    let mut tool_response = response("calling");
+    tool_response.usage.input_tokens = Some(12_345);
+    tool_response.tool_calls.push(microcrab_protocol::ToolCall {
+        id: "call-1".into(),
+        name: "echo".into(),
+        arguments: json!({}),
+        provider_metadata: None,
+    });
+    pending_ctx.append_response(&tool_response).unwrap();
+    pending_ctx
+        .accept_usage_request(pending_ev, Some(ROUTE.into()), &tool_response.usage)
+        .unwrap();
+    assert_eq!(
+        pending_ctx.usage_projection(&estimator, 64).unwrap(),
+        Some(ContextUsageProjection {
+            current_tokens: 12_345,
+            window_tokens: 200_000,
+            occupancy_percent: 6.17,
+        })
+    );
+}

@@ -40,29 +40,6 @@ impl ProcessRegistry {
         });
         Ok(controller)
     }
-    #[allow(dead_code)]
-    pub(crate) fn output_controller(
-        self: &Arc<Self>,
-        session: &str,
-        handle: ProcessHandle,
-        captured: bool,
-    ) -> Result<Arc<dyn crate::runtime::execution::ExecutionController>, Error> {
-        let resource = self
-            .owned_process(session, handle)
-            .ok_or_else(|| Error::denied("process belongs to another Session"))?;
-        if resource.private || resource.capture != captured {
-            return Err(Error::tool("process capture kind mismatch"));
-        }
-        if resource.bridged.swap(true, Ordering::AcqRel) {
-            return Err(Error::tool("process output already adopted"));
-        }
-        Ok(Arc::new(super::source::ProcessController::new(
-            self.clone(),
-            session.into(),
-            handle,
-            captured,
-        )))
-    }
     pub(crate) fn source_host(&self) -> Result<Arc<dyn Host>, Error> {
         self.host
             .clone()
@@ -245,17 +222,31 @@ impl ProcessRegistry {
         });
         Ok(controller)
     }
+}
 
+pub(crate) struct ProcessJobOutputAttachment {
+    pub(crate) handle: ProcessHandle,
+    pub(crate) channels: Vec<String>,
+    pub(crate) writer: crate::runtime::execution::OutputWriter,
+    pub(crate) initial_stdout: Vec<u8>,
+    pub(crate) initial_stderr: Vec<u8>,
+    pub(crate) epoch: CancellationToken,
+}
+
+impl ProcessRegistry {
     pub(crate) async fn attach_process_job_output(
         self: &Arc<Self>,
         session: &str,
-        handle: ProcessHandle,
-        channels: Vec<String>,
-        writer: crate::runtime::execution::OutputWriter,
-        initial_stdout: Vec<u8>,
-        initial_stderr: Vec<u8>,
-        epoch: CancellationToken,
+        attachment: ProcessJobOutputAttachment,
     ) -> Result<Arc<dyn crate::runtime::execution::ExecutionController>, Error> {
+        let ProcessJobOutputAttachment {
+            handle,
+            channels,
+            writer,
+            initial_stdout,
+            initial_stderr,
+            epoch,
+        } = attachment;
         if channels.len() != 2 || channels.iter().any(|s| s.is_empty() || s.len() > 64) {
             return Err(Error::tool(
                 "process source requires two valid channel names",

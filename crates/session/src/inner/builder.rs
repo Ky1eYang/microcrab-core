@@ -8,12 +8,26 @@ impl SessionInner {
         if let Some((policy, _)) = &parts.auto_compaction {
             policy.validate()?;
         }
+        let (prompt_config, prompt_provenance) = match parts.prompt_provenance {
+            Some(provenance) => {
+                if let Some(overrides) = parts.agent.as_ref().and_then(|a| a.prompt_overrides.as_ref()) {
+                    crate::context::system::validate_agent_prompt_overrides(overrides)?;
+                }
+                (parts.prompt_config.resolved(), provenance)
+            }
+            None if parts.materialized_system.is_some() => {
+                let config = parts.prompt_config.resolved();
+                let provenance = config.infer_provenance(parts.agent.as_ref());
+                (config, provenance)
+            }
+            None => parts.prompt_config.merge_agent_overrides(parts.agent.as_ref())?,
+        };
         let system = match parts.materialized_system {
             Some(system) => {
-                parts.prompt_config.validate()?;
+                prompt_config.validate()?;
                 system
             }
-            None => parts.prompt_config.render_system(parts.agent.as_ref())?,
+            None => prompt_config.render_system(parts.agent.as_ref())?,
         };
         let identity = parts.communication.as_ref().map(|value| &value.identity);
         let interactive_root = parts.kind == crate::SessionKind::Interactive
@@ -172,7 +186,7 @@ impl SessionInner {
                 })?;
         }
         let one_shots = Arc::new(functional::one_shot::SessionOneShot {
-            prompt_config: parts.prompt_config.clone(),
+            prompt_config: prompt_config.clone(),
             ..Default::default()
         });
         controller
@@ -218,7 +232,8 @@ impl SessionInner {
                 weak.clone();
             parts.runtime.bind_delegate_parent(parent);
             Self {
-                prompt_config: parts.prompt_config,
+                prompt_config,
+                prompt_provenance,
                 kind: parts.kind,
                 communication: super::CommunicationChannels {
                     directory: std::sync::RwLock::new(Arc::new(
@@ -250,6 +265,7 @@ impl SessionInner {
                     limits: Mutex::new(configured_limits),
                     configured_mode: Mutex::new((0, None)),
                     pending_mode: Mutex::new(None),
+                    pending_mode_event: Mutex::new(None),
                     pending_tools: Mutex::new(None),
                     applied_tools: std::sync::atomic::AtomicU64::new(0),
                 },
@@ -278,6 +294,7 @@ impl SessionInner {
                 operation: Arc::new(tokio::sync::Mutex::new(())),
                 foreground: Arc::new(tokio::sync::Mutex::new(())),
                 started: AtomicBool::new(false),
+                closing: AtomicBool::new(false),
                 closed,
                 faulted,
                 host: parts.host,
@@ -296,6 +313,9 @@ impl SessionInner {
                 },
                 self_weak: weak.clone(),
                 close_result: Mutex::new(None),
+                pending_self_compact: Mutex::new(None),
+                self_compacted_this_turn: AtomicBool::new(false),
+                compact_boundary_aborted: AtomicBool::new(false),
             }
         });
         inner.register_communication_self()?;

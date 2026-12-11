@@ -1,0 +1,72 @@
+package microcrab:agent@0.11.2;
+
+/// Optional generalized Agent lifecycle event handler.
+interface lifecycle {
+  enum compact-trigger {
+    user,
+    auto,
+    self-triggered,
+  }
+
+  enum epoch-reason {
+    compact,
+    rollback,
+    environment-refresh,
+    protocol-change,
+  }
+
+  record compact-summary-event {
+    trigger: compact-trigger,
+    summary: string,
+    instructions: option<string>,
+    hint-json: option<string>,
+  }
+
+  record enter-epoch-event {
+    epoch-id: u64,
+    reason: epoch-reason,
+  }
+
+  record session-restored-event {
+    epoch-id: u64,
+  }
+
+  record session-close-event {
+    epoch-id: u64,
+  }
+
+  record turn-ended-event {
+    epoch-id: u64,
+    turn-id: u64,
+  }
+
+  record mode-changed-event {
+    from-mode: option<string>,
+    to-mode: string,
+  }
+
+  variant lifecycle-event {
+    after-compact-summary(compact-summary-event),
+    before-enter-epoch(enter-epoch-event),
+    on-session-restored(session-restored-event),
+    before-session-close(session-close-event),
+    on-turn-ended(turn-ended-event),
+    on-mode-changed(mode-changed-event),
+  }
+
+  record compact-decision {
+    summary: option<string>,
+  }
+
+  variant lifecycle-outcome {
+    ack,
+    compact(compact-decision),
+  }
+
+  record failure {
+    code: string,
+    message: string,
+  }
+
+  on-event: async func(event: lifecycle-event) -> result<lifecycle-outcome, failure>;
+}

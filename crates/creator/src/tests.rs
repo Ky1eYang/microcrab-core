@@ -3,7 +3,7 @@ use crate::{Children, DeclarativePermission, UsageLedger, assemble};
 use async_trait::async_trait;
 use microcrab_agent_types::{AgentInfo, AgentMode, AgentRole, Variable};
 use microcrab_auditor::{AuditBody, Auditor, Moment, VariableView};
-use microcrab_host_local::{LocalHost, ResourceLimits};
+use microcrab_host_native::{NativeHost, ResourceLimits};
 use microcrab_protocol::{Response, Usage};
 use microcrab_session::runtime::{Runtime, tool::ToolContext};
 use microcrab_session::{Client, Error, Limits, Session, SessionState};
@@ -39,7 +39,7 @@ fn child_config(
     children: Children,
 ) -> NativeDelegateConfig {
     let parent = Runtime::new(vec![], Arc::new(DeclarativePermission)).unwrap();
-    let host = Arc::new(LocalHost::new(root, ResourceLimits::default()).unwrap());
+    let host = Arc::new(NativeHost::new(root, ResourceLimits::default()).unwrap());
     NativeDelegateConfig {
         children,
         aggregate: UsageLedger::open(None).unwrap(),
@@ -58,6 +58,8 @@ fn child_config(
             }],
             tools: vec![],
             variables: Variable::default(),
+            prompt_overrides: None,
+            lifecycle_events: vec![],
         }],
         permissions: parent.permission_controller(),
         limits: Limits::default(),
@@ -261,6 +263,8 @@ fn select_child_uses_declared_roles_without_magic_caller_or_target_names() {
         ],
         tools: vec![],
         variables: Variable::default(),
+        prompt_overrides: None,
+        lifecycle_events: vec![],
     }];
     for caller in [None, Some("plan"), Some("general"), Some("opaque-caller")] {
         assert_eq!(
@@ -1389,6 +1393,8 @@ fn test_agent() -> AgentInfo {
         }],
         tools: vec![],
         variables: Variable::default(),
+        prompt_overrides: None,
+        lifecycle_events: vec![],
     }
 }
 fn test_parent_runtime(external: Vec<Arc<dyn microcrab_session::runtime::tool::Tool>>) -> Runtime {

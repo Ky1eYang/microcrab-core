@@ -10,6 +10,68 @@ pub const DEFAULT_ACTION_REVIEW: &str =
     include_str!("../../../templates/subagents/ACTION_REVIEW.tmpl");
 pub const MAX_PROMPT_BYTES: usize = 256 * 1024;
 pub const MAX_PROMPT_CONFIG_BYTES: usize = 1024 * 1024;
+pub const MAX_AGENT_PROMPT_OVERRIDE_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptTemplateSource {
+    #[default]
+    Default,
+    Agent,
+    Session,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PromptProvenance {
+    pub compact: PromptTemplateSource,
+    pub auto_compact: PromptTemplateSource,
+    pub rename: PromptTemplateSource,
+    pub action_review: PromptTemplateSource,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ExplicitPromptSlots<'a> {
+    pub compact: Option<&'a str>,
+    pub auto_compact: Option<&'a str>,
+    pub rename: Option<&'a str>,
+    pub action_review: Option<&'a str>,
+}
+
+pub fn validate_agent_prompt_overrides(
+    overrides: &microcrab_agent_types::AgentPromptOverrides,
+) -> Result<(), Error> {
+    for (slot, template, bindings) in [
+        ("compact", overrides.compact.as_deref(), &["user_input"][..]),
+        ("auto_compact", overrides.auto_compact.as_deref(), &[][..]),
+        ("rename", overrides.rename.as_deref(), &["user_input"][..]),
+        (
+            "action_review",
+            overrides.action_review.as_deref(),
+            crate::runtime::subagents::action_review::BINDINGS,
+        ),
+    ] {
+        let Some(template) = template else {
+            continue;
+        };
+        if template.trim().is_empty() {
+            return Err(Error::config_with_private(
+                "agent prompt override must be nonempty",
+                format!("agent prompt_overrides.{slot} must be nonempty"),
+            ));
+        }
+        if template.len() > MAX_AGENT_PROMPT_OVERRIDE_BYTES {
+            return Err(Error::config_with_private(
+                "agent prompt override byte limit exceeded",
+                format!(
+                    "agent prompt_overrides.{slot} exceeds {MAX_AGENT_PROMPT_OVERRIDE_BYTES} bytes"
+                ),
+            ));
+        }
+        crate::runtime::subagents::validate_template(template, bindings, MAX_PROMPT_CONFIG_BYTES)?;
+    }
+    Ok(())
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -106,6 +168,162 @@ impl PromptConfig {
         self.validate()?;
         let config = self.clone().resolved();
         super::render_with_client(&config.system_template, agent, Some(&config.client_prompt))
+    }
+
+    /// Merge Agent-declared auxiliary template overrides beneath caller-specified
+    /// non-default slots (`Session > Agent > Default`). Never touches `system_template`
+    /// or `client_prompt`.
+    pub fn merge_agent_overrides(
+        self,
+        agent: Option<&AgentInfo>,
+    ) -> Result<(Self, PromptProvenance), Error> {
+        if let Some(overrides) = agent.and_then(|a| a.prompt_overrides.as_ref()) {
+            validate_agent_prompt_overrides(overrides)?;
+        }
+        let mut config = self.resolved();
+        let overrides = agent.and_then(|a| a.prompt_overrides.as_ref());
+        let mut provenance = PromptProvenance::default();
+        for (slot, baseline, agent_override, source_out) in [
+            (
+                &mut config.compact_template,
+                DEFAULT_COMPACT,
+                overrides.and_then(|o| o.compact.as_deref()),
+                &mut provenance.compact,
+            ),
+            (
+                &mut config.auto_compact_template,
+                DEFAULT_AUTO_COMPACT,
+                overrides.and_then(|o| o.auto_compact.as_deref()),
+                &mut provenance.auto_compact,
+            ),
+            (
+                &mut config.rename_template,
+                DEFAULT_RENAME,
+                overrides.and_then(|o| o.rename.as_deref()),
+                &mut provenance.rename,
+            ),
+            (
+                &mut config.action_review_template,
+                DEFAULT_ACTION_REVIEW,
+                overrides.and_then(|o| o.action_review.as_deref()),
+                &mut provenance.action_review,
+            ),
+        ] {
+            if *slot != baseline {
+                *source_out = PromptTemplateSource::Session;
+            } else if let Some(agent_tpl) = agent_override {
+                *slot = agent_tpl.to_owned();
+                *source_out = PromptTemplateSource::Agent;
+            } else {
+                *source_out = PromptTemplateSource::Default;
+            }
+        }
+        config.validate()?;
+        Ok((config, provenance))
+    }
+
+    /// Resolve auxiliary slots when explicit caller overrides distinguish `None`
+    /// (inherit from Agent or Default), `Some("")` (explicit reset to Default),
+    /// and `Some(nonempty)` (Session override).
+    pub fn resolve_with_agent(
+        mut self,
+        explicit: ExplicitPromptSlots<'_>,
+        agent: Option<&AgentInfo>,
+    ) -> Result<(Self, PromptProvenance), Error> {
+        if let Some(overrides) = agent.and_then(|a| a.prompt_overrides.as_ref()) {
+            validate_agent_prompt_overrides(overrides)?;
+        }
+        let overrides = agent.and_then(|a| a.prompt_overrides.as_ref());
+        let mut provenance = PromptProvenance::default();
+        for (slot, baseline, explicit_val, agent_override, source_out) in [
+            (
+                &mut self.compact_template,
+                DEFAULT_COMPACT,
+                explicit.compact,
+                overrides.and_then(|o| o.compact.as_deref()),
+                &mut provenance.compact,
+            ),
+            (
+                &mut self.auto_compact_template,
+                DEFAULT_AUTO_COMPACT,
+                explicit.auto_compact,
+                overrides.and_then(|o| o.auto_compact.as_deref()),
+                &mut provenance.auto_compact,
+            ),
+            (
+                &mut self.rename_template,
+                DEFAULT_RENAME,
+                explicit.rename,
+                overrides.and_then(|o| o.rename.as_deref()),
+                &mut provenance.rename,
+            ),
+            (
+                &mut self.action_review_template,
+                DEFAULT_ACTION_REVIEW,
+                explicit.action_review,
+                overrides.and_then(|o| o.action_review.as_deref()),
+                &mut provenance.action_review,
+            ),
+        ] {
+            match explicit_val {
+                Some("") => {
+                    *slot = baseline.to_owned();
+                    *source_out = PromptTemplateSource::Default;
+                }
+                Some(raw) => {
+                    *slot = raw.to_owned();
+                    *source_out = PromptTemplateSource::Session;
+                }
+                None => {
+                    if let Some(agent_tpl) = agent_override {
+                        *slot = agent_tpl.to_owned();
+                        *source_out = PromptTemplateSource::Agent;
+                    } else {
+                        *slot = baseline.to_owned();
+                        *source_out = PromptTemplateSource::Default;
+                    }
+                }
+            }
+        }
+        let resolved = self.resolved();
+        resolved.validate()?;
+        Ok((resolved, provenance))
+    }
+
+    pub fn infer_provenance(&self, agent: Option<&AgentInfo>) -> PromptProvenance {
+        let resolved = self.clone().resolved();
+        let overrides = agent.and_then(|a| a.prompt_overrides.as_ref());
+        let classify = |value: &str, baseline: &str, agent_tpl: Option<&str>| {
+            if value == baseline {
+                PromptTemplateSource::Default
+            } else if agent_tpl == Some(value) {
+                PromptTemplateSource::Agent
+            } else {
+                PromptTemplateSource::Session
+            }
+        };
+        PromptProvenance {
+            compact: classify(
+                &resolved.compact_template,
+                DEFAULT_COMPACT,
+                overrides.and_then(|o| o.compact.as_deref()),
+            ),
+            auto_compact: classify(
+                &resolved.auto_compact_template,
+                DEFAULT_AUTO_COMPACT,
+                overrides.and_then(|o| o.auto_compact.as_deref()),
+            ),
+            rename: classify(
+                &resolved.rename_template,
+                DEFAULT_RENAME,
+                overrides.and_then(|o| o.rename.as_deref()),
+            ),
+            action_review: classify(
+                &resolved.action_review_template,
+                DEFAULT_ACTION_REVIEW,
+                overrides.and_then(|o| o.action_review.as_deref()),
+            ),
+        }
     }
 }
 
@@ -231,5 +449,84 @@ mod tests {
         config.rename_template = "x".repeat(MAX_PROMPT_BYTES);
         config.client_prompt = "x".into();
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn agent_prompt_overrides_merge_precedence_and_validation() {
+        use microcrab_agent_types::{AgentInfo, AgentPromptOverrides, Variable};
+
+        let mut agent = AgentInfo {
+            name: "memory-agent".into(),
+            modes: vec![],
+            tools: vec![],
+            variables: Variable::default(),
+            prompt_overrides: Some(AgentPromptOverrides {
+                compact: Some("AGENT COMPACT {{ user_input }}".into()),
+                auto_compact: Some("AGENT AUTO".into()),
+                rename: None,
+                action_review: Some("AGENT REVIEW {{ tool }}".into()),
+            }),
+            lifecycle_events: vec![],
+        };
+
+        let (merged, prov) = PromptConfig::default()
+            .merge_agent_overrides(Some(&agent))
+            .unwrap();
+        assert_eq!(merged.compact_template, "AGENT COMPACT {{ user_input }}");
+        assert_eq!(merged.auto_compact_template, "AGENT AUTO");
+        assert_eq!(merged.rename_template, DEFAULT_RENAME);
+        assert_eq!(merged.action_review_template, "AGENT REVIEW {{ tool }}");
+        assert_eq!(merged.system_template, DEFAULT_SYSTEM);
+        assert_eq!(prov.compact, PromptTemplateSource::Agent);
+        assert_eq!(prov.auto_compact, PromptTemplateSource::Agent);
+        assert_eq!(prov.rename, PromptTemplateSource::Default);
+        assert_eq!(prov.action_review, PromptTemplateSource::Agent);
+
+        let session_config = PromptConfig {
+            compact_template: "SESSION COMPACT {{ user_input }}".into(),
+            ..Default::default()
+        };
+        let (merged, prov) = session_config.merge_agent_overrides(Some(&agent)).unwrap();
+        assert_eq!(merged.compact_template, "SESSION COMPACT {{ user_input }}");
+        assert_eq!(merged.auto_compact_template, "AGENT AUTO");
+        assert_eq!(prov.compact, PromptTemplateSource::Session);
+        assert_eq!(prov.auto_compact, PromptTemplateSource::Agent);
+
+        let explicit_reset = ExplicitPromptSlots {
+            compact: Some(""),
+            auto_compact: None,
+            rename: Some("SESSION RENAME {{ user_input }}"),
+            action_review: None,
+        };
+        let (resolved, prov) = PromptConfig::default()
+            .resolve_with_agent(explicit_reset, Some(&agent))
+            .unwrap();
+        assert_eq!(resolved.compact_template, DEFAULT_COMPACT);
+        assert_eq!(resolved.auto_compact_template, "AGENT AUTO");
+        assert_eq!(resolved.rename_template, "SESSION RENAME {{ user_input }}");
+        assert_eq!(resolved.action_review_template, "AGENT REVIEW {{ tool }}");
+        assert_eq!(prov.compact, PromptTemplateSource::Default);
+        assert_eq!(prov.auto_compact, PromptTemplateSource::Agent);
+        assert_eq!(prov.rename, PromptTemplateSource::Session);
+        assert_eq!(prov.action_review, PromptTemplateSource::Agent);
+
+        // Reject blank, oversized, or invalid-binding overrides.
+        agent.prompt_overrides = Some(AgentPromptOverrides {
+            compact: Some("   \n".into()),
+            ..Default::default()
+        });
+        assert!(validate_agent_prompt_overrides(agent.prompt_overrides.as_ref().unwrap()).is_err());
+
+        agent.prompt_overrides = Some(AgentPromptOverrides {
+            auto_compact: Some("x".repeat(MAX_AGENT_PROMPT_OVERRIDE_BYTES + 1)),
+            ..Default::default()
+        });
+        assert!(validate_agent_prompt_overrides(agent.prompt_overrides.as_ref().unwrap()).is_err());
+
+        agent.prompt_overrides = Some(AgentPromptOverrides {
+            auto_compact: Some("{{ user_input }}".into()),
+            ..Default::default()
+        });
+        assert!(validate_agent_prompt_overrides(agent.prompt_overrides.as_ref().unwrap()).is_err());
     }
 }

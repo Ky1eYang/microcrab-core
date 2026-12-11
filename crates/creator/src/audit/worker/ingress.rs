@@ -74,12 +74,12 @@ impl Ingress {
         Ok(self
             .resident
             .pop_front()
-            .map_or(Next::Idle, |(_, command, _)| Next::Resident(command)))
+            .map_or(Next::Idle, |(_, command, _)| Next::Resident(Box::new(command))))
     }
 }
 
 pub(super) enum Next {
-    Resident(Command),
+    Resident(Box<Command>),
     Spilled,
     Idle,
 }
@@ -151,7 +151,7 @@ mod tests {
         ingress.spill(&before).unwrap();
         assert!(matches!(
             ingress.next(&mut reader).unwrap(),
-            Next::Resident(Command::Published(Value::Null))
+            Next::Resident(cmd) if matches!(*cmd, Command::Published(Value::Null))
         ));
         let (reply, _result) = oneshot::channel();
         ingress.enqueue(Command::Flush(reply), capacity.try_acquire_owned().unwrap());
@@ -160,7 +160,7 @@ mod tests {
         assert_eq!(reader.read().unwrap(), before);
         assert!(matches!(
             ingress.next(&mut reader).unwrap(),
-            Next::Resident(Command::Flush(_))
+            Next::Resident(cmd) if matches!(*cmd, Command::Flush(_))
         ));
         assert!(matches!(ingress.next(&mut reader).unwrap(), Next::Spilled));
         assert_eq!(reader.read().unwrap(), after);

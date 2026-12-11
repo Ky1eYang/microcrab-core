@@ -17,8 +17,7 @@ pub(crate) enum Phase {
     Describe,
     Init,
     Invoke,
-    #[allow(dead_code)]
-    Drive,
+    Lifecycle,
     Travel,
 }
 impl Phase {
@@ -29,7 +28,7 @@ impl Phase {
             Self::Describe => "describe",
             Self::Init => "init",
             Self::Invoke => "invoke",
-            Self::Drive => "drive",
+            Self::Lifecycle => "lifecycle",
             Self::Travel => "travel",
         }
     }

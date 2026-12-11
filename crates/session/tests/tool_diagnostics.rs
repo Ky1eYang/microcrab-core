@@ -22,7 +22,7 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 struct RejectLaunch {
-    local: Arc<microcrab_host_local::LocalHost>,
+    local: Arc<microcrab_host_native::NativeHost>,
     category: microcrab_host_api::ErrorCategory,
     retryable: bool,
 }
@@ -140,7 +140,7 @@ async fn current_guest_launch_failure_retains_host_facts_in_context_and_audit() 
     let root = tempfile::tempdir().unwrap();
     let host = Arc::new(RejectLaunch {
         local: Arc::new(
-            microcrab_host_local::LocalHost::new(root.path(), Default::default()).unwrap(),
+            microcrab_host_native::NativeHost::new(root.path(), Default::default()).unwrap(),
         ),
         category: microcrab_host_api::ErrorCategory::Permission,
         retryable: false,
@@ -240,7 +240,7 @@ async fn current_guest_preserves_host_failure_categories_and_retryability() {
         for retryable in [false, true] {
             let host = Arc::new(RejectLaunch {
                 local: Arc::new(
-                    microcrab_host_local::LocalHost::new(root.path(), Default::default()).unwrap(),
+                    microcrab_host_native::NativeHost::new(root.path(), Default::default()).unwrap(),
                 ),
                 category,
                 retryable,

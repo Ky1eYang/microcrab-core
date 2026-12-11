@@ -54,10 +54,16 @@ jsonschema.workspace = true
 wasmtime = { workspace = true, optional = true }
 microcrab-agent-wit = { workspace = true, optional = true }
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Time"] }
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 async-trait.workspace = true
-microcrab-host-local.workspace = true
+microcrab-host-native.workspace = true
 tempfile = "3"
 wat = "1"
 

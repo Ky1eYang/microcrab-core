@@ -406,7 +406,7 @@ async fn initial_session_init_releases_its_real_process_before_ready() {
     let bytes = typed_agent_fixture::component_with_init(&source, &init);
     let root = tempfile::tempdir().unwrap();
     let host =
-        Arc::new(microcrab_host_local::LocalHost::new(root.path(), Default::default()).unwrap());
+        Arc::new(microcrab_host_native::NativeHost::new(root.path(), Default::default()).unwrap());
     let agent = WasmAgent::load(&bytes, WasmLimits::default(), host.clone()).unwrap();
     let runtime = Runtime::new(
         agent

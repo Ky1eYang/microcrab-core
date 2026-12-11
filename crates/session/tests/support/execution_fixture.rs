@@ -72,7 +72,7 @@ impl Tool for Launch {
                         .snapshot()
                         .limits
                         .output_buffer_bytes
-                        .min(microcrab_host_local::ResourceLimits::default().capture_ring_bytes),
+                        .min(microcrab_host_native::ResourceLimits::default().capture_ring_bytes),
                 },
                 context.cancellation.clone(),
             )

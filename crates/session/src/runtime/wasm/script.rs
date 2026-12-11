@@ -46,6 +46,9 @@ pub(super) enum CapabilityGroup {
     RefsManageAndMount,
     StateRead,
     SessionControlBuiltin,
+    SelfCompact,
+    ModeSwitch,
+    ConditionalConfirmation,
     InitToolCatalog,
     MutationSeedInit,
     MutationProof,
@@ -227,8 +230,43 @@ fn check_capability(
                 ))
             }
         }
-        CapabilityGroup::CallFacts
-        | CapabilityGroup::SessionControlBuiltin
+        CapabilityGroup::ConditionalConfirmation => {
+            if phase == Phase::Invoke {
+                Ok(())
+            } else {
+                Err(ScriptFault::denied(
+                    "session::confirm_conditional is only allowed during invoke",
+                ))
+            }
+        }
+        CapabilityGroup::SelfCompact => {
+            if phase == Phase::Invoke {
+                Ok(())
+            } else {
+                Err(ScriptFault::denied(
+                    "session::request_compact is only allowed during invoke",
+                ))
+            }
+        }
+        CapabilityGroup::ModeSwitch => {
+            if phase == Phase::Lifecycle {
+                Err(ScriptFault::denied(
+                    "session::switch_mode is not allowed during lifecycle hooks",
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        CapabilityGroup::CallFacts => {
+            if phase == Phase::Lifecycle {
+                Err(ScriptFault::denied(
+                    "vars::call_facts is not allowed during lifecycle hooks",
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        CapabilityGroup::SessionControlBuiltin
         | CapabilityGroup::MutationProof
         | CapabilityGroup::VarsReadWrite
         | CapabilityGroup::RefsReadCreate
@@ -253,8 +291,11 @@ fn classify_call(ns: &str, name: &str) -> Result<CapabilityGroup, ScriptFault> {
         ("state", "mode" | "session_id") => Ok(CapabilityGroup::StateRead),
         ("session", "random_bytes" | "now_unix_ms") => Ok(CapabilityGroup::VarsReadWrite),
         ("session", "exclude_tools") => Ok(CapabilityGroup::InitToolCatalog),
+        ("session", "confirm_conditional") => Ok(CapabilityGroup::ConditionalConfirmation),
+        ("session", "request_compact") => Ok(CapabilityGroup::SelfCompact),
+        ("session", "switch_mode") => Ok(CapabilityGroup::ModeSwitch),
         ("session", "capture_file") => Ok(CapabilityGroup::SessionControlBuiltin),
-        ("session", "switch_mode" | "delegate" | "job" | "send_message" | "report" | "sleep") => {
+        ("session", "delegate" | "job" | "send_message" | "report" | "sleep") => {
             Ok(CapabilityGroup::SessionControlBuiltin)
         }
         ("mutation", "init_seed") => Ok(CapabilityGroup::MutationSeedInit),
@@ -415,6 +456,8 @@ fn eval_call(
             .map(|ctx| {
                 if ctx.subject.is_tool() {
                     Phase::Invoke
+                } else if ctx.subject.is_lifecycle() {
+                    Phase::Lifecycle
                 } else {
                     Phase::Init
                 }
@@ -501,7 +544,7 @@ fn bound_result(result: Result<String, SessionError>, limit: usize) -> Result<St
     })
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn evaluate_script(
     ctx: ScriptRuntimeContext,
     script: &str,

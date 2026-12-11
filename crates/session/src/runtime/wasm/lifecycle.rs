@@ -20,6 +20,25 @@ impl AgentLifecycle {
     pub(crate) fn supports_mutation_travel(&self) -> bool {
         self.compiled.mutation_travel
     }
+    pub(crate) fn subscribes_to(
+        &self,
+        agent_name: &str,
+        kind: microcrab_agent_types::LifecycleEventKind,
+    ) -> bool {
+        self.compiled
+            .has_lifecycle
+            && self
+                .compiled
+                .lifecycle_subscriptions
+                .get()
+                .and_then(|subs| subs.get(agent_name))
+                .is_some_and(|events| events.contains(&kind))
+    }
+    pub(crate) fn is_initialized_for_close(&self, state: &crate::State) -> bool {
+        state
+            .wasm_instances()
+            .is_initialized_for_close(&self.compiled)
+    }
     pub fn generation(&self, state: &crate::State) -> Result<u64, Error> {
         Ok(state.wasm_instances().slot(&self.compiled)?.generation)
     }
@@ -158,6 +177,112 @@ impl AgentLifecycle {
                 };
                 meta.init_ready = final_res.is_ok();
                 meta.poisoned |= final_res.is_err();
+                (final_res, meta)
+            }
+        })
+        .await
+    }
+
+    /// Dispatch a subscribed `microcrab:agent/lifecycle@0.11.2` event into the
+    /// retained instance without re-running `init` or triggering tool `Ask` prompts.
+    pub(crate) async fn dispatch_event(
+        &self,
+        invocation: ToolContext,
+        event: super::lifecycle_hooks::LifecycleEvent,
+        timeout_ms: u64,
+    ) -> Result<super::lifecycle_hooks::LifecycleOutcome, Error> {
+        if !self.compiled.has_lifecycle {
+            return Ok(super::lifecycle_hooks::LifecycleOutcome::Ack);
+        }
+        invocation
+            .ensure_admitted(Some(self.admission_identity()))
+            .map_err(admission_error)?;
+        let crate::policy::InvocationSubject::AgentLifecycle {
+            component,
+            event: subject_kind,
+        } = &invocation.subject
+        else {
+            return Err(Error::lifecycle(
+                "lifecycle dispatch requires an AgentLifecycle subject",
+            ));
+        };
+        if component != self.component()
+            || subject_kind != event.kind().as_str()
+            || invocation.execution_id.is_none()
+            || !invocation.tool.is_empty()
+        {
+            return Err(Error::lifecycle(
+                "lifecycle dispatch identity or execution mismatch",
+            ));
+        }
+        invocation
+            .begin_dispatch(Some(self.admission_identity()))
+            .map_err(admission_error)?;
+        let slot = invocation.state.wasm_instances().slot(&self.compiled)?;
+        let cancellation = invocation.cancellation.child_token();
+        let _cancel = CancelOnDrop(cancellation.clone());
+        let lease = slot.lease(&cancellation).await?;
+        let compiled = self.compiled.clone();
+        let runtime = tokio::runtime::Handle::current();
+        let binding = invocation
+            .state
+            .is_attached()
+            .then(|| SessionBinding::from_state(invocation.state.clone()));
+        let ingress = if compiled.session_script {
+            Some(references::Ingress::new(&invocation, &cancellation).await?)
+        } else {
+            None
+        };
+        slot.run_actor(lease, &runtime, |actor, epoch| {
+            let invocation = invocation.clone();
+            let cancellation = cancellation.clone();
+            let runtime = runtime.clone();
+            async move {
+                let reply = actor
+                    .lifecycle(
+                        event,
+                        cancellation.clone(),
+                        binding,
+                        invocation.clone(),
+                        ingress,
+                        timeout_ms,
+                        runtime,
+                    )
+                    .await;
+                let reply = match reply {
+                    Ok(reply) => reply,
+                    Err(err) => {
+                        let failure_evidence = FailureEvidence::from_error(&err);
+                        return (
+                            Err(err),
+                            super::actor::ActorOutcomeMeta {
+                                init_ready: false,
+                                poisoned: true,
+                                failure_evidence,
+                                recovery_cleanup: None,
+                            },
+                        );
+                    }
+                };
+                let super::actor::LifecycleReply { result, mut meta } = reply;
+                let final_res = match result {
+                    Ok((outcome, Some(staged))) => {
+                        let commit_cancel = cancellation.child_token();
+                        let commit = staged.commit(&invocation, &commit_cancel);
+                        tokio::pin!(commit);
+                        tokio::select! {
+                            biased;
+                            _ = epoch.cancelled() => {
+                                commit_cancel.cancel();
+                                commit.await.map(|_| outcome)
+                            }
+                            res = &mut commit => res.map(|_| outcome),
+                        }
+                    }
+                    Ok((outcome, None)) => Ok(outcome),
+                    Err(err) => Err(err),
+                };
+                meta.init_ready = false;
                 (final_res, meta)
             }
         })

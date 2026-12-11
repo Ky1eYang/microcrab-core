@@ -8,12 +8,14 @@ use super::{
 use crate::Error;
 use sha2::{Digest, Sha256};
 
+type EvidenceStore = std::collections::BTreeMap<String, std::collections::BTreeMap<String, Vec<u8>>>;
+
 #[derive(Clone, Default)]
 pub struct MemoryJournal {
     latest: Arc<Mutex<Option<Recover>>>,
     file_versions: Arc<Mutex<std::collections::BTreeMap<String, super::FileVersions>>>,
     mutation_ledgers: Arc<Mutex<std::collections::BTreeMap<String, MutationLedger>>>,
-    evidence: Arc<Mutex<std::collections::BTreeMap<String, std::collections::BTreeMap<String, Vec<u8>>>>>,
+    evidence: Arc<Mutex<EvidenceStore>>,
     evidence_reserved: Arc<Mutex<std::collections::BTreeMap<String, u64>>>,
     inboxes: Arc<
         Mutex<

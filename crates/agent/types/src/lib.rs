@@ -22,6 +22,70 @@ pub fn is_capture_mime(value: &str) -> bool {
             .is_some_and(|(major, minor)| token(major) && token(minor))
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentPromptOverrides {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_compact: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rename: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_review: Option<String>,
+}
+
+impl AgentPromptOverrides {
+    pub fn is_empty(&self) -> bool {
+        self.compact.is_none()
+            && self.auto_compact.is_none()
+            && self.rename.is_none()
+            && self.action_review.is_none()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LifecycleEventKind {
+    AfterCompactSummary,
+    BeforeEnterEpoch,
+    OnSessionRestored,
+    BeforeSessionClose,
+    OnTurnEnded,
+    OnModeChanged,
+}
+
+impl LifecycleEventKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AfterCompactSummary => "after-compact-summary",
+            Self::BeforeEnterEpoch => "before-enter-epoch",
+            Self::OnSessionRestored => "on-session-restored",
+            Self::BeforeSessionClose => "before-session-close",
+            Self::OnTurnEnded => "on-turn-ended",
+            Self::OnModeChanged => "on-mode-changed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CompactTrigger {
+    User,
+    Auto,
+    #[serde(rename = "self")]
+    SelfTriggered,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EpochReason {
+    Compact,
+    Rollback,
+    EnvironmentRefresh,
+    ProtocolChange,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentInfo {
@@ -29,6 +93,10 @@ pub struct AgentInfo {
     pub modes: Vec<AgentMode>,
     pub tools: Vec<ToolDefinition>,
     pub variables: Variable,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_overrides: Option<AgentPromptOverrides>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lifecycle_events: Vec<LifecycleEventKind>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -175,5 +243,68 @@ mod mode_metadata_tests {
         assert!(mode.description.is_empty());
         assert!(mode.prompt.is_empty());
         assert_eq!(serde_json::to_value(mode).unwrap(), frozen);
+    }
+
+    #[test]
+    fn prompt_overrides_round_trip_and_reject_unknown_fields() {
+        let raw = serde_json::json!({
+            "name": "custom",
+            "modes": [],
+            "tools": [],
+            "variables": {},
+            "prompt_overrides": {
+                "compact": "CUSTOM COMPACT {{ user_input }}",
+                "action_review": "REVIEW {{ tool }}"
+            }
+        });
+        let parsed: AgentInfo = serde_json::from_value(raw.clone()).unwrap();
+        let overrides = parsed.prompt_overrides.as_ref().unwrap();
+        assert_eq!(overrides.compact.as_deref(), Some("CUSTOM COMPACT {{ user_input }}"));
+        assert!(overrides.auto_compact.is_none());
+        assert!(overrides.rename.is_none());
+        assert_eq!(overrides.action_review.as_deref(), Some("REVIEW {{ tool }}"));
+        assert!(!overrides.is_empty());
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), raw);
+
+        let bad = serde_json::json!({
+            "name": "bad",
+            "modes": [],
+            "tools": [],
+            "variables": {},
+            "prompt_overrides": {
+                "system": "FORBIDDEN"
+            }
+        });
+        assert!(serde_json::from_value::<AgentInfo>(bad).is_err());
+    }
+
+    #[test]
+    fn lifecycle_events_round_trip_and_skip_when_empty() {
+        let bare = serde_json::json!({
+            "name": "bare",
+            "modes": [],
+            "tools": [],
+            "variables": {}
+        });
+        let parsed_bare: AgentInfo = serde_json::from_value(bare.clone()).unwrap();
+        assert!(parsed_bare.lifecycle_events.is_empty());
+        assert_eq!(serde_json::to_value(&parsed_bare).unwrap(), bare);
+
+        let with_events = serde_json::json!({
+            "name": "hooked",
+            "modes": [],
+            "tools": [],
+            "variables": {},
+            "lifecycle_events": ["after-compact-summary", "before-enter-epoch"]
+        });
+        let parsed_hooked: AgentInfo = serde_json::from_value(with_events.clone()).unwrap();
+        assert_eq!(
+            parsed_hooked.lifecycle_events,
+            vec![
+                LifecycleEventKind::AfterCompactSummary,
+                LifecycleEventKind::BeforeEnterEpoch
+            ]
+        );
+        assert_eq!(serde_json::to_value(&parsed_hooked).unwrap(), with_events);
     }
 }

@@ -19,6 +19,14 @@ pub struct DialogueAdmissionKey {
     id: Uuid,
     witness: String,
 }
+impl std::fmt::Debug for DialogueAdmissionKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DialogueAdmissionKey")
+            .field("id", &self.id)
+            .field("witness", &"[redacted]")
+            .finish()
+    }
+}
 impl DialogueAdmissionKey {
     pub(super) fn new(id: Uuid, witness: String) -> Self {
         Self { id, witness }
@@ -41,7 +49,7 @@ impl DialogueAdmissionKey {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DialogueReplyBinding {
     agent_id: AgentId,

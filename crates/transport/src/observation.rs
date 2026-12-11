@@ -189,6 +189,9 @@ impl CallObservation {
                     crate::Error::Provider(cause) if cause.empty_completion_details().is_some() => {
                         "empty_assistant_response"
                     }
+                    crate::Error::Provider(cause) if cause.degenerate_loop_details().is_some() => {
+                        "degenerate_loop"
+                    }
                     _ => "provider_call_failed",
                 }
                 .into(),

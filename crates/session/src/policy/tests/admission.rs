@@ -85,6 +85,7 @@ pub(super) fn request(
         tool: context.tool.clone(),
         arguments,
         revision: policy.revision,
+        confirmation: None,
     }
 }
 pub(super) fn issuer() -> crate::context::Content {
@@ -660,4 +661,330 @@ fn delegate_partial_evaluation_keeps_unknown_guards_and_never_asks() {
     let snapshot = owner.snapshot().unwrap();
     owner.replace(snapshot.revision, snapshot.config).unwrap();
     assert_eq!(projected, observation.project(None).unwrap());
+}
+
+struct RecordingConfirmAdapter {
+    label: &'static str,
+    replies: Mutex<std::collections::VecDeque<Action>>,
+    requests: Mutex<Vec<PermissionRequest>>,
+    order: Arc<Mutex<Vec<&'static str>>>,
+}
+
+impl RecordingConfirmAdapter {
+    fn new(
+        label: &'static str,
+        replies: impl IntoIterator<Item = Action>,
+        order: Arc<Mutex<Vec<&'static str>>>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            label,
+            replies: Mutex::new(replies.into_iter().collect()),
+            requests: Mutex::new(Vec::new()),
+            order,
+        })
+    }
+}
+
+#[async_trait]
+impl SessionPermission for RecordingConfirmAdapter {
+    async fn evaluate(
+        &self,
+        policy: &PolicySnapshot,
+        request: &PermissionRequest,
+    ) -> Result<Decision, PermissionError> {
+        microcrab_permission::evaluate(policy, request)
+            .map_err(|e| PermissionError::InvalidConfiguration(e.to_string()))
+    }
+    fn features(&self) -> PermissionFeatures {
+        PermissionFeatures {
+            interactive_ask: true,
+            ..Default::default()
+        }
+    }
+    async fn ask(&self, request: &PermissionRequest) -> Result<AskReply, PermissionError> {
+        self.requests.lock().unwrap().push(request.clone());
+        self.order.lock().unwrap().push(self.label);
+        let action = self
+            .replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(Action::Allow);
+        Ok(AskReply {
+            action,
+            reason: "user_once".into(),
+            user_reason: None,
+        })
+    }
+}
+
+fn conditional_md_write_rules() -> Vec<Permission> {
+    vec![
+        Permission {
+            agent: None,
+            mode: None,
+            tool: Some(Matcher::Exact("write".into())),
+            args: vec![],
+            action: Action::Deny,
+        },
+        Permission {
+            agent: None,
+            mode: None,
+            tool: Some(Matcher::Exact("write".into())),
+            args: vec![ArgumentPredicate {
+                pointer: "/path".into(),
+                matcher: Matcher::Regex(r"(?s:.*)\.md".into()),
+            }],
+            action: Action::Allow,
+        },
+    ]
+}
+
+fn static_write_rule(action: Action) -> Permission {
+    Permission {
+        agent: None,
+        mode: None,
+        tool: Some(Matcher::Exact("write".into())),
+        args: vec![],
+        action,
+    }
+}
+
+fn write_invocation(call_id: &str) -> ToolContext {
+    let mut context = ToolContext::detached(
+        crate::SessionState::new(Default::default()),
+        CancellationToken::new(),
+    );
+    context.call_id = call_id.into();
+    context.tool = "write".into();
+    reserve(&mut context);
+    context
+}
+
+#[tokio::test]
+async fn conditional_confirmation_asks_conditional_owners_in_ancestor_order_and_caches() {
+    let cancel = CancellationToken::new();
+    let args = json!({"path": "docs/plan.md", "content": "hi"});
+
+    // 1. Local conditional Allow asks, caches exact (claim, reason), and prompts anew on changes.
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let adapter = RecordingConfirmAdapter::new("local", [Action::Allow, Action::Deny], order.clone());
+    let local = Arc::new(PermissionController::new(adapter.clone()));
+    let snap = local.snapshot().unwrap();
+    local
+        .replace(
+            snap.revision,
+            PermissionConfig {
+                agent: "coding".into(),
+                mode: "plan".into(),
+                overrides: conditional_md_write_rules(),
+                review: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let tc = write_invocation("c1");
+    let req = request(&local, &tc, args.clone());
+    let proof = local.admit(&req, &tc, &issuer(), None).await.unwrap();
+    assert_eq!(adapter.requests.lock().unwrap().len(), 0);
+
+    assert!(
+        proof
+            .confirm_conditional("coding.plan.other-session", "owned by other-1", &cancel)
+            .await
+            .unwrap()
+    );
+    assert_eq!(adapter.requests.lock().unwrap().len(), 1);
+    let recorded = adapter.requests.lock().unwrap()[0].clone();
+    assert_eq!(recorded.tool, "write");
+    assert_eq!(recorded.arguments, args);
+    assert_eq!(
+        recorded.confirmation,
+        Some(ConditionalConfirmationContext {
+            claim: "coding.plan.other-session".into(),
+            reason: "owned by other-1".into(),
+        })
+    );
+
+    // Duplicate (claim, reason) uses per-invocation cache without re-asking.
+    assert!(
+        proof
+            .confirm_conditional("coding.plan.other-session", "owned by other-1", &cancel)
+            .await
+            .unwrap()
+    );
+    assert_eq!(adapter.requests.lock().unwrap().len(), 1);
+
+    // Different reason prompts anew; Deny returns Ok(false) and caches false.
+    assert!(
+        !proof
+            .confirm_conditional("coding.plan.other-session", "owned by other-2", &cancel)
+            .await
+            .unwrap()
+    );
+    assert_eq!(adapter.requests.lock().unwrap().len(), 2);
+    assert!(
+        !proof
+            .confirm_conditional("coding.plan.other-session", "owned by other-2", &cancel)
+            .await
+            .unwrap()
+    );
+    assert_eq!(adapter.requests.lock().unwrap().len(), 2);
+
+    // derive_subordinate rejects confirm_conditional.
+    let sub_id = tc
+        .state
+        .executions()
+        .admit_detached(
+            crate::runtime::execution::ExecutionSnapshot::new(
+                tc.session_id.clone(),
+                "sub".into(),
+                "write".into(),
+                tc.agent.clone(),
+                tc.mode.clone(),
+            ),
+            CancellationToken::new(),
+        )
+        .unwrap();
+    let sub = proof
+        .derive_subordinate(&tc, sub_id, CancellationToken::new())
+        .unwrap();
+    assert!(matches!(
+        sub.confirm_conditional("coding.plan.other-session", "sub", &cancel)
+            .await,
+        Err(PermissionError::Denied)
+    ));
+
+    // StalePolicy fails closed when policy revision changes mid-invocation.
+    let cur = local.snapshot().unwrap();
+    local.replace(cur.revision, cur.config).unwrap();
+    assert!(matches!(
+        proof
+            .confirm_conditional("coding.plan.other-session", "new reason", &cancel)
+            .await,
+        Err(PermissionError::StalePolicy)
+    ));
+
+    // 2. Local static Allow and ResolvedAsk proceed silently without conditional confirmation.
+    for action in [Action::Allow, Action::Ask] {
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let adapter = RecordingConfirmAdapter::new("local", [Action::Allow], order);
+        let owner = Arc::new(PermissionController::new(adapter.clone()));
+        let snap = owner.snapshot().unwrap();
+        owner
+            .replace(
+                snap.revision,
+                PermissionConfig {
+                    overrides: vec![static_write_rule(action)],
+                    review: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let tc = write_invocation("c-static");
+        let req = request(&owner, &tc, args.clone());
+        let proof = owner.admit(&req, &tc, &issuer(), None).await.unwrap();
+        let admit_asks = adapter.requests.lock().unwrap().len();
+        assert_eq!(admit_asks, usize::from(action == Action::Ask));
+        assert!(
+            proof
+                .confirm_conditional("coding.plan.other-session", "static check", &cancel)
+                .await
+                .unwrap()
+        );
+        assert_eq!(adapter.requests.lock().unwrap().len(), admit_asks);
+    }
+
+    // 3. Parent conditional Allow + child static Allow asks parent; parent + child conditional asks parent BEFORE child.
+    for child_conditional in [false, true] {
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let parent_adapter = RecordingConfirmAdapter::new("parent", [Action::Allow], order.clone());
+        let child_adapter = RecordingConfirmAdapter::new("child", [Action::Allow], order.clone());
+        let parent = Arc::new(PermissionController::new(parent_adapter.clone()));
+        let child = Arc::new(PermissionController::new(child_adapter.clone()));
+        child.set_parent(parent.clone()).unwrap();
+
+        let p_snap = parent.snapshot().unwrap();
+        parent
+            .replace(
+                p_snap.revision,
+                PermissionConfig {
+                    agent: "coding".into(),
+                    mode: "plan".into(),
+                    overrides: conditional_md_write_rules(),
+                    review: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let c_snap = child.snapshot().unwrap();
+        child
+            .replace(
+                c_snap.revision,
+                PermissionConfig {
+                    agent: "coding".into(),
+                    mode: "plan".into(),
+                    overrides: if child_conditional {
+                        conditional_md_write_rules()
+                    } else {
+                        vec![static_write_rule(Action::Allow)]
+                    },
+                    review: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let tc = write_invocation("c-lineage");
+        let req = request(&child, &tc, args.clone());
+        let proof = child.admit(&req, &tc, &issuer(), None).await.unwrap();
+        assert!(
+            proof
+                .confirm_conditional("coding.plan.other-session", "lineage check", &cancel)
+                .await
+                .unwrap()
+        );
+        let recorded_order = order.lock().unwrap().clone();
+        if child_conditional {
+            assert_eq!(recorded_order, vec!["parent", "child"]);
+        } else {
+            assert_eq!(recorded_order, vec!["parent"]);
+        }
+    }
+
+    // 4. Parent Deny rejects at admit without entering guest.
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let parent_adapter = RecordingConfirmAdapter::new("parent", [], order.clone());
+    let child_adapter = RecordingConfirmAdapter::new("child", [], order);
+    let parent = Arc::new(PermissionController::new(parent_adapter));
+    let child = Arc::new(PermissionController::new(child_adapter));
+    child.set_parent(parent.clone()).unwrap();
+    let p_snap = parent.snapshot().unwrap();
+    parent
+        .replace(
+            p_snap.revision,
+            PermissionConfig {
+                overrides: vec![static_write_rule(Action::Deny)],
+                review: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let c_snap = child.snapshot().unwrap();
+    child
+        .replace(
+            c_snap.revision,
+            PermissionConfig {
+                overrides: conditional_md_write_rules(),
+                review: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let tc = write_invocation("c-deny");
+    let req = request(&child, &tc, args);
+    assert!(matches!(
+        child.admit(&req, &tc, &issuer(), None).await,
+        Err(PermissionError::PolicyDenied { .. })
+    ));
 }

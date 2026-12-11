@@ -179,6 +179,8 @@ async fn native_builtins_override_guest_defaults_but_user_rules_win_and_expand_r
         }],
         tools: vec![],
         variables: Variable::default(),
+        prompt_overrides: None,
+        lifecycle_events: vec![],
     };
     let session = Session::builder_arc(model.clone(), runtime)
         .agent(agent)
@@ -319,6 +321,8 @@ async fn opaque_guest_name_uses_declared_mode_grants_and_user_can_override_it() 
         }],
         tools: vec![],
         variables: Variable::default(),
+        prompt_overrides: None,
+        lifecycle_events: vec![],
     };
     let session = Session::builder_arc(Arc::new(Model::default()), runtime)
         .agent(agent)
@@ -351,6 +355,8 @@ async fn eligibility_requires_executor_and_live_authorization_and_uses_declared_
         ],
         tools: vec![],
         variables: Variable::default(),
+        prompt_overrides: None,
+        lifecycle_events: vec![],
     }];
     let selected = microcrab_session::runtime::tool::delegate::select_child(
         &catalog,
@@ -592,6 +598,8 @@ async fn native_job_keeps_all_six_actions_allowed_in_every_mode_and_args_overrid
             .collect(),
         tools: vec![],
         variables: Variable::default(),
+        prompt_overrides: None,
+        lifecycle_events: vec![],
     })
     .build()
     .unwrap();

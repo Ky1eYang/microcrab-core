@@ -152,26 +152,58 @@ impl DialogueReplyRegistration {
         if invocation.call_id != call.id || invocation.tool != self.definition.name {
             return Err(Error::denied("external dialogue invocation differs"));
         }
+        let request = DialogueReplyRequest::decode(&call.arguments)?;
         let state = invocation.state.snapshot();
         let agent = state
             .communication
             .map(|communication| communication.identity.agent_id)
             .ok_or_else(|| Error::denied("Session has no external dialogue identity"))?;
-        let witness = invocation
+        let current_turn = invocation
+            .turn_id
+            .filter(|turn| Some(*turn) == state.turn_id)
+            .ok_or_else(|| Error::denied("external dialogue reply requires an active Turn"))?;
+        let (admitted_agent, epoch, turn) = if let Some(witness) = invocation
             .state
             .live_dialogue_turn()
             .filter(|witness| witness.expects_reply_store())
-            .ok_or_else(|| Error::denied("no admitted external dialogue in the current Turn"))?;
-        let (admitted_agent, epoch, turn, _) = witness.exact_parts();
-        if *admitted_agent != agent
-            || epoch != state.epoch_id
-            || Some(turn.number()) != invocation.turn_id
+            && witness
+                .exact_parts()
+                .3
+                .iter()
+                .any(|row| row.dialogue_alias() == Some(request.dialogue_id.as_str()))
         {
+            let (admitted_agent, epoch, turn, _) = witness.exact_parts();
+            (admitted_agent.clone(), epoch, turn.clone())
+        } else if let Some(entry) = state
+            .active_external_dialogues
+            .iter()
+            .find(|entry| entry.alias == request.dialogue_id && entry.admitted_epoch == state.epoch_id)
+        {
+            if entry.finalized {
+                return Err(Error::tool(
+                    "dialogue_finalized: this external dialogue has already been closed",
+                ));
+            }
+            if current_turn > entry.admitted_turn && entry.cross_turn_replies >= 1 {
+                return Err(Error::tool(
+                    "dialogue_cross_turn_limit: cross-turn follow-up limit reached for this dialogue_id; wait for a new inbound message",
+                ));
+            }
+            (
+                entry.binding.agent_id().clone(),
+                entry.admitted_epoch,
+                entry.binding.turn().clone(),
+            )
+        } else {
+            return Err(Error::tool(
+                "dialogue_unknown: dialogue_id was not admitted in this Session",
+            ));
+        };
+        if admitted_agent != agent || epoch != state.epoch_id || current_turn < turn.number() {
             return Err(Error::denied(
                 "external dialogue invocation differs from the admitted Turn",
             ));
         }
-        let request = DialogueReplyRequest::decode(&call.arguments)?;
         let identity = Arc::new(());
         let admitted = AdmittedDialogueReply {
             owner,
@@ -181,7 +213,7 @@ impl DialogueReplyRegistration {
                 identity: identity.clone(),
                 agent,
                 epoch,
-                turn: turn.clone(),
+                turn,
             },
         };
         let receipt = self.adapter.execute(admitted, request).await?;

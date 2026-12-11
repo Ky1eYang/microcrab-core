@@ -105,7 +105,7 @@ pub(crate) fn validate_request_rewrite(original: &Value, replacement: &str) -> R
             .map(|(index, content)| (index, content.clone()))
             .collect()
     };
-    if signed_groups(&original) != signed_groups(&rewritten) {
+    if signed_groups(original) != signed_groups(&rewritten) {
         return Err(Error::protocol(
             "request rewrite changed signed Google model content",
         ));

@@ -21,7 +21,7 @@ use typed_agent_fixture::{InitializedTool as _, final_text};
 
 fn fixture_host() -> Arc<dyn microcrab_host_api::Host> {
     Arc::new(
-        microcrab_host_local::LocalHost::new_filesystem(
+        microcrab_host_native::NativeHost::new_filesystem(
             std::env::current_dir().unwrap(),
             Default::default(),
         )

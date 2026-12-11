@@ -1,6 +1,6 @@
 //! Batch job calls exercise the real Runtime and its Host-backed execution owner.
 use crate::execution_fixture::{Fixture, channel, id, waiting};
-use microcrab_host_local::{LocalHost, ResourceLimits};
+use microcrab_host_native::{NativeHost, ResourceLimits};
 use microcrab_session::{
     Error, Limits,
     runtime::execution::{ExecutionStatus, OutputAvailability, OutputPage},
@@ -12,7 +12,7 @@ use tempfile::TempDir;
 fn fixture(root: &TempDir, owner: &str, limits: Limits) -> Fixture {
     Fixture::new(
         owner,
-        Arc::new(LocalHost::new(root.path(), ResourceLimits::default()).unwrap()),
+        Arc::new(NativeHost::new(root.path(), ResourceLimits::default()).unwrap()),
         limits,
     )
 }

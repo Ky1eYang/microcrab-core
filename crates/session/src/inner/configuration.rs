@@ -69,19 +69,28 @@ impl SessionInner {
         if self.has_continuation() {
             return Err(Error::Busy);
         }
-        let mut configured = self
-            .auto_compaction
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        match configured.as_mut() {
-            Some((current, _)) => {
-                *current = policy;
-                Ok(())
+        {
+            let mut configured = self
+                .auto_compaction
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match configured.as_mut() {
+                Some((current, _)) => {
+                    *current = policy;
+                }
+                None if !policy.enabled => {}
+                None => {
+                    return Err(Error::config(
+                        "automatic compaction requires an assembled route-aware token estimator; rebuild the idle Session",
+                    ));
+                }
             }
-            None if !policy.enabled => Ok(()),
-            None => Err(Error::config(
-                "automatic compaction requires an assembled route-aware token estimator; rebuild the idle Session",
-            )),
         }
+        let context = self
+            .context
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        self.sync_context_usage(&context)
     }
 }

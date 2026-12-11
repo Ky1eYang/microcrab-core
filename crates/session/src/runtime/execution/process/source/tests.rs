@@ -20,7 +20,7 @@ use tokio::sync::{Semaphore, watch};
 async fn local_private_shell_pump_retains_exact_octets() {
     let workspace = tempfile::tempdir().unwrap();
     let host = Arc::new(
-        microcrab_host_local::LocalHost::new(workspace.path(), Default::default()).unwrap(),
+        microcrab_host_native::NativeHost::new(workspace.path(), Default::default()).unwrap(),
     );
     let processes = ProcessRegistry::new("owner".into(), Some(host), Limits::default());
     let executions = ExecutionRegistry::new(Limits::default());

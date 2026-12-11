@@ -10,10 +10,8 @@ mod source;
 mod source_registry;
 pub use control::ProcessControl;
 use microcrab_host_api::ShellPosition;
-#[cfg(test)]
-#[allow(unused_imports)]
-pub(crate) use projection::ScopedProcessControl;
 pub use registry::ProcessRegistry;
+pub(crate) use source_registry::ProcessJobOutputAttachment;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

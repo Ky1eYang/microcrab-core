@@ -6,10 +6,23 @@ use microcrab_protocol::ToolDefinition;
 use serde_json::{Value, json};
 
 /// Runtime receives this narrow command port, never an inner Session dependency.
+#[async_trait]
 pub(crate) trait SessionControl: Send + Sync {
     fn request_mode(&self, mode: &str, invocation: &ToolContext) -> Result<Value, Error>;
     fn apply_pending_mode(&self) -> Result<(), Error>;
     fn discard_pending_mode(&self);
+    async fn dispatch_pending_mode_changed(
+        &self,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<(), Error>;
+    fn request_self_compact(
+        &self,
+        _instructions: Option<String>,
+        _hint_json: Option<String>,
+        _invocation: &ToolContext,
+    ) -> Result<Value, Error> {
+        Err(Error::denied("self-compaction requires an owning Session"))
+    }
 }
 
 pub struct SwitchMode;

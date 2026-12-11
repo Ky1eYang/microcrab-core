@@ -10,6 +10,7 @@ mod configuration;
 mod fork;
 pub(crate) mod functional;
 mod insertion;
+pub(crate) mod lifecycle;
 mod model_admission;
 mod permissions;
 mod recovery;
@@ -22,7 +23,7 @@ use crate::utils::lock::lock_unpoisoned;
 use crate::{Client, Error, Limits, SessionState, State};
 use futures_util::FutureExt;
 use microcrab_agent_types::AgentInfo;
-use microcrab_auditor::{AuditOutcome, Auditor};
+use microcrab_auditor::Auditor;
 use serde_json::Value;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -103,12 +104,18 @@ pub(crate) struct ModeConfig {
     // None preserves core recovery's historical-mode behavior; not a policy copy.
     pub(crate) configured_mode: Mutex<(u64, Option<String>)>,
     pending_mode: Mutex<Option<PendingMode>>,
+    pub(crate) pending_mode_event: Mutex<Option<(Option<String>, String)>>,
     #[expect(
         clippy::type_complexity,
         reason = "Pending tool publication retains its exact generation beside its owned tool definitions"
     )]
     pub(crate) pending_tools: Mutex<Option<(u64, Vec<Arc<dyn crate::runtime::tool::Tool>>)>>,
     pub(crate) applied_tools: std::sync::atomic::AtomicU64,
+}
+
+pub(crate) struct PendingSelfCompact {
+    pub(crate) instructions: Option<String>,
+    pub(crate) hint_json: Option<String>,
 }
 
 pub(crate) struct NavigationTracking {
@@ -128,6 +135,7 @@ pub(crate) struct NavigationTracking {
 
 pub(crate) struct SessionInner {
     pub(crate) prompt_config: crate::context::system::PromptConfig,
+    pub(crate) prompt_provenance: crate::context::system::PromptProvenance,
     pub(crate) kind: crate::SessionKind,
     pub(crate) communication: CommunicationChannels,
     pub(crate) one_shot_claimed: AtomicBool,
@@ -173,6 +181,7 @@ pub(crate) struct SessionInner {
     // serialization and must never surface as a competing foreground operation.
     foreground: Arc<tokio::sync::Mutex<()>>,
     started: AtomicBool,
+    closing: AtomicBool,
     closed: Arc<AtomicBool>,
     faulted: Arc<AtomicBool>,
     host: Option<Arc<dyn microcrab_host_api::Host>>,
@@ -181,8 +190,11 @@ pub(crate) struct SessionInner {
     agent: Option<AgentInfo>,
     catalog: Vec<AgentInfo>,
     pub(crate) navigation: NavigationTracking,
-    self_weak: std::sync::Weak<SessionInner>,
+    pub(crate) self_weak: std::sync::Weak<SessionInner>,
     close_result: Mutex<Option<SessionClose>>,
+    pub(crate) pending_self_compact: Mutex<Option<PendingSelfCompact>>,
+    pub(crate) self_compacted_this_turn: AtomicBool,
+    pub(crate) compact_boundary_aborted: AtomicBool,
 }
 
 pub(crate) struct SessionParts {
@@ -201,6 +213,7 @@ pub(crate) struct SessionParts {
     pub attachment_resolver: Option<Arc<dyn crate::admission::image::AttachmentResolver>>,
     pub runtime: Runtime,
     pub prompt_config: crate::context::system::PromptConfig,
+    pub prompt_provenance: Option<crate::context::system::PromptProvenance>,
     pub materialized_system: Option<String>,
     pub limits: Limits,
     pub agent: Option<AgentInfo>,
@@ -225,7 +238,6 @@ impl SessionInner {
     async fn boundary(
         &self,
         event: Boundary,
-        _outcome: Option<AuditOutcome>,
         cancellation: &CancellationToken,
     ) -> Result<(), Error> {
         let epoch_release =
@@ -256,7 +268,28 @@ impl SessionInner {
         Ok(())
     }
     pub(crate) async fn select_mode(self: &Arc<Self>, mode: String) -> Result<(), Error> {
-        self.select_mode_now(mode, None)
+        self.select_mode_now(mode, None)?;
+        self.dispatch_pending_mode_changed(&CancellationToken::new())
+            .await
+    }
+    pub(crate) async fn dispatch_pending_mode_changed(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<(), Error> {
+        let transition = lock_unpoisoned(&self.mode_config.pending_mode_event).take();
+        if let Some((from_mode, to_mode)) = transition
+            && self.started.load(Ordering::SeqCst)
+        {
+            self.dispatch_lifecycle_event(
+                crate::inner::lifecycle::LifecycleEvent::OnModeChanged(
+                    crate::inner::lifecycle::ModeChangedEvent { from_mode, to_mode },
+                ),
+                cancel,
+                None,
+            )
+            .await?;
+        }
+        Ok(())
     }
     fn select_mode_now(&self, mode: String, expected: Option<&PendingMode>) -> Result<(), Error> {
         self.validate_mode(&mode)?;
@@ -301,7 +334,11 @@ impl SessionInner {
             self.faulted.store(true, Ordering::Release);
             return Err(error);
         }
-        *configured = (generation, Some(mode));
+        let from_mode = configured.1.clone();
+        *configured = (generation, Some(mode.clone()));
+        if from_mode.as_deref() != Some(mode.as_str()) {
+            *lock_unpoisoned(&self.mode_config.pending_mode_event) = Some((from_mode, mode));
+        }
         Ok(())
     }
     fn install_policy_mode(&self, mode: Option<&str>) -> Result<(), Error> {
@@ -347,6 +384,22 @@ impl SessionInner {
     }
     pub(crate) fn state_handle(&self) -> State {
         self.state.clone()
+    }
+    pub(crate) fn sync_context_usage(&self, context: &Context) -> Result<(), Error> {
+        let configured = self
+            .auto_compaction
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let projection = match configured {
+            Some((policy, estimator)) if policy.enabled => {
+                let max_output_tokens = self.state().limits.max_output_tokens;
+                context.usage_projection(estimator.as_ref(), max_output_tokens)?
+            }
+            _ => None,
+        };
+        self.state.set_context_usage(projection);
+        Ok(())
     }
     pub(crate) fn auto_compaction_retry_available(&self) -> bool {
         self.auto_compaction
@@ -419,7 +472,7 @@ impl SessionInner {
     }
 
     fn ensure_open(&self) -> Result<(), Error> {
-        if self.closed.load(Ordering::SeqCst) {
+        if self.closed.load(Ordering::SeqCst) || self.closing.load(Ordering::SeqCst) {
             return Err(Error::Closed);
         }
         if self.faulted.load(Ordering::SeqCst) {
@@ -429,7 +482,12 @@ impl SessionInner {
     }
 
     fn finish_turn(&self) {
+        *lock_unpoisoned(&self.pending_self_compact) = None;
+        self.compact_boundary_aborted
+            .store(false, Ordering::Release);
         if !self.has_continuation() {
+            self.self_compacted_this_turn
+                .store(false, Ordering::Release);
             self.state.update(|state| {
                 state.turn_id = None;
                 state.round_id = None;
@@ -505,6 +563,7 @@ struct PendingMode {
     revision: u64,
     generation: u64,
 }
+#[async_trait::async_trait]
 impl crate::runtime::tool::switch_mode::SessionControl for SessionInner {
     fn request_mode(
         &self,
@@ -552,5 +611,183 @@ impl crate::runtime::tool::switch_mode::SessionControl for SessionInner {
     }
     fn discard_pending_mode(&self) {
         lock_unpoisoned(&self.mode_config.pending_mode).take();
+    }
+    async fn dispatch_pending_mode_changed(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<(), Error> {
+        SessionInner::dispatch_pending_mode_changed(self, cancel).await
+    }
+    fn request_self_compact(
+        &self,
+        instructions: Option<String>,
+        hint_json: Option<String>,
+        invocation: &crate::runtime::tool::ToolContext,
+    ) -> Result<Value, Error> {
+        self.ensure_open()?;
+        if matches!(self.kind, crate::SessionKind::OneShot) {
+            return Err(Error::denied(
+                "one-shot Sessions cannot request self-compaction",
+            ));
+        }
+        if !invocation.subject.is_tool() {
+            return Err(Error::denied(
+                "self-compaction requires an active tool invocation",
+            ));
+        }
+        if invocation.session_id != self.state.processes().session_id() {
+            return Err(Error::tool(
+                "self-compact request has a stale Session witness",
+            ));
+        }
+        if let Some(ref text) = instructions
+            && (text.contains('\0') || text.len() > 8192)
+        {
+            return Err(Error::config(
+                "self-compact instructions must not contain NUL bytes and must fit within 8192 bytes",
+            ));
+        }
+        if let Some(ref hint) = hint_json
+            && (hint.contains('\0') || hint.len() > 16384)
+        {
+            return Err(Error::config(
+                "self-compact hint must not contain NUL bytes and must fit within 16384 bytes",
+            ));
+        }
+        {
+            let ctx = self.context.lock().unwrap_or_else(|e| e.into_inner());
+            if ctx.pending_epoch() || ctx.items().is_empty() {
+                return Err(Error::config(
+                    "self-compaction requires settled non-empty Context history without a pending epoch",
+                ));
+            }
+        }
+        if self.self_compacted_this_turn.load(Ordering::Acquire) {
+            return Err(crate::budget::reject(
+                crate::LimitKind::Rounds,
+                "self-compaction already completed in this Turn",
+            ));
+        }
+        let mut slot = lock_unpoisoned(&self.pending_self_compact);
+        if slot.is_some() {
+            return Err(crate::budget::reject(
+                crate::LimitKind::Rounds,
+                "self-compaction already requested in this Round",
+            ));
+        }
+        *slot = Some(PendingSelfCompact {
+            instructions,
+            hint_json,
+        });
+        Ok(serde_json::json!({
+            "scheduled": true,
+        }))
+    }
+}
+
+#[cfg(test)]
+mod self_compact_tests {
+    use crate::runtime::execution::process::ProcessRegistry;
+    use crate::runtime::tool::AllowTools;
+    use crate::runtime::{Runtime, tool::ToolContext};
+    use crate::{Auditor, Client, Session, SessionKind};
+    use microcrab_auditor::VariableView;
+    use microcrab_protocol::{Response, Usage};
+    use std::sync::Arc;
+    use tokio_util::sync::CancellationToken;
+
+    struct DummyClient;
+
+    #[async_trait::async_trait]
+    impl Client for DummyClient {
+        async fn complete(
+            &self,
+            _: &crate::context::Content,
+            _: &dyn Auditor,
+            _: &dyn VariableView,
+            _: CancellationToken,
+        ) -> Result<Response, microcrab_transport::Error> {
+            Ok(Response {
+                provider_metadata: None,
+                content: "ok".into(),
+                tool_calls: vec![],
+                usage: Usage::default(),
+            })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn oneshot_session_control_denies_self_compact() {
+        let runtime =
+            Runtime::new(vec![], Arc::new(AllowTools::new(Vec::<String>::new()))).unwrap();
+        let session = Session::builder_arc(Arc::new(DummyClient), runtime)
+            .kind(SessionKind::OneShot)
+            .build()
+            .unwrap();
+        let control = session
+            .inner
+            .state
+            .builtin_control()
+            .expect("session control attached");
+        let tc = ToolContext::new(
+            session.inner.state.clone(),
+            ProcessRegistry::detached(Default::default()),
+            CancellationToken::new(),
+            "c1".into(),
+            "self_compact".into(),
+            session.inner.state.processes().session_id().to_owned(),
+            String::new(),
+            None,
+        );
+        let err = control
+            .request_self_compact(None, None, &tc)
+            .unwrap_err();
+        assert!(
+            matches!(err, crate::Error::Denied(_))
+                && err
+                    .to_string()
+                    .contains("one-shot Sessions cannot request self-compaction"),
+            "unexpected error for OneShot request_self_compact: {err:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn recover_resets_self_compact_turn_and_boundary_flags() {
+        let runtime =
+            Runtime::new(vec![], Arc::new(AllowTools::new(Vec::<String>::new()))).unwrap();
+        let session = Session::builder_arc(Arc::new(DummyClient), runtime)
+            .build()
+            .unwrap();
+        session.submit("hello").await.unwrap();
+        let checkpoint = session.checkpoint().await.unwrap();
+
+        *super::lock_unpoisoned(&session.inner.pending_self_compact) =
+            Some(super::PendingSelfCompact {
+                instructions: Some("stale".into()),
+                hint_json: None,
+            });
+        session
+            .inner
+            .self_compacted_this_turn
+            .store(true, std::sync::atomic::Ordering::Release);
+        session
+            .inner
+            .compact_boundary_aborted
+            .store(true, std::sync::atomic::Ordering::Release);
+
+        session.recover(checkpoint).await.unwrap();
+        assert!(super::lock_unpoisoned(&session.inner.pending_self_compact).is_none());
+        assert!(
+            !session
+                .inner
+                .self_compacted_this_turn
+                .load(std::sync::atomic::Ordering::Acquire)
+        );
+        assert!(
+            !session
+                .inner
+                .compact_boundary_aborted
+                .load(std::sync::atomic::Ordering::Acquire)
+        );
     }
 }

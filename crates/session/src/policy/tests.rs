@@ -151,6 +151,7 @@ async fn dedicated_review_is_revision_pinned_and_null_returns_to_main_without_mu
         tool: "job".into(),
         arguments: json!({}),
         revision: policy.revision,
+        confirmation: None,
     };
     let state = crate::State::new(Default::default());
     let issuer = crate::context::Content {
@@ -406,6 +407,7 @@ async fn delegated_auto_allow_grant_binds_scope_enforces_narrowing_and_invalidat
         tool: "pwsh".into(),
         arguments: serde_json::json!({"command": "cargo test"}),
         revision: c_snap.revision,
+        confirmation: None,
     };
     assert!(child.admit(&req_ok, &make_ctx("c1"), &issuer, None).await.is_ok());
 

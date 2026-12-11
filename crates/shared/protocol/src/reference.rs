@@ -305,6 +305,7 @@ pub fn is_system_reserved_state_key(key: &str) -> bool {
             | "executions"
             | "execution_capacity"
             | "tool_tasks"
+            | "context_usage"
     )
 }
 

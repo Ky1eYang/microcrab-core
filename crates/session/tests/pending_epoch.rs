@@ -236,7 +236,7 @@ fn identical_compaction_baseline_does_not_create_a_pending_epoch() {
 async fn pending_epoch_overflow_rejects_before_host_input_reads_or_journal_publication() {
     let directory = tempfile::tempdir().unwrap();
     let host = Arc::new(
-        microcrab_host_local::LocalHost::new(directory.path(), Default::default()).unwrap(),
+        microcrab_host_native::NativeHost::new(directory.path(), Default::default()).unwrap(),
     );
     let original = Session::builder(Capture::default(), runtime())
         .host(host.clone())

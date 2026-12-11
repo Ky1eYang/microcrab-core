@@ -10,6 +10,9 @@ impl ToolContext {
             .as_ref()
             .is_some_and(|resolved| resolved.belongs_to(proof))
     }
+    pub(crate) fn clear_resolved_arguments(&mut self) {
+        self.resolved_arguments = None;
+    }
     /// Claim tool/lifecycle entry once. Internal Host operations and background
     /// continuations validate the retained proof without claiming another entry.
     pub fn begin_dispatch(&self, component: Option<&str>) -> Result<(), PermissionError> {

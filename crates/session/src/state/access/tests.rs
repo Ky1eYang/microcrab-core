@@ -1135,3 +1135,132 @@ fn effective_ephemeral_plain_set_receipts_keep_exact_original_authority_bytes() 
     );
     assert_eq!(serde_json::to_vec(&input).unwrap(), exact);
 }
+
+#[test]
+fn local_time_formats_rfc3339_offsets_and_failure_preserves_unix_millis() {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    assert_eq!(
+        local_time::format_rfc3339_local(2026, 12, 8, 10, 15, 30, 8 * 3600).as_deref(),
+        Some("2026-12-08T10:15:30+08:00")
+    );
+    assert_eq!(
+        local_time::format_rfc3339_local(2026, 12, 8, 1, 5, 9, -7 * 3600).as_deref(),
+        Some("2026-12-08T01:05:09-07:00")
+    );
+    assert_eq!(
+        local_time::format_rfc3339_local(2026, 12, 8, 5, 30, 0, 5 * 3600 + 1800).as_deref(),
+        Some("2026-12-08T05:30:00+05:30")
+    );
+    assert_eq!(
+        local_time::format_rfc3339_local(2026, 12, 8, 0, 0, 0, 0).as_deref(),
+        Some("2026-12-08T00:00:00+00:00")
+    );
+    assert_eq!(
+        local_time::format_rfc3339_local(2026, 12, 8, 0, 0, 0, 86_400),
+        None
+    );
+    assert_eq!(
+        local_time::format_rfc3339_local(2026, 12, 8, 0, 0, 0, 30),
+        None
+    );
+
+    let instant = UNIX_EPOCH + Duration::from_millis(1_796_700_930_456);
+    let ok = local_time::build_time_value(instant, |secs| {
+        assert_eq!(secs, 1_796_700_930);
+        Some("2026-12-08T10:15:30+08:00".into())
+    })
+    .unwrap();
+    assert_eq!(
+        ok,
+        json!({
+            "unix_millis": 1_796_700_930_456u64,
+            "local_time": "2026-12-08T10:15:30+08:00",
+        })
+    );
+
+    let failed = local_time::build_time_value(instant, |_| None).unwrap();
+    assert_eq!(failed, json!({"unix_millis": 1_796_700_930_456u64}));
+    assert!(failed.get("local_time").is_none());
+
+    let state = State::new(Limits::default());
+    state.refresh(Boundary::RoundStarted).unwrap();
+    let view = state.view().unwrap();
+    assert!(view["time"]["unix_millis"].as_u64().is_some());
+    let local = view["time"]["local_time"].as_str().unwrap();
+    assert_eq!(local.len(), 25);
+    assert_eq!(&local[10..11], "T");
+    assert!(matches!(&local[19..20], "+" | "-"));
+    assert_eq!(&local[22..23], ":");
+}
+
+#[test]
+fn context_usage_is_reserved_projects_top_level_and_emits_clean_state_patches() {
+    use crate::context::{Context, ContextUsageProjection};
+    use microcrab_transport::StateFrame;
+
+    assert!(crate::admission::variables::is_reserved_key("context_usage"));
+    let state = State::new(Limits::default());
+    assert!(
+        state
+            .apply_change(VariablesChange {
+                set: Map::from_iter([("context_usage".into(), json!({"current_tokens": 1}))]),
+                ..Default::default()
+            })
+            .is_err()
+    );
+
+    // Simulate legacy persisted custom data containing a "context_usage" key.
+    let mut historical = serde_json::to_value(state.recovery_snapshot()).unwrap();
+    historical["variables"] = json!({"context_usage": {"legacy": true}});
+    historical["variable_metadata"] = json!({"context_usage": {
+        "visibility": "visible", "persistence": "persisted", "owner": "client", "editors": ["client"]
+    }});
+    let historical: SessionState = serde_json::from_value(historical).unwrap();
+    state.replace(historical);
+    assert!(state.view().unwrap().get("context_usage").is_none());
+    assert!(state.variables().get("context_usage").is_none());
+    assert!(state.extract("context_usage").is_none());
+    let inspection = state.inspection().unwrap();
+    assert!(inspection.values.get("context_usage").is_none());
+    assert!(inspection.metadata.get("context_usage").is_none());
+
+    let usage = ContextUsageProjection {
+        current_tokens: 12_345,
+        window_tokens: 200_000,
+        occupancy_percent: 6.17,
+    };
+    state.set_context_usage(Some(usage));
+    state.refresh(Boundary::RoundStarted).unwrap();
+    let view_with_usage = state.view().unwrap();
+    assert_eq!(
+        view_with_usage["context_usage"],
+        json!({
+            "current_tokens": 12_345,
+            "window_tokens": 200_000,
+            "occupancy_percent": 6.17,
+        })
+    );
+    assert!(view_with_usage["session"].get("context_usage").is_none());
+
+    // Context State frame transitions: initial -> unchanged (no frame) -> absent (top-level removal).
+    let mut ctx = Context::new("frozen".into(), vec![], 16_384).unwrap();
+    ctx.admit_user("first", &view_with_usage).unwrap();
+    let count_before = ctx.items().len();
+    ctx.synchronize_state(&state.model_variables().unwrap())
+        .unwrap();
+    assert_eq!(ctx.items().len(), count_before);
+
+    state.set_context_usage(None);
+    let view_without_usage = state.model_variables().unwrap();
+    assert!(view_without_usage.get("context_usage").is_none());
+    ctx.synchronize_state(&view_without_usage).unwrap();
+    assert!(matches!(
+        ctx.items().last(),
+        Some(crate::context::ContentItem::State(StateFrame::StatePatch {
+            set,
+            remove,
+            ..
+        })) if set.is_empty() && remove == &vec!["context_usage".to_string()]
+    ));
+}

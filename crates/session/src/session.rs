@@ -143,6 +143,7 @@ pub struct SessionBuilder {
     review_client: Option<Arc<dyn Client>>,
     runtime: Runtime,
     prompt_config: PromptConfig,
+    prompt_provenance: Option<crate::context::system::PromptProvenance>,
     materialized_system: Option<String>,
     limits: Limits,
     agent: Option<microcrab_agent_types::AgentInfo>,
@@ -217,6 +218,7 @@ impl Session {
             review_client: None,
             runtime,
             prompt_config: PromptConfig::default(),
+            prompt_provenance: None,
             materialized_system: None,
             limits: Limits::default(),
             agent: None,
@@ -242,6 +244,9 @@ impl Session {
 impl Session {
     pub fn prompt_config(&self) -> &PromptConfig {
         &self.inner.prompt_config
+    }
+    pub fn prompt_provenance(&self) -> &crate::context::system::PromptProvenance {
+        &self.inner.prompt_provenance
     }
     pub fn kind(&self) -> SessionKind {
         self.inner.kind
@@ -271,6 +276,7 @@ impl Session {
                 request.mode.as_deref(),
                 request.issuer_epoch,
                 &prepared,
+                &crate::runtime::tool::delegate::DelegateStartOptions::default(),
                 &invocation,
             ) {
                 prepared.close().await?;
@@ -293,6 +299,13 @@ impl Session {
         self.inner
             .submit_child(child_id, target, input.into())
             .await
+    }
+    pub async fn close_external_dialogue(
+        &self,
+        alias: &str,
+        reason: crate::state::communication::reply::DialogueTerminalReason,
+    ) -> Result<(), Error> {
+        self.inner.settle_external_dialogue(alias, reason).await
     }
     pub async fn resume_child(&self, child_id: &str, target: &str) -> Result<TurnOutcome, Error> {
         use crate::runtime::tool::delegate::DelegateParent;
@@ -704,6 +717,24 @@ impl Session {
             Some(resolver),
         )
     }
+    /// Queue a trusted embedding submission carrying explicit origin provenance
+    /// without enrolling the sender into `active_external_dialogues`.
+    pub fn queue_sourced_submission(
+        &self,
+        input: crate::SessionInput,
+        operation_id: String,
+        source: microcrab_transport::UserSource,
+        activate_if_idle: bool,
+    ) -> Result<(), Error> {
+        self.queue_submission_with_resolver_and_source(
+            input,
+            operation_id,
+            false,
+            activate_if_idle,
+            None,
+            Some(source),
+        )
+    }
     fn queue_submission_with_resolver(
         &self,
         input: crate::SessionInput,
@@ -712,13 +743,31 @@ impl Session {
         activate_if_idle: bool,
         resolver: Option<Arc<dyn crate::InputAdmissionResolver>>,
     ) -> Result<(), Error> {
+        self.queue_submission_with_resolver_and_source(
+            input,
+            operation_id,
+            steer,
+            activate_if_idle,
+            resolver,
+            None,
+        )
+    }
+    fn queue_submission_with_resolver_and_source(
+        &self,
+        input: crate::SessionInput,
+        operation_id: String,
+        steer: bool,
+        activate_if_idle: bool,
+        resolver: Option<Arc<dyn crate::InputAdmissionResolver>>,
+        source: Option<microcrab_transport::UserSource>,
+    ) -> Result<(), Error> {
         self.require_interactive()?;
         if activate_if_idle {
             self.inner
-                .enqueue_and_activate(input, Some(operation_id), resolver)
+                .enqueue_and_activate_with_source(input, Some(operation_id), resolver, source)
         } else {
             self.inner
-                .enqueue(input, steer, Some(operation_id), resolver)
+                .enqueue_with_source(input, steer, Some(operation_id), resolver, source)
         }
     }
     pub async fn stream(
@@ -1228,6 +1277,13 @@ impl SessionBuilder {
         self.prompt_config = config;
         self
     }
+    pub fn prompt_provenance(
+        mut self,
+        provenance: crate::context::system::PromptProvenance,
+    ) -> Self {
+        self.prompt_provenance = Some(provenance);
+        self
+    }
     pub fn client_prompt(mut self, prompt: impl Into<String>) -> Self {
         self.prompt_config.client_prompt = prompt.into();
         self
@@ -1343,6 +1399,7 @@ impl SessionBuilder {
                 attachment_resolver: self.attachment_resolver,
                 runtime: self.runtime,
                 prompt_config: self.prompt_config.resolved(),
+                prompt_provenance: self.prompt_provenance,
                 materialized_system: self.materialized_system,
                 limits: self.limits,
                 agent: self.agent,

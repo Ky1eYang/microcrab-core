@@ -5,6 +5,30 @@ use async_trait::async_trait;
 use microcrab_protocol::ToolDefinition;
 use serde_json::{Value, json};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerDirection {
+    #[default]
+    Bidirectional,
+    Outbound,
+    Inbound,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerLinkSpec {
+    pub agent_id: crate::state::communication::AgentId,
+    #[serde(default)]
+    pub direction: PeerDirection,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DelegateStartOptions {
+    pub role: Option<String>,
+    pub peers: Vec<PeerLinkSpec>,
+    pub auto_allow: Vec<crate::policy::Permission>,
+}
+
 /// Own child assembly/execution through cancellation and deadline cleanup. Runtime
 /// passes an explicit caller timeout only; omission does not synthesize a child
 /// deadline. Implementations must observe cancellation, honor explicit deadlines and
@@ -22,6 +46,34 @@ pub trait DelegateExecutor: Send + Sync {
         _invocation: ToolContext,
     ) -> Result<super::ToolOutput, Error> {
         Err(Error::tool("delegate child control is unavailable"))
+    }
+    async fn control_with_references(
+        &self,
+        action: &str,
+        child_id: &str,
+        target: &str,
+        input: Option<&str>,
+        references: Vec<crate::state::reference::focus::FocusSelection>,
+        invocation: ToolContext,
+    ) -> Result<super::ToolOutput, Error> {
+        if !references.is_empty() {
+            return Err(Error::tool(
+                "delegate executor does not support references on control actions",
+            ));
+        }
+        self.control(action, child_id, target, input, invocation)
+            .await
+    }
+    async fn link_peers(
+        &self,
+        _action: &str,
+        _source_child_id: Option<&str>,
+        _source_agent_id: Option<&str>,
+        _peer_agent_id: &str,
+        _direction: &str,
+        _invocation: ToolContext,
+    ) -> Result<super::ToolOutput, Error> {
+        Err(Error::tool("delegate peer topology control is unavailable"))
     }
 
     async fn execute(
@@ -60,6 +112,39 @@ pub trait DelegateExecutor: Send + Sync {
         }
         self.execute_output(target, input, mode, context_mode, timeout_ms, invocation)
             .await
+    }
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Teamwork delegation preserves separate target, mode, interaction, references, topology options and invocation parameters"
+    )]
+    async fn execute_team_output(
+        &self,
+        target: &str,
+        input: &str,
+        mode: Option<&str>,
+        context_mode: &str,
+        timeout_ms: Option<u64>,
+        interaction: crate::state::communication::SessionInteraction,
+        references: Vec<crate::state::reference::focus::FocusSelection>,
+        options: DelegateStartOptions,
+        invocation: ToolContext,
+    ) -> Result<super::ToolOutput, Error> {
+        if options.role.is_some() || !options.peers.is_empty() {
+            return Err(Error::tool(
+                "delegate executor does not support peer topology options",
+            ));
+        }
+        self.execute_focused_output(
+            target,
+            input,
+            mode,
+            context_mode,
+            timeout_ms,
+            interaction,
+            references,
+            invocation,
+        )
+        .await
     }
     /// Typed production path. Legacy embedding executors retain their inline
     /// result contract; assembled Creator executors override this with one
@@ -120,29 +205,55 @@ impl Delegate {
         ToolDefinition {
             attachment_types: Vec::new(),
             name: "delegate".into(),
-            description: "Start an eligible sub-agent in an isolated child conversation sharing the authorized workspace without gaining permissions. The assembled executor returns a background execution handle; use job for committed replies and updates. State reports metadata, not reply bodies.".into(),
+            description: "Start an eligible sub-agent in an isolated child conversation sharing the authorized workspace without gaining permissions, or link/unlink same-lineage persistent sibling peers. The assembled executor returns a background execution handle; use job for committed replies and updates. State reports metadata, not reply bodies.".into(),
             parameters: json!({
                 "type": "object",
                 "additionalProperties": false,
-                "required": ["target"],
-                "allOf": [{"if":{"properties":{"action":{"enum":["close","resume"]}},"required":["action"]},"then":{},"else":{"required":["input"]}}],
+                "allOf": [
+                    {"if":{"properties":{"action":{"enum":["link","unlink"]}},"required":["action"]},"then":{"required":["peer_agent_id"]},"else":{"required":["target"]}},
+                    {"if":{"properties":{"action":{"enum":["close","resume","link","unlink"]}},"required":["action"]},"then":{},"else":{"required":["input"]}}
+                ],
                 "properties": {
-                    "action": {"type":"string","enum":["start","follow_up","resume","close"],"default":"start","description":"start creates a long-lived child; follow_up submits another child Turn; close waits for acknowledged cleanup. job input never submits conversational Turns."},
-                    "child_id": {"type":"string","minLength":1,"description":"Exact child identity owned by this Session; required for follow_up/close."},
+                    "action": {"type":"string","enum":["start","follow_up","resume","close","link","unlink"],"default":"start","description":"start creates a long-lived child; follow_up submits another child Turn; close waits for acknowledged cleanup; link/unlink manages same-lineage peer messaging edges."},
+                    "child_id": {"type":"string","minLength":1,"description":"Exact child identity owned by this Session; required for follow_up/resume/close, optional source selector for link/unlink."},
+                    "source_agent_id": {"type":"string","pattern":"^agt_[a-f0-9]{16}$","description":"Source persistent child AgentId for action=link/unlink when child_id is omitted."},
+                    "peer_agent_id": {"type":"string","pattern":"^agt_[a-f0-9]{16}$","description":"Target persistent sibling AgentId for action=link/unlink."},
+                    "direction": {"type":"string","enum":["bidirectional","directed"],"default":"bidirectional","description":"Edge direction for action=link/unlink (directed means source -> peer)."},
                     "target": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Eligible agent or mode name listed in <state><delegatable_agents>. Required, nonempty and not whitespace-only; null is invalid."
+                        "description": "Eligible agent or mode name listed in <state><delegatable_agents>. Required for start/follow_up/resume/close; null is invalid."
                     },
                     "input": {
                         "type": "string",
                         "minLength": 1,
                         "description": "Focused task wording, 1..8192 UTF-8 bytes; mount longer material using references."
                     },
+                    "role": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 64,
+                        "description": "Optional teammate role label recorded on correspondent disclosures for action=start."
+                    },
+                    "peers": {
+                        "type": "array",
+                        "maxItems": 16,
+                        "description": "Optional live persistent sibling peers to link with this child on action=start.",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["agent_id"],
+                            "properties": {
+                                "agent_id": {"type": "string", "pattern": "^agt_[a-f0-9]{16}$"},
+                                "direction": {"type": "string", "enum": ["bidirectional", "outbound", "inbound"], "default": "bidirectional"}
+                            }
+                        }
+                    },
                     "interaction": {"type":"string","enum":["persistent","return"],"default":"persistent"},
                     "references": {"type":"array","maxItems":32,"uniqueItems":true,"items":{"oneOf":[
                         {"type":"object","required":["section_id"],"additionalProperties":false,"properties":{"section_id":{"type":"string","minLength":1}}},
-                        {"type":"object","required":["path"],"additionalProperties":false,"properties":{"path":{"type":"string","minLength":1}}}
+                        {"type":"object","required":["path"],"additionalProperties":false,"properties":{"path":{"type":"string","minLength":1}}},
+                        {"type":"object","required":["ref_id"],"additionalProperties":false,"properties":{"ref_id":{"type":"string","minLength":1,"maxLength":256}}}
                     ]}},
                     "mode": {
                         "type": "string",
@@ -187,9 +298,7 @@ pub(crate) fn parse_auto_allow(
     }
     let mut rules = Vec::with_capacity(entries.len());
     for entry in entries {
-        if entry.tool.trim().is_empty()
-            || matches!(entry.tool.as_str(), "delegate" | "escalate" | "send_message")
-        {
+        if entry.tool.trim().is_empty() || matches!(entry.tool.as_str(), "delegate" | "escalate") {
             return Err(Error::tool("delegate auto_allow tool target is invalid"));
         }
         rules.push(crate::policy::Permission {
@@ -247,11 +356,6 @@ async fn execute_inner(
     arguments: &Value,
     invocation: ToolContext,
 ) -> Result<super::ToolOutput, Error> {
-    let target = arguments
-        .get("target")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| Error::tool("delegate requires target"))?;
     let snapshot = invocation.state.snapshot();
     if matches!(
         snapshot.session_kind,
@@ -269,22 +373,96 @@ async fn execute_inner(
         .get("action")
         .and_then(Value::as_str)
         .unwrap_or("start");
+    if matches!(action, "link" | "unlink") {
+        if arguments.get("auto_allow").is_some()
+            || arguments.get("peers").is_some()
+            || arguments.get("role").is_some()
+        {
+            return Err(Error::tool(
+                "delegate link/unlink does not accept start-only options",
+            ));
+        }
+        let source_child_id = arguments
+            .get("child_id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.trim().is_empty());
+        let source_agent_id = arguments
+            .get("source_agent_id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.trim().is_empty());
+        if source_child_id.is_none() && source_agent_id.is_none() {
+            return Err(Error::tool(
+                "delegate link/unlink requires child_id or source_agent_id",
+            ));
+        }
+        let peer_agent_id = arguments
+            .get("peer_agent_id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.trim().is_empty())
+            .ok_or_else(|| Error::tool("delegate link/unlink requires peer_agent_id"))?;
+        let direction = arguments
+            .get("direction")
+            .and_then(Value::as_str)
+            .unwrap_or("bidirectional");
+        if !matches!(direction, "bidirectional" | "directed") {
+            return Err(Error::tool(
+                "delegate link/unlink direction must be bidirectional or directed",
+            ));
+        }
+        return executor
+            .ok_or_else(|| Error::tool("no child-session executor was supplied"))?
+            .link_peers(
+                action,
+                source_child_id,
+                source_agent_id,
+                peer_agent_id,
+                direction,
+                invocation,
+            )
+            .await;
+    }
+    let target = arguments
+        .get("target")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| Error::tool("delegate requires target"))?;
     if action != "start" {
-        if arguments.get("auto_allow").is_some() {
-            return Err(Error::tool("delegate auto_allow is valid only for action=start"));
+        if arguments.get("auto_allow").is_some()
+            || arguments.get("peers").is_some()
+            || arguments.get("role").is_some()
+        {
+            return Err(Error::tool(
+                "delegate auto_allow, role, and peers are valid only for action=start",
+            ));
         }
         let child_id = arguments
             .get("child_id")
             .and_then(Value::as_str)
             .filter(|id| !id.is_empty())
             .ok_or_else(|| Error::tool("delegate control requires child_id"))?;
+        let references: Vec<crate::state::reference::focus::FocusSelection> = arguments
+            .get("references")
+            .map(|value| serde_json::from_value(value.clone()))
+            .transpose()?
+            .unwrap_or_default();
+        if !references.is_empty() && action != "follow_up" {
+            return Err(Error::tool(
+                "delegate references on control actions are valid only for action=follow_up",
+            ));
+        }
+        if references.len() > 16 {
+            return Err(Error::tool(
+                "delegate follow_up references exceeds 16 entries",
+            ));
+        }
         return executor
             .ok_or_else(|| Error::tool("no child-session executor was supplied"))?
-            .control(
+            .control_with_references(
                 action,
                 child_id,
                 target,
                 arguments.get("input").and_then(Value::as_str),
+                references,
                 invocation,
             )
             .await;
@@ -318,11 +496,31 @@ async fn execute_inner(
         .map(|value| serde_json::from_value(value.clone()))
         .transpose()?
         .unwrap_or_default();
-    let _auto_allow = parse_auto_allow(arguments)?;
+    let role = arguments
+        .get("role")
+        .map(|value| {
+            value
+                .as_str()
+                .ok_or_else(|| Error::tool("delegate role must be a string"))
+                .map(str::to_owned)
+        })
+        .transpose()?;
+    if let Some(role) = &role {
+        crate::state::communication::CommunicationState::validate_role(role)?;
+    }
+    let peers: Vec<PeerLinkSpec> = arguments
+        .get("peers")
+        .map(|value| serde_json::from_value(value.clone()))
+        .transpose()?
+        .unwrap_or_default();
+    if peers.len() > 16 {
+        return Err(Error::tool("delegate peers exceeds 16 entries"));
+    }
+    let auto_allow = parse_auto_allow(arguments)?;
     let timeout_ms = arguments.get("timeout_ms").and_then(Value::as_u64);
     let executor = executor.ok_or_else(|| Error::tool("no child-session executor was supplied"))?;
     executor
-        .execute_focused_output(
+        .execute_team_output(
             target,
             input,
             mode,
@@ -330,6 +528,11 @@ async fn execute_inner(
             timeout_ms,
             interaction,
             references,
+            DelegateStartOptions {
+                role,
+                peers,
+                auto_allow,
+            },
             invocation,
         )
         .await
@@ -409,15 +612,25 @@ pub trait DelegateParent: Send + Sync {
         &self,
         selections: Vec<crate::state::reference::focus::FocusSelection>,
         invocation: &ToolContext,
-    ) -> Result<Vec<crate::state::reference::focus::FocusSnapshot>, Error>;
+    ) -> Result<crate::state::reference::focus::CapturedFocus, Error>;
     fn adopt_child(
         &self,
         target: &str,
         mode: Option<&str>,
         issuer_epoch: u64,
         child: &crate::Session,
+        options: &DelegateStartOptions,
         invocation: &ToolContext,
     ) -> Result<(), Error>;
+    fn link_child_peers(
+        &self,
+        action: &str,
+        source_child_id: Option<&str>,
+        source_agent_id: Option<&str>,
+        peer_agent_id: &str,
+        direction: &str,
+        invocation: &ToolContext,
+    ) -> Result<serde_json::Value, Error>;
     fn child_settled(
         &self,
         child_id: &str,
@@ -430,6 +643,18 @@ pub trait DelegateParent: Send + Sync {
         target: &str,
         input: String,
     ) -> Result<crate::runtime::TurnOutcome, Error>;
+    async fn submit_child_with_focus(
+        &self,
+        child_id: &str,
+        target: &str,
+        input: String,
+        focus: crate::state::reference::focus::CapturedFocus,
+    ) -> Result<crate::runtime::TurnOutcome, Error> {
+        if !focus.snapshots.is_empty() || !focus.shared_refs.is_empty() {
+            return Err(Error::tool("delegate parent does not support follow-up focus"));
+        }
+        self.submit_child(child_id, target, input).await
+    }
     async fn resume_child(
         &self,
         child_id: &str,

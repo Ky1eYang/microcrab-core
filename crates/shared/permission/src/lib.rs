@@ -71,11 +71,24 @@ pub enum InvocationSubject {
         generation: u64,
         attempt: u64,
     },
+    AgentLifecycle {
+        component: String,
+        event: String,
+    },
 }
 impl InvocationSubject {
     pub fn is_tool(&self) -> bool {
         matches!(self, Self::Tool)
     }
+    pub fn is_lifecycle(&self) -> bool {
+        matches!(self, Self::AgentLifecycle { .. })
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConditionalConfirmationContext {
+    pub claim: String,
+    pub reason: String,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -90,6 +103,8 @@ pub struct PermissionRequest {
     /// The original whole-call arguments, never an internal Host operation payload.
     pub arguments: Value,
     pub revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmation: Option<ConditionalConfirmationContext>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -176,9 +191,7 @@ pub fn validate_delegated_grant(grant: &DelegatedGrant) -> Result<(), Validation
                 "delegated grant rules require an exact tool name",
             ));
         };
-        if tool.is_empty()
-            || matches!(tool.as_str(), "delegate" | "escalate" | "send_message")
-        {
+        if tool.is_empty() || matches!(tool.as_str(), "delegate" | "escalate") {
             return Err(failure("delegated grant tool target is invalid"));
         }
         validate_matcher(&Matcher::Exact(tool.clone()))?;
@@ -680,13 +693,25 @@ fn args_match(
     }
     Ok(true)
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MatchSource {
+    Static,
+    ConditionalBranch,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemberEvaluation {
+    pub action: Action,
+    pub match_source: MatchSource,
+}
+
 fn evaluate_node(
     policy: &CompiledToolPolicy,
     value: &Value,
     work: &mut usize,
-) -> Result<(Action, Option<String>), ValidationError> {
+) -> Result<(Action, Option<String>, MatchSource), ValidationError> {
     match policy {
-        CompiledToolPolicy::Static { action } => Ok((*action, None)),
+        CompiledToolPolicy::Static { action } => Ok((*action, None, MatchSource::Static)),
         CompiledToolPolicy::Conditional {
             branches,
             default_action,
@@ -699,19 +724,33 @@ fn evaluate_node(
                         e.0
                     ))
                 })? {
-                    return Ok((branch.action, branch.source.clone()));
+                    let match_source = if branch.args.is_empty() {
+                        MatchSource::Static
+                    } else {
+                        MatchSource::ConditionalBranch
+                    };
+                    return Ok((branch.action, branch.source.clone(), match_source));
                 }
             }
-            Ok((*default_action, None))
+            Ok((*default_action, None, MatchSource::Static))
         }
         CompiledToolPolicy::AllOf { policies } => {
             let mut action = Action::Allow;
+            let mut has_conditional = false;
             // Evaluate every member: a Deny must not hide malformed/exhausted ceilings.
             for policy in policies {
-                let (next, _) = evaluate_node(policy, value, work)?;
+                let (next, _, source) = evaluate_node(policy, value, work)?;
+                if source == MatchSource::ConditionalBranch {
+                    has_conditional = true;
+                }
                 action = action.strictest(next);
             }
-            Ok((action, None))
+            let match_source = if action == Action::Allow && has_conditional {
+                MatchSource::ConditionalBranch
+            } else {
+                MatchSource::Static
+            };
+            Ok((action, None, match_source))
         }
     }
 }
@@ -723,12 +762,12 @@ pub fn evaluate_compiled(
     let mut work = MAX_MATCH_WORK;
     Ok(evaluate_node(policy, arguments, &mut work)?.0)
 }
-/// Evaluate immediate owner policies in order using the same arguments and one shared work budget.
-/// Nested AllOf nodes remain one member; Deny never skips later member validation.
-pub fn evaluate_compiled_members(
+/// Evaluate immediate owner policies in order using the same arguments and one shared work budget,
+/// preserving whether each member matched a conditional branch versus static/fallback rule.
+pub fn evaluate_compiled_members_detailed(
     policy: &CompiledToolPolicy,
     arguments: &Value,
-) -> Result<Vec<Action>, ValidationError> {
+) -> Result<Vec<MemberEvaluation>, ValidationError> {
     validate_compiled(policy)?;
     let members = match policy {
         CompiledToolPolicy::AllOf { policies } => policies.as_slice(),
@@ -737,8 +776,26 @@ pub fn evaluate_compiled_members(
     let mut work = MAX_MATCH_WORK;
     members
         .iter()
-        .map(|member| evaluate_node(member, arguments, &mut work).map(|(action, _)| action))
+        .map(|member| {
+            evaluate_node(member, arguments, &mut work).map(|(action, _, match_source)| {
+                MemberEvaluation {
+                    action,
+                    match_source,
+                }
+            })
+        })
         .collect()
+}
+/// Evaluate immediate owner policies in order using the same arguments and one shared work budget.
+/// Nested AllOf nodes remain one member; Deny never skips later member validation.
+pub fn evaluate_compiled_members(
+    policy: &CompiledToolPolicy,
+    arguments: &Value,
+) -> Result<Vec<Action>, ValidationError> {
+    Ok(evaluate_compiled_members_detailed(policy, arguments)?
+        .into_iter()
+        .map(|member| member.action)
+        .collect())
 }
 
 /// Runtime retains controller/Ask ownership separately from this raw summary.
@@ -781,7 +838,7 @@ pub fn evaluate(
         ));
     }
     let policy = compile(snapshot, &request.tool)?;
-    let (action, source) = evaluate_node(&policy, &request.arguments, &mut MAX_MATCH_WORK.clone())?;
+    let (action, source, _) = evaluate_node(&policy, &request.arguments, &mut MAX_MATCH_WORK.clone())?;
     Ok(Decision::new(
         action,
         "compiled tool policy",

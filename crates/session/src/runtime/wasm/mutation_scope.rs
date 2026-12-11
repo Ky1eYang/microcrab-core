@@ -45,9 +45,11 @@ struct CachedTrieNode {
     children: BTreeMap<String, Arc<CachedTrieNode>>,
 }
 
+type CachedControlledState = (EvidenceRef, Arc<BTreeMap<String, Option<String>>>, Arc<CachedTrieNode>);
+
 #[derive(Default)]
 struct ControlledCache {
-    latest: Option<(EvidenceRef, Arc<BTreeMap<String, Option<String>>>, Arc<CachedTrieNode>)>,
+    latest: Option<CachedControlledState>,
 }
 
 pub(crate) struct MutationOwner {
@@ -245,7 +247,7 @@ impl MutationOwner {
         Ok(reference)
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) async fn write_controlled_state(
         &self,
         map: &BTreeMap<String, Option<String>>,
@@ -345,7 +347,7 @@ impl MutationOwner {
 fn path_nibble(path: &str, depth: usize) -> String {
     let digest = Sha256::digest(path.as_bytes());
     let byte = digest[depth / 2];
-    let nibble = if depth % 2 == 0 { byte >> 4 } else { byte & 0x0f };
+    let nibble = if depth.is_multiple_of(2) { byte >> 4 } else { byte & 0x0f };
     format!("{nibble:x}")
 }
 

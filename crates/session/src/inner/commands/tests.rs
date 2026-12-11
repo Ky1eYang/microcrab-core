@@ -77,6 +77,7 @@ fn session(
         attachment_resolver: None,
         runtime: Runtime::new(vec![], Arc::new(DenyAll)).unwrap(),
         prompt_config: Default::default(),
+        prompt_provenance: None,
         materialized_system: None,
         limits: Limits::default(),
         agent: None,

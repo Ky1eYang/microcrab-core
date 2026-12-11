@@ -1,7 +1,7 @@
 //! Initial shell output must fit the tool budget without losing retained bytes.
 use crate::execution_fixture;
 use execution_fixture::{Fixture, channel, id};
-use microcrab_host_local::{LocalHost, ResourceLimits};
+use microcrab_host_native::{NativeHost, ResourceLimits};
 use microcrab_session::{
     Limits,
     runtime::execution::{ExecutionId, ExecutionStatus, OutputPage},
@@ -24,7 +24,7 @@ fn large_output() -> &'static str {
 #[tokio::test]
 async fn quick_large_terminal_output_yields_bounded_receipt_and_retains_complete_capture() {
     let root = tempfile::tempdir().unwrap();
-    let host = Arc::new(LocalHost::new(root.path(), ResourceLimits::default()).unwrap());
+    let host = Arc::new(NativeHost::new(root.path(), ResourceLimits::default()).unwrap());
     let maximum = 1024;
     let fixture = Fixture::new(
         "large-quick-output",
@@ -79,7 +79,7 @@ async fn quick_large_terminal_output_yields_bounded_receipt_and_retains_complete
 #[tokio::test]
 async fn stdin_held_process_survives_observation_and_has_no_execution_deadline() {
     let root = tempfile::tempdir().unwrap();
-    let host = Arc::new(LocalHost::new(root.path(), ResourceLimits::default()).unwrap());
+    let host = Arc::new(NativeHost::new(root.path(), ResourceLimits::default()).unwrap());
     let fixture = Fixture::new(
         "no-execution-deadline",
         host,
@@ -149,7 +149,7 @@ mod maintained_guests {
         )
         .unwrap();
         let root = tempfile::tempdir().unwrap();
-        let host = Arc::new(LocalHost::new(root.path(), ResourceLimits::default()).unwrap());
+        let host = Arc::new(NativeHost::new(root.path(), ResourceLimits::default()).unwrap());
         let agent = WasmAgent::load(&bytes, WasmLimits::default(), host.clone()).unwrap();
         let shell = if cfg!(windows) { "pwsh" } else { "bash" };
         let runtime = Runtime::new(
@@ -266,7 +266,7 @@ mod maintained_guests {
         let artifact =
             std::fs::read(std::env::var_os("MICROCRAB_UNIVERSAL_WASM").unwrap()).unwrap();
         let root = tempfile::tempdir().unwrap();
-        let host = Arc::new(LocalHost::new(root.path(), ResourceLimits::default()).unwrap());
+        let host = Arc::new(NativeHost::new(root.path(), ResourceLimits::default()).unwrap());
         let agent = WasmAgent::load(&artifact, WasmLimits::default(), host.clone()).unwrap();
         let shell = if cfg!(windows) { "pwsh" } else { "bash" };
         let command = if cfg!(windows) {
@@ -433,7 +433,7 @@ mod maintained_guests {
         )
         .unwrap();
         let root = tempfile::tempdir().unwrap();
-        let host = Arc::new(LocalHost::new(root.path(), ResourceLimits::default()).unwrap());
+        let host = Arc::new(NativeHost::new(root.path(), ResourceLimits::default()).unwrap());
         let agent = WasmAgent::load(&bytes, WasmLimits::default(), host.clone()).unwrap();
         let shell = if cfg!(windows) { "pwsh" } else { "bash" };
         let mut registrations: Vec<_> = agent

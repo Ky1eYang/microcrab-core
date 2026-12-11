@@ -10,17 +10,14 @@ members = [
     "crates/auditor",
     "crates/transport",
     "crates/host/api",
-    "crates/host/local",
-    "crates/host/protocol",
-    "crates/host/remote",
-    "crates/host/frontend",
+    "crates/host/native",
     "crates/agent/wit",
     "crates/agent/types",
     "crates/agent/universal",
 ]
 
 [workspace.package]
-version = "0.4.16"
+version = "0.5.19"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/Ky1eYang/microcrab-core"
@@ -58,8 +55,7 @@ microcrab-permission = { path = "crates/shared/permission" }
 microcrab-auditor = { path = "crates/auditor" }
 microcrab-transport = { path = "crates/transport" }
 microcrab-host-api = { path = "crates/host/api" }
-microcrab-host-local = { path = "crates/host/local" }
-microcrab-host-protocol = { path = "crates/host/protocol" }
+microcrab-host-native = { path = "crates/host/native" }
 microcrab-agent-wit = { path = "crates/agent/wit" }
 microcrab-agent-types = { path = "crates/agent/types" }
 microcrab-session = { path = "crates/session", default-features = false }

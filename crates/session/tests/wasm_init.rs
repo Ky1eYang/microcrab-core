@@ -126,7 +126,7 @@ fn bytes_with_invoke_guard(init: &str, guard: &str) -> Vec<u8> {
 }
 fn builder(bytes: &[u8], model: Arc<Model>, journal: Arc<RecordingJournal>) -> SessionBuilder {
     let host = Arc::new(
-        microcrab_host_local::LocalHost::new_filesystem(
+        microcrab_host_native::NativeHost::new_filesystem(
             std::env::current_dir().unwrap(),
             Default::default(),
         )

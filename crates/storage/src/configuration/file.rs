@@ -126,7 +126,8 @@ impl Configuration for FileConfiguration {
             Ok(s.records
                 .range(start..)
                 .take_while(|((o, k, _), _)| o == &owner && k == &kind)
-                .filter_map(|(_, r)| r.value.is_some().then(|| r.clone()))
+                .filter(|(_, r)| r.value.is_some())
+                .map(|(_, r)| r.clone())
                 .collect())
         })
         .await

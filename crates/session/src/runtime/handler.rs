@@ -241,6 +241,7 @@ impl Runtime {
             agent: snapshot.config.agent.clone(),
             mode: snapshot.config.mode.clone(),
             revision: snapshot.revision,
+            confirmation: None,
         };
         let proof = self
             .permission
@@ -333,6 +334,7 @@ impl Runtime {
             tool: String::new(),
             revision: snapshot.revision,
             arguments: serde_json::json!({"component":registered.component(),"imports":registered.import_scope(),"trust":"Approval trusts this component to use its linked Host imports during this initialization attempt."}),
+            confirmation: None,
         };
         let proof = self
             .permission
@@ -343,6 +345,66 @@ impl Runtime {
                 Some(registered.admission_identity().into()),
             )
             .await?;
+        if !Arc::ptr_eq(&registry, &self.registry()) {
+            return Err(PermissionError::StalePolicy);
+        }
+        invocation.admission = Some(proof);
+        Ok(())
+    }
+
+    /// Admit a lifecycle hook invocation for an exact registered WASM component.
+    #[cfg(feature = "wasm")]
+    pub(crate) fn admit_lifecycle(
+        &self,
+        lifecycle: &super::wasm::AgentLifecycle,
+        invocation: &mut ToolContext,
+    ) -> Result<(), crate::policy::PermissionError> {
+        use crate::policy::{InvocationSubject, PermissionError};
+        let registry = self.registry();
+        let registered = registry
+            .wasm_lifecycles()
+            .into_iter()
+            .find(|candidate| candidate.identity() == lifecycle.identity())
+            .ok_or_else(|| {
+                PermissionError::InvalidConfiguration(
+                    "lifecycle component is not registered in this Runtime".into(),
+                )
+            })?;
+        let InvocationSubject::AgentLifecycle { component, .. } = &invocation.subject else {
+            return Err(PermissionError::InvalidConfiguration(
+                "lifecycle admission requires an AgentLifecycle subject".into(),
+            ));
+        };
+        if component != registered.component() || !invocation.tool.is_empty() {
+            return Err(PermissionError::InvalidConfiguration(
+                "lifecycle component does not match registered lifecycle".into(),
+            ));
+        }
+        let id = invocation.execution_id.ok_or_else(|| {
+            PermissionError::InvalidConfiguration(
+                "lifecycle admission requires a reserved execution identity".into(),
+            )
+        })?;
+        let row = invocation
+            .state
+            .executions()
+            .get(id)
+            .map_err(|e| PermissionError::InvalidConfiguration(e.to_string()))?;
+        if row.session_id != invocation.session_id
+            || row.call_id != invocation.call_id
+            || row.agent != invocation.agent
+            || row.mode != invocation.mode
+            || row.subject != invocation.subject
+            || !row.tool.is_empty()
+            || !row.status.is_pending()
+        {
+            return Err(PermissionError::InvalidConfiguration(
+                "lifecycle admission execution identity mismatch".into(),
+            ));
+        }
+        let proof = self
+            .permission
+            .admit_lifecycle(invocation, registered.admission_identity().into())?;
         if !Arc::ptr_eq(&registry, &self.registry()) {
             return Err(PermissionError::StalePolicy);
         }
@@ -782,50 +844,69 @@ impl Runtime {
             // elapsed-turn ceiling, but caller cancellation must interrupt a model
             // wait even when an embedding Client does not observe its token.
             // Only this model wait and pure response validation certify no admitted batch.
-            let candidate: Result<_, Error> = async {
-                let outcome = tokio::select! { biased;
-                    _ = cancellation.cancelled() => Err(microcrab_transport::Error::Cancelled),
-                    result = client.stream_admitted_outcome(&content, &usage_auditor, state, cancellation.clone(), events.clone()) => result,
-                }.map_err(Error::from)?;
-                let response = outcome.response;
-                if cancellation.is_cancelled() {
-                    return Err(Error::Cancelled);
-                }
-                context.validate_response_candidate(&response)?;
-                Ok((response, outcome.attempt))
-            }
-            .await;
-            let (response, attempt) = match candidate {
-                Ok(outcome) => outcome,
-                Err(error) => {
-                    if matches!(
-                        &error,
-                        Error::Cancelled
-                            | Error::ProviderStatus { .. }
-                            | Error::Transport
-                            | Error::TransportFailure(_)
-                            | Error::ProviderTimeout
-                            | Error::ProviderIdleTimeout(_)
-                            | Error::Provider(_)
-                            | Error::Protocol(_)
-                            | Error::Json(_)
-                    ) || matches!(&error, Error::Limit(limit) if limit.is_pre_effect())
-                    {
-                        recorder
-                            .record(
-                                context,
-                                Some(RoundContinuation {
-                                    next_round: round,
-                                    unattended_rounds: unattended - 1,
-                                    usage: usage.clone(),
-                                    request_prepared: true,
-                                    state_observation_pending: false,
-                                }),
-                            )
-                            .await?;
-                        recorder.set_model_retry_ready(true);
+            const MAX_DOOM_RETRIES: u8 = 2;
+            let mut doom_retry_count: u8 = 0;
+            let (response, attempt) = loop {
+                let candidate: Result<_, Error> = async {
+                    let outcome = tokio::select! { biased;
+                        _ = cancellation.cancelled() => Err(microcrab_transport::Error::Cancelled),
+                        result = client.stream_admitted_outcome(&content, &usage_auditor, state, cancellation.clone(), events.clone()) => result,
+                    }.map_err(Error::from)?;
+                    let response = outcome.response;
+                    if cancellation.is_cancelled() {
+                        return Err(Error::Cancelled);
                     }
-                    return Err(error);
+                    context.validate_response_candidate(&response)?;
+                    Ok((response, outcome.attempt))
+                }
+                .await;
+                match candidate {
+                    Ok(outcome) => break outcome,
+                    Err(error) => {
+                        let resample_eligible = !cancellation.is_cancelled()
+                            && matches!(&error, Error::Provider(cause) if cause.is_resample_eligible());
+                        if resample_eligible && doom_retry_count < MAX_DOOM_RETRIES {
+                            doom_retry_count = doom_retry_count.saturating_add(1);
+                            tracing::warn!(
+                                outcome = "resampled",
+                                attempt = doom_retry_count,
+                                max_attempts = MAX_DOOM_RETRIES,
+                                epoch = content.epoch,
+                                round,
+                                reason = %error,
+                                "Resampling model response at pre-commit step boundary"
+                            );
+                            continue;
+                        }
+                        if matches!(
+                            &error,
+                            Error::Cancelled
+                                | Error::ProviderStatus { .. }
+                                | Error::Transport
+                                | Error::TransportFailure(_)
+                                | Error::ProviderTimeout
+                                | Error::ProviderIdleTimeout(_)
+                                | Error::Provider(_)
+                                | Error::Protocol(_)
+                                | Error::Json(_)
+                        ) || matches!(&error, Error::Limit(limit) if limit.is_pre_effect())
+                        {
+                            recorder
+                                .record(
+                                    context,
+                                    Some(RoundContinuation {
+                                        next_round: round,
+                                        unattended_rounds: unattended - 1,
+                                        usage: usage.clone(),
+                                        request_prepared: true,
+                                        state_observation_pending: false,
+                                    }),
+                                )
+                                .await?;
+                            recorder.set_model_retry_ready(true);
+                        }
+                        return Err(error);
+                    }
                 }
             };
             if cancellation.is_cancelled() {
@@ -938,6 +1019,7 @@ impl Runtime {
             }
             if let Some(control) = self.controls() {
                 control.apply_pending_mode()?;
+                control.dispatch_pending_mode_changed(&cancellation).await?;
             }
             let next_round = round.checked_add(1).ok_or_else(|| {
                 crate::budget::reject(crate::LimitKind::Arithmetic, "round ordinal overflow")
@@ -1257,6 +1339,7 @@ impl Runtime {
                     tool: call.name.clone(),
                     arguments: dispatch_call.arguments.clone(),
                     revision: snapshot.revision,
+                    confirmation: None,
                 };
                 let component = tool_registry.admission_identity(&call.name);
                 let result = tokio::select! { biased;

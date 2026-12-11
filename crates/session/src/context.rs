@@ -2,7 +2,10 @@
 mod measurement;
 pub use measurement::{ContextBytes, ContextCounts, ContextMeasurement};
 mod pressure;
-pub use pressure::{AutoCompactionPolicy, ContextUsageEvidence, TokenEstimate, TokenEstimator};
+pub use pressure::{
+    AutoCompactionPolicy, ContextUsageEvidence, ContextUsageProjection, TokenEstimate,
+    TokenEstimator,
+};
 mod semantic;
 mod snapshot;
 pub use snapshot::{CompactionMarker, ContextSnapshot};
@@ -43,6 +46,7 @@ pub struct Context {
     auto_compaction_attempt: Option<String>,
     auto_compaction_retry: bool,
     pending_epoch: bool,
+    pending_epoch_reason: Option<microcrab_agent_types::EpochReason>,
     compaction: Option<CompactionMarker>,
     system: String,
     items: Vec<ContentItem>,
@@ -176,6 +180,7 @@ impl Context {
             auto_compaction_attempt: None,
             auto_compaction_retry: false,
             pending_epoch: false,
+            pending_epoch_reason: None,
             compaction: None,
             system,
             items: Vec::new(),
@@ -199,6 +204,8 @@ impl Context {
         self.require_settled()?;
         let mut next = self.clone();
         next.pending_epoch = true;
+        next.pending_epoch_reason
+            .get_or_insert(microcrab_agent_types::EpochReason::ProtocolChange);
         next.next_model_epoch()?;
         next.usage_evidence = None;
         next.auto_compaction_attempt = None;
@@ -288,6 +295,7 @@ impl Context {
         if self.epoch == 0 && self.items.is_empty() && self.historical_tools.is_empty() {
             let mut next = Self::new(self.system.clone(), tools, self.max_bytes)?;
             next.pending_epoch = self.pending_epoch;
+            next.pending_epoch_reason = self.pending_epoch_reason;
             next.compaction = self.compaction.clone();
             next.committed_state = self.committed_state.clone();
             *self = next;
@@ -329,6 +337,8 @@ impl Context {
         next.tools = tools;
         next.usage_evidence = None;
         next.pending_epoch = true;
+        next.pending_epoch_reason
+            .get_or_insert(microcrab_agent_types::EpochReason::EnvironmentRefresh);
         next.next_model_epoch()?;
         *self = next;
         Ok(())
@@ -348,10 +358,39 @@ impl Context {
         state: &Value,
         important: Option<ImportantInput>,
     ) -> Result<(), Error> {
+        self.admit_user_with_source_and_important(input, state, None, important)
+    }
+
+    pub(crate) fn admit_user_with_source_and_important(
+        &mut self,
+        input: SessionInput,
+        state: &Value,
+        source: Option<UserSource>,
+        important: Option<ImportantInput>,
+    ) -> Result<(), Error> {
         let envelope = important.map_or(CarrierEnvelopeVersion::V1, |notice| {
             CarrierEnvelopeVersion::Important { notice }
         });
-        self.admit_input_run([(input, None, envelope)], state)
+        if let Some(UserSource::External { identity }) = &source {
+            let mut disclosed = state.clone();
+            if let Some(obj) = disclosed.as_object_mut() {
+                let speakers = obj
+                    .entry("external_speakers")
+                    .or_insert_with(|| Value::Array(Vec::new()));
+                if !speakers.is_array() {
+                    *speakers = Value::Array(Vec::new());
+                }
+                if let Some(arr) = speakers.as_array_mut()
+                    && !arr.iter().any(|row| {
+                        row.get("identity").and_then(Value::as_str) == Some(identity.as_str())
+                    })
+                {
+                    arr.push(serde_json::json!({ "identity": identity }));
+                }
+            }
+            return self.admit_input_run([(input, source, envelope)], &disclosed);
+        }
+        self.admit_input_run([(input, source, envelope)], state)
     }
 
     pub(crate) fn admit_framework(
@@ -556,6 +595,15 @@ impl Context {
     }
 
     pub fn compact(&mut self, summary: String, state: &Value) -> Result<(), Error> {
+        self.compact_with_trigger(summary, state, microcrab_agent_types::CompactTrigger::User)
+    }
+
+    pub fn compact_with_trigger(
+        &mut self,
+        summary: String,
+        state: &Value,
+        trigger: microcrab_agent_types::CompactTrigger,
+    ) -> Result<(), Error> {
         self.require_settled()?;
         if summary.trim().is_empty() || !state.is_object() {
             return Err(Error::config("compaction needs a summary and object state"));
@@ -572,18 +620,21 @@ impl Context {
                 }],
             },
         ];
-        if self
-            .compaction
-            .as_ref()
-            .is_none_or(|marker| marker.summary != summary)
-        {
+        if self.compaction.as_ref().is_none_or(|marker| {
+            marker.summary != summary || marker.trigger != Some(trigger)
+        }) {
             self.compaction = Some(CompactionMarker {
                 id: format!("compact-{}-{summary_id}", self.epoch),
                 epoch: self.epoch,
                 summary,
+                trigger: Some(trigger),
             });
         }
-        self.pending_epoch |= self.items != items || self.committed_state.as_ref() != Some(state);
+        let epoch_pending = self.items != items || self.committed_state.as_ref() != Some(state);
+        self.pending_epoch |= epoch_pending;
+        if epoch_pending {
+            self.pending_epoch_reason = Some(microcrab_agent_types::EpochReason::Compact);
+        }
         self.usage_evidence = None;
         self.items = items;
         self.committed_state = Some(state.clone());
@@ -598,6 +649,19 @@ impl Context {
     /// Replace settled model history without changing the execution epoch or Turn.
     /// The caller acknowledges Journal durability before publishing this candidate.
     pub fn compact_baseline(&mut self, summary: String, state: &Value) -> Result<(), Error> {
+        self.compact_baseline_with_trigger(
+            summary,
+            state,
+            microcrab_agent_types::CompactTrigger::Auto,
+        )
+    }
+
+    pub fn compact_baseline_with_trigger(
+        &mut self,
+        summary: String,
+        state: &Value,
+        trigger: microcrab_agent_types::CompactTrigger,
+    ) -> Result<(), Error> {
         if self.pending_epoch {
             return Err(Error::config("cannot replace a pending epoch baseline"));
         }
@@ -608,10 +672,11 @@ impl Context {
             )
         })?;
         let mut candidate = self.clone();
-        candidate.compact(summary, state)?;
+        candidate.compact_with_trigger(summary, state, trigger)?;
         candidate.retired_call_ids = self.used_call_ids.iter().cloned().collect();
         candidate.used_call_ids = self.used_call_ids.clone();
         candidate.pending_epoch = false;
+        candidate.pending_epoch_reason = None;
         candidate.baseline_generation = generation;
         *self = candidate;
         Ok(())
@@ -668,6 +733,10 @@ impl Context {
         self.pending_epoch
     }
 
+    pub(crate) fn pending_epoch_reason(&self) -> Option<microcrab_agent_types::EpochReason> {
+        self.pending_epoch_reason
+    }
+
     pub(crate) fn next_model_epoch(&self) -> Result<u64, Error> {
         if self.pending_epoch {
             self.epoch.checked_add(1).ok_or_else(|| {
@@ -682,6 +751,7 @@ impl Context {
     pub(crate) fn materialize_epoch(&mut self) -> Result<(), Error> {
         self.epoch = self.next_model_epoch()?;
         self.pending_epoch = false;
+        self.pending_epoch_reason = None;
         Ok(())
     }
 

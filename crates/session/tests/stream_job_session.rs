@@ -8,7 +8,7 @@ use microcrab_host_api::{
     Capabilities, ErrorCategory, FsApi, HandleId, Host, HostAPI, HostError, HostInfo, NetApi,
     OpContext, Platform, ProcessApi, ShellApi, ToolError, net::SocketHandle,
 };
-use microcrab_host_local::{LocalHost, ResourceLimits};
+use microcrab_host_native::{NativeHost, ResourceLimits};
 use microcrab_protocol::{Response, ToolCall};
 use microcrab_session::{
     Client, Limits, Session,
@@ -46,13 +46,13 @@ struct ProbeSocket {
 }
 
 struct LoopbackNetHost {
-    inner: Arc<LocalHost>,
+    inner: Arc<NativeHost>,
     next_id: AtomicU64,
     sockets: Mutex<HashMap<u64, Arc<ProbeSocket>>>,
 }
 
 impl LoopbackNetHost {
-    fn new(inner: LocalHost) -> Arc<Self> {
+    fn new(inner: NativeHost) -> Arc<Self> {
         Arc::new(Self {
             inner: Arc::new(inner),
             next_id: AtomicU64::new(1),
@@ -210,7 +210,7 @@ fn all_output(page: &OutputPage) -> String {
 #[ignore = "set MICROCRAB_ASYNC_PROBE_WASM"]
 async fn zig_stream_job_runs_through_session_job_and_concurrent_reentry() {
     let root = tempfile::tempdir().unwrap();
-    let local = LocalHost::new(root.path(), ResourceLimits::default()).unwrap();
+    let local = NativeHost::new(root.path(), ResourceLimits::default()).unwrap();
     let host = LoopbackNetHost::new(local);
     let bytes = probe_wasm_bytes();
     let agent = WasmAgent::load(&bytes, WasmLimits::default(), host.clone()).unwrap();

@@ -61,6 +61,7 @@ pub(super) fn request(context: &ToolContext) -> PermissionRequest {
         tool: context.tool.clone(),
         arguments: serde_json::json!({}),
         revision: 1,
+        confirmation: None,
     }
 }
 pub(super) fn issuer() -> crate::context::Content {

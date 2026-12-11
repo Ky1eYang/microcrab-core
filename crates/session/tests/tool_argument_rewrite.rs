@@ -4,7 +4,7 @@ use microcrab_auditor::{
     AuditBody, Auditor, AuditorError, BoxFuture, HookContext, Injection, VariableView,
 };
 use microcrab_host_api::ShellRequest;
-use microcrab_host_local::{LocalHost, ResourceLimits};
+use microcrab_host_native::{NativeHost, ResourceLimits};
 use microcrab_protocol::{
     HookPayload, Moment, Response, ToolCall, ToolDefinition, VariablesChange,
 };
@@ -756,7 +756,7 @@ async fn rewriting_a_finite_sleep_to_job_wait_defers_it_once_until_a_sibling_lau
         }
     }
     let root = tempfile::tempdir().unwrap();
-    let host = Arc::new(LocalHost::new(root.path(), ResourceLimits::default()).unwrap());
+    let host = Arc::new(NativeHost::new(root.path(), ResourceLimits::default()).unwrap());
     let preparations = Arc::new(AtomicUsize::new(0));
     let launched = Arc::new(AtomicUsize::new(0));
     let runtime = Runtime::new(

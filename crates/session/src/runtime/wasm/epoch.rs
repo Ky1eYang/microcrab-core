@@ -115,6 +115,15 @@ impl EpochInstances {
             .unwrap_or_else(|error| error.into_inner())
             .initialization_complete = true;
     }
+    pub(super) fn is_initialized_for_close(&self, compiled: &Arc<Compiled>) -> bool {
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if state.closed {
+            return false;
+        }
+        let key = Arc::as_ptr(compiled) as usize;
+        state.slots.contains_key(&key)
+            || (state.initialization_complete && !state.fresh_initialization_required)
+    }
     pub(super) fn slot(&self, compiled: &Arc<Compiled>) -> Result<Arc<Slot>, Error> {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         if state.closed {
@@ -221,13 +230,6 @@ impl Slot {
         self._compiled.engine.increment_epoch();
     }
 
-    #[allow(dead_code)]
-    pub(super) fn try_lease(&self) -> Option<tokio::sync::OwnedMutexGuard<Worker>> {
-        if self.cancellation.is_cancelled() {
-            return None;
-        }
-        self.worker.clone().try_lock_owned().ok()
-    }
     pub(super) async fn lease(
         &self,
         cancellation: &CancellationToken,

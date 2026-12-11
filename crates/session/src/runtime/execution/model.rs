@@ -399,6 +399,7 @@ pub(crate) struct ModelExecutionMetadata {
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum ModelExecutionSubject {
     AgentInit,
+    AgentLifecycle,
 }
 
 impl From<ExecutionSnapshot> for ModelExecutionMetadata {
@@ -407,6 +408,9 @@ impl From<ExecutionSnapshot> for ModelExecutionMetadata {
             crate::policy::InvocationSubject::Tool => (None, Some(row.call_id)),
             crate::policy::InvocationSubject::AgentInit { .. } => {
                 (Some(ModelExecutionSubject::AgentInit), None)
+            }
+            crate::policy::InvocationSubject::AgentLifecycle { .. } => {
+                (Some(ModelExecutionSubject::AgentLifecycle), None)
             }
         };
         Self {

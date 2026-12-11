@@ -39,6 +39,7 @@ fn request(arguments: Value) -> PermissionRequest {
         tool: "read".into(),
         arguments,
         revision: 1,
+        confirmation: None,
     }
 }
 #[test]
@@ -478,4 +479,76 @@ fn glob_pointer_work_and_composition_budgets_fail_concretely() {
         .0
         .contains("projection")
     );
+}
+
+#[test]
+fn member_evaluation_distinguishes_conditional_branch_from_static_and_request_serde() {
+    let mut cond_snap = snapshot();
+    cond_snap.config.overrides = vec![
+        rule(Action::Deny),
+        guarded(Action::Allow, "/path", "docs/*.md"),
+    ];
+    let mut static_snap = snapshot();
+    static_snap.config.overrides = vec![rule(Action::Allow)];
+
+    let combined = CompiledToolPolicy::AllOf {
+        policies: vec![
+            compile(&cond_snap, "read").unwrap(),
+            compile(&static_snap, "read").unwrap(),
+        ],
+    };
+
+    let matched = evaluate_compiled_members_detailed(&combined, &json!({"path": "docs/a.md"})).unwrap();
+    assert_eq!(
+        matched,
+        vec![
+            MemberEvaluation {
+                action: Action::Allow,
+                match_source: MatchSource::ConditionalBranch,
+            },
+            MemberEvaluation {
+                action: Action::Allow,
+                match_source: MatchSource::Static,
+            },
+        ]
+    );
+
+    let fallback = evaluate_compiled_members_detailed(&combined, &json!({"path": "src/a.rs"})).unwrap();
+    assert_eq!(
+        fallback,
+        vec![
+            MemberEvaluation {
+                action: Action::Deny,
+                match_source: MatchSource::Static,
+            },
+            MemberEvaluation {
+                action: Action::Allow,
+                match_source: MatchSource::Static,
+            },
+        ]
+    );
+
+    let without_conf = request(json!({"path": "docs/a.md"}));
+    let raw_without = serde_json::to_value(&without_conf).unwrap();
+    assert!(raw_without.get("confirmation").is_none());
+    let decoded_without: PermissionRequest = serde_json::from_value(raw_without).unwrap();
+    assert_eq!(decoded_without, without_conf);
+
+    let with_conf = PermissionRequest {
+        confirmation: Some(ConditionalConfirmationContext {
+            claim: "coding.plan.other-session".into(),
+            reason: "Belongs to another Session".into(),
+        }),
+        ..without_conf
+    };
+    let raw_with = serde_json::to_value(&with_conf).unwrap();
+    assert_eq!(
+        raw_with["confirmation"],
+        json!({
+            "claim": "coding.plan.other-session",
+            "reason": "Belongs to another Session",
+        })
+    );
+    let decoded_with: PermissionRequest = serde_json::from_value(raw_with).unwrap();
+    assert_eq!(decoded_with, with_conf);
 }

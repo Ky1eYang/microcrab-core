@@ -17,6 +17,8 @@ pub(super) struct Decoder {
     usage: Vec<Value>,
     done: bool,
     unrecognized_delta: bool,
+    thinking: super::thinking::ThinkingTagSplitter,
+    loop_detector: super::loop_detect::StreamLoopDetector,
 }
 #[derive(Default)]
 struct PartialCall {
@@ -62,9 +64,37 @@ impl Decoder {
         }
         self.pending.drain(..consumed);
         if eof {
+            let flushed = self.thinking.push("", true);
+            self.emit_thinking_segments(flushed, &mut events)?;
             self.completion()?;
         }
         Ok(events)
+    }
+
+    fn emit_thinking_segments(
+        &mut self,
+        segments: Vec<super::thinking::ThinkingSegment>,
+        events: &mut Vec<ModelEvent>,
+    ) -> Result<(), Error> {
+        for segment in segments {
+            match segment {
+                super::thinking::ThinkingSegment::Reasoning(text) => {
+                    self.parts.push(json!({"kind":"reasoning","text":text}));
+                    events.push(ModelEvent::ReasoningDelta { text: text.clone() });
+                    self.loop_detector.push_reasoning(&text)?;
+                }
+                super::thinking::ThinkingSegment::Text(text) => {
+                    self.content.push_str(&text);
+                    self.parts.push(json!({"kind":"text","text":text}));
+                    events.push(ModelEvent::TextDelta { text: text.clone() });
+                    self.loop_detector.push_text(&text)?;
+                }
+                super::thinking::ThinkingSegment::ThinkingClosed => {
+                    self.loop_detector.push_reasoning("\n")?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// A gateway can omit the semantic stop reason while explicitly closing a
@@ -133,6 +163,41 @@ impl Decoder {
         if value.get("error").is_some_and(|error| !error.is_null()) {
             return Err(crate::media::in_band_fetch_rejection(&value)
                 .unwrap_or_else(|| crate::failure::provider_failure(&value)));
+        }
+        if value.get("type").and_then(Value::as_str) == Some("response.doom_loop_check") {
+            let triggered = value
+                .get("tail_repetition")
+                .and_then(Value::as_bool)
+                .or_else(|| {
+                    value
+                        .get("doom_loop_check")
+                        .and_then(|check| check.get("tail_repetition"))
+                        .and_then(Value::as_bool)
+                })
+                .unwrap_or(false);
+            if triggered {
+                let channel = match value.get("channel").and_then(Value::as_str) {
+                    Some("text") => "text",
+                    _ => "reasoning",
+                };
+                return Err(Error::Provider(crate::error::ProviderError::degenerate_loop(
+                    crate::error::DegenerateLoopFacts {
+                        channel,
+                        pattern_bytes: value
+                            .get("pattern_bytes")
+                            .and_then(Value::as_u64)
+                            .and_then(|v| usize::try_from(v).ok())
+                            .unwrap_or(0),
+                        repeats: value
+                            .get("repeats")
+                            .and_then(Value::as_u64)
+                            .and_then(|v| u32::try_from(v).ok())
+                            .unwrap_or(1),
+                        aborted_bytes: 0,
+                    },
+                )));
+            }
+            return Ok(());
         }
         if let Some(usage) = value.get("usage").filter(|v| !v.is_null()) {
             // Validate and retain each cumulative usage snapshot.
@@ -256,19 +321,15 @@ impl Decoder {
             events.push(ModelEvent::ReasoningDelta {
                 text: text.to_owned(),
             });
+            self.loop_detector.push_reasoning(text)?;
         }
         if let Some(text) = delta.get("content").filter(|v| !v.is_null()) {
             let text = text
                 .as_str()
                 .ok_or_else(|| Error::protocol("unsupported SSE content"))?;
-            self.content.push_str(text);
             if !text.is_empty() {
-                self.parts.push(json!({"kind":"text","text":text}));
-            }
-            if !text.is_empty() {
-                events.push(ModelEvent::TextDelta {
-                    text: text.to_owned(),
-                });
+                let segments = self.thinking.push(text, false);
+                self.emit_thinking_segments(segments, events)?;
             }
         }
         if let Some(calls) = delta.get("tool_calls").filter(|v| !v.is_null()) {
@@ -1191,5 +1252,82 @@ mod tests {
             "{err}"
         );
         assert!(err.contains("key=\"function_call\""), "{err}");
+    }
+
+    #[test]
+    fn inline_thinking_and_think_tags_isolate_across_arbitrary_chunk_splits() {
+        let content_wire = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"<th\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"inking>plan A\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"</thi\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"nking>Hi <think>plan B</think>world <th\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let mut decoder = Decoder::default();
+        let mut events = Vec::new();
+        for byte in content_wire.as_bytes() {
+            events.extend(decoder.push(&[*byte], false).unwrap());
+        }
+        events.extend(decoder.push(&[], true).unwrap());
+
+        let reasoning: String = events
+            .iter()
+            .filter_map(|e| match e {
+                ModelEvent::ReasoningDelta { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        let text: String = events
+            .iter()
+            .filter_map(|e| match e {
+                ModelEvent::TextDelta { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reasoning, "plan Aplan B");
+        assert_eq!(text, "Hi world <th");
+        let (value, _, _) = decoder.into_value().unwrap();
+        assert_eq!(value["choices"][0]["message"]["content"], "Hi world <th");
+        assert_eq!(
+            value["choices"][0]["message"]["reasoning_content"],
+            "plan Aplan B"
+        );
+    }
+
+    #[test]
+    fn stream_loop_detector_aborts_repeated_thinking_and_spares_structured_code() {
+        let mut detector = super::super::loop_detect::StreamLoopDetector::default();
+        let repeated = "Let me carefully re-evaluate this thinking block once more.\n";
+        for _ in 0..3 {
+            detector.push_reasoning(repeated).unwrap();
+        }
+        let err = detector.push_reasoning(repeated).unwrap_err();
+        let crate::Error::Provider(cause) = err else {
+            panic!("expected Provider error");
+        };
+        let facts = cause.degenerate_loop_details().expect("loop facts");
+        assert_eq!(facts.channel, "reasoning");
+        assert!(facts.repeats >= 4);
+        assert!(cause.is_resample_eligible());
+
+        // Markdown tables and repetitive short code structural lines must not false-positive.
+        let mut safe = super::super::loop_detect::StreamLoopDetector::default();
+        for _ in 0..10 {
+            safe.push_text("| --- | --- | --- | --- | --- | --- |\n").unwrap();
+            safe.push_text("    }\n").unwrap();
+        }
+    }
+
+    #[test]
+    fn grok_doom_loop_check_event_aborts_immediately() {
+        let wire = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"hmm\"}}]}\n\n",
+            "data: {\"type\":\"response.doom_loop_check\",\"channel\":\"reasoning\",\"tail_repetition\":true,\"pattern_bytes\":42,\"repeats\":6}\n\n"
+        );
+        let mut decoder = Decoder::default();
+        let err = decoder.push(wire.as_bytes(), false).unwrap_err();
+        assert!(err.is_degenerate_loop());
+        assert!(err.is_resample_eligible());
     }
 }

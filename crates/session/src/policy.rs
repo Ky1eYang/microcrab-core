@@ -820,4 +820,102 @@ impl PermissionController {
             }
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn resolve_conditional_confirmation(
+        &self,
+        snapshot: &PolicySnapshot,
+        request: &PermissionRequest,
+        root: &Arc<PermissionController>,
+        root_revision: u64,
+        lineage: &[(Arc<PermissionController>, PolicySnapshot)],
+        invocation_cancel: &CancellationToken,
+        call_cancel: &CancellationToken,
+    ) -> Result<bool, PermissionError> {
+        {
+            let current = self.policy.read().map_err(|_| PermissionError::Denied)?;
+            if current.revision != snapshot.revision {
+                return Err(PermissionError::StalePolicy);
+            }
+        }
+        if !self.adapter.features().interactive_ask {
+            return Ok(false);
+        }
+        let attribution = AskAttribution {
+            controller_id: self.identity,
+            owning_session_id: self
+                .owning_session_id()
+                .unwrap_or_else(|_| request.session_id.clone()),
+        };
+        let interaction = match self.adapter.open_interaction(request, &attribution).await? {
+            Some(port) => port,
+            None => Arc::new(interaction::CallbackInteraction {
+                adapter: self.adapter.clone(),
+                request: request.clone(),
+                deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(120),
+            }),
+        };
+        let user = interaction.user_reply();
+        tokio::pin!(user);
+        let deadline = interaction.deadline();
+        loop {
+            tokio::select! {
+                biased;
+                _ = invocation_cancel.cancelled() => {
+                    let _ = interaction
+                        .settle(&Decision::new(
+                            Action::Deny,
+                            "conditional confirmation cancelled",
+                            "cancelled",
+                        ))
+                        .await;
+                    return Err(PermissionError::Cancelled);
+                }
+                _ = call_cancel.cancelled() => {
+                    let _ = interaction
+                        .settle(&Decision::new(
+                            Action::Deny,
+                            "conditional confirmation cancelled",
+                            "cancelled",
+                        ))
+                        .await;
+                    return Err(PermissionError::Cancelled);
+                }
+                change = root.lineage_changed(root_revision, lineage) => {
+                    change?;
+                    if let Err(err) = root.ensure_witness(root_revision, lineage) {
+                        let _ = interaction
+                            .settle(&Decision::new(
+                                Action::Deny,
+                                "permission policy changed",
+                                "stale",
+                            ))
+                            .await;
+                        return Err(err);
+                    }
+                }
+                answer = &mut user => {
+                    root.ensure_witness(root_revision, lineage)?;
+                    let answer = answer?;
+                    if answer.action == Action::Ask
+                        || answer.reason.len() > 512
+                        || (answer.action == Action::Allow && answer.user_reason.is_some())
+                        || answer
+                            .user_reason
+                            .as_deref()
+                            .is_some_and(|r| validate_user_reason(r).is_err())
+                    {
+                        return Ok(false);
+                    }
+                    return Ok(answer.action == Action::Allow);
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    let decision = Decision::new(Action::Deny, "permission deadline exceeded", "timeout");
+                    let answer = interaction.settle(&decision).await?;
+                    root.ensure_witness(root_revision, lineage)?;
+                    return Ok(answer.action == Action::Allow);
+                }
+            }
+        }
+    }
 }

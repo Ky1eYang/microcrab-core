@@ -13,47 +13,6 @@ use async_trait::async_trait;
 use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
 
-#[allow(dead_code)]
-pub(super) struct Entry {
-    pub writer: crate::runtime::execution::OutputWriter,
-    pub output: Option<crate::runtime::execution::BufferedOutput>,
-    pub controller: Arc<Controller>,
-    pub channels: Vec<String>,
-    pub private_mime: Option<String>,
-    pub cleanup: Option<(
-        tokio::runtime::Handle,
-        Arc<dyn crate::runtime::execution::process::ProcessControl>,
-    )>,
-    pub retained: std::collections::HashMap<u64, (Vec<String>, serde_json::Value)>,
-    pub attached: bool,
-}
-
-impl Drop for Entry {
-    fn drop(&mut self) {
-        let Some((runtime, processes)) = self.cleanup.take() else {
-            return;
-        };
-        let handles: Vec<_> = self.retained.keys().copied().collect();
-        if handles.is_empty() {
-            return;
-        }
-        runtime.spawn(async move {
-            for id in handles {
-                let handle =
-                    microcrab_host_api::process::ProcessHandle(microcrab_host_api::HandleId(id));
-                if processes.owns_process(handle)
-                    && processes
-                        .release_process(handle, CancellationToken::new())
-                        .await
-                        .is_err()
-                {
-                    tracing::warn!("Retained guest source cleanup failed");
-                }
-            }
-        });
-    }
-}
-
 pub(super) struct Controller {
     pub cancellation: CancellationToken,
     delegate: Mutex<Option<Arc<dyn ExecutionController>>>,

@@ -3,7 +3,7 @@
 //! Real linked resource interfaces exercise canonical ABI types and Runtime scope.
 use crate::typed_agent_fixture;
 use microcrab_host_api::{HostAPI, Platform};
-use microcrab_host_local::LocalHost;
+use microcrab_host_native::NativeHost;
 use microcrab_session::{
     SessionState,
     runtime::{
@@ -181,7 +181,7 @@ fn context() -> ToolContext {
 #[tokio::test]
 async fn host_info_only_standard_guest_projects_features_without_resource_capabilities() {
     let root = tempfile::tempdir().unwrap();
-    let host = Arc::new(LocalHost::new(root.path(), Default::default()).unwrap());
+    let host = Arc::new(NativeHost::new(root.path(), Default::default()).unwrap());
     let features = host.capabilities().clone();
     let platform = match host.platform() {
         Platform::Linux => "linux",
@@ -215,7 +215,7 @@ async fn host_info_only_standard_guest_projects_features_without_resource_capabi
 #[tokio::test]
 async fn linked_net_bind_udp_returns_typed_unsupported_and_is_not_advertised() {
     let root = tempfile::tempdir().unwrap();
-    let local = LocalHost::new(root.path(), Default::default()).unwrap();
+    let local = NativeHost::new(root.path(), Default::default()).unwrap();
     local
         .set_net_policy(microcrab_host_api::NetPolicy::disabled())
         .unwrap();
@@ -278,7 +278,7 @@ async fn admitted_component_can_stat_an_internal_target_distinct_from_submitted_
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join("allowed.txt"), b"resource fixture").unwrap();
     std::fs::write(root.path().join("other.txt"), b"off-target fixture").unwrap();
-    let host = Arc::new(LocalHost::new(root.path(), Default::default()).unwrap());
+    let host = Arc::new(NativeHost::new(root.path(), Default::default()).unwrap());
     // file-meta aligns to eight bytes: payload starts at 72 and size is at 80.
     for (offset, length, size) in [(4128, 11, 16), (4160, 9, 18)] {
         let probe = format!(
@@ -356,8 +356,8 @@ async fn linked_target_boundary_and_policy_denial_remain_distinct_in_context_and
     for outside in [true, false] {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("other.txt"), "policy protected").unwrap();
-        let host = Arc::new(LocalHost::new(root.path(), Default::default()).unwrap());
-        // Cross the filesystem anchor, which LocalHost rejects even when it
+        let host = Arc::new(NativeHost::new(root.path(), Default::default()).unwrap());
+        // Cross the filesystem anchor, which NativeHost rejects even when it
         // permits OS-accessible paths outside the workspace. WIT carries Conflict.
         let probe = if outside {
             format!(

@@ -207,6 +207,8 @@ fn delegate_catalog() -> Vec<microcrab_agent_types::AgentInfo> {
         }],
         tools: vec![],
         variables: Default::default(),
+        prompt_overrides: None,
+        lifecycle_events: vec![],
     }]
 }
 fn delegate_session(

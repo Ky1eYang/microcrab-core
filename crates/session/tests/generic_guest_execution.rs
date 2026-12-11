@@ -2,7 +2,7 @@
 #![cfg(feature = "wasm")]
 use async_trait::async_trait;
 use microcrab_host_api::ProcessApi;
-use microcrab_host_local::{LocalHost, ResourceLimits};
+use microcrab_host_native::{NativeHost, ResourceLimits};
 use microcrab_protocol::{Response, ToolCall};
 use microcrab_session::{
     Auditor, Client, Session, VariableView,
@@ -39,13 +39,13 @@ impl Client for Once {
         })
     }
 }
-async fn fixture(root: &tempfile::TempDir, command: &str) -> (Session, Arc<LocalHost>, Value) {
+async fn fixture(root: &tempfile::TempDir, command: &str) -> (Session, Arc<NativeHost>, Value) {
     let bytes = std::fs::read(
         std::env::var_os("MICROCRAB_UNIVERSAL_WASM")
             .expect("parent gate supplies the freshly built universal component"),
     )
     .unwrap();
-    let host = Arc::new(LocalHost::new(root.path(), ResourceLimits::default()).unwrap());
+    let host = Arc::new(NativeHost::new(root.path(), ResourceLimits::default()).unwrap());
     let agent = WasmAgent::load(&bytes, WasmLimits::default(), host.clone()).unwrap();
     let shell = if cfg!(windows) { "pwsh" } else { "bash" };
     let runtime = Runtime::new(

@@ -87,7 +87,7 @@ async fn native_factory_restores_exact_selected_child_and_both_input_after_paren
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         let root = tempfile::tempdir().unwrap();
         let host: Arc<dyn Host> = Arc::new(
-            microcrab_host_local::LocalHost::new(root.path(), Default::default()).unwrap(),
+            microcrab_host_native::NativeHost::new(root.path(), Default::default()).unwrap(),
         );
         let children = Children::default();
         let runtime = Runtime::new(

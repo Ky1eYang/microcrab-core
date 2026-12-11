@@ -1,0 +1,128 @@
+package microcrab:host@0.2.0;
+
+/// Host contracts contain resource identities and OS primitives, never Runtime policy context.
+interface types {
+  type handle-id = u64;
+  enum platform { linux, macos, windows, other }
+  enum error-category { not-found, permission, timeout, cancelled, conflict, unsupported, io }
+  record host-error { category: error-category, retryable: bool, message: string }
+  record capabilities {
+    process-pty: bool, process-kill-tree: bool, fs-watch: bool, fs-symlink: bool,
+    net-listen: bool, net-udp: bool,
+  }
+}
+
+/// Immutable discovery facts, available without operation grants.
+interface host-info {
+  enum communication-error-code { absent, unavailable, rejected, cancelled }
+  record communication-error { code: communication-error-code, message: string }
+  host-info: func() -> result<string, communication-error>;
+}
+
+interface process {
+  use types.{handle-id, host-error};
+  enum process-signal { term, kill, int, hup, usr1, usr2 }
+  record pty-size { rows: u16, cols: u16 }
+  /// Private capture prevents the guest from reading stdout/stderr and transfers ownership to Runtime Job.
+  enum capture-mode { pipes, private-bytes }
+  record process-spec {
+    program: string,
+    args: list<string>,
+    cwd: option<string>,
+    env: list<tuple<string, string>>,
+    pty: option<pty-size>,
+    capture: capture-mode,
+    detach-descendants: bool,
+  }
+  record exit-status { code: option<s32>, signal: option<process-signal> }
+  /// The scoped handle remains authoritative when no native OS PID exists.
+  record process-handle { id: handle-id, pid: option<u32> }
+  variant process-state { running, exited(exit-status), failed(string) }
+  /// Native OS identity is absent for browser virtual executions.
+  record process-status { pid: option<u32>, state: process-state, elapsed-s: f64 }
+  spawn: async func(spec: process-spec) -> result<process-handle, host-error>;
+  status: async func(h: process-handle) -> result<process-status, host-error>;
+  /// Observe state for at most yield-ms; expiry returns running without killing it.
+  wait-for-state: async func(h: process-handle, yield-ms: u64) -> result<process-status, host-error>;
+  wait: async func(h: process-handle) -> result<exit-status, host-error>;
+  /// Release retained state only after the process has terminated and been reaped.
+  release: async func(h: process-handle) -> result<_, host-error>;
+  signal: async func(h: process-handle, sig: process-signal) -> result<_, host-error>;
+  kill-tree: async func(h: process-handle, force: bool) -> result<_, host-error>;
+  read-stdout: async func(h: process-handle, max: u32) -> result<option<list<u8>>, host-error>;
+  read-stderr: async func(h: process-handle, max: u32) -> result<option<list<u8>>, host-error>;
+  write-stdin: async func(h: process-handle, data: list<u8>) -> result<u32, host-error>;
+  close-stdin: async func(h: process-handle) -> result<_, host-error>;
+  resize-pty: async func(h: process-handle, rows: u16, cols: u16) -> result<_, host-error>;
+}
+
+interface fs {
+  use types.{handle-id, host-error};
+  enum file-kind { file, directory, symlink, other }
+  flags open-flags { read, write, create, truncate, append, exclusive }
+  record file-meta { kind: file-kind, size: u64, modified-ms: option<u64> }
+  record dir-entry { name: string, kind: file-kind }
+  record list-options { recursive: bool, include-hidden: bool }
+  record file-handle { id: handle-id }
+  stat: func(path: string) -> result<file-meta, host-error>;
+  %list: func(path: string, opts: list-options) -> result<list<dir-entry>, host-error>;
+  open: func(path: string, %flags: open-flags) -> result<file-handle, host-error>;
+  read: func(h: file-handle, offset: u64, len: u32) -> result<list<u8>, host-error>;
+  write: func(h: file-handle, offset: u64, data: list<u8>) -> result<u32, host-error>;
+  fsync: func(h: file-handle) -> result<_, host-error>;
+  close: func(h: file-handle) -> result<_, host-error>;
+  mkdir: func(path: string, recursive: bool) -> result<_, host-error>;
+  rename: func(%from: string, to: string) -> result<_, host-error>;
+  remove: func(path: string, recursive: bool) -> result<_, host-error>;
+  atomic-write: func(path: string, data: list<u8>) -> result<_, host-error>;
+}
+
+interface fs-async {
+  use types.{host-error};
+  use fs.{file-kind};
+  record list-entry { root-index: u32, name: string, kind: file-kind }
+  record list-stream-options {
+    recursive: bool,
+    include-hidden: bool,
+    depth: option<u32>,
+    batch-size: option<u32>,
+  }
+  record list-stream {
+    entries: stream<list-entry>,
+    terminal: future<result<_, host-error>>,
+  }
+  %list: async func(paths: list<string>, opts: list-stream-options) -> result<list-stream, host-error>;
+}
+
+interface net {
+  use types.{handle-id, host-error};
+  record socket-handle { id: handle-id }
+  record listener-handle { id: handle-id }
+  record udp-socket-handle { id: handle-id }
+  record socket-addr { host: string, port: u16 }
+  record datagram { addr: socket-addr, data: list<u8> }
+  resolve: async func(name: string) -> result<list<string>, host-error>;
+  connect-tcp: async func(addr: socket-addr) -> result<socket-handle, host-error>;
+  listen-tcp: async func(addr: socket-addr) -> result<listener-handle, host-error>;
+  accept: async func(l: listener-handle) -> result<tuple<socket-handle, socket-addr>, host-error>;
+  read: async func(s: socket-handle, max: u32) -> result<list<u8>, host-error>;
+  /// Wait for a bounded receive deadline while an independent reader owns the socket.
+  /// Cancellation and socket closure end the wait. No bytes are consumed.
+  wait-for-receive-timeout: async func(s: socket-handle, timeout-ms: u32) -> result<_, host-error>;
+  write: async func(s: socket-handle, data: list<u8>) -> result<u32, host-error>;
+  close-socket: async func(s: socket-handle) -> result<_, host-error>;
+  close-listener: async func(l: listener-handle) -> result<_, host-error>;
+  bind-udp: async func(addr: socket-addr) -> result<udp-socket-handle, host-error>;
+  send-to: async func(u: udp-socket-handle, addr: socket-addr, data: list<u8>) -> result<u32, host-error>;
+  recv-from: async func(u: udp-socket-handle, max: u32) -> result<datagram, host-error>;
+  close-udp: async func(u: udp-socket-handle) -> result<_, host-error>;
+}
+
+world host {
+  export types;
+  export host-info;
+  export process;
+  export fs;
+  export fs-async;
+  export net;
+}

@@ -162,9 +162,39 @@ impl SessionInner {
         if context.measure()?.fingerprint != measured.fingerprint {
             return Err(Error::protocol("automatic compaction selection changed"));
         }
+        let mut summary = response.content;
+        match self
+            .dispatch_lifecycle_event(
+                crate::inner::lifecycle::LifecycleEvent::AfterCompactSummary(
+                    crate::inner::lifecycle::CompactSummaryEvent {
+                        trigger: microcrab_agent_types::CompactTrigger::Auto,
+                        summary: summary.clone(),
+                        instructions: None,
+                        hint_json: None,
+                    },
+                ),
+                cancellation,
+                None,
+            )
+            .await
+        {
+            Ok(crate::inner::lifecycle::LifecycleOutcome::Compact(decision)) => {
+                if let Some(rewritten) = decision.summary {
+                    summary = rewritten;
+                }
+            }
+            Ok(crate::inner::lifecycle::LifecycleOutcome::Ack) => {}
+            Err(error) => {
+                self.auto_compaction_interrupted
+                    .store(false, Ordering::SeqCst);
+                context.clear_auto_compaction_attempt();
+                self.compact_boundary_aborted.store(true, Ordering::SeqCst);
+                return Err(error);
+            }
+        }
         let mut replacement = context.clone();
         if replacement
-            .compact_baseline(response.content, &self.state.model_variables()?)
+            .compact_baseline(summary, &self.state.model_variables()?)
             .is_err()
         {
             self.auto_compaction_interrupted

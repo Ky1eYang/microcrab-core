@@ -3,6 +3,7 @@ pub(crate) mod cache;
 pub mod execution;
 pub(crate) mod handler;
 pub mod journal;
+pub(crate) mod lifecycle;
 pub mod messaging;
 pub mod subagents;
 pub mod tool;

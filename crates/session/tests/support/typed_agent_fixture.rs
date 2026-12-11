@@ -109,7 +109,6 @@ impl InitializedTool for std::sync::Arc<dyn microcrab_session::runtime::tool::To
     }
 }
 
-#[allow(dead_code)]
 pub fn admission_error(
     error: microcrab_session::policy::PermissionError,
 ) -> microcrab_session::Error {

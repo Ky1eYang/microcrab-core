@@ -106,34 +106,6 @@ impl DisplayGraph {
         }
         Ok(())
     }
-    #[allow(dead_code)]
-    pub(super) fn apply_import(&mut self, event: &serde_json::Value) -> Result<(), Error> {
-        let mut upserted_blocks = Vec::new();
-        let mut selected_head = self.selected_head.clone();
-        let mut projection_incomplete = self.projection_incomplete;
-        let mut legacy_content_records = self.legacy_content_records;
-        let mut active = self.active.clone();
-        self.plan_import(
-            event,
-            &mut projection_incomplete,
-            &mut legacy_content_records,
-            &mut selected_head,
-            &mut active,
-            &mut upserted_blocks,
-        )?;
-        for (id, block, content_bytes, origin) in upserted_blocks {
-            self.lengths.insert(id.clone(), content_bytes);
-            if let Some(scope) = origin {
-                self.origins.insert(id.clone(), scope);
-            }
-            self.blocks.insert(id, block);
-        }
-        self.selected_head = selected_head;
-        self.projection_incomplete = projection_incomplete;
-        self.legacy_content_records = legacy_content_records;
-        self.active = active;
-        Ok(())
-    }
 
     pub(super) fn plan_import(
         &self,

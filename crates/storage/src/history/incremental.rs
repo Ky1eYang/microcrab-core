@@ -696,9 +696,3 @@ pub(super) fn crosses_barrier_headers(
         current_id = parent;
     }
 }
-
-#[cfg(any(test, feature = "storage-file", feature = "storage-sqlite"))]
-#[allow(dead_code)]
-fn charge(_bytes: &[u8], _remaining: &mut usize) -> Result<(), Error> {
-    Ok(())
-}

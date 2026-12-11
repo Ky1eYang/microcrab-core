@@ -51,6 +51,7 @@ impl SessionPermission for Policy {
             Some(action) => Ok(AskReply {
                 action,
                 reason: "fixture".into(),
+                user_reason: None,
             }),
             None => std::future::pending().await,
         }
@@ -608,6 +609,8 @@ async fn selecting_and_recovering_modes_preserves_catalogs_and_current_overrides
         ],
         tools: vec![],
         variables: Variable::default(),
+        prompt_overrides: None,
+        lifecycle_events: vec![],
     };
     let session = Session::builder_arc(model, runtime)
         .agent(agent)

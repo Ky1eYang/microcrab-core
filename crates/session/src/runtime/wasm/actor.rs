@@ -44,6 +44,17 @@ pub(super) struct InvokeReply {
     pub meta: ActorOutcomeMeta,
 }
 
+pub(super) struct LifecycleReply {
+    pub result: Result<
+        (
+            super::lifecycle_hooks::LifecycleOutcome,
+            Option<references::StagedReferences>,
+        ),
+        Error,
+    >,
+    pub meta: ActorOutcomeMeta,
+}
+
 pub(super) enum ActorCommand {
     Init {
         cancellation: CancellationToken,
@@ -65,6 +76,16 @@ pub(super) enum ActorCommand {
         runtime: tokio::runtime::Handle,
         reply: oneshot::Sender<InvokeReply>,
     },
+    Lifecycle {
+        event: super::lifecycle_hooks::LifecycleEvent,
+        cancellation: CancellationToken,
+        binding: Option<SessionBinding>,
+        invocation: ToolContext,
+        ingress: Option<references::Ingress>,
+        timeout_ms: u64,
+        runtime: tokio::runtime::Handle,
+        reply: oneshot::Sender<LifecycleReply>,
+    },
 }
 
 pub(super) struct StoreActorHandle {
@@ -82,7 +103,7 @@ impl StoreActorHandle {
         let engine = compiled.engine.clone();
         let actor_runtime = runtime.clone();
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
-        let _ = tokio::task::spawn_blocking(move || {
+        std::mem::drop(tokio::task::spawn_blocking(move || {
             tracing::dispatcher::with_default(&dispatch, || {
                 actor_runtime.block_on(run_actor_loop(
                     compiled,
@@ -91,7 +112,7 @@ impl StoreActorHandle {
                     cmd_rx,
                 ));
             });
-        });
+        }));
         Self { cmd_tx, engine }
     }
 
@@ -157,6 +178,37 @@ impl StoreActorHandle {
             .map_err(|_| Error::wasm("WASM store actor closed"))?;
         rx.await
             .map_err(|_| Error::wasm("WASM worker failed"))
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Dispatches lifecycle event with admitted foreground scope into the retained StoreActor"
+    )]
+    pub(super) async fn lifecycle(
+        &self,
+        event: super::lifecycle_hooks::LifecycleEvent,
+        cancellation: CancellationToken,
+        binding: Option<SessionBinding>,
+        invocation: ToolContext,
+        ingress: Option<references::Ingress>,
+        timeout_ms: u64,
+        runtime: tokio::runtime::Handle,
+    ) -> Result<LifecycleReply, Error> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(ActorCommand::Lifecycle {
+                event,
+                cancellation,
+                binding,
+                invocation,
+                ingress,
+                timeout_ms,
+                runtime,
+                reply: tx,
+            })
+            .map_err(|_| Error::wasm("WASM store actor closed"))?;
+        rx.await
+            .map_err(|_| Error::wasm("WASM lifecycle worker failed"))
     }
 }
 
@@ -533,6 +585,161 @@ impl AccessorTask<RuntimeState> for InvokeActorTask {
     }
 }
 
+struct LifecycleActorTask {
+    compiled: Arc<Compiled>,
+    bindings: Arc<GuestBindings>,
+    epoch_ended: CancellationToken,
+    runtime: tokio::runtime::Handle,
+    event: super::lifecycle_hooks::LifecycleEvent,
+    cancellation: CancellationToken,
+    binding: Option<SessionBinding>,
+    invocation: ToolContext,
+    ingress: Option<references::Ingress>,
+    timeout_ms: u64,
+    poison_tx: watch::Sender<bool>,
+    pending_reply: Arc<Mutex<Option<PendingForegroundReply>>>,
+}
+
+impl AccessorTask<RuntimeState> for LifecycleActorTask {
+    async fn run(self, accessor: &Accessor<RuntimeState>) -> wasmtime::Result<()> {
+        let send_lifecycle = |reply_msg: LifecycleReply| {
+            if let Some(PendingForegroundReply::Lifecycle { reply, .. }) = self
+                .pending_reply
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                let _ = reply.send(reply_msg);
+            }
+        };
+        let boundary = super::EvidenceBoundary::new(
+            &self.compiled.evidence_component,
+            Some(&self.invocation),
+        );
+        if self.cancellation.is_cancelled() || self.epoch_ended.is_cancelled() {
+            send_lifecycle(LifecycleReply {
+                result: Err(Error::Cancelled),
+                meta: ActorOutcomeMeta::default(),
+            });
+            return Ok(());
+        }
+        let Some(func) = self.bindings.lifecycle else {
+            send_lifecycle(LifecycleReply {
+                result: Err(Error::wasm(
+                    "component does not export microcrab:agent/lifecycle@0.11.2",
+                )),
+                meta: ActorOutcomeMeta::default(),
+            });
+            return Ok(());
+        };
+        let effective_timeout_ms = if self.timeout_ms == 0 {
+            self.compiled.limits.timeout_ms
+        } else {
+            self.timeout_ms
+        };
+        let deadline = Instant::now() + Duration::from_millis(effective_timeout_ms);
+        let ticker = match EpochTicker::start(self.compiled.engine.clone()) {
+            Ok(ticker) => ticker,
+            Err(err) => {
+                send_lifecycle(LifecycleReply {
+                    result: Err(err),
+                    meta: ActorOutcomeMeta::default(),
+                });
+                return Ok(());
+            }
+        };
+
+        let prep = accessor.with(|mut access| {
+            prepare_foreground_store(
+                &self.compiled,
+                access.as_context_mut(),
+                self.cancellation.clone(),
+                self.epoch_ended.clone(),
+                deadline,
+                Some(self.runtime.clone()),
+                self.binding,
+                Some(self.invocation),
+                Some((String::new(), serde_json::json!({}))),
+            )?;
+            let state = access.data_mut();
+            state.references = self.ingress;
+            Ok::<_, Error>(())
+        });
+        if let Err(err) = prep {
+            drop(ticker);
+            let meta = accessor.with(|mut access| {
+                let failure_evidence = FailureEvidence::from_error(&err);
+                let poisoned = failure_evidence.is_some() || matches!(&err, Error::Wasm(_));
+                access.data_mut().idle_background = true;
+                clear_foreground_state(access.data_mut());
+                ActorOutcomeMeta {
+                    init_ready: false,
+                    poisoned,
+                    failure_evidence,
+                    recovery_cleanup: None,
+                }
+            });
+            if meta.poisoned {
+                let _ = self.poison_tx.send(true);
+            }
+            send_lifecycle(LifecycleReply {
+                result: Err(err),
+                meta,
+            });
+            return Ok(());
+        }
+
+        let event_kind = self.event.kind();
+        let call_res =
+            super::lifecycle_hooks::call_on_event(func, accessor, self.event).await;
+        drop(ticker);
+
+        let reply = accessor.with(|mut access| {
+            let mapped = call_res
+                .map_err(|err| {
+                    self.compiled
+                        .execution_failure(&boundary, err, Phase::Lifecycle)
+                })
+                .and_then(|res| match res {
+                    Ok(outcome) => {
+                        let validated =
+                            super::lifecycle_hooks::validate_outcome(event_kind, outcome)?;
+                        let staged = access
+                            .data_mut()
+                            .references
+                            .as_mut()
+                            .and_then(references::Ingress::take);
+                        Ok((validated, staged))
+                    }
+                    Err(failure) => match super::lifecycle_hooks::map_guest_failure(failure) {
+                        Err(err) => Err(err),
+                        Ok(_) => unreachable!("map_guest_failure always returns Err"),
+                    },
+                });
+            let (settled, meta) = settle_foreground_store(
+                &self.compiled,
+                access.as_context_mut(),
+                &boundary,
+                &self.cancellation,
+                &self.epoch_ended,
+                mapped,
+                false,
+            );
+            access.data_mut().idle_background = true;
+            clear_foreground_state(access.data_mut());
+            LifecycleReply {
+                result: settled,
+                meta,
+            }
+        });
+        if reply.meta.poisoned {
+            let _ = self.poison_tx.send(true);
+        }
+        send_lifecycle(reply);
+        Ok(())
+    }
+}
+
 enum PendingForegroundReply {
     Init {
         boundary: super::EvidenceBoundary,
@@ -543,6 +750,11 @@ enum PendingForegroundReply {
         boundary: super::EvidenceBoundary,
         cancellation: CancellationToken,
         reply: oneshot::Sender<InvokeReply>,
+    },
+    Lifecycle {
+        boundary: super::EvidenceBoundary,
+        cancellation: CancellationToken,
+        reply: oneshot::Sender<LifecycleReply>,
     },
 }
 
@@ -568,6 +780,11 @@ async fn run_actor_loop(
             ..
         }
         | ActorCommand::Invoke {
+            cancellation,
+            invocation,
+            ..
+        }
+        | ActorCommand::Lifecycle {
             cancellation,
             invocation,
             ..
@@ -612,6 +829,12 @@ async fn run_actor_loop(
                             meta,
                         });
                     }
+                    ActorCommand::Lifecycle { reply, .. } => {
+                        let _ = reply.send(LifecycleReply {
+                            result: Err(err),
+                            meta,
+                        });
+                    }
                 }
                 return;
             }
@@ -633,6 +856,12 @@ async fn run_actor_loop(
                 }
                 ActorCommand::Invoke { reply, .. } => {
                     let _ = reply.send(InvokeReply {
+                        result: Err(err),
+                        meta,
+                    });
+                }
+                ActorCommand::Lifecycle { reply, .. } => {
+                    let _ = reply.send(LifecycleReply {
                         result: Err(err),
                         meta,
                     });
@@ -751,6 +980,58 @@ async fn run_actor_loop(
                     {
                         let _ = reply.send(InvokeReply {
                             result: Err(Error::wasm("WASM worker spawn failed")),
+                            meta: ActorOutcomeMeta {
+                                init_ready: false,
+                                poisoned: true,
+                                failure_evidence: None,
+                                recovery_cleanup: None,
+                            },
+                        });
+                    }
+                }
+                ActorCommand::Lifecycle {
+                    event,
+                    cancellation,
+                    binding,
+                    invocation,
+                    ingress,
+                    timeout_ms,
+                    runtime,
+                    reply,
+                } => {
+                    let bnd = super::EvidenceBoundary::new(
+                        &actor_compiled.evidence_component,
+                        Some(&invocation),
+                    );
+                    *pending_concurrent.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(PendingForegroundReply::Lifecycle {
+                            boundary: bnd,
+                            cancellation: cancellation.clone(),
+                            reply,
+                        });
+                    if let Ok(j) = accessor.spawn(LifecycleActorTask {
+                        compiled: actor_compiled.clone(),
+                        bindings: bindings.clone(),
+                        epoch_ended: actor_epoch_ended.clone(),
+                        runtime,
+                        event,
+                        cancellation,
+                        binding,
+                        invocation,
+                        ingress,
+                        timeout_ms,
+                        poison_tx: poison_tx.clone(),
+                        pending_reply: Arc::clone(&pending_concurrent),
+                    }) {
+                        joins.push(j);
+                    } else if let Some(PendingForegroundReply::Lifecycle { reply, .. }) =
+                        pending_concurrent
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take()
+                    {
+                        let _ = reply.send(LifecycleReply {
+                            result: Err(Error::wasm("WASM lifecycle worker spawn failed")),
                             meta: ActorOutcomeMeta {
                                 init_ready: false,
                                 poisoned: true,
@@ -885,6 +1166,31 @@ async fn run_actor_loop(
                             poisoned: true,
                             failure_evidence,
                             recovery_cleanup,
+                        },
+                    });
+                }
+                PendingForegroundReply::Lifecycle {
+                    boundary,
+                    cancellation,
+                    reply,
+                } => {
+                    let mapped = if epoch_ended.is_cancelled()
+                        || cancellation.is_cancelled()
+                        || stop_cancelled
+                    {
+                        Err(Error::Cancelled)
+                    } else {
+                        Err(compiled.execution_failure(&boundary, err, Phase::Lifecycle))
+                    };
+                    let failure_evidence =
+                        mapped.as_ref().err().and_then(FailureEvidence::from_error);
+                    let _ = reply.send(LifecycleReply {
+                        result: mapped,
+                        meta: ActorOutcomeMeta {
+                            init_ready: false,
+                            poisoned: true,
+                            failure_evidence,
+                            recovery_cleanup: None,
                         },
                     });
                 }

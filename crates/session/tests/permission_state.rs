@@ -131,6 +131,8 @@ fn setup_with_parent(
         ],
         tools: vec![],
         variables: Variable::default(),
+        prompt_overrides: None,
+        lifecycle_events: vec![],
     };
     let mut builder = Session::builder_arc(model.clone(), runtime).agent(agent);
     if let Some(parent) = parent {

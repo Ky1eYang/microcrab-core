@@ -1,4 +1,5 @@
 //! Shared snapshots, queued custom writes, and atomic Session hook commits.
+mod local_time;
 mod projection;
 mod references;
 mod secrets;
@@ -25,7 +26,6 @@ use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, Weak};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -79,6 +79,8 @@ pub(super) struct ReferenceState {
     pub(super) loaded: bool,
     pub(super) dynamic_mounts_applied: bool,
     pub(super) default_writable: Option<String>,
+    pub(super) focused_snapshots: Vec<super::reference::focus::FocusSnapshot>,
+    pub(super) shared_entries: Vec<(String, super::reference::DynReference)>,
     /// Last projection returned by each reference kind. Not a custom variable.
     pub(super) projection: Vec<(String, super::reference::ReferenceProjection)>,
 }
@@ -115,6 +117,7 @@ pub(super) struct LiveState {
     pub(super) executions: Arc<crate::runtime::execution::ExecutionRegistry>,
     pub(super) permission: Option<crate::policy::PermissionObservation>,
     pub(super) permission_model_names: Option<Arc<std::collections::BTreeSet<String>>>,
+    pub(super) context_usage: Option<crate::context::ContextUsageProjection>,
     pub(super) builtins: Map<String, Value>,
     pub(super) references: ReferenceState,
     pub(super) capabilities: AgentCapabilities,
@@ -166,6 +169,7 @@ impl State {
                 ),
                 permission: None,
                 permission_model_names: None,
+                context_usage: None,
                 snapshot,
                 host: None,
                 #[cfg(feature = "wasm")]
@@ -226,6 +230,10 @@ impl State {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .short_model_refs = enabled;
+    }
+
+    pub(crate) fn set_context_usage(&self, usage: Option<crate::context::ContextUsageProjection>) {
+        lock_unpoisoned(&self.inner).context_usage = usage;
     }
 
     pub(crate) fn short_model_refs(&self) -> bool {
@@ -425,6 +433,7 @@ impl State {
             state.variables_revision = 0;
         }
         state.snapshot = snapshot;
+        state.context_usage = None;
         state.builtins.clear();
         state.references.projection.clear();
         state.references.loaded = false;
@@ -669,13 +678,14 @@ impl State {
         if let Value::Object(values) = &mut values {
             values.remove(crate::admission::variables::EXECUTION_CAPACITY_KEY);
             values.remove("permission");
+            values.remove("context_usage");
         }
         values
     }
     pub fn extract(&self, key: &str) -> Option<Value> {
         if matches!(
             key,
-            crate::admission::variables::EXECUTION_CAPACITY_KEY | "permission"
+            crate::admission::variables::EXECUTION_CAPACITY_KEY | "permission" | "context_usage"
         ) {
             return None;
         }
@@ -843,6 +853,7 @@ impl State {
             || live.snapshot.communication != original.snapshot.communication
             || live.snapshot.dialogue_turn != original.snapshot.dialogue_turn
             || live.snapshot.dialogue_turn_live != original.snapshot.dialogue_turn_live
+            || live.snapshot.active_external_dialogues != original.snapshot.active_external_dialogues
             || live.snapshot.selected_mode != original.snapshot.selected_mode
             || live.snapshot.epoch_id != original.snapshot.epoch_id
             || live.snapshot.last_turn_id != original.snapshot.last_turn_id
@@ -855,6 +866,7 @@ impl State {
         live.snapshot.communication = candidate.snapshot.communication;
         live.snapshot.dialogue_turn = candidate.snapshot.dialogue_turn;
         live.snapshot.dialogue_turn_live = candidate.snapshot.dialogue_turn_live;
+        live.snapshot.active_external_dialogues = candidate.snapshot.active_external_dialogues;
         live.snapshot.variables = candidate.snapshot.variables;
         live.variables_revision = candidate.variables_revision;
         live.snapshot.turn_id = candidate.snapshot.turn_id;
@@ -882,13 +894,7 @@ impl State {
     }
 
     fn refresh_inner(&self, event: Boundary, read_references: bool) -> Result<(), Error> {
-        let timestamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| Error::config("system clock precedes Unix epoch"))?
-            .as_millis();
-        let timestamp = u64::try_from(timestamp).map_err(|_| {
-            crate::budget::reject(crate::LimitKind::Arithmetic, "system time overflow")
-        })?;
+        let time = local_time::time_value_now()?;
         let projection = if read_references {
             let references = self.snapshot().references.clone();
             Some(capture_reference_projections(&references)?)
@@ -913,9 +919,7 @@ impl State {
         let snapshot = &state.snapshot;
         let session = json!({"epoch":snapshot.epoch_id,"turn":snapshot.turn_id,"round":snapshot.round_id,"boundary":boundary});
         state.builtins.insert("session".into(), session);
-        state
-            .builtins
-            .insert("time".into(), json!({"unix_millis":timestamp}));
+        state.builtins.insert("time".into(), time);
         if let Some(projection) = projection {
             state.references.projection = projection;
         }

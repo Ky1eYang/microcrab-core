@@ -54,6 +54,18 @@ impl InboxTurn {
 impl Drop for InboxTurn {
     fn drop(&mut self) {
         if !self.finished {
+            *self
+                .turn
+                .inner
+                .pending_self_compact
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = None;
+            if !self.turn.inner.has_continuation() {
+                self.turn
+                    .inner
+                    .self_compacted_this_turn
+                    .store(false, Ordering::Release);
+            }
             if self.turn.clear {
                 self.turn.inner.faulted.store(true, Ordering::Release);
             }
@@ -407,23 +419,26 @@ impl SessionInner {
             return Err(error);
         }
         self.inbox_validation_failed.store(false, Ordering::SeqCst);
-        let (submission_operation_id, admission_resolver) =
+        let (submission_operation_id, admission_resolver, user_source) =
             if let Some(id) = queued.filter(|_| !framework) {
                 let inbox = self.inbox.state.lock().unwrap_or_else(|e| e.into_inner());
-                inbox.claimed_user(id).map_or((None, None), |entry| {
+                inbox.claimed_user(id).map_or((None, None, None), |entry| {
                     (
                         entry.submission_operation_id.clone(),
                         entry.admission_resolver.clone(),
+                        entry.source.clone(),
                     )
                 })
             } else {
                 (
                     inbox_turn.operation.submission_operation_id.clone(),
                     inbox_turn.operation.admission_resolver.clone(),
+                    None,
                 )
             };
         let inner = self.clone();
         let worker_token = token.clone();
+        let turn_end_token = token.clone();
         let turn_span = tracing::info_span!(
             "session_turn",
             session_id = %self.state.processes().session_id(),
@@ -446,6 +461,7 @@ impl SessionInner {
                 framework,
                 submission_operation_id,
                 admission_resolver.as_deref(),
+                user_source,
                 user_target,
                 carrier_run.clone(),
                 inbox_turn.operation.model_admission.as_ref(),
@@ -453,6 +469,9 @@ impl SessionInner {
             .catch_unwind()
             .await;
             let admitted = inbox_turn.turn.clear;
+            let compact_aborted = inner
+                .compact_boundary_aborted
+                .swap(false, Ordering::SeqCst);
             let mut outcome = match result {
                 Ok(result) => result,
                 Err(_) => {
@@ -484,6 +503,7 @@ impl SessionInner {
                 // admitted. Preserve the settled Context and allow another input;
                 // uncertain tool, protocol and lifecycle failures stay quarantined.
                 if !inner.inbox_validation_failed.load(Ordering::SeqCst)
+                    && !compact_aborted
                     && outcome.as_ref().is_err_and(|error| {
                         !(inner.model_retry_ready.load(Ordering::Acquire) && inner.retry_ready())
                             && !matches!(
@@ -504,6 +524,29 @@ impl SessionInner {
                 }
             }
             if admitted
+                && outcome.is_ok()
+                && !inner.faulted.load(Ordering::SeqCst)
+                && !inner.closed.load(Ordering::SeqCst)
+            {
+                let turn_snapshot = inner.state();
+                let turn_id = turn_snapshot.turn_id.unwrap_or(turn_snapshot.last_turn_id);
+                if let Err(error) = inner
+                    .dispatch_lifecycle_event(
+                        crate::inner::lifecycle::LifecycleEvent::OnTurnEnded(
+                            crate::inner::lifecycle::TurnEndedEvent {
+                                epoch_id: turn_snapshot.epoch_id,
+                                turn_id,
+                            },
+                        ),
+                        &turn_end_token,
+                        None,
+                    )
+                    .await
+                {
+                    outcome = Err(error);
+                }
+            }
+            if admitted
                 && !inner.faulted.load(Ordering::SeqCst)
                 && !inner.closed.load(Ordering::SeqCst)
             {
@@ -519,23 +562,25 @@ impl SessionInner {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .clone();
-                    let continuation = if outcome.as_ref().is_err_and(|error| {
-                        (inner.model_retry_ready.load(Ordering::Acquire) && inner.retry_ready())
-                            || matches!(
-                                error,
-                                Error::ProviderStatus { .. }
-                                    | Error::TransportFailure(_)
-                                    | Error::Transport
-                                    | Error::ProviderTimeout
-                                    | Error::ProviderIdleTimeout(_)
-                                    | Error::Provider(_)
-                            )
-                            || matches!(error, Error::Limit(limit) if limit.is_pre_effect())
-                            || (matches!(error, Error::Cancelled)
-                                && inner
-                                    .auto_compaction_interrupted
-                                    .swap(false, Ordering::SeqCst))
-                    }) {
+                    let continuation = if compact_aborted
+                        || outcome.as_ref().is_err_and(|error| {
+                            (inner.model_retry_ready.load(Ordering::Acquire) && inner.retry_ready())
+                                || matches!(
+                                    error,
+                                    Error::ProviderStatus { .. }
+                                        | Error::TransportFailure(_)
+                                        | Error::Transport
+                                        | Error::ProviderTimeout
+                                        | Error::ProviderIdleTimeout(_)
+                                        | Error::Provider(_)
+                                )
+                                || matches!(error, Error::Limit(limit) if limit.is_pre_effect())
+                                || (matches!(error, Error::Cancelled)
+                                    && inner
+                                        .auto_compaction_interrupted
+                                        .swap(false, Ordering::SeqCst))
+                        })
+                    {
                         inner
                             .navigation.continuation
                             .lock()
@@ -617,6 +662,7 @@ impl SessionInner {
         framework: bool,
         submission_operation_id: Option<String>,
         admission_resolver: Option<&dyn crate::InputAdmissionResolver>,
+        user_source: Option<microcrab_transport::UserSource>,
         user_target: Option<bool>,
         carrier_run: Vec<crate::admission::inbox::IdleCarrier>,
         model_admission: Option<&crate::PreparedModelAdmission>,
@@ -654,7 +700,15 @@ impl SessionInner {
             ),
             None => None,
         };
+        self.compact_boundary_aborted
+            .store(false, Ordering::Release);
         let route_changed = if input.is_some() {
+            *self
+                .pending_self_compact
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            self.self_compacted_this_turn
+                .store(false, Ordering::Release);
             match &self.route {
                 Some(route) => match route.prepare().await? {
                     None => false,
@@ -742,6 +796,7 @@ impl SessionInner {
             if preview_context.pending_epoch() {
                 preview.refresh_preview(Boundary::EpochEnded)?;
                 preview_context.materialize_epoch()?;
+                preview.set_context_usage(None);
                 preview.update(|state| {
                     state.epoch_id = preview_context.epoch();
                     state.turn_id = None;
@@ -769,7 +824,12 @@ impl SessionInner {
             if framework {
                 preview_context.admit_framework(input.clone(), &preview.model_variables()?)?;
             } else {
-                preview_context.admit_user(input.clone(), &preview.model_variables()?)?;
+                preview_context.admit_user_with_source_and_important(
+                    input.clone(),
+                    &preview.model_variables()?,
+                    user_source.clone(),
+                    None,
+                )?;
             }
             preview.update(|state| state.round_id = Some(1));
             preview.refresh_preview(Boundary::RoundStarted)?;
@@ -820,7 +880,7 @@ impl SessionInner {
                 self.faulted.store(true, Ordering::Release);
                 return Err(error);
             }
-            if catalog.is_some() || route_changed || context.pending_epoch() {
+            if catalog.is_some() || route_changed {
                 admission_transition.armed = true;
                 *admitted = true;
             }
@@ -838,13 +898,31 @@ impl SessionInner {
             }
             if context.pending_epoch() {
                 // Validate before arming: rejection must leave the selected history intact.
-                context.next_model_epoch()?;
+                let next_epoch = context.next_model_epoch()?;
+                let reason = context
+                    .pending_epoch_reason()
+                    .unwrap_or(microcrab_agent_types::EpochReason::Compact);
+                self.state
+                    .refresh_references_async(cancellation.clone())
+                    .await?;
+                self.dispatch_lifecycle_event(
+                    crate::inner::lifecycle::LifecycleEvent::BeforeEnterEpoch(
+                        crate::inner::lifecycle::EnterEpochEvent {
+                            epoch_id: next_epoch,
+                            reason,
+                        },
+                    ),
+                    &cancellation,
+                    None,
+                )
+                .await?;
+                admission_transition.armed = true;
                 *admitted = true;
                 let mut transition = FaultOnDrop {
                     faulted: &self.faulted,
                     armed: true,
                 };
-                self.boundary(Boundary::EpochEnded, None, &cancellation)
+                self.boundary(Boundary::EpochEnded, &cancellation)
                     .await?;
                 context.materialize_epoch()?;
                 self.journal
@@ -862,7 +940,8 @@ impl SessionInner {
                 });
                 // Keep the owned Context consistent even if an acknowledged callback faults.
                 *self.context.lock().unwrap_or_else(|e| e.into_inner()) = context.clone();
-                self.boundary(Boundary::EpochStarted, None, &cancellation)
+                self.sync_context_usage(&context)?;
+                self.boundary(Boundary::EpochStarted, &cancellation)
                     .await?;
                 transition.armed = false;
             }
@@ -946,9 +1025,10 @@ impl SessionInner {
                 } else if framework {
                     candidate.admit_framework(input.clone(), &values)?;
                 } else {
-                    candidate.admit_user_with_important(
+                    candidate.admit_user_with_source_and_important(
                         input.clone(),
                         &values,
+                        user_source.clone(),
                         prepared.important.clone(),
                     )?;
                 }

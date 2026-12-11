@@ -103,3 +103,76 @@ async fn child_catalog_contains_only_snapshot_and_recovery_reinstalls_it() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn library_ref_shared_readonly_and_merge_preserves_installed_kinds() {
+    let parsed: FocusSelection = serde_json::from_value(json!({"ref_id": "lib-1"})).unwrap();
+    assert_eq!(
+        parsed,
+        FocusSelection::LibraryRef {
+            ref_id: "lib-1".into()
+        }
+    );
+
+    let mem = crate::state::reference::test_memory::InMemoryTestReference::new(
+        "library",
+        1024 * 1024,
+        16,
+    );
+    let allowed = mem
+        .add(
+            crate::state::reference::ReferenceWrite {
+                title: Some("Allowed Spec".into()),
+                media_type: "text/plain".into(),
+                payload: crate::state::reference::ReferencePayload::Text("shared payload".into()),
+                locator_hint: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let secret = mem
+        .add(
+            crate::state::reference::ReferenceWrite {
+                title: Some("Unshared".into()),
+                media_type: "text/plain".into(),
+                payload: crate::state::reference::ReferencePayload::Text("private payload".into()),
+                locator_hint: None,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let owner = crate::state::reference::DynReference::new(mem).unwrap();
+
+    let state = crate::State::new(crate::Limits::default());
+    state
+        .install_focused_references(vec![snapshot("existing", "first")])
+        .unwrap();
+    state
+        .merge_focused_references(
+            vec![snapshot("second", "body-2")],
+            vec![(allowed.id.clone(), owner)],
+        )
+        .unwrap();
+
+    let listed = state.list_references().unwrap();
+    let ids: Vec<_> = listed.iter().map(|row| row.entry.id.as_str()).collect();
+    assert!(ids.contains(&"existing"));
+    assert!(ids.contains(&"second"));
+    assert!(ids.contains(&allowed.id.as_str()));
+    assert!(!ids.contains(&secret.id.as_str()));
+    let shared_row = listed
+        .iter()
+        .find(|row| row.entry.id == allowed.id)
+        .unwrap();
+    assert!(!shared_row.entry.writable);
+    assert_eq!(
+        state
+            .read_reference_async(&allowed.id, CancellationToken::new())
+            .await
+            .unwrap()
+            .as_text(),
+        Some("shared payload")
+    );
+}

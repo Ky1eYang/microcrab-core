@@ -11,7 +11,7 @@ use std::sync::Arc;
 fn delivered_components_link_through_the_canonical_loader() {
     let temp = tempfile::tempdir().unwrap();
     let host =
-        Arc::new(microcrab_host_local::LocalHost::new(temp.path(), Default::default()).unwrap());
+        Arc::new(microcrab_host_native::NativeHost::new(temp.path(), Default::default()).unwrap());
     let load = |variable: &str| {
         let path = std::env::var_os(variable).unwrap_or_else(|| panic!("set {variable}"));
         WasmAgent::load(
@@ -79,7 +79,7 @@ fn delivered_components_link_through_the_canonical_loader() {
 mod browser_net02 {
     use super::net_test_server::{MockCdpServer, Ready};
     use microcrab_host_api::{NetPolicy, NetRule};
-    use microcrab_host_local::{LocalHost, ResourceLimits};
+    use microcrab_host_native::{NativeHost, ResourceLimits};
     use microcrab_session::{
         Auditor, Client, Session, VariableView,
         context::{Content, ContentItem},
@@ -164,7 +164,7 @@ mod browser_net02 {
         let unauthorized_port = if port == u16::MAX { port - 1 } else { port + 1 };
 
         let temp = tempfile::tempdir().unwrap();
-        let host = Arc::new(LocalHost::new(temp.path(), ResourceLimits::default()).unwrap());
+        let host = Arc::new(NativeHost::new(temp.path(), ResourceLimits::default()).unwrap());
         host.set_net_policy(NetPolicy {
             disabled: false,
             allow_listen: false,
@@ -723,7 +723,7 @@ mod net_test_server {
             msg.push(0);
         }
         msg.extend_from_slice(&bit_len.to_be_bytes());
-        for chunk in msg.chunks_exact(64) {
+        for chunk in msg.as_chunks::<64>().0 {
             let mut w = [0u32; 80];
             for i in 0..16 {
                 w[i] = u32::from_be_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap());

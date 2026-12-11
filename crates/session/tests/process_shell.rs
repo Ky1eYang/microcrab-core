@@ -4,7 +4,7 @@ use microcrab_host_api::{
     ErrorCategory, OpContext, ProcessApi, ShellApi, ShellRequest,
     process::{ProcessHandle, ProcessState, Signal},
 };
-use microcrab_host_local::{LocalHost, ResourceLimits};
+use microcrab_host_native::{NativeHost, ResourceLimits};
 use microcrab_session::Limits;
 use std::{sync::Arc, time::Duration};
 
@@ -16,7 +16,7 @@ fn echo_input() -> &'static str {
     }
 }
 
-async fn capture_closed(host: &LocalHost, handle: ProcessHandle) {
+async fn capture_closed(host: &NativeHost, handle: ProcessHandle) {
     // Subscribe before inspecting closure; a fast exit cannot lose its notification.
     let mut changes = ProcessApi::watch(host, handle).unwrap();
     tokio::time::timeout(Duration::from_secs(15), async {
@@ -42,7 +42,7 @@ async fn capture_closed(host: &LocalHost, handle: ProcessHandle) {
 #[tokio::test]
 async fn shell_launch_process_wait_and_capture_share_one_retained_identity() {
     let root = tempfile::tempdir().unwrap();
-    let host = LocalHost::new(root.path(), ResourceLimits::default()).unwrap();
+    let host = NativeHost::new(root.path(), ResourceLimits::default()).unwrap();
     let ctx = OpContext::default();
     let handle = ShellApi::launch(
         &host,
@@ -129,7 +129,7 @@ async fn shell_launch_process_wait_and_capture_share_one_retained_identity() {
 #[tokio::test]
 async fn public_execution_identity_is_independent_of_the_owned_native_handle() {
     let root = tempfile::tempdir().unwrap();
-    let local = Arc::new(LocalHost::new(root.path(), ResourceLimits::default()).unwrap());
+    let local = Arc::new(NativeHost::new(root.path(), ResourceLimits::default()).unwrap());
     let held = if cfg!(windows) {
         "$null = [Console]::ReadLine()"
     } else {

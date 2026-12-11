@@ -155,6 +155,8 @@ pub fn describe(host: &HostInfo) -> Result<Vec<AgentInfo>, String> {
         }],
         tools,
         variables,
+        prompt_overrides: None,
+        lifecycle_events: vec![],
     }])
 }
 
@@ -329,6 +331,7 @@ mod component {
                 } else {
                     process::CaptureMode::Pipes
                 },
+                detach_descendants: false,
             };
             let outcome = runner::run(
                 spec,

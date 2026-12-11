@@ -9,6 +9,8 @@ pub struct CompactionMarker {
     pub id: String,
     pub epoch: u64,
     pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<microcrab_agent_types::CompactTrigger>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -25,6 +27,8 @@ pub struct ContextSnapshot {
     pub auto_compaction_retry: bool,
     #[serde(default)]
     pub pending_epoch: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_epoch_reason: Option<microcrab_agent_types::EpochReason>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction: Option<CompactionMarker>,
     pub system: String,
@@ -61,6 +65,7 @@ impl Context {
             auto_compaction_attempt: self.auto_compaction_attempt.clone(),
             auto_compaction_retry: self.auto_compaction_retry,
             pending_epoch: self.pending_epoch,
+            pending_epoch_reason: self.pending_epoch_reason,
             compaction: self.compaction.clone(),
             system: self.system.clone(),
             items: self.items.clone(),
@@ -94,6 +99,7 @@ impl Context {
         context.auto_compaction_retry = snapshot.auto_compaction_retry;
         context.auto_compaction_attempt = snapshot.auto_compaction_attempt;
         context.pending_epoch = snapshot.pending_epoch;
+        context.pending_epoch_reason = snapshot.pending_epoch_reason;
         for (epoch, tools) in &snapshot.historical_tools {
             if *epoch > snapshot.epoch {
                 return Err(Error::protocol(

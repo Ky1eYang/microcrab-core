@@ -43,6 +43,7 @@ pub(super) struct Entry {
     pub(super) result_delivered: bool,
     pub(super) notice_observation: Option<ExecutionSnapshot>,
     pub(super) terminal_observer: Option<watch::Sender<Option<ExecutionStatus>>>,
+    pub(super) delegate_adopted: Option<Option<String>>,
 }
 pub(super) struct RegistryState {
     pub(super) next_id: u64,
@@ -570,6 +571,7 @@ impl ExecutionRegistry {
                 result_delivered: false,
                 notice_observation: None,
                 terminal_observer,
+                delegate_adopted: None,
             },
         );
         drop(state);
@@ -588,6 +590,101 @@ impl ExecutionRegistry {
             state.pending_used().saturating_add(1),
             self.limits.max_pending_executions,
         )
+    }
+
+    pub(crate) fn admit_subordinate_delegate(
+        self: &Arc<Self>,
+        parent: &crate::runtime::tool::ToolContext,
+        arguments: &serde_json::Value,
+    ) -> Result<(ExecutionId, ExecutionProgress, CancellationToken), Error> {
+        let cancellation = CancellationToken::new();
+        let mut row = crate::runtime::execution::ExecutionSnapshot::new(
+            parent.session_id.clone(),
+            format!("{}:delegate", parent.call_id),
+            "delegate".into(),
+            parent.agent.clone(),
+            parent.mode.clone(),
+        );
+        row.subject = parent.subject.clone();
+        row.arguments = Some(arguments.to_string());
+        let id = self.admit_detached(row, cancellation.clone())?;
+        self.install_redaction(id, parent.redaction_handle())?;
+        let progress = ExecutionProgress {
+            registry: Arc::downgrade(self),
+            id,
+        };
+        Ok((id, progress, cancellation))
+    }
+
+    pub(crate) async fn adopt_subordinate_buffered(
+        self: &Arc<Self>,
+        id: ExecutionId,
+        output: super::BufferedOutput,
+    ) -> Result<String, Error> {
+        let (resolved, _) = self.settle(id, Ok(ToolOutput::Buffered(output))).await;
+        self.acknowledge_result_delivered(id);
+        resolved?.into_text()
+    }
+
+    pub(crate) async fn wait_for_delegate_adopted(
+        self: &Arc<Self>,
+        id: ExecutionId,
+        timeout: std::time::Duration,
+        cancellation: CancellationToken,
+    ) -> Result<(String, Option<String>), Error> {
+        let mut rx = self.subscribe();
+        let deadline = tokio::time::sleep(timeout);
+        tokio::pin!(deadline);
+        loop {
+            enum AdoptionPoll {
+                Ready(String, Option<String>),
+                Done(Error),
+                Pending,
+            }
+            let poll = {
+                let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let entry = state
+                    .entries
+                    .get(&id)
+                    .ok_or_else(|| Error::tool("unknown execution handle"))?;
+                if let Some(agent_id) = entry.delegate_adopted.clone()
+                    && let Some(child) = entry.row.delegate_child.clone()
+                {
+                    AdoptionPoll::Ready(child.session_id, agent_id)
+                } else if !entry.row.status_projection().is_pending() {
+                    if entry.row.status == ExecutionStatus::Succeeded
+                        && let Some(child) = entry.row.delegate_child.clone()
+                    {
+                        AdoptionPoll::Ready(child.session_id, None)
+                    } else if let Some(diag) = entry.row.diagnostic.clone() {
+                        AdoptionPoll::Done(Error::diagnostic(diag))
+                    } else if let Some(failure) = entry.row.failure.clone() {
+                        AdoptionPoll::Done(Error::ToolFailure(failure))
+                    } else {
+                        AdoptionPoll::Done(Error::tool(
+                            "delegated child terminated before adoption",
+                        ))
+                    }
+                } else {
+                    AdoptionPoll::Pending
+                }
+            };
+            match poll {
+                AdoptionPoll::Ready(child_id, agent_id) => return Ok((child_id, agent_id)),
+                AdoptionPoll::Done(err) => return Err(err),
+                AdoptionPoll::Pending => {}
+            }
+            tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => return Err(Error::Cancelled),
+                _ = &mut deadline => return Err(Error::tool("timed out waiting for delegated child adoption")),
+                res = rx.changed() => {
+                    if res.is_err() {
+                        return Err(Error::Closed);
+                    }
+                }
+            }
+        }
     }
 
     pub(crate) fn admit_detached(
@@ -673,6 +770,7 @@ impl ExecutionRegistry {
                 result_delivered: false,
                 notice_observation: None,
                 terminal_observer: None,
+                delegate_adopted: None,
             },
         );
         drop(state);
@@ -739,9 +837,6 @@ impl ExecutionRegistry {
                     receipt?
                 };
                 output.adopted = true;
-                if let Some(start) = output.on_adopt.take() {
-                    start();
-                }
                 self.notify();
                 Ok(super::ResolvedOutput::text(receipt))
             }

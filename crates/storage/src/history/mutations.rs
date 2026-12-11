@@ -269,7 +269,10 @@ mod tests {
             journal.get_evidence(session, &ev.sha256).await.unwrap(),
             b"hello-evidence"
         );
-        journal.verify_evidence(session, &[ev.clone()]).await.unwrap();
+        journal
+            .verify_evidence(session, std::slice::from_ref(&ev))
+            .await
+            .unwrap();
 
         let mut ledger = MutationLedger::new(session);
         ledger.seed = Some("0".repeat(64));
@@ -422,7 +425,12 @@ mod tests {
             };
             reopened.verify_evidence("session", &[old.clone(), framed.clone()]).await.unwrap();
             assert_eq!(reopened.put_evidence("session", body.clone()).await.unwrap(), framed);
-            assert!(reopened.verify_evidence("other", &[framed.clone()]).await.is_err());
+            assert!(
+                reopened
+                    .verify_evidence("other", std::slice::from_ref(&framed))
+                    .await
+                    .is_err()
+            );
             if sqlite {
                 let connection = rusqlite::Connection::open(&path).unwrap();
                 let (count, max): (usize, usize) = connection.query_row(

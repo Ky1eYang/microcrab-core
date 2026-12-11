@@ -165,7 +165,7 @@ impl ToolRegistry {
         frozen: &[ToolDefinition],
     ) -> Result<Option<Self>, Error> {
         let legacy = BuiltinTool::LegacyEscalate.definition();
-        let wants_legacy = frozen.iter().any(|definition| *definition == legacy);
+        let wants_legacy = frozen.contains(&legacy);
         let (current, desired) = if wants_legacy {
             (BuiltinTool::Report, BuiltinTool::LegacyEscalate)
         } else {
@@ -178,9 +178,8 @@ impl ToolRegistry {
         let mut registrations = self
             .entries
             .iter()
-            .filter_map(|(name, entry)| {
-                (name != &current_name).then(|| entry.implementation.registration())
-            })
+            .filter(|(name, _)| *name != &current_name)
+            .map(|(_, entry)| entry.implementation.registration())
             .collect::<Vec<_>>();
         registrations.push(ToolRegistration::Builtin(desired));
         Self::new(registrations).map(Some)

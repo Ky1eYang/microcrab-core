@@ -63,7 +63,7 @@ async fn configured_host_sources_disclose_expand_and_patch_after_explicit_refres
     std::fs::write(&path,"---\nname: sample\ndescription: Demo\ntitle_depth: 2\ntags: [rust]\n---\nIntro 中文\n# Guide\nRoot text\n## Work\n> [!IMPORTANT]\n> Keep it\n### Hidden\nDeep text\n").unwrap();
     let model = Arc::new(Model::default());
     let host =
-        Arc::new(microcrab_host_local::LocalHost::new(root.path(), Default::default()).unwrap());
+        Arc::new(microcrab_host_native::NativeHost::new(root.path(), Default::default()).unwrap());
     let docs_ref = host
         .markdown_reference("docs", vec!["SKILL.md".into()])
         .unwrap();
@@ -153,7 +153,7 @@ async fn default_h2_compact_catalog_uses_short_ids_and_expands_exact_sections() 
     std::fs::write(root.path().join("AGENTS.md"), source).unwrap();
     let model = Arc::new(Model::default());
     let host =
-        Arc::new(microcrab_host_local::LocalHost::new(root.path(), Default::default()).unwrap());
+        Arc::new(microcrab_host_native::NativeHost::new(root.path(), Default::default()).unwrap());
     let docs_ref = host
         .markdown_reference("docs", vec!["AGENTS.md".into()])
         .unwrap();
@@ -245,7 +245,7 @@ async fn same_length_body_refresh_changes_digest_and_patch_without_rewriting_fro
     std::fs::write(&path, initial).unwrap();
     let model = Arc::new(Model::default());
     let host =
-        Arc::new(microcrab_host_local::LocalHost::new(root.path(), Default::default()).unwrap());
+        Arc::new(microcrab_host_native::NativeHost::new(root.path(), Default::default()).unwrap());
     let docs_ref = host
         .markdown_reference("docs", vec!["guide.md".into()])
         .unwrap();

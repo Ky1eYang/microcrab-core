@@ -1,7 +1,7 @@
 //! Real shared-adapter permissions inspect and control generic owned executions.
 use super::*;
 use microcrab_auditor::{Auditor, VariableView};
-use microcrab_host_local::{LocalHost, ResourceLimits};
+use microcrab_host_native::{NativeHost, ResourceLimits};
 use microcrab_protocol::{Response, ToolCall, Usage};
 use microcrab_session::{
     Client, Session,
@@ -220,7 +220,7 @@ async fn start_job(session: &Session, client: &Script) -> String {
 async fn declarative_inspection_grant_does_not_allow_job_input_or_stop() {
     tokio::time::timeout(Duration::from_secs(30), async {
         let root = tempfile::tempdir().unwrap();
-        let host = Arc::new(LocalHost::new(root.path(), ResourceLimits::default()).unwrap());
+        let host = Arc::new(NativeHost::new(root.path(), ResourceLimits::default()).unwrap());
         let runtime = runtime();
         let controller = runtime.permission_controller();
         let policy = controller.snapshot().unwrap();
@@ -377,12 +377,12 @@ async fn declarative_child_job_permissions_keep_the_live_parent_ceiling() {
         }
 
         let root = tempfile::tempdir().unwrap();
-        let host: Arc<dyn microcrab_host_api::Host> = Arc::new(LocalHost::new(root.path(), ResourceLimits::default()).unwrap());
+        let host: Arc<dyn microcrab_host_api::Host> = Arc::new(NativeHost::new(root.path(), ResourceLimits::default()).unwrap());
         let agent = AgentInfo { name: "policy-worker".into(), modes: vec![AgentMode {
             name: "execute".into(), description: "Inspect the owned producer.".into(),
             prompt: "Follow parent assignments without exceeding the parent permission ceiling.".into(),
             role: AgentRole::SubAgent, permissions: vec![],
-        }], tools: vec![], variables: Default::default() };
+        }], tools: vec![], variables: Default::default(), prompt_overrides: None, lifecycle_events: vec![] };
         let parent_runtime = Runtime::new(vec![
             ToolRegistration::Builtin(BuiltinTool::Delegate),
             ToolRegistration::Builtin(BuiltinTool::Job),

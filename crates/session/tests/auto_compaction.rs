@@ -901,3 +901,28 @@ async fn usage_anchor_rejects_changed_prefix_and_baseline_and_compaction_retires
     );
     session.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn live_state_projects_context_usage_and_clears_it_on_compaction() {
+    let model = Model::new(vec![Ok(measured_response("done", Some(12_345)))]);
+    let estimator = UsageEstimate::new();
+    let session = usage_builder(model, estimator).build().unwrap();
+    session.submit("hello").await.unwrap();
+    let view = session.state_handle().view().unwrap();
+    assert!(view["time"]["unix_millis"].as_u64().is_some());
+    assert!(view["time"]["local_time"].as_str().is_some());
+    assert_eq!(
+        view["context_usage"],
+        json!({
+            "current_tokens": 12_345,
+            "window_tokens": 500_000,
+            "occupancy_percent": 2.47,
+        })
+    );
+    assert!(view["session"].get("context_usage").is_none());
+
+    session.compact(SUMMARY, json!({})).await.unwrap();
+    let after_compact = session.state_handle().view().unwrap();
+    assert!(after_compact.get("context_usage").is_none());
+    session.close().await.unwrap();
+}

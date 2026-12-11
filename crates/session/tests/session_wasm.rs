@@ -10,8 +10,14 @@ mod typed_agent_fixture;
 mod wasm_hostless;
 #[path = "wasm_init.rs"]
 mod wasm_init;
+#[path = "wasm_lifecycle_hooks.rs"]
+mod wasm_lifecycle_hooks;
 #[path = "wasm_mutation_travel.rs"]
 mod wasm_mutation_travel;
+#[path = "wasm_self_compact.rs"]
+mod wasm_self_compact;
+#[path = "wasm_orchestrator.rs"]
+mod wasm_orchestrator;
 #[path = "generic_guest_execution.rs"]
 mod generic_guest_execution;
 #[path = "generic_guest_read.rs"]

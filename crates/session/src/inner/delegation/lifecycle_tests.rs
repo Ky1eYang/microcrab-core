@@ -37,6 +37,8 @@ fn agent() -> AgentInfo {
         }],
         tools: vec![],
         variables: Default::default(),
+        prompt_overrides: None,
+        lifecycle_events: vec![],
     }
 }
 struct FlushGate {
@@ -348,6 +350,8 @@ async fn requested_mode_applies_after_the_original_batch_and_before_the_next_req
         modes,
         tools: vec![],
         variables: Default::default(),
+        prompt_overrides: None,
+        lifecycle_events: vec![],
     })
     .build()
     .unwrap();
@@ -528,6 +532,8 @@ async fn later_user_mode_selection_rejects_an_older_agent_transition() {
             modes,
             tools: vec![],
             variables: Default::default(),
+            prompt_overrides: None,
+            lifecycle_events: vec![],
         })
         .build()
         .unwrap();

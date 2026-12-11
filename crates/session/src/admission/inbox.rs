@@ -111,6 +111,7 @@ pub(crate) struct UserEntry {
     pub claimed: bool,
     pub lane: Lane,
     pub input: SessionInput,
+    pub source: Option<microcrab_transport::UserSource>,
     pub submission_operation_id: Option<String>,
     pub admission_resolver: Option<Arc<dyn InputAdmissionResolver>>,
     bytes: usize,
@@ -123,6 +124,27 @@ pub(crate) struct NoticeEntry {
     pub notice: StateNotice,
     bytes: usize,
 }
+fn is_tag_safe_token(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value.bytes().enumerate().all(|(index, byte)| {
+            byte == b'_'
+                || byte.is_ascii_alphabetic()
+                || (index > 0 && (byte.is_ascii_digit() || byte == b'-'))
+        })
+}
+
+fn validate_submission_source(source: Option<&microcrab_transport::UserSource>) -> Result<(), Error> {
+    if let Some(microcrab_transport::UserSource::External { identity }) = source
+        && !is_tag_safe_token(identity)
+    {
+        return Err(Error::config(
+            "sourced external identity must be a 1..64 byte tag-safe token",
+        ));
+    }
+    Ok(())
+}
+
 fn retained_user_bytes(retained: usize, incoming: usize) -> Result<usize, Error> {
     retained.checked_add(incoming).ok_or_else(|| {
         crate::budget::reject(crate::LimitKind::Arithmetic, "Inbox encoded byte count overflow")
@@ -399,6 +421,7 @@ impl InboxState {
             .iter()
             .find(|entry| entry.id == id && entry.claimed)
     }
+    #[cfg(test)]
     pub fn enqueue_submission(
         &mut self,
         input: SessionInput,
@@ -406,9 +429,26 @@ impl InboxState {
         submission_operation_id: Option<String>,
         admission_resolver: Option<Arc<dyn InputAdmissionResolver>>,
     ) -> Result<(), Error> {
+        self.enqueue_submission_with_source(
+            input,
+            steer,
+            submission_operation_id,
+            admission_resolver,
+            None,
+        )
+    }
+    pub fn enqueue_submission_with_source(
+        &mut self,
+        input: SessionInput,
+        steer: bool,
+        submission_operation_id: Option<String>,
+        admission_resolver: Option<Arc<dyn InputAdmissionResolver>>,
+        source: Option<microcrab_transport::UserSource>,
+    ) -> Result<(), Error> {
         if self.retired || self.retiring {
             return Err(Error::config("Session conversation is retired or retiring"));
         }
+        validate_submission_source(source.as_ref())?;
         crate::admission::variables::validate_change(&input.variables)?;
         let bytes = super::measurement::serialized_size(&input, None)?;
         let used_bytes = retained_user_bytes(self.user_bytes, bytes)?;
@@ -423,6 +463,7 @@ impl InboxState {
                 Lane::NextTurn
             },
             input,
+            source,
             submission_operation_id,
             admission_resolver,
             bytes,
@@ -485,6 +526,7 @@ impl InboxState {
             claimed: false,
             lane,
             input: input.clone(),
+            source: old.source.clone(),
             submission_operation_id: submission_operation_id.clone(),
             admission_resolver: old.admission_resolver.clone(),
             bytes,

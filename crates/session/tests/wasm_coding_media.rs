@@ -12,7 +12,7 @@ fn actual_coding_omits_legacy_read_image() {
     .unwrap();
     let workspace = tempfile::tempdir().unwrap();
     let host = Arc::new(
-        microcrab_host_local::LocalHost::new_filesystem(workspace.path(), Default::default())
+        microcrab_host_native::NativeHost::new_filesystem(workspace.path(), Default::default())
             .unwrap(),
     );
     let agent = WasmAgent::load(&artifact, WasmLimits::default(), host).unwrap();
@@ -21,7 +21,7 @@ fn actual_coding_omits_legacy_read_image() {
     for name in ["read", "write", "edit", "patch", "apply_patch", "glob", "grep"] {
         assert!(
             info.tools.iter().any(|tool| tool.name == name),
-            "{name} requires LocalHost fs@0.2.0 primitives"
+            "{name} requires NativeHost fs@0.2.0 primitives"
         );
     }
     assert!(!info.tools.iter().any(|tool| tool.name == "read_image"));

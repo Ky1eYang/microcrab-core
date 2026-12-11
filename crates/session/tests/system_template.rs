@@ -50,6 +50,8 @@ fn agent() -> AgentInfo {
         modes: vec![],
         tools: vec![],
         variables,
+        prompt_overrides: None,
+        lifecycle_events: vec![],
     }
 }
 
@@ -437,5 +439,66 @@ async fn session_variables_cannot_override_agent_system_and_same_epoch_stays_sta
     session.submit("third").await.unwrap();
     assert_eq!(session.state().epoch_id, first_epoch + 1);
     assert_eq!(client.0.lock().unwrap()[2].system, expected);
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn agent_prompt_overrides_flow_into_session_compact_and_provenance() {
+    let mut info = agent();
+    info.modes = vec![microcrab_agent_types::AgentMode {
+        name: "root".into(),
+        description: String::new(),
+        prompt: String::new(),
+        role: microcrab_agent_types::AgentRole::Both,
+        permissions: vec![],
+    }];
+    info.prompt_overrides = Some(microcrab_agent_types::AgentPromptOverrides {
+        compact: Some("AGENT COMPACT FOCUS: {{ user_input }}".into()),
+        auto_compact: Some("AGENT AUTO FOCUS".into()),
+        rename: None,
+        action_review: Some("AGENT REVIEW {{ tool }}".into()),
+    });
+    let client = Arc::new(Capture::default());
+    let session = Session::builder_arc(client.clone(), runtime())
+        .session_id("agent-override-test")
+        .agent(info.clone())
+        .build()
+        .unwrap();
+    let prov = session.prompt_provenance();
+    assert_eq!(prov.compact, microcrab_session::PromptTemplateSource::Agent);
+    assert_eq!(
+        prov.auto_compact,
+        microcrab_session::PromptTemplateSource::Agent
+    );
+    assert_eq!(prov.rename, microcrab_session::PromptTemplateSource::Default);
+    assert_eq!(
+        prov.action_review,
+        microcrab_session::PromptTemplateSource::Agent
+    );
+    session.submit("hello").await.unwrap();
+    session
+        .compact_with_model("keep memory", json!({}))
+        .await
+        .unwrap();
+    {
+        let requests = client.0.lock().unwrap();
+        let compact_req = requests.last().unwrap();
+        assert!(
+            serde_json::to_string(&compact_req.items)
+                .unwrap()
+                .contains("AGENT COMPACT FOCUS: keep memory")
+        );
+    }
+    let checkpoint = session.checkpoint().await.unwrap();
+    let restored = Session::restore(
+        Session::builder_arc(client.clone(), runtime())
+            .session_id("agent-override-restored")
+            .agent(info),
+        checkpoint,
+    )
+    .await
+    .unwrap();
+    assert_eq!(restored.prompt_provenance(), prov);
+    restored.close().await.unwrap();
     session.close().await.unwrap();
 }

@@ -3,7 +3,7 @@ use crate::runtime::execution::ExecutionRegistry;
 use crate::runtime::execution::process::ProcessRegistry;
 use crate::{Limits, SessionState, State};
 use microcrab_host_api::{Host, OpContext, ReadOutput, ReadRequest, ToolError};
-use microcrab_host_local::LocalHost;
+use microcrab_host_native::NativeHost;
 use serde_json::json;
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
@@ -18,7 +18,7 @@ async fn make_ctx(
     ScriptRuntimeContext,
 ) {
     let limits = Limits::default();
-    let (state, endpoint) = if phase == Phase::Init {
+    let (state, endpoint) = if phase == Phase::Init || phase == Phase::Lifecycle {
         let (state, ep) = State::new(limits.clone()).bind_writer(
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -46,6 +46,15 @@ async fn make_ctx(
             generation: 1,
             attempt: 1,
         };
+    } else if phase == Phase::Lifecycle {
+        tc.tool.clear();
+        tc.subject = crate::policy::InvocationSubject::AgentLifecycle {
+            component: "comp".into(),
+            event: microcrab_agent_types::LifecycleEventKind::AfterCompactSummary
+                .as_str()
+                .into(),
+        };
+        crate::runtime::wasm::test_admission::admit(&mut tc, None);
     } else {
         crate::runtime::wasm::test_admission::admit(&mut tc, None);
     }
@@ -147,7 +156,7 @@ async fn init_script_stages_variables_and_host_markdown_with_recovery() {
     )
     .unwrap();
     let host: Arc<dyn Host> = Arc::new(
-        LocalHost::new_filesystem(dir.path(), Default::default()).unwrap(),
+        NativeHost::new_filesystem(dir.path(), Default::default()).unwrap(),
     );
     let (state, _ep, ctx) = make_ctx(Phase::Init, ScriptProfile::Standard, Some(host.clone())).await;
     let script = r#"
@@ -207,7 +216,7 @@ async fn mutation_capability_groups_enforce_phase_and_travel_fences() {
     let file_path = dir.path().join("note.txt");
     std::fs::write(&file_path, "v1").unwrap();
     let host: Arc<dyn Host> = Arc::new(
-        LocalHost::new_filesystem(dir.path(), Default::default()).unwrap(),
+        NativeHost::new_filesystem(dir.path(), Default::default()).unwrap(),
     );
     let journal: Arc<dyn crate::Journal> = Arc::new(SessionMemoryJournal::default());
     let owner = Arc::new(MutationOwner::new(journal.clone(), "sess_mut".into()));
@@ -415,4 +424,399 @@ async fn exclude_tools_is_init_only_and_restricted_to_owned_wasm_tools() {
             .0;
         assert!(matches!(err.code, ErrorCode::Denied));
     }
+}
+
+struct ScriptConfirmPermission {
+    replies: std::sync::Mutex<std::collections::VecDeque<crate::policy::Action>>,
+    requests: std::sync::Mutex<Vec<crate::policy::PermissionRequest>>,
+}
+
+#[async_trait::async_trait]
+impl crate::policy::SessionPermission for ScriptConfirmPermission {
+    async fn evaluate(
+        &self,
+        policy: &crate::policy::PolicySnapshot,
+        request: &crate::policy::PermissionRequest,
+    ) -> Result<crate::policy::Decision, crate::policy::PermissionError> {
+        microcrab_permission::evaluate(policy, request)
+            .map_err(|e| crate::policy::PermissionError::InvalidConfiguration(e.to_string()))
+    }
+    fn features(&self) -> crate::policy::PermissionFeatures {
+        crate::policy::PermissionFeatures {
+            interactive_ask: true,
+            ..Default::default()
+        }
+    }
+    async fn ask(
+        &self,
+        request: &crate::policy::PermissionRequest,
+    ) -> Result<crate::policy::AskReply, crate::policy::PermissionError> {
+        self.requests.lock().unwrap().push(request.clone());
+        let action = self
+            .replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(crate::policy::Action::Allow);
+        Ok(crate::policy::AskReply {
+            action,
+            reason: "user_once".into(),
+            user_reason: None,
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn confirm_conditional_enforces_invoke_phase_bounds_and_maps_outcomes() {
+    use crate::policy::{
+        Action, ArgumentPredicate, ConditionalConfirmationContext, Matcher, Permission,
+        PermissionConfig, PermissionController, PermissionRequest,
+    };
+
+    // Phase::Init and Phase::Travel must reject confirm_conditional.
+    for phase in [Phase::Init, Phase::Travel] {
+        let (_s, _e, ctx) = make_ctx(phase, ScriptProfile::Standard, None).await;
+        let err = run_eval(
+            ctx,
+            r#"session::confirm_conditional("coding.plan.other-session", "Cross-session edit")"#,
+            None,
+        )
+        .await
+        .unwrap_err()
+        .0;
+        assert!(matches!(err.code, ErrorCode::Denied));
+    }
+
+    // Phase::Invoke with conditional Allow admission.
+    let (_s, _e, mut ctx) = make_ctx(Phase::Invoke, ScriptProfile::Standard, None).await;
+    let adapter = Arc::new(ScriptConfirmPermission {
+        replies: std::sync::Mutex::new([Action::Allow, Action::Deny].into()),
+        requests: std::sync::Mutex::new(Vec::new()),
+    });
+    let controller = Arc::new(PermissionController::new(adapter.clone()));
+    let snap = controller.snapshot().unwrap();
+    controller
+        .replace(
+            snap.revision,
+            PermissionConfig {
+                agent: "coding".into(),
+                mode: "plan".into(),
+                overrides: vec![
+                    Permission {
+                        agent: None,
+                        mode: None,
+                        tool: Some(Matcher::Exact("write".into())),
+                        args: vec![],
+                        action: Action::Deny,
+                    },
+                    Permission {
+                        agent: None,
+                        mode: None,
+                        tool: Some(Matcher::Exact("write".into())),
+                        args: vec![ArgumentPredicate {
+                            pointer: "/path".into(),
+                            matcher: Matcher::Regex(r"(?s:.*)\.md".into()),
+                        }],
+                        action: Action::Allow,
+                    },
+                ],
+                review: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let mut tc = super::super::ToolContext::detached(
+        crate::SessionState::new(Limits::default()),
+        CancellationToken::new(),
+    );
+    tc.call_id = "call_confirm".into();
+    tc.tool = "write".into();
+    tc.agent = "coding".into();
+    tc.mode = Some("plan".into());
+    let mut row = crate::runtime::execution::ExecutionSnapshot::new(
+        tc.session_id.clone(),
+        tc.call_id.clone(),
+        tc.tool.clone(),
+        tc.agent.clone(),
+        tc.mode.clone(),
+    );
+    row.subject = tc.subject.clone();
+    let exec_id = tc
+        .state
+        .executions()
+        .admit_detached(row, tc.cancellation.clone())
+        .unwrap();
+    tc.execution_id = Some(exec_id);
+    let args_val = json!({"path": "docs/other-plan.md", "content": "updated"});
+    let req = PermissionRequest {
+        subject: tc.subject.clone(),
+        session_id: tc.session_id.clone(),
+        call_id: tc.call_id.clone(),
+        agent: "coding".into(),
+        mode: "plan".into(),
+        tool: "write".into(),
+        arguments: args_val.clone(),
+        revision: controller.snapshot().unwrap().revision,
+        confirmation: None,
+    };
+    let issuer = crate::context::Content {
+        epoch: 0,
+        subagent: None,
+        system: "Script fixture".into(),
+        items: vec![],
+        tools: vec![],
+        max_output_tokens: 1024,
+        max_bytes: 65536,
+        turn_id: None,
+        round: None,
+    };
+    let proof = controller.admit(&req, &tc, &issuer, None).await.unwrap();
+    tc.admission = Some(proof.clone());
+    ctx.tool_context = Some(tc.clone());
+
+    // Invalid bounds -> InvalidArgument.
+    for bad in [
+        r#"session::confirm_conditional("", "reason")"#,
+        r#"session::confirm_conditional("   ", "reason")"#,
+        r#"session::confirm_conditional("claim", "")"#,
+        r#"session::confirm_conditional("claim\n", "reason")"#,
+    ] {
+        let err = run_eval(ctx.clone(), bad, None).await.unwrap_err().0;
+        assert!(matches!(err.code, ErrorCode::InvalidArgument));
+    }
+
+    // Approved first call, cached second call.
+    let (out, _) = run_eval(
+        ctx.clone(),
+        r#"session::confirm_conditional("coding.plan.other-session", "Edit docs/other-plan.md owned by s1")"#,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(out, "true");
+    let (out_cached, _) = run_eval(
+        ctx.clone(),
+        r#"session::confirm_conditional("coding.plan.other-session", "Edit docs/other-plan.md owned by s1")"#,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(out_cached, "true");
+    assert_eq!(adapter.requests.lock().unwrap().len(), 1);
+    assert_eq!(
+        adapter.requests.lock().unwrap()[0].confirmation,
+        Some(ConditionalConfirmationContext {
+            claim: "coding.plan.other-session".into(),
+            reason: "Edit docs/other-plan.md owned by s1".into(),
+        })
+    );
+
+    // Different reason prompts anew and returns false on Deny.
+    let (out_denied, _) = run_eval(
+        ctx.clone(),
+        r#"session::confirm_conditional("coding.plan.other-session", "Edit docs/other-plan.md owned by s2")"#,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(out_denied, "false");
+    assert_eq!(adapter.requests.lock().unwrap().len(), 2);
+
+    // StalePolicy -> ErrorCode::Unavailable.
+    let cur = controller.snapshot().unwrap();
+    controller.replace(cur.revision, cur.config).unwrap();
+    let stale_err = run_eval(
+        ctx.clone(),
+        r#"session::confirm_conditional("coding.plan.other-session", "Stale test")"#,
+        None,
+    )
+    .await
+    .unwrap_err()
+    .0;
+    assert!(matches!(stale_err.code, ErrorCode::Unavailable));
+
+    // derive_subordinate -> ErrorCode::Denied.
+    let sub_id = tc
+        .state
+        .executions()
+        .admit_detached(
+            crate::runtime::execution::ExecutionSnapshot::new(
+                tc.session_id.clone(),
+                "sub_script".into(),
+                "write".into(),
+                tc.agent.clone(),
+                tc.mode.clone(),
+            ),
+            CancellationToken::new(),
+        )
+        .unwrap();
+    let mut sub_tc = tc.clone();
+    sub_tc.execution_id = Some(sub_id);
+    sub_tc.admission = Some(
+        proof
+            .derive_subordinate(&tc, sub_id, CancellationToken::new())
+            .unwrap(),
+    );
+    let mut sub_ctx = ctx;
+    sub_ctx.tool_context = Some(sub_tc);
+    let sub_err = run_eval(
+        sub_ctx,
+        r#"session::confirm_conditional("coding.plan.other-session", "Subordinate")"#,
+        None,
+    )
+    .await
+    .unwrap_err()
+    .0;
+    assert!(matches!(sub_err.code, ErrorCode::Denied));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lifecycle_phase_enforces_capability_matrix() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("HOOK.md"), "# Hook Memory\nPersisted note.\n").unwrap();
+    let host: Arc<dyn Host> = Arc::new(
+        NativeHost::new_filesystem(dir.path(), Default::default()).unwrap(),
+    );
+    let (state, _ep, ctx) = make_ctx(Phase::Lifecycle, ScriptProfile::Standard, Some(host)).await;
+
+    // Allowed in Phase::Lifecycle: vars, state, refs::mount_host, refs::mount_inline, session::now_unix_ms.
+    let (res, _) = run_eval(
+        ctx.clone(),
+        r#"
+            vars::set("last_hook", "ok");
+            let ts = session::now_unix_ms();
+            let id = state::session_id();
+            refs::mount_inline("Note", "text/markdown", "from hook", "markdown");
+            refs::mount_host([#{ path: "HOOK.md", format: "markdown", target_kind: "references" }]);
+            #{ ts: ts, id: id }
+        "#,
+        None,
+    )
+    .await
+    .unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&res).unwrap();
+    assert!(parsed.is_object());
+    assert_eq!(state.wasm_extract("last_hook").unwrap(), Some(json!("ok")));
+    let mut ingress = ctx.references.clone().unwrap();
+    let staged = ingress.take().unwrap();
+    let tc = ctx.tool_context.as_ref().unwrap();
+    staged.commit(tc, &CancellationToken::new()).await.unwrap();
+    let listed = state.list_references().unwrap();
+    assert!(listed.iter().any(|r| r.entry.title == "Hook Memory"));
+    assert!(listed.iter().any(|r| r.entry.title == "Note"));
+
+    // Disallowed in Phase::Lifecycle.
+    for expr in [
+        r#"session::exclude_tools(["read"])"#,
+        r#"session::confirm_conditional("claim", "reason")"#,
+        r#"session::request_compact()"#,
+        r#"session::switch_mode("act")"#,
+        r#"mutation::init_seed()"#,
+        r#"vars::call_facts()"#,
+    ] {
+        let err = run_eval(ctx.clone(), expr, None).await.unwrap_err().0;
+        assert!(
+            matches!(err.code, ErrorCode::Denied),
+            "expected Denied for `{expr}`, got {:?}",
+            err
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn request_compact_validates_phase_options_and_size_bounds() {
+    for phase in [Phase::Init, Phase::Travel, Phase::Lifecycle] {
+        let (_s, _e, ctx) = make_ctx(phase, ScriptProfile::Standard, None).await;
+        for script in [
+            r#"session::request_compact()"#,
+            r#"session::request_compact(#{ instructions: "next" })"#,
+        ] {
+            let err = run_eval(ctx.clone(), script, None).await.unwrap_err().0;
+            assert!(
+                matches!(err.code, ErrorCode::Denied),
+                "expected Denied for {phase:?} calling `{script}`, got {:?}",
+                err
+            );
+        }
+    }
+
+    let (_s, _e, ctx) = make_ctx(Phase::Invoke, ScriptProfile::Standard, None).await;
+    // Non-map argument -> InvalidArgument.
+    let err = run_eval(ctx.clone(), r#"session::request_compact("bad")"#, None)
+        .await
+        .unwrap_err()
+        .0;
+    assert!(matches!(err.code, ErrorCode::InvalidArgument), "got {err:?}");
+
+    // Unknown option key -> InvalidArgument.
+    let err = run_eval(
+        ctx.clone(),
+        r#"session::request_compact(#{ unknown_key: true })"#,
+        None,
+    )
+    .await
+    .unwrap_err()
+    .0;
+    assert!(matches!(err.code, ErrorCode::InvalidArgument), "got {err:?}");
+
+    // Non-string instructions -> InvalidArgument.
+    let err = run_eval(
+        ctx.clone(),
+        r#"session::request_compact(#{ instructions: 123 })"#,
+        None,
+    )
+    .await
+    .unwrap_err()
+    .0;
+    assert!(matches!(err.code, ErrorCode::InvalidArgument), "got {err:?}");
+
+    // NUL byte in instructions -> InvalidArgument.
+    let err = run_eval(
+        ctx.clone(),
+        r#"session::request_compact(#{ instructions: "bad\x00text" })"#,
+        None,
+    )
+    .await
+    .unwrap_err()
+    .0;
+    assert!(matches!(err.code, ErrorCode::InvalidArgument), "got {err:?}");
+
+    // Over 8 KiB instructions -> InvalidArgument.
+    let big_inst = format!(
+        "session::request_compact(#{{ instructions: \"{}\" }})",
+        "a".repeat(8193)
+    );
+    let big_inst_static: &'static str = Box::leak(big_inst.into_boxed_str());
+    let err = run_eval(ctx.clone(), big_inst_static, None)
+        .await
+        .unwrap_err()
+        .0;
+    assert!(matches!(err.code, ErrorCode::InvalidArgument), "got {err:?}");
+
+    // Over 16 KiB hint JSON -> InvalidArgument.
+    let big_hint = format!(
+        "session::request_compact(#{{ hint: #{{\"k\": \"{}\"}} }})",
+        "b".repeat(16385)
+    );
+    let big_hint_static: &'static str = Box::leak(big_hint.into_boxed_str());
+    let err = run_eval(ctx.clone(), big_hint_static, None)
+        .await
+        .unwrap_err()
+        .0;
+    assert!(matches!(err.code, ErrorCode::InvalidArgument), "got {err:?}");
+
+    // Detached/unowned State returns Unavailable/Denied (not crash).
+    let err = run_eval(
+        ctx,
+        r#"session::request_compact(#{ instructions: "focus", hint: #{ step: 1 } })"#,
+        None,
+    )
+    .await
+    .unwrap_err()
+    .0;
+    assert!(
+        matches!(err.code, ErrorCode::Denied | ErrorCode::Unavailable),
+        "got {err:?}"
+    );
 }

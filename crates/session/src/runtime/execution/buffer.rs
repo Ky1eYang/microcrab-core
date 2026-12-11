@@ -51,7 +51,6 @@ pub struct BufferedOutput {
     pub(super) nonce: u64,
     pub(super) adopted: bool,
     pub(super) include_output: bool,
-    pub(super) on_adopt: Option<Box<dyn FnOnce() + Send + Sync>>,
 }
 impl std::fmt::Debug for BufferedOutput {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -67,11 +66,6 @@ impl BufferedOutput {
     pub fn with_initial_output(mut self, include: bool) -> Self {
         self.include_output = include;
         self
-    }
-    #[allow(dead_code)]
-    pub(crate) fn start_on_adoption(&mut self, start: impl FnOnce() + Send + Sync + 'static) {
-        debug_assert!(self.on_adopt.is_none());
-        self.on_adopt = Some(Box::new(start));
     }
     pub fn snapshot(&self, max_bytes: usize) -> Result<OutputPage, Error> {
         self.registry.read(self.id, 0, max_bytes)
@@ -172,20 +166,6 @@ impl OutputWriter {
             .upgrade()
             .ok_or(Error::Closed)?
             .interrupt_producer(self.lease.id, self.lease.nonce, message.into(), None)
-    }
-    #[cfg(feature = "wasm")]
-    #[allow(dead_code)]
-    pub(crate) fn interrupt_wasm(&self, error: &Error) -> Result<(), Error> {
-        self.lease
-            .registry
-            .upgrade()
-            .ok_or(Error::Closed)?
-            .interrupt_producer(
-                self.lease.id,
-                self.lease.nonce,
-                String::new(),
-                Some(error.tool_diagnostic()),
-            )
     }
     pub fn finish(&self, outcome: Result<(), ToolFailure>) -> Result<(), Error> {
         self.finish_with_diagnostic(outcome, None)

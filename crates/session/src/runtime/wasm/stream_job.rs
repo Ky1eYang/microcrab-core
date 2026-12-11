@@ -245,7 +245,7 @@ pub(super) fn attach_stream_job(
 
     let job_cancel = epoch_cancellation.child_token();
     let mut socket_cancels = Vec::new();
-    let owned_ids: Vec<u64> = state.invocation_net_sockets.drain(..).collect();
+    let owned_ids = std::mem::take(&mut state.invocation_net_sockets);
     for id in owned_ids {
         if let Some(scope) = state.net_sockets.get(&id) {
             scope.stream_owned.store(true, Ordering::Release);

@@ -609,7 +609,7 @@ fn drain(
             (ingress.next(scratch)?, shared.is_closing())
         };
         let command = match next {
-            Next::Resident(command) => command,
+            Next::Resident(command) => *command,
             Next::Spilled => Command::Published(scratch.read()?),
             Next::Idle if closing => {
                 recorder.flush()?;

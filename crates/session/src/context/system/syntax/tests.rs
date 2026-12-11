@@ -17,6 +17,8 @@ fn agent(rules: usize, payload: Value) -> AgentInfo {
         modes: vec![],
         tools: vec![],
         variables,
+        prompt_overrides: None,
+        lifecycle_events: vec![],
     }
 }
 

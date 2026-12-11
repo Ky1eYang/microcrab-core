@@ -3,7 +3,7 @@ use async_trait::async_trait;
 use microcrab_agent_types::{AgentInfo, AgentMode, AgentRole, Variable};
 use microcrab_auditor::Auditor;
 use microcrab_auditor::VariableView;
-use microcrab_host_local::{LocalHost, ResourceLimits};
+use microcrab_host_native::{NativeHost, ResourceLimits};
 use microcrab_protocol::{Response, Usage};
 use microcrab_session::context::Content;
 use microcrab_session::runtime::{BuiltinTool, Runtime, ToolRegistration, tool::DenyAll};
@@ -73,6 +73,8 @@ fn test_catalog() -> Vec<AgentInfo> {
             ],
             tools: vec![],
             variables: Variable::default(),
+            prompt_overrides: None,
+            lifecycle_events: vec![],
         },
         AgentInfo {
             name: "reviewer".into(),
@@ -85,6 +87,8 @@ fn test_catalog() -> Vec<AgentInfo> {
             }],
             tools: vec![],
             variables: rev_vars,
+            prompt_overrides: None,
+            lifecycle_events: vec![],
         },
         AgentInfo {
             name: "execute".into(),
@@ -97,6 +101,8 @@ fn test_catalog() -> Vec<AgentInfo> {
             }],
             tools: vec![],
             variables: exec_vars,
+            prompt_overrides: None,
+            lifecycle_events: vec![],
         },
     ]
 }
@@ -208,8 +214,8 @@ async fn subagent_roles_are_visible_and_explicit_mode_policy_denies_dispatch() {
     session.close().await.unwrap();
 }
 
-fn host(root: &TempDir) -> Arc<LocalHost> {
-    Arc::new(LocalHost::new(root.path(), ResourceLimits::default()).unwrap())
+fn host(root: &TempDir) -> Arc<NativeHost> {
+    Arc::new(NativeHost::new(root.path(), ResourceLimits::default()).unwrap())
 }
 
 use crate::execution_fixture;

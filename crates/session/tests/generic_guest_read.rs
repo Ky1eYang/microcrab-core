@@ -5,7 +5,7 @@ use microcrab_host_api::{
     FsApi, Host, HostAPI, HostInfo, OpContext, ProcessApi, ReadOutput, ReadRequest, ToolError,
     filesystem::{DirEntry, FileHandle, FileMeta, ListOptions, OpenOptions},
 };
-use microcrab_host_local::{LocalHost, ResourceLimits};
+use microcrab_host_native::{NativeHost, ResourceLimits};
 use microcrab_protocol::{Response, ToolCall};
 use microcrab_session::{
     Auditor, Client, Limits, Session, VariableView,
@@ -133,7 +133,7 @@ async fn maintained_coding_glob_injects_concrete_live_paths_only_on_the_dispatch
     std::fs::write(root.path().join("note.txt"), "needle+[hit]\n").unwrap();
     std::fs::write(root.path().join(".gitignore"), "target/\n").unwrap();
     std::fs::write(root.path().join("sub/.ignore"), "*.png\n").unwrap();
-    let host = Arc::new(LocalHost::new(root.path(), ResourceLimits::default()).unwrap());
+    let host = Arc::new(NativeHost::new(root.path(), ResourceLimits::default()).unwrap());
     let bytes = std::fs::read(std::env::var_os("MICROCRAB_CODING_WASM").unwrap()).unwrap();
     let agent = WasmAgent::load(&bytes, WasmLimits::default(), host.clone()).unwrap();
     let runtime = Runtime::new(
@@ -253,9 +253,9 @@ async fn maintained_coding_glob_injects_concrete_live_paths_only_on_the_dispatch
     session.close().await.unwrap();
 }
 
-// LocalHost can authenticate production file-version scope on Linux only.
+// NativeHost can authenticate production file-version scope on Linux only.
 // This adapter supplies an identity for a single temporary test workspace.
-struct VersionedReadHost(Arc<LocalHost>);
+struct VersionedReadHost(Arc<NativeHost>);
 impl ProcessApi for VersionedReadHost {}
 impl microcrab_host_api::ShellApi for VersionedReadHost {}
 #[async_trait]
@@ -375,7 +375,7 @@ async fn maintained_coding_large_read_preserves_escaped_unicode_through_closed_b
             .expect("parent gate supplies the freshly built coding component"),
     )
     .unwrap();
-    let local = Arc::new(LocalHost::new(root.path(), ResourceLimits::default()).unwrap());
+    let local = Arc::new(NativeHost::new(root.path(), ResourceLimits::default()).unwrap());
     let host: Arc<dyn Host> = if local.file_version_authority().is_some() {
         local.clone()
     } else {
@@ -453,7 +453,7 @@ async fn maintained_coding_layered_fs_async_prunes_target_and_nested_git_across_
     }
 
     struct CountingStreamHost {
-        inner: Arc<LocalHost>,
+        inner: Arc<NativeHost>,
         sync_list_calls: AtomicUsize,
         stream_calls: Mutex<Vec<RecordedStreamCall>>,
     }
@@ -643,7 +643,7 @@ async fn maintained_coding_layered_fs_async_prunes_target_and_nested_git_across_
     std::fs::write(root.path().join("keep.log"), b"keep").unwrap();
     std::fs::write(root.path().join("drop.log"), b"drop").unwrap();
 
-    let local = Arc::new(LocalHost::new(root.path(), ResourceLimits::default()).unwrap());
+    let local = Arc::new(NativeHost::new(root.path(), ResourceLimits::default()).unwrap());
     let host = Arc::new(CountingStreamHost {
         inner: local,
         sync_list_calls: AtomicUsize::new(0),
@@ -676,18 +676,19 @@ async fn maintained_coding_layered_fs_async_prunes_target_and_nested_git_across_
         0,
         "Coding must use async list_stream instead of blocking sync FsApi::list"
     );
-    let recorded = host.stream_calls.lock().unwrap();
-    assert!(!recorded.is_empty(), "expected list_stream wave calls");
-    for call in recorded.iter() {
-        assert_eq!(call.depth, Some(1), "every Coding list wave must request depth=1");
-        for p in &call.paths {
-            assert!(
-                !p.starts_with("target") && !p.starts_with(".git") && !p.starts_with("sub/.git"),
-                "pruned directory {p:?} must never be re-expanded in subsequent waves"
-            );
+    {
+        let recorded = host.stream_calls.lock().unwrap();
+        assert!(!recorded.is_empty(), "expected list_stream wave calls");
+        for call in recorded.iter() {
+            assert_eq!(call.depth, Some(1), "every Coding list wave must request depth=1");
+            for p in &call.paths {
+                assert!(
+                    !p.starts_with("target") && !p.starts_with(".git") && !p.starts_with("sub/.git"),
+                    "pruned directory {p:?} must never be re-expanded in subsequent waves"
+                );
+            }
         }
     }
-    drop(recorded);
 
     assert_eq!(
         session.state_handle().extract("glob_ignored"),

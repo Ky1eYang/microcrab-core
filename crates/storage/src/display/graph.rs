@@ -526,28 +526,6 @@ impl DisplayGraph {
             };
         graph
     }
-    #[allow(dead_code)]
-    pub(super) fn checkpoint(&self, hash: String) -> DisplayGraphCheckpoint {
-        DisplayGraphCheckpoint {
-            sequence: self.high_water,
-            hash,
-            blocks: self.blocks.clone(),
-            selected_head: self.selected_head.clone(),
-            selection_known: self.selection_known,
-            legacy_content_records: self.legacy_content_records,
-            projection_incomplete: self.projection_incomplete,
-            high_water: self.high_water,
-            checkpoints: self.checkpoints.clone(),
-            attempt_parents: self.attempt_parents.clone(),
-            pending_selection: self.pending_selection.clone(),
-            origins: self.origins.clone(),
-            selection_intents: self.selection_intents.clone(),
-            unresolved_selection: self.unresolved_selection,
-            scope: self.scope.clone(),
-            lengths: self.lengths.clone(),
-            active: self.active.clone(),
-        }
-    }
     pub(super) fn from_checkpoint(cp: DisplayGraphCheckpoint) -> Self {
         Self {
             blocks: cp.blocks,
