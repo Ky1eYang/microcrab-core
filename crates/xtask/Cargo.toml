@@ -7,6 +7,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+microcrab-agent-wit.workspace = true
 serde_json.workspace = true
 wasm-encoder = "=0.247.0"
 wasmparser = "=0.247.0"

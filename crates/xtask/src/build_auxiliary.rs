@@ -10,38 +10,21 @@ use std::{
 
 struct AuxSpec {
     wasm_name: &'static str,
-    mirrors: &'static [(&'static str, &'static str)],
 }
 
 fn aux_spec(name: &str) -> Result<AuxSpec, Box<dyn Error>> {
     match name {
         "net-transport" => Ok(AuxSpec {
             wasm_name: "microcrab_net_transport.wasm",
-            mirrors: &[
-                ("crates/agent/wit/host/host.wit", "wit/deps/host/host.wit"),
-                (
-                    "crates/agent/wit/session/session.wit",
-                    "wit/deps/session/session.wit",
-                ),
-            ],
         }),
         "process" => Ok(AuxSpec {
             wasm_name: "microcrab_process.wasm",
-            mirrors: &[("crates/agent/wit/host/host.wit", "wit/deps/host/host.wit")],
         }),
         "fs-lister" => Ok(AuxSpec {
             wasm_name: "microcrab_fs_lister.wasm",
-            mirrors: &[("crates/agent/wit/host/host.wit", "wit/deps/host/host.wit")],
         }),
         "mcp" => Ok(AuxSpec {
             wasm_name: "microcrab_mcp.wasm",
-            mirrors: &[
-                ("crates/agent/wit/host/host.wit", "wit/deps/host/host.wit"),
-                (
-                    "crates/agent/wit/session/session.wit",
-                    "wit/deps/session/session.wit",
-                ),
-            ],
         }),
         _ => Err(format!("unknown Agent auxiliary {name:?}").into()),
     }
@@ -69,11 +52,8 @@ pub(crate) fn build_to(name: &str, output: &Path) -> Result<PathBuf, Box<dyn Err
     let spec = aux_spec(name)?;
     let root = crate::workspace::root()?;
     let source = root.join("crates/agent/auxiliary").join(name);
-    for (canonical, mirror) in spec.mirrors {
-        if fs::read(root.join(canonical))? != fs::read(source.join(mirror))? {
-            return Err(format!("Agent auxiliary mirror {mirror} differs from {canonical}").into());
-        }
-    }
+    let wit_stage_root = output.join("wit").join(name);
+    let wit_dir = microcrab_agent_wit::stage_from_file(&source.join("wit/world.wit"), &wit_stage_root)?;
     let target = output.join("target").join(name);
     let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     execute(
@@ -113,7 +93,7 @@ pub(crate) fn build_to(name: &str, output: &Path) -> Result<PathBuf, Box<dyn Err
     execute(
         Command::new("wasm-tools")
             .args(["component", "targets"])
-            .arg(source.join("wit"))
+            .arg(&wit_dir)
             .args(["--world", name])
             .arg(&staged.path),
         "Agent auxiliary WIT conformance",

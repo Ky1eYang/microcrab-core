@@ -22,18 +22,14 @@ mod component {
         rc::Rc,
     };
 
-    wit_bindgen::generate!({
-        path: "wit",
-        world: "mcp",
-        generate_all,
-    });
+    include!(concat!(env!("OUT_DIR"), "/aux-bindings.rs"));
 
     use crate::auth::{AuthConfig, HeaderTokenAuth, OAuthClientConfig};
     use crate::error::{ErrorCode, McpError};
     use crate::protocol::{HttpConfig, McpSession, StdioConfig};
     use crate::wasm_net::{WasmClock, WasmHttpTransport};
     use crate::wasm_stdio::WasmStdioTransport;
-    use exports::microcrab::mcp::client::{
+    use exports::microcrab::auxiliary::mcp::{
         AuthConfig as WitAuthConfig, ConnectSpec, ErrorCode as WitErrorCode, Guest,
         McpError as WitMcpError, SessionInfo as WitSessionInfo,
         TransportConfig as WitTransportConfig,

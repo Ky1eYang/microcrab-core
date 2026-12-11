@@ -474,7 +474,10 @@ fn components_without_current_describe_exports_are_rejected() {
         };
         let message = error.to_string();
         assert!(
-            message.contains("required zero-argument describe export (0.11.0)"),
+            message.contains(&format!(
+                "required zero-argument describe export ({})",
+                microcrab_agent_wit::ABI_VERSION
+            )),
             "{message}"
         );
     }

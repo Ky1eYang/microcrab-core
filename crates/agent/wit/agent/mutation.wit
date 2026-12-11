@@ -1,9 +1,12 @@
-package microcrab:agent@0.11.0;
+package microcrab:agent@0.12.0;
 
 /// Optional Agent-owned recovery for reversible recorded effects.
+@since(version = 0.12.0)
 interface mutation {
+  @since(version = 0.12.0)
   enum direction { undo, redo }
 
+  @since(version = 0.12.0)
   record invocation {
     epoch-id: u64,
     turn-id: u64,
@@ -13,11 +16,13 @@ interface mutation {
   }
 
   /// References address bounded content in the selected Session's evidence store.
+  @since(version = 0.12.0)
   record evidence-reference {
     sha256: string,
     length: u64,
   }
 
+  @since(version = 0.12.0)
   record request {
     direction: direction,
     invocation: invocation,
@@ -28,31 +33,13 @@ interface mutation {
     evidence: list<evidence-reference>,
   }
 
+  @since(version = 0.12.0)
   record failure {
     code: string,
     message: string,
   }
 
   /// Success requires separate observed hash and Host settlement evidence.
+  @since(version = 0.12.0)
   travel-mutation: async func(request: request) -> result<_, failure>;
-}
-
-world agent {
-  import microcrab:host/host-info@0.2.0;
-  import microcrab:session/session@0.6.0;
-  use microcrab:session/types@0.6.0.{tool-output, tool-failure};
-
-  record init-error { code: string, message: string }
-  variant init-result { ready, failed(init-error) }
-
-  /// Setup during initial Session initialization only; Runtime authorizes every effectful import.
-  /// Later epochs, recovery and rebind do not rerun guest init.
-  export init: async func() -> init-result;
-  export describe: func() -> result<string, string>;
-  export invoke: async func(name: string, arguments: string) -> result<tool-output, tool-failure>;
-}
-
-world agent-with-mutation {
-  include agent;
-  export mutation;
 }

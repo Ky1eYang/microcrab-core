@@ -18,15 +18,14 @@ impl AgentLifecycle {
         &self.compiled.evidence_component
     }
     pub(crate) fn supports_mutation_travel(&self) -> bool {
-        self.compiled.mutation_travel
+        self.compiled.mutation_interface.is_some()
     }
     pub(crate) fn subscribes_to(
         &self,
         agent_name: &str,
         kind: microcrab_agent_types::LifecycleEventKind,
     ) -> bool {
-        self.compiled
-            .has_lifecycle
+        self.compiled.lifecycle_interface.is_some()
             && self
                 .compiled
                 .lifecycle_subscriptions
@@ -183,7 +182,7 @@ impl AgentLifecycle {
         .await
     }
 
-    /// Dispatch a subscribed `microcrab:agent/lifecycle@0.11.2` event into the
+    /// Dispatch a subscribed `microcrab:agent/lifecycle` event into the
     /// retained instance without re-running `init` or triggering tool `Ask` prompts.
     pub(crate) async fn dispatch_event(
         &self,
@@ -191,7 +190,7 @@ impl AgentLifecycle {
         event: super::lifecycle_hooks::LifecycleEvent,
         timeout_ms: u64,
     ) -> Result<super::lifecycle_hooks::LifecycleOutcome, Error> {
-        if !self.compiled.has_lifecycle {
+        if self.compiled.lifecycle_interface.is_none() {
             return Ok(super::lifecycle_hooks::LifecycleOutcome::Ack);
         }
         invocation
@@ -296,13 +295,13 @@ impl AgentLifecycle {
         request: super::mutation_travel::TravelRequest,
         cancellation: CancellationToken,
     ) -> Result<TravelStepOutcome, Error> {
-        if !self.compiled.mutation_travel {
+        let Some(mutation_interface) = self.compiled.mutation_interface.clone() else {
             return Err(Error::wasm(
                 "Agent component does not support mutation travel for its ABI",
             ));
-        }
-        let _ = state;
+        };
         let compiled = self.compiled.clone();
+        let _ = state;
         let runtime = tokio::runtime::Handle::current();
         let travel_scope = scope.clone();
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
@@ -327,7 +326,7 @@ impl AgentLifecycle {
                         super::mutation_travel::call_travel_mutation(
                             &instance.component_instance,
                             &mut instance.store,
-                            compiled.abi.mutation(),
+                            &mutation_interface,
                             request,
                         )
                         .map_err(|error| compiled.execution_failure(boundary, error, Phase::Travel))

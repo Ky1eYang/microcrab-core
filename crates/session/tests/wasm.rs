@@ -130,15 +130,16 @@ async fn discovers_and_executes_import_free_component() {
 }
 
 #[tokio::test]
-async fn pinned_legacy_component_can_discover_initialize_and_invoke() {
+async fn retired_legacy_session_types_component_is_rejected() {
     let bytes = typed_agent_fixture::component_legacy(&component_source("", 1, true));
-    let tools = load_component(&bytes, WasmLimits::default()).unwrap();
-    assert!(tools[0].definition().attachment_types.is_empty());
-    let outcome = tools[0]
-        .execute_initialized(json!({}), context(CancellationToken::new()))
-        .await
-        .unwrap();
-    assert_eq!(final_text(outcome), "ok");
+    let err = match load_component(&bytes, WasmLimits::default()) {
+        Ok(_) => panic!("retired legacy microcrab:session/types@0.5.0 component must be rejected"),
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string().contains("unsupported component import"),
+        "unexpected error: {err}"
+    );
 }
 
 #[tokio::test]

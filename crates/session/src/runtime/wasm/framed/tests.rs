@@ -80,7 +80,7 @@ async fn framed_import_checks_the_current_guest_task() {
     state.deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let mut store = Store::new(&engine, state);
     let component = wat::parse_str(r#"(component
-      (import "microcrab:agent/tool-content@0.11.1" (instance $content
+      (import "microcrab:agent/tool-content@0.12.0" (instance $content
         (export "invocation" (type $resource (sub resource)))
         (type $code_raw (enum "unavailable" "invalid" "limit" "cancelled"))
         (export "transfer-error" (type $code (eq $code_raw)))
@@ -115,7 +115,7 @@ async fn framed_import_checks_the_current_guest_task() {
         (canon lift (core func $i "probe") async)))"#).unwrap();
     let component = wasmtime::component::Component::new(&engine, component).unwrap();
     let mut linker = Linker::new(&engine);
-    link(&mut linker).unwrap();
+    link(&mut linker, microcrab_agent_wit::TOOL_CONTENT_INTERFACE).unwrap();
     let instance = linker
         .instantiate_async(&mut store, &component)
         .await

@@ -1,4 +1,4 @@
-//! Shared Agent lifecycle event and outcome DTOs (`microcrab:agent/lifecycle@0.11.2`).
+//! Shared Agent lifecycle event and outcome DTOs (`microcrab:agent/lifecycle`).
 pub(crate) use microcrab_agent_types::{CompactTrigger, EpochReason, LifecycleEventKind};
 
 #[derive(Clone, Debug, PartialEq, Eq)]

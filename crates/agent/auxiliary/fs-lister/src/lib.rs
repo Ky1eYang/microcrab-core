@@ -3,13 +3,9 @@
 
 mod logic;
 
-wit_bindgen::generate!({
-    path: "wit",
-    world: "fs-lister",
-    generate_all,
-});
+include!(concat!(env!("OUT_DIR"), "/aux-bindings.rs"));
 
-use crate::exports::microcrab::fs_lister::lister::{
+use crate::exports::microcrab::auxiliary::fs_lister::{
     Guest, ListBatchResult, ListRequest, ListedEntry,
 };
 use crate::microcrab::host::{

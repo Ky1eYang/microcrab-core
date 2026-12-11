@@ -7,7 +7,7 @@ use super::{
     InitResult, Runtime,
     microcrab::{
         host::{host_info, net, types as host_types},
-        session0_6_0::types as abi,
+        session::types as abi,
     },
 };
 use std::{

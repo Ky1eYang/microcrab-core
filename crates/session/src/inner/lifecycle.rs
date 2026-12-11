@@ -1,4 +1,4 @@
-//! Session-level dispatch for optional Agent lifecycle hooks (`microcrab:agent/lifecycle@0.11.2`).
+//! Session-level dispatch for optional Agent lifecycle hooks (`microcrab:agent/lifecycle`).
 use super::SessionInner;
 use crate::Error;
 pub(crate) use crate::runtime::lifecycle::{

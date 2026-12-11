@@ -5,7 +5,7 @@
 
 use super::{
     RuntimeState,
-    microcrab::session0_6_0::types as abi,
+    microcrab::session::types as abi,
     output::native_failure,
 };
 use crate::{

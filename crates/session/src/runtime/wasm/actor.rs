@@ -6,7 +6,7 @@
 use super::{
     Compiled, EpochTicker, FailureEvidence, GuestBindings, MutationScope, Phase, RecoveryCleanup,
     RuntimeState, SessionBinding, ToolContext, clear_foreground_state,
-    microcrab::session0_6_0::types as abi, output, prepare_foreground_store, references,
+    microcrab::session::types as abi, output, prepare_foreground_store, references,
     settle_foreground_store, stream_job,
 };
 use crate::Error;
@@ -625,8 +625,12 @@ impl AccessorTask<RuntimeState> for LifecycleActorTask {
         }
         let Some(func) = self.bindings.lifecycle else {
             send_lifecycle(LifecycleReply {
-                result: Err(Error::wasm(
-                    "component does not export microcrab:agent/lifecycle@0.11.2",
+                result: Err(Error::Wasm(
+                    format!(
+                        "component does not export a compatible {}",
+                        microcrab_agent_wit::LIFECYCLE_INTERFACE,
+                    )
+                    .into(),
                 )),
                 meta: ActorOutcomeMeta::default(),
             });

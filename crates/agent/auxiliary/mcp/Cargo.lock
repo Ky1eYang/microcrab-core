@@ -757,6 +757,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
+name = "microcrab-agent-wit"
+version = "0.6.6"
+
+[[package]]
 name = "microcrab-mcp"
 version = "0.1.0"
 dependencies = [
@@ -764,6 +768,7 @@ dependencies = [
  "futures-util",
  "getrandom 0.4.3",
  "httparse",
+ "microcrab-agent-wit",
  "rustls",
  "rustls-rustcrypto",
  "serde_json",

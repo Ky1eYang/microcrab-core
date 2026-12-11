@@ -1,0 +1,34 @@
+package microcrab:auxiliary@0.12.0;
+
+@since(version = 0.12.0)
+interface fs-lister {
+  use microcrab:host/fs@0.2.0.{file-kind};
+  use microcrab:host/types@0.2.0.{host-error};
+
+  @since(version = 0.12.0)
+  record list-request {
+    paths: list<string>,
+    recursive: bool,
+    include-hidden: bool,
+    depth: option<u32>,
+    batch-size: option<u32>,
+    max-entries: u32,
+    max-bytes: u32,
+  }
+
+  @since(version = 0.12.0)
+  record listed-entry {
+    root-index: u32,
+    name: string,
+    kind: file-kind,
+  }
+
+  @since(version = 0.12.0)
+  record list-batch-result {
+    entries: list<listed-entry>,
+    truncated: bool,
+  }
+
+  @since(version = 0.12.0)
+  list-batch: async func(req: list-request) -> result<list-batch-result, host-error>;
+}

@@ -41,7 +41,7 @@ pub mod bindings {
 
 /// Export a [`MicroCrabAgent`] implementation as a MicroCrab Component Model guest.
 ///
-/// On `wasm32` targets this generates the canonical `microcrab:agent/agent@0.11.0` component
+/// On `wasm32` targets this generates the canonical `microcrab:agent/essential@0.12.0` component
 /// exports (`init`, `describe`, `invoke`). On non-`wasm32` targets (e.g. `cargo test`) it expands
 /// to nothing so host unit tests compile without `wasm32` linker glue.
 #[cfg(target_arch = "wasm32")]

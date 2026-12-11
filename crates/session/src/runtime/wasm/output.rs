@@ -1,7 +1,7 @@
 //! Typed invocation result lifting for `microcrab:session/types@0.6.0`.
 //! No guest pointer, JSON field or tool name is authority.
 
-use super::{RuntimeState, microcrab::session0_6_0::types as abi};
+use super::{RuntimeState, microcrab::session::types as abi};
 use crate::{
     Error,
     runtime::execution::{
@@ -67,51 +67,6 @@ impl ExecutionController for Controller {
 
 // Session 0.5 Components can only return encoded images. Keep their exact ABI
 // at the loader boundary and immediately adapt into the current result type.
-#[derive(wasmtime::component::ComponentType, wasmtime::component::Lift)]
-#[component(record)]
-pub(super) struct LegacyMediaAttachment {
-    #[component(name = "media-type")]
-    media_type: String,
-    data: Vec<u8>,
-}
-
-#[derive(wasmtime::component::ComponentType, wasmtime::component::Lift)]
-#[component(record)]
-pub(super) struct LegacyFinalOutput {
-    content: String,
-    failure: Option<abi::ToolFailure>,
-    attachments: Vec<LegacyMediaAttachment>,
-}
-
-#[derive(wasmtime::component::ComponentType, wasmtime::component::Lift)]
-#[component(variant)]
-pub(super) enum LegacyToolOutput {
-    #[component(name = "final")]
-    Final(LegacyFinalOutput),
-    #[component(name = "process-job")]
-    ProcessJob(abi::ProcessJob),
-    #[component(name = "stream-job")]
-    StreamJob(abi::StreamJob),
-}
-
-impl From<LegacyToolOutput> for abi::ToolOutput {
-    fn from(output: LegacyToolOutput) -> Self {
-        match output {
-            LegacyToolOutput::Final(output) => Self::Final(abi::FinalOutput {
-                content: output.content,
-                failure: output.failure,
-                attachments: output.attachments.into_iter().map(|attachment| abi::MediaAttachment {
-                    attachment_type: abi::AttachmentType::Image,
-                    media_type: attachment.media_type,
-                    data: attachment.data,
-                }).collect(),
-            }),
-            LegacyToolOutput::ProcessJob(job) => Self::ProcessJob(job),
-            LegacyToolOutput::StreamJob(job) => Self::StreamJob(job),
-        }
-    }
-}
-
 pub(super) fn native_failure(value: abi::ToolFailure) -> Result<ToolFailure, Error> {
     let result = ToolFailure {
         kind: match value.kind {

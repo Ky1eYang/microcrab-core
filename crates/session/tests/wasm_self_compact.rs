@@ -470,7 +470,7 @@ fn self_compact_component_wat(events: &[LifecycleEventKind], hook_mode: SelfComp
         (export "lifecycle-outcome" (type $lc_outcome))
         (export "failure" (type $lc_failure))
         (export "on-event" (func $lc_on_event)))
-      (export "microcrab:agent/lifecycle@0.11.2" (instance $lc_inst))
+      (export "microcrab:agent/lifecycle@0.12.0" (instance $lc_inst))
     )"#
     );
     wrapped.pop();

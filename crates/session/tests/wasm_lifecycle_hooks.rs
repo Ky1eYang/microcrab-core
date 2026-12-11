@@ -425,7 +425,7 @@ fn lifecycle_component_wat(events: &[LifecycleEventKind], mode: HookMode) -> Str
         (export "lifecycle-outcome" (type $lc_outcome))
         (export "failure" (type $lc_failure))
         (export "on-event" (func $lc_on_event)))
-      (export "microcrab:agent/lifecycle@0.11.2" (instance $lc_inst))
+      (export "microcrab:agent/lifecycle@0.12.0" (instance $lc_inst))
     )"#
     );
     wrapped.pop();
@@ -541,7 +541,7 @@ fn missing_lifecycle_export_rejects_declared_subscriptions() {
         Err(err) => err,
     };
     assert!(
-        err.to_string().contains("microcrab:agent/lifecycle@0.11.2"),
+        err.to_string().contains(microcrab_agent_wit::LIFECYCLE_INTERFACE),
         "unexpected error: {err}"
     );
     let probe = WasmAgent::probe(&bytes, WasmLimits::default(), host);

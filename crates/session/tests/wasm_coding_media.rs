@@ -7,7 +7,7 @@ use std::sync::Arc;
 fn actual_coding_omits_legacy_read_image() {
     let artifact = std::fs::read(
         std::env::var_os("MICROCRAB_CODING_WASM")
-            .expect("parent gate supplies the current ABI0.11 Coding Component"),
+            .expect("parent gate supplies the current Coding Component"),
     )
     .unwrap();
     let workspace = tempfile::tempdir().unwrap();

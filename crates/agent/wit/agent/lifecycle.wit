@@ -1,13 +1,16 @@
-package microcrab:agent@0.11.2;
+package microcrab:agent@0.12.0;
 
 /// Optional generalized Agent lifecycle event handler.
+@since(version = 0.12.0)
 interface lifecycle {
+  @since(version = 0.12.0)
   enum compact-trigger {
     user,
     auto,
     self-triggered,
   }
 
+  @since(version = 0.12.0)
   enum epoch-reason {
     compact,
     rollback,
@@ -15,6 +18,7 @@ interface lifecycle {
     protocol-change,
   }
 
+  @since(version = 0.12.0)
   record compact-summary-event {
     trigger: compact-trigger,
     summary: string,
@@ -22,29 +26,35 @@ interface lifecycle {
     hint-json: option<string>,
   }
 
+  @since(version = 0.12.0)
   record enter-epoch-event {
     epoch-id: u64,
     reason: epoch-reason,
   }
 
+  @since(version = 0.12.0)
   record session-restored-event {
     epoch-id: u64,
   }
 
+  @since(version = 0.12.0)
   record session-close-event {
     epoch-id: u64,
   }
 
+  @since(version = 0.12.0)
   record turn-ended-event {
     epoch-id: u64,
     turn-id: u64,
   }
 
+  @since(version = 0.12.0)
   record mode-changed-event {
     from-mode: option<string>,
     to-mode: string,
   }
 
+  @since(version = 0.12.0)
   variant lifecycle-event {
     after-compact-summary(compact-summary-event),
     before-enter-epoch(enter-epoch-event),
@@ -54,19 +64,23 @@ interface lifecycle {
     on-mode-changed(mode-changed-event),
   }
 
+  @since(version = 0.12.0)
   record compact-decision {
     summary: option<string>,
   }
 
+  @since(version = 0.12.0)
   variant lifecycle-outcome {
     ack,
     compact(compact-decision),
   }
 
+  @since(version = 0.12.0)
   record failure {
     code: string,
     message: string,
   }
 
+  @since(version = 0.12.0)
   on-event: async func(event: lifecycle-event) -> result<lifecycle-outcome, failure>;
 }

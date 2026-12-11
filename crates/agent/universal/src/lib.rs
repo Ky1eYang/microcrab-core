@@ -253,8 +253,8 @@ mod component {
         }
     }
 
-    use exports::microcrab::agent0_11_1::framed_invoke::{self, Completion};
-    use microcrab::agent0_11_1::tool_content::{self, Invocation, ResultPiece, TransferError};
+    use exports::microcrab::agent::framed_invoke::{self, Completion};
+    use microcrab::agent::tool_content::{self, Invocation, ResultPiece, TransferError};
     use microcrab::session::types::{FailureKind, FinalOutput, ProcessJob};
     use std::io::{self, Cursor, Read};
 
@@ -283,8 +283,8 @@ mod component {
             read_arguments: impl FnOnce() -> Result<super::Value, ToolFailure>,
         ) -> Result<ShellOutput, ToolFailure> {
             use microcrab::host::process;
-            use microcrab::process::runner::{
-                self, ObserveOptions, ProcessError, RunOutcome, Stage,
+            use microcrab::auxiliary::process::{
+                self as runner, ObserveOptions, ProcessError, RunOutcome, Stage,
             };
             let imported = microcrab::host::host_info::host_info()
                 .map_err(|error| failure("host_info", error.message))?;

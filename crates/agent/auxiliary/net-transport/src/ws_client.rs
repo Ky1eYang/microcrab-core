@@ -14,7 +14,7 @@ use wit_bindgen::rt::async_support::{FutureWriter, StreamWriter};
 use crate::wit_future;
 use crate::wit_stream;
 use crate::entropy;
-use crate::exports::microcrab::net_transport::transport::{
+use crate::exports::microcrab::auxiliary::net_transport::{
     BudgetSnapshot, StreamHandles, TransportError, WsPullResult,
 };
 use crate::microcrab::session::types::{FailureKind, OutputChunk, ToolFailure};

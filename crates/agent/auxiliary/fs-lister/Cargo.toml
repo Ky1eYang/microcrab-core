@@ -11,3 +11,6 @@ crate-type = ["cdylib"]
 
 [dependencies]
 wit-bindgen = { version = "0.57.1", features = ["async-spawn", "inter-task-wakeup"] }
+
+[build-dependencies]
+microcrab-agent-wit = { path = "../../wit" }

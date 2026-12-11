@@ -1,8 +1,8 @@
-package microcrab:session@0.2.0;
+package microcrab:runtime@0.12.0;
 
 /// Runtime's complete binding surface; guests select their own smaller worlds.
 world runtime {
-  include microcrab:agent/agent@0.11.0;
+  include microcrab:agent/essential@0.12.0;
   import microcrab:host/process@0.2.0;
   import microcrab:host/fs@0.2.0;
   import microcrab:host/fs-async@0.2.0;

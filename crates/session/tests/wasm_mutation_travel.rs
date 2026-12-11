@@ -315,7 +315,7 @@ fn component_with_travel(wat: &str, init: &str, travel_body: &str) -> String {
         (export "request" (type $mt_req))
         (export "failure" (type $mt_fail))
         (export "travel-mutation" (func $travel_mutation)))
-      (export "microcrab:agent/mutation@0.11.0" (instance $mt_inst))
+      (export "microcrab:agent/mutation@0.12.0" (instance $mt_inst))
     )"#
     );
     text.pop();

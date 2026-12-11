@@ -578,12 +578,12 @@ async fn orchestrator_component_topology_and_loopback_mcp_e2e() {
         .collect();
     assert_eq!(tool_names.len(), 10);
     for expected in [
-        "team_deploy_topology",
-        "team_link",
-        "team_dispatch",
-        "team_status",
-        "team_wait",
-        "team_close",
+        "subagent_deploy_topology",
+        "subagent_link",
+        "subagent_dispatch",
+        "subagent_status",
+        "subagent_wait",
+        "subagent_close",
         "mcp_connect",
         "mcp_list",
         "mcp_call",
@@ -619,12 +619,12 @@ async fn orchestrator_component_topology_and_loopback_mcp_e2e() {
     let runtime = Runtime::new(
         tools,
         Arc::new(AllowTools::new([
-            "team_deploy_topology",
-            "team_link",
-            "team_dispatch",
-            "team_status",
-            "team_wait",
-            "team_close",
+            "subagent_deploy_topology",
+            "subagent_link",
+            "subagent_dispatch",
+            "subagent_status",
+            "subagent_wait",
+            "subagent_close",
             "mcp_connect",
             "mcp_list",
             "mcp_call",
@@ -642,12 +642,12 @@ async fn orchestrator_component_topology_and_loopback_mcp_e2e() {
         "mode": "orchestrate",
         "initialization": "allow",
         "overrides": [
-            {"tool": {"kind": "exact", "value": "team_deploy_topology"}, "action": "allow"},
-            {"tool": {"kind": "exact", "value": "team_link"}, "action": "allow"},
-            {"tool": {"kind": "exact", "value": "team_dispatch"}, "action": "allow"},
-            {"tool": {"kind": "exact", "value": "team_status"}, "action": "allow"},
-            {"tool": {"kind": "exact", "value": "team_wait"}, "action": "allow"},
-            {"tool": {"kind": "exact", "value": "team_close"}, "action": "allow"},
+            {"tool": {"kind": "exact", "value": "subagent_deploy_topology"}, "action": "allow"},
+            {"tool": {"kind": "exact", "value": "subagent_link"}, "action": "allow"},
+            {"tool": {"kind": "exact", "value": "subagent_dispatch"}, "action": "allow"},
+            {"tool": {"kind": "exact", "value": "subagent_status"}, "action": "allow"},
+            {"tool": {"kind": "exact", "value": "subagent_wait"}, "action": "allow"},
+            {"tool": {"kind": "exact", "value": "subagent_close"}, "action": "allow"},
             {"tool": {"kind": "exact", "value": "mcp_connect"}, "action": "allow"},
             {"tool": {"kind": "exact", "value": "mcp_list"}, "action": "allow"},
             {"tool": {"kind": "exact", "value": "mcp_call"}, "action": "allow"},
@@ -705,7 +705,7 @@ async fn orchestrator_component_topology_and_loopback_mcp_e2e() {
         vec![ToolCall {
             provider_metadata: None,
             id: "c-deploy".into(),
-            name: "team_deploy_topology".into(),
+            name: "subagent_deploy_topology".into(),
             arguments: json!({
                 "preset": "coder_reviewer",
                 "nodes": [
@@ -717,13 +717,13 @@ async fn orchestrator_component_topology_and_loopback_mcp_e2e() {
         vec![ToolCall {
             provider_metadata: None,
             id: "c-status".into(),
-            name: "team_status".into(),
+            name: "subagent_status".into(),
             arguments: json!({}),
         }],
         vec![ToolCall {
             provider_metadata: None,
             id: "c-dispatch".into(),
-            name: "team_dispatch".into(),
+            name: "subagent_dispatch".into(),
             arguments: json!({
                 "role": "coder",
                 "channel": "follow_up",
@@ -733,7 +733,7 @@ async fn orchestrator_component_topology_and_loopback_mcp_e2e() {
         vec![ToolCall {
             provider_metadata: None,
             id: "c-close".into(),
-            name: "team_close".into(),
+            name: "subagent_close".into(),
             arguments: json!({ "all": true }),
         }],
         vec![],

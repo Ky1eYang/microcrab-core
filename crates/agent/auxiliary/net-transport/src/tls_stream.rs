@@ -17,7 +17,7 @@ use rustls::{
     unbuffered::{ConnectionState, EncodeError, EncryptError},
 };
 use crate::entropy::SessionTimeProvider;
-use crate::exports::microcrab::net_transport::transport::TransportError;
+use crate::exports::microcrab::auxiliary::net_transport::TransportError;
 use crate::microcrab::host::net::{self, SocketAddr, SocketHandle};
 use crate::microcrab::host::types::{ErrorCategory, HostError};
 

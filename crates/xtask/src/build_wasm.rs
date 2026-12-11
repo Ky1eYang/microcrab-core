@@ -262,10 +262,8 @@ pub(crate) fn run(args: impl Iterator<Item = String>) -> Result<()> {
                 built
             };
             compose_guest_component(
-                &root,
                 &aux_dir,
                 guest,
-                aux_name,
                 &aux_path,
                 &module,
                 &stage.path,
@@ -308,42 +306,14 @@ pub(crate) fn run(args: impl Iterator<Item = String>) -> Result<()> {
     Ok(())
 }
 fn compose_guest_component(
-    root: &Path,
     aux_dir: &Path,
     guest: &Guest,
-    aux_name: &str,
     aux_path: &Path,
     module: &Path,
     output: &Path,
 ) -> Result<()> {
     let work = aux_dir.join("work").join(&guest.component);
-    let wit_dir = work.join("wit");
-    let copy_wit = |src: &Path, rel: &str| -> Result<()> {
-        let dst = wit_dir.join(rel);
-        if let Some(parent) = dst.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let bytes = fs::read(src)?;
-        if fs::read(&dst).ok().as_deref() != Some(bytes.as_slice()) {
-            fs::write(&dst, bytes)?;
-        }
-        Ok(())
-    };
-    copy_wit(&guest.manifest_dir.join("wit/world.wit"), "world.wit")?;
-    copy_wit(&root.join("crates/agent/wit/wit/agent.wit"), "deps/agent/agent.wit")?;
-    copy_wit(
-        &root.join("crates/agent/wit/framed/agent.wit"),
-        "deps/agent-framed/agent.wit",
-    )?;
-    copy_wit(&root.join("crates/agent/wit/host/host.wit"), "deps/host/host.wit")?;
-    copy_wit(&root.join("crates/agent/wit/session/session.wit"), "deps/session/session.wit")?;
-    copy_wit(
-        &root
-            .join("crates/agent/auxiliary")
-            .join(aux_name)
-            .join("wit/world.wit"),
-        &format!("deps/{aux_name}/world.wit"),
-    )?;
+    let wit_dir = microcrab_agent_wit::stage_from_file(&guest.manifest_dir.join("wit/world.wit"), &work)?;
 
     let raw_component = work.join(format!("{}.raw.wasm", guest.component));
     execute(

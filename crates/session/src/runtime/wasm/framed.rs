@@ -3,9 +3,9 @@
 #[cfg(test)]
 mod tests;
 
-use super::{AbiToolFailure, AbiToolOutput, RuntimeState, microcrab::session0_6_0::types as abi};
+use super::{AbiToolFailure, AbiToolOutput, RuntimeState, microcrab::session::types as abi};
 use crate::{Error, LimitKind};
-use microcrab_agent_wit::{FRAMED_INVOKE_INTERFACE, TOOL_CONTENT_INTERFACE};
+use microcrab_agent_wit::{FRAMED_INVOKE_INTERFACE_NAME, TOOL_CONTENT_INTERFACE_NAME};
 use wasmtime::component::{
     Accessor, ComponentType, GuestTaskId, Instance, Lift, Linker, Lower, Resource, ResourceType,
     TypedFunc, WasmList,
@@ -67,24 +67,50 @@ pub(super) enum Completion {
     StreamJob(abi::StreamJob),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct FramedInterfaces {
+    pub(super) tool_content: String,
+    pub(super) framed_invoke: String,
+}
+
 type GuestResult = Result<Completion, AbiToolFailure>;
 pub(super) type Invoke = TypedFunc<(String, Resource<Invocation>), (GuestResult,)>;
 
-pub(super) fn discover(component: &ComponentTypeInfo, engine: &Engine) -> Result<bool, Error> {
-    let input = component.get_import(engine, TOOL_CONTENT_INTERFACE);
-    let output = component.get_export(engine, FRAMED_INVOKE_INTERFACE);
-    match (input, output) {
-        (None, None) => Ok(false),
-        (Some(input), Some(output)) => {
+pub(super) fn discover(
+    component: &ComponentTypeInfo,
+    engine: &Engine,
+) -> Result<Option<FramedInterfaces>, Error> {
+    let tool_content = super::find_unique_agent_interface(
+        component.imports(engine).map(|(name, _)| name),
+        TOOL_CONTENT_INTERFACE_NAME,
+        "import",
+    )?;
+    let framed_invoke = super::find_unique_agent_interface(
+        component.exports(engine).map(|(name, _)| name),
+        FRAMED_INVOKE_INTERFACE_NAME,
+        "export",
+    )?;
+    match (tool_content, framed_invoke) {
+        (None, None) => Ok(None),
+        (Some(tool_content), Some(framed_invoke)) => {
+            let input = component.get_import(engine, &tool_content);
+            let output = component.get_export(engine, &framed_invoke);
             if let (
-                ComponentItem::ComponentInstance(_),
-                ComponentItem::ComponentInstance(interface),
-            ) = (input.ty, output.ty)
+                Some(input),
+                Some(output),
+            ) = (input, output)
+                && let (
+                    ComponentItem::ComponentInstance(_),
+                    ComponentItem::ComponentInstance(interface),
+                ) = (input.ty, output.ty)
                 && let Some(export) = interface.get_export(engine, "invoke-framed")
                 && let ComponentItem::ComponentFunc(function) = export.ty
                 && function.async_()
             {
-                return Ok(true);
+                return Ok(Some(FramedInterfaces {
+                    tool_content,
+                    framed_invoke,
+                }));
             }
             Err(Error::wasm("invalid framed Agent tool content interfaces"))
         }
@@ -97,18 +123,26 @@ pub(super) fn discover(component: &ComponentTypeInfo, engine: &Engine) -> Result
 pub(super) fn bind(
     store: &mut Store<RuntimeState>,
     instance: &Instance,
+    framed_invoke_interface: &str,
 ) -> wasmtime::Result<Invoke> {
     let interface = instance
-        .get_export_index(&mut *store, None, FRAMED_INVOKE_INTERFACE)
-        .ok_or_else(|| wasmtime::Error::msg("missing framed Agent interface"))?;
+        .get_export_index(&mut *store, None, framed_invoke_interface)
+        .ok_or_else(|| {
+            wasmtime::Error::msg(format!(
+                "missing framed Agent interface {framed_invoke_interface}"
+            ))
+        })?;
     let export = instance
         .get_export_index(&mut *store, Some(&interface), "invoke-framed")
         .ok_or_else(|| wasmtime::Error::msg("missing invoke-framed export"))?;
     instance.get_typed_func(store, export)
 }
 
-pub(super) fn link(linker: &mut Linker<RuntimeState>) -> wasmtime::Result<()> {
-    let mut interface = linker.instance(TOOL_CONTENT_INTERFACE)?;
+pub(super) fn link(
+    linker: &mut Linker<RuntimeState>,
+    tool_content_interface: &str,
+) -> wasmtime::Result<()> {
+    let mut interface = linker.instance(tool_content_interface)?;
     interface.resource("invocation", ResourceType::host::<Invocation>(), |_, _| {
         Ok(())
     })?;

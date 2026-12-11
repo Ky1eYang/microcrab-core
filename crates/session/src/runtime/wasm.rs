@@ -58,7 +58,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
-use wasmtime::component::{Accessor, Component, Linker, TypedFunc, types::ComponentItem};
+use wasmtime::component::{Accessor, Component, Linker, types::ComponentItem};
 use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder, UpdateDeadline};
 
 include!(concat!(env!("OUT_DIR"), "/runtime-bindings.rs"));
@@ -166,75 +166,49 @@ fn decode_diagnostic(message: &str) -> Option<crate::observation::diagnostics::T
     serde_json::from_str(message.strip_prefix("tool_diagnostic:")?).ok()
 }
 
-#[derive(Clone, Copy)]
-enum AgentAbi {
-    Current,
-    Legacy,
-}
-
-impl AgentAbi {
-    const LEGACY_TYPES: &'static str = "microcrab:session/types@0.5.0";
-    const LEGACY_SESSION: &'static str = "microcrab:session/session@0.5.0";
-    const LEGACY_MUTATION: &'static str = "microcrab:agent/mutation@0.10.0";
-
-    fn types(self) -> &'static str {
-        match self {
-            Self::Current => SESSION_TYPES_INTERFACE,
-            Self::Legacy => Self::LEGACY_TYPES,
+pub(super) fn find_unique_agent_interface<'a>(
+    items: impl Iterator<Item = &'a str>,
+    interface_name: &str,
+    direction: &str,
+) -> Result<Option<String>, Error> {
+    let mut matched: Option<&'a str> = None;
+    for name in items {
+        if let Some(found) = microcrab_agent_wit::match_agent_interface(name, interface_name) {
+            if matched.is_some() {
+                return Err(Error::Wasm(
+                    format!(
+                        "component declares multiple compatible {direction} {interface_name} interfaces"
+                    )
+                    .into(),
+                ));
+            }
+            matched = Some(found);
         }
     }
-
-    fn session(self) -> &'static str {
-        match self {
-            Self::Current => microcrab_agent_wit::SESSION_INTERFACE,
-            Self::Legacy => Self::LEGACY_SESSION,
-        }
-    }
-
-    fn mutation(self) -> &'static str {
-        match self {
-            Self::Current => microcrab_agent_wit::MUTATION_INTERFACE,
-            Self::Legacy => Self::LEGACY_MUTATION,
-        }
-    }
+    Ok(matched.map(str::to_owned))
 }
 
 struct GuestBindings {
-    inline: InlineBindings,
+    inline: Runtime,
     framed: Option<framed::Invoke>,
     lifecycle: Option<lifecycle_hooks::OnEventFunc>,
 }
 
-enum InlineBindings {
-    Current(Runtime),
-    Legacy {
-        describe: TypedFunc<(), (Result<String, String>,)>,
-        init: TypedFunc<(), (InitResult,)>,
-        invoke: TypedFunc<(String, String), (Result<output::LegacyToolOutput, AbiToolFailure>,)>,
-    },
-}
-
-use microcrab::session0_6_0::types::{ToolFailure as AbiToolFailure, ToolOutput as AbiToolOutput};
+use microcrab::session::types::{ToolFailure as AbiToolFailure, ToolOutput as AbiToolOutput};
 
 impl GuestBindings {
     fn new(
         store: &mut Store<RuntimeState>,
         instance: &wasmtime::component::Instance,
-        abi: AgentAbi,
-        framed_invoke: bool,
-        has_lifecycle: bool,
+        framed: Option<&framed::FramedInterfaces>,
+        lifecycle_interface: Option<&str>,
     ) -> wasmtime::Result<Self> {
-        let inline = match abi {
-            AgentAbi::Current => InlineBindings::Current(Runtime::new(&mut *store, instance)?),
-            AgentAbi::Legacy => InlineBindings::Legacy {
-                describe: instance.get_typed_func(&mut *store, "describe")?,
-                init: instance.get_typed_func(&mut *store, "init")?,
-                invoke: instance.get_typed_func(&mut *store, "invoke")?,
-            },
-        };
-        let framed = framed_invoke.then(|| framed::bind(store, instance)).transpose()?;
-        let lifecycle = has_lifecycle
-            .then(|| lifecycle_hooks::bind(store, instance))
+        let inline = Runtime::new(&mut *store, instance)?;
+        let framed = framed
+            .map(|interfaces| framed::bind(store, instance, &interfaces.framed_invoke))
+            .transpose()?;
+        let lifecycle = lifecycle_interface
+            .map(|interface| lifecycle_hooks::bind(store, instance, interface))
             .transpose()?;
         Ok(Self {
             inline,
@@ -244,32 +218,22 @@ impl GuestBindings {
     }
 
     async fn call_describe(&self, accessor: &Accessor<RuntimeState>) -> wasmtime::Result<Result<String, String>> {
-        match &self.inline {
-            InlineBindings::Current(bindings) => bindings.call_describe(accessor).await,
-            InlineBindings::Legacy { describe, .. } => describe.call_concurrent(accessor, ()).await.map(|(result,)| result),
-        }
+        self.inline.call_describe(accessor).await
     }
 
     async fn call_init(&self, accessor: &Accessor<RuntimeState>) -> wasmtime::Result<InitResult> {
-        match &self.inline {
-            InlineBindings::Current(bindings) => bindings.call_init(accessor).await,
-            InlineBindings::Legacy { init, .. } => init.call_concurrent(accessor, ()).await.map(|(result,)| result),
-        }
+        self.inline.call_init(accessor).await
     }
 
     async fn call_invoke(&self, accessor: &Accessor<RuntimeState>, name: String, arguments: String) -> wasmtime::Result<Result<AbiToolOutput, AbiToolFailure>> {
-        match &self.inline {
-            InlineBindings::Current(bindings) => bindings.call_invoke(accessor, name, arguments).await,
-            InlineBindings::Legacy { invoke, .. } => invoke.call_concurrent(accessor, (name, arguments)).await.map(|(result,)| result.map(Into::into)),
-        }
+        self.inline.call_invoke(accessor, name, arguments).await
     }
 }
 
 struct Compiled {
     engine: Engine,
     component: Component,
-    abi: AgentAbi,
-    framed_invoke: bool,
+    framed: Option<framed::FramedInterfaces>,
     limits: WasmLimits,
     host: Option<Arc<dyn Host>>,
     host_info_json: Result<String, String>,
@@ -280,8 +244,8 @@ struct Compiled {
     admission_identity: String,
     owned_tool_names: std::sync::OnceLock<std::collections::BTreeSet<String>>,
     glob_paths_linked: bool,
-    mutation_travel: bool,
-    has_lifecycle: bool,
+    mutation_interface: Option<String>,
+    lifecycle_interface: Option<String>,
     lifecycle_subscriptions:
         std::sync::OnceLock<HashMap<String, Vec<microcrab_agent_types::LifecycleEventKind>>>,
 }
@@ -513,6 +477,7 @@ fn inspect_component(
     let (engine, component) = get_or_compile_component(bytes)
         .map_err(|err| ProbeFailure::simple("compile", "compile_failed", err))?;
     let component_type = component.component_type();
+    let abi_version = microcrab_agent_wit::ABI_VERSION.to_owned();
     match component_type.get_export(&engine, "describe").map(|item| item.ty) {
         Some(ComponentItem::ComponentFunc(func))
             if !func.async_() && func.params().len() == 0 && func.results().len() == 1 => {}
@@ -520,8 +485,11 @@ fn inspect_component(
             return Err(ProbeFailure::simple(
                 "abi",
                 "unsupported_abi",
-                Error::wasm(
-                    "unsupported Agent ABI: required zero-argument describe export (0.11.0)",
+                Error::Wasm(
+                    format!(
+                        "unsupported Agent ABI: required zero-argument describe export ({abi_version})"
+                    )
+                    .into(),
                 ),
             ));
         }
@@ -533,8 +501,11 @@ fn inspect_component(
             return Err(ProbeFailure::simple(
                 "abi",
                 "unsupported_abi",
-                Error::wasm(
-                    "unsupported Agent ABI: required async init export is absent (expected 0.11.0)",
+                Error::Wasm(
+                    format!(
+                        "unsupported Agent ABI: required async init export is absent (expected {abi_version})"
+                    )
+                    .into(),
                 ),
             ));
         }
@@ -546,47 +517,50 @@ fn inspect_component(
             return Err(ProbeFailure::simple(
                 "abi",
                 "unsupported_abi",
-                Error::wasm(
-                    "unsupported Agent ABI: required async invoke export is absent (expected 0.11.0)",
+                Error::Wasm(
+                    format!(
+                        "unsupported Agent ABI: required async invoke export is absent (expected {abi_version})"
+                    )
+                    .into(),
                 ),
             ));
         }
     }
-    let abi = if component_type.imports(&engine).any(|(name, _)| name == AgentAbi::LEGACY_TYPES) {
-        AgentAbi::Legacy
-    } else {
-        AgentAbi::Current
-    };
-    let abi_version = match abi {
-        AgentAbi::Legacy => "0.11.0".to_owned(),
-        AgentAbi::Current => "0.11.1".to_owned(),
-    };
     let declared_imports: Vec<String> = component_type
         .imports(&engine)
         .map(|(name, _)| name.to_owned())
         .collect();
-    let framed_invoke = framed::discover(&component_type, &engine)
+    let framed = framed::discover(&component_type, &engine)
         .map_err(|err| ProbeFailure::detailed("abi", "unsupported_abi", err, &abi_version, &declared_imports, &[]))?;
-    let mutation_travel =
-        mutation_travel::discover(&component_type, &engine, abi.mutation()).map_err(|err| {
+    let mutation_interface =
+        mutation_travel::discover(&component_type, &engine).map_err(|err| {
             ProbeFailure::detailed("abi", "unsupported_abi", err, &abi_version, &declared_imports, &[])
         })?;
-    let has_lifecycle = lifecycle_hooks::discover(&component_type, &engine)
+    let lifecycle_interface = lifecycle_hooks::discover(&component_type, &engine)
         .map_err(|err| ProbeFailure::detailed("abi", "unsupported_abi", err, &abi_version, &declared_imports, &[]))?;
+    let mutation_travel = mutation_interface.is_some();
+    let has_lifecycle = lifecycle_interface.is_some();
     let mut capabilities = Vec::new();
     let mut linked_operations = HashSet::new();
     let mut host_info_linked = false;
     let mut has_process02 = false;
     let mut glob_paths_linked = false;
     for (name, import) in component_type.imports(&engine) {
-        if name == microcrab_agent_wit::TOOL_CONTENT_INTERFACE && framed_invoke {
+        if framed
+            .as_ref()
+            .is_some_and(|interfaces| interfaces.tool_content == name)
+        {
             continue;
         }
         if name == HOST_INFO_INTERFACE {
             host_info_linked = true;
         } else if name.starts_with("microcrab:agent/") {
-            let err = Error::wasm(
-                "unsupported Agent ABI: execution requires 0.11.0; historical Component pins must be migrated explicitly",
+            let err = Error::Wasm(
+                format!(
+                    "unsupported Agent ABI: execution requires {} ({abi_version}); historical Component pins must be migrated explicitly",
+                    microcrab_agent_wit::ESSENTIAL_WORLD,
+                )
+                .into(),
             );
             return Err(ProbeFailure::detailed(
                 "abi",
@@ -599,7 +573,7 @@ fn inspect_component(
         }
         let owner = match name {
             HOST_INFO_INTERFACE | "microcrab:host/types@0.2.0" => None,
-            name if name == abi.types() => None,
+            SESSION_TYPES_INTERFACE => None,
             HOST_PROCESS_INTERFACE => {
                 has_process02 = true;
                 Some("process02")
@@ -612,7 +586,11 @@ fn inspect_component(
             {
                 None
             }
-            name if name == abi.session() && script::valid_import(name, &import.ty, &engine) => None,
+            name if name == microcrab_agent_wit::SESSION_INTERFACE
+                && script::valid_import(name, &import.ty, &engine) =>
+            {
+                None
+            }
             _ => {
                 let err = Error::wasm(
                     "unsupported component import; only current explicitly supported agent/Host/Session interfaces are allowed; WASI is disabled",
@@ -785,13 +763,12 @@ fn inspect_component(
         })?;
     let session_script = component_type
         .imports(&engine)
-        .any(|(name, _)| name == abi.session());
+        .any(|(name, _)| name == microcrab_agent_wit::SESSION_INTERFACE);
     let script_profile = script::ScriptProfile::Standard;
     let compiled = Arc::new(Compiled {
         engine,
         component,
-        abi,
-        framed_invoke,
+        framed,
         limits,
         host: Some(host),
         host_info_json,
@@ -801,8 +778,8 @@ fn inspect_component(
         admission_identity: format!("wasm-instance:{admission_id}"),
         owned_tool_names: std::sync::OnceLock::new(),
         glob_paths_linked,
-        mutation_travel,
-        has_lifecycle,
+        mutation_interface,
+        lifecycle_interface,
         lifecycle_subscriptions: std::sync::OnceLock::new(),
     });
     let catalog = compiled.discover().map_err(|err| {
@@ -841,27 +818,7 @@ fn inspect_component(
                 &reported_capabilities,
             )
         })?;
-    let agents: Vec<AgentInfo> = match abi {
-        AgentAbi::Current => serde_json::from_str(&catalog),
-        AgentAbi::Legacy => {
-            let mut rows: Vec<serde_json::Map<String, Value>> =
-                serde_json::from_str(&catalog).map_err(|err| {
-                    ProbeFailure::detailed(
-                        "validate",
-                        "invalid_catalog",
-                        Error::from(err),
-                        &abi_version,
-                        &declared_imports,
-                        &reported_capabilities,
-                    )
-                })?;
-            rows.iter_mut().for_each(|row| {
-                row.remove("tool_media_output_bytes");
-            });
-            serde_json::to_value(rows).and_then(serde_json::from_value)
-        }
-    }
-    .map_err(|err| {
+    let agents: Vec<AgentInfo> = serde_json::from_str(&catalog).map_err(|err| {
         ProbeFailure::detailed(
             "validate",
             "invalid_catalog",
@@ -1020,8 +977,12 @@ fn validate_agents(agents: &[AgentInfo], has_lifecycle: bool) -> Result<(), Erro
         }
         if !agent.lifecycle_events.is_empty() {
             if !has_lifecycle {
-                return Err(Error::wasm(
-                    "agent declares lifecycle_events but component does not export microcrab:agent/lifecycle@0.11.2",
+                return Err(Error::Wasm(
+                    format!(
+                        "agent declares lifecycle_events but component does not export a compatible {}",
+                        microcrab_agent_wit::LIFECYCLE_INTERFACE,
+                    )
+                    .into(),
                 ));
             }
             let mut seen_events = HashSet::new();
@@ -1750,11 +1711,13 @@ impl Compiled {
             }
         });
         let mut linker = Linker::new(&self.engine);
-        if self.framed_invoke {
-            framed::link(&mut linker).map_err(|error| boundary.failure(error, Phase::Instantiate))?;
+        if let Some(interfaces) = &self.framed {
+            framed::link(&mut linker, &interfaces.tool_content)
+                .map_err(|error| boundary.failure(error, Phase::Instantiate))?;
         }
         if self.session_script {
-            script::link(&mut linker, self.abi.session()).map_err(|error| boundary.failure(error, Phase::Instantiate))?;
+            script::link(&mut linker, microcrab_agent_wit::SESSION_INTERFACE)
+                .map_err(|error| boundary.failure(error, Phase::Instantiate))?;
         }
         if self.host.is_some() {
             linker
@@ -1786,9 +1749,8 @@ impl Compiled {
         let bindings = GuestBindings::new(
             &mut store,
             &component_instance,
-            self.abi,
-            self.framed_invoke,
-            self.has_lifecycle,
+            self.framed.as_ref(),
+            self.lifecycle_interface.as_deref(),
         )
             .map_err(|error| self.execution_failure(boundary, error, Phase::Instantiate))?;
         Ok(Instance {
@@ -2122,7 +2084,7 @@ impl WasmTool {
             return Err(Error::Tool("WASM arguments must be an object".into()));
         }
         let arguments = serde_json::to_string(&arguments)?;
-        let argument_limit = if self.compiled.framed_invoke {
+        let argument_limit = if self.compiled.framed.is_some() {
             self.compiled.limits.memory_bytes
         } else {
             self.compiled.limits.max_input_bytes
@@ -2191,7 +2153,7 @@ impl WasmTool {
         } else {
             None
         };
-        let mutation_scope = if compiled.mutation_travel
+        let mutation_scope = if compiled.mutation_interface.is_some()
             && let Some(owner) = invocation.state.mutation_owner()
             && owner.supports_mutations()
             && let Some(host) = compiled.host.clone()

@@ -7,7 +7,7 @@ const GUEST_WORLD_WIT: &str = "\
 package microcrab:sdk-guest@0.1.0;
 
 world guest {
-  include microcrab:agent/agent@0.11.0;
+  include microcrab:agent/essential@0.12.0;
 }
 ";
 

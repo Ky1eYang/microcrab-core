@@ -7,7 +7,7 @@ mod builtins;
 
 use super::{
     CancelOnDrop, Phase, RuntimeState,
-    microcrab::session0_6_0::session::{ErrorCode, SessionError},
+    microcrab::session::session::{ErrorCode, SessionError},
     references,
 };
 use crate::Error;

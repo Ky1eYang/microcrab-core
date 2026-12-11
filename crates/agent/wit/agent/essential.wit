@@ -1,0 +1,25 @@
+package microcrab:agent@0.12.0;
+
+/// Minimal required world every MicroCrab Agent Component must satisfy.
+@since(version = 0.12.0)
+world essential {
+  @since(version = 0.12.0)
+  import microcrab:host/host-info@0.2.0;
+  @since(version = 0.12.0)
+  import microcrab:session/session@0.6.0;
+  use microcrab:session/types@0.6.0.{tool-output, tool-failure};
+
+  @since(version = 0.12.0)
+  record init-error { code: string, message: string }
+  @since(version = 0.12.0)
+  variant init-result { ready, failed(init-error) }
+
+  /// Setup during initial Session initialization only; Runtime authorizes every effectful import.
+  /// Later epochs, recovery and rebind do not rerun guest init.
+  @since(version = 0.12.0)
+  export init: async func() -> init-result;
+  @since(version = 0.12.0)
+  export describe: func() -> result<string, string>;
+  @since(version = 0.12.0)
+  export invoke: async func(name: string, arguments: string) -> result<tool-output, tool-failure>;
+}

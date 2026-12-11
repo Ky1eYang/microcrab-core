@@ -1,0 +1,74 @@
+package microcrab:auxiliary@0.12.0;
+
+@since(version = 0.12.0)
+interface net-transport {
+  use microcrab:session/types@0.6.0.{output-chunk, tool-failure};
+
+  @since(version = 0.12.0)
+  enum transport-error {
+    unsupported,
+    denied,
+    invalid-request,
+    limit,
+    cancelled,
+    timeout,
+    stale,
+    closed,
+    outcome-unknown,
+    io,
+  }
+
+  @since(version = 0.12.0)
+  record http-response {
+    status: u16,
+    body: string,
+  }
+
+  @since(version = 0.12.0)
+  variant ws-pull-result {
+    message(string),
+    empty,
+    closed,
+  }
+
+  @since(version = 0.12.0)
+  record budget-snapshot {
+    transport-ms: u32,
+    guest-ms: u32,
+  }
+
+  @since(version = 0.12.0)
+  record stream-handles {
+    events: stream<output-chunk>,
+    terminal: future<result<_, tool-failure>>,
+  }
+
+  @since(version = 0.12.0)
+  http-get: async func(url: string, max-bytes: u32) -> result<http-response, transport-error>;
+  @since(version = 0.12.0)
+  ws-open: async func(url: string) -> result<string, transport-error>;
+  @since(version = 0.12.0)
+  ws-status: func(id: string) -> result<_, transport-error>;
+  @since(version = 0.12.0)
+  ws-send: async func(id: string, text: string) -> result<_, transport-error>;
+  @since(version = 0.12.0)
+  ws-pull: async func(id: string, max-bytes: u32, soft-wait-ms: u32) -> result<ws-pull-result, transport-error>;
+  @since(version = 0.12.0)
+  ws-try-pull: func(id: string, max-bytes: u32) -> result<ws-pull-result, transport-error>;
+  @since(version = 0.12.0)
+  ws-wait-ready: async func(id: string) -> result<_, transport-error>;
+  @since(version = 0.12.0)
+  ws-pause-observer: func(id: string, paused: bool);
+  @since(version = 0.12.0)
+  ws-budget: func(id: string) -> result<budget-snapshot, transport-error>;
+  @since(version = 0.12.0)
+  ws-settle: func(id: string) -> result<_, transport-error>;
+  @since(version = 0.12.0)
+  ws-close: async func(id: string) -> result<_, transport-error>;
+  @since(version = 0.12.0)
+  ws-start-stream: async func(id: string) -> result<stream-handles, transport-error>;
+  @since(version = 0.12.0)
+  ws-publish-event: func(id: string, channel: string, content: string) -> result<_, transport-error>;
+  @since(version = 0.12.0)
+  ws-finish-stream: func(id: string, error-code: option<string>, error-message: option<string>) -> result<_, transport-error>;
+}

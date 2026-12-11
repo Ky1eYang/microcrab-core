@@ -1,10 +1,22 @@
-//! Standard agent, host and session Component Model contract constants and deterministic WIT staging.
+//! Standard agent, host, auxiliary and session Component Model contract constants and deterministic WIT staging.
 
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-pub const ABI_VERSION: &str = "0.11.0";
+pub const ABI_VERSION: &str = "0.12.0";
+pub const AUXILIARY_ABI_VERSION: &str = "0.12.0";
+pub const AGENT_PACKAGE: &str = "microcrab:agent";
+pub const AUXILIARY_PACKAGE: &str = "microcrab:auxiliary";
+pub const HOST_PACKAGE: &str = "microcrab:host";
+pub const SESSION_PACKAGE: &str = "microcrab:session";
+
+pub const ESSENTIAL_WORLD_NAME: &str = "essential";
+pub const MUTATION_INTERFACE_NAME: &str = "mutation";
+pub const TOOL_CONTENT_INTERFACE_NAME: &str = "tool-content";
+pub const FRAMED_INVOKE_INTERFACE_NAME: &str = "framed-invoke";
+pub const LIFECYCLE_INTERFACE_NAME: &str = "lifecycle";
+
 pub const HOST_INFO_INTERFACE: &str = "microcrab:host/host-info@0.2.0";
 pub const HOST_PROCESS_INTERFACE: &str = "microcrab:host/process@0.2.0";
 pub const HOST_FS_INTERFACE: &str = "microcrab:host/fs@0.2.0";
@@ -12,38 +24,102 @@ pub const HOST_FS_ASYNC_INTERFACE: &str = "microcrab:host/fs-async@0.2.0";
 pub const HOST_NET_INTERFACE: &str = "microcrab:host/net@0.2.0";
 pub const SESSION_TYPES_INTERFACE: &str = "microcrab:session/types@0.6.0";
 pub const SESSION_INTERFACE: &str = "microcrab:session/session@0.6.0";
-pub const MUTATION_INTERFACE: &str = "microcrab:agent/mutation@0.11.0";
-pub const TOOL_CONTENT_INTERFACE: &str = "microcrab:agent/tool-content@0.11.1";
-pub const FRAMED_INVOKE_INTERFACE: &str = "microcrab:agent/framed-invoke@0.11.1";
-pub const LIFECYCLE_INTERFACE: &str = "microcrab:agent/lifecycle@0.11.2";
+pub const ESSENTIAL_WORLD: &str = "microcrab:agent/essential@0.12.0";
+pub const MUTATION_INTERFACE: &str = "microcrab:agent/mutation@0.12.0";
+pub const TOOL_CONTENT_INTERFACE: &str = "microcrab:agent/tool-content@0.12.0";
+pub const FRAMED_INVOKE_INTERFACE: &str = "microcrab:agent/framed-invoke@0.12.0";
+pub const LIFECYCLE_INTERFACE: &str = "microcrab:agent/lifecycle@0.12.0";
+pub const AUX_FS_LISTER_INTERFACE: &str = "microcrab:auxiliary/fs-lister@0.12.0";
+pub const AUX_MCP_INTERFACE: &str = "microcrab:auxiliary/mcp@0.12.0";
+pub const AUX_NET_TRANSPORT_INTERFACE: &str = "microcrab:auxiliary/net-transport@0.12.0";
+pub const AUX_PROCESS_INTERFACE: &str = "microcrab:auxiliary/process@0.12.0";
 pub const EXECUTE_MODE: &str = "execute";
-pub const WIT_SOURCE: &str = include_str!("../wit/agent.wit");
-pub const FRAMED_WIT_SOURCE: &str = include_str!("../framed/agent.wit");
-pub const LIFECYCLE_WIT_SOURCE: &str = include_str!("../lifecycle/agent.wit");
+
+pub const AGENT_ESSENTIAL_WIT_SOURCE: &str = include_str!("../agent/essential.wit");
+pub const AGENT_FRAMED_WIT_SOURCE: &str = include_str!("../agent/framed.wit");
+pub const AGENT_MUTATION_WIT_SOURCE: &str = include_str!("../agent/mutation.wit");
+pub const AGENT_LIFECYCLE_WIT_SOURCE: &str = include_str!("../agent/lifecycle.wit");
+pub const AUX_FS_LISTER_WIT_SOURCE: &str = include_str!("../auxiliary/fs-lister.wit");
+pub const AUX_MCP_WIT_SOURCE: &str = include_str!("../auxiliary/mcp.wit");
+pub const AUX_NET_TRANSPORT_WIT_SOURCE: &str = include_str!("../auxiliary/net-transport.wit");
+pub const AUX_PROCESS_WIT_SOURCE: &str = include_str!("../auxiliary/process.wit");
 pub const HOST_WIT_SOURCE: &str = include_str!("../host/host.wit");
 pub const SESSION_WIT_SOURCE: &str = include_str!("../session/session.wit");
 
-const STAGED_SUBDIR: &str = "wit-agent-0.11.1";
+const STAGED_SUBDIR: &str = "wit-agent-0.12.0";
+
+/// Parse a strict `major.minor.patch` semantic version string without pre-release suffixes.
+pub fn parse_semver(version: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = version.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+/// Check SemVer compatibility where `candidate` must satisfy `runtime`:
+/// - `0.y.z`: requires exact `0.y` and `candidate.patch <= runtime.patch`.
+/// - `x.y.z` (`x >= 1`): requires exact `x` and `(candidate.minor, candidate.patch) <= (runtime.minor, runtime.patch)`.
+pub fn is_compatible_version(candidate: &str, runtime: &str) -> bool {
+    let (Some(cand), Some(rt)) = (parse_semver(candidate), parse_semver(runtime)) else {
+        return false;
+    };
+    if rt.0 == 0 {
+        cand.0 == 0 && cand.1 == rt.1 && cand.2 <= rt.2
+    } else {
+        cand.0 == rt.0 && (cand.1, cand.2) <= (rt.1, rt.2)
+    }
+}
+
+/// Split `"<package>/<item>@<version>"` and check whether `<item>` matches `expected_interface`
+/// within the SemVer compatibility range of `runtime_version`, returning the full original string.
+pub fn match_package_interface<'a>(
+    full_name: &'a str,
+    package: &str,
+    expected_interface: &str,
+    runtime_version: &str,
+) -> Option<&'a str> {
+    let rest = full_name.strip_prefix(package)?.strip_prefix('/')?;
+    let (iface, version) = rest.split_once('@')?;
+    if iface == expected_interface && is_compatible_version(version, runtime_version) {
+        Some(full_name)
+    } else {
+        None
+    }
+}
+
+/// Match `"microcrab:agent/<expected_interface>@<version>"` dynamically against [`ABI_VERSION`].
+pub fn match_agent_interface<'a>(full_name: &'a str, expected_interface: &str) -> Option<&'a str> {
+    match_package_interface(full_name, AGENT_PACKAGE, expected_interface, ABI_VERSION)
+}
 
 /// Stage an owned world WIT source alongside all canonical MicroCrab WIT dependencies into `out_dir`.
 ///
 /// Writes files only when their content changes so incremental build timestamps remain stable.
 pub fn stage_world(world_wit_source: &str, out_dir: &Path) -> io::Result<PathBuf> {
     let staged = out_dir.join(STAGED_SUBDIR);
-    write_if_changed(&staged.join("world.wit"), world_wit_source.as_bytes())?;
-    write_if_changed(&staged.join("deps/agent/agent.wit"), WIT_SOURCE.as_bytes())?;
-    write_if_changed(
-        &staged.join("deps/agent-framed/agent.wit"),
-        FRAMED_WIT_SOURCE.as_bytes(),
-    )?;
-    write_if_changed(
-        &staged.join("deps/host/host.wit"),
-        HOST_WIT_SOURCE.as_bytes(),
-    )?;
-    write_if_changed(
-        &staged.join("deps/session-api/session.wit"),
-        SESSION_WIT_SOURCE.as_bytes(),
-    )?;
+    let files: &[(&str, &str)] = &[
+        ("world.wit", world_wit_source),
+        ("deps/agent/essential.wit", AGENT_ESSENTIAL_WIT_SOURCE),
+        ("deps/agent/framed.wit", AGENT_FRAMED_WIT_SOURCE),
+        ("deps/agent/mutation.wit", AGENT_MUTATION_WIT_SOURCE),
+        ("deps/agent/lifecycle.wit", AGENT_LIFECYCLE_WIT_SOURCE),
+        ("deps/auxiliary/fs-lister.wit", AUX_FS_LISTER_WIT_SOURCE),
+        ("deps/auxiliary/mcp.wit", AUX_MCP_WIT_SOURCE),
+        (
+            "deps/auxiliary/net-transport.wit",
+            AUX_NET_TRANSPORT_WIT_SOURCE,
+        ),
+        ("deps/auxiliary/process.wit", AUX_PROCESS_WIT_SOURCE),
+        ("deps/host/host.wit", HOST_WIT_SOURCE),
+        ("deps/session/session.wit", SESSION_WIT_SOURCE),
+    ];
+    for (rel, content) in files {
+        write_if_changed(&staged.join(rel), content.as_bytes())?;
+    }
     Ok(staged)
 }
 
@@ -90,19 +166,43 @@ mod tests {
             world_src
         );
         assert_eq!(
-            fs::read_to_string(staged.join("deps/agent/agent.wit")).unwrap(),
-            WIT_SOURCE
+            fs::read_to_string(staged.join("deps/agent/essential.wit")).unwrap(),
+            AGENT_ESSENTIAL_WIT_SOURCE
         );
         assert_eq!(
-            fs::read_to_string(staged.join("deps/agent-framed/agent.wit")).unwrap(),
-            FRAMED_WIT_SOURCE
+            fs::read_to_string(staged.join("deps/agent/framed.wit")).unwrap(),
+            AGENT_FRAMED_WIT_SOURCE
+        );
+        assert_eq!(
+            fs::read_to_string(staged.join("deps/agent/mutation.wit")).unwrap(),
+            AGENT_MUTATION_WIT_SOURCE
+        );
+        assert_eq!(
+            fs::read_to_string(staged.join("deps/agent/lifecycle.wit")).unwrap(),
+            AGENT_LIFECYCLE_WIT_SOURCE
+        );
+        assert_eq!(
+            fs::read_to_string(staged.join("deps/auxiliary/fs-lister.wit")).unwrap(),
+            AUX_FS_LISTER_WIT_SOURCE
+        );
+        assert_eq!(
+            fs::read_to_string(staged.join("deps/auxiliary/mcp.wit")).unwrap(),
+            AUX_MCP_WIT_SOURCE
+        );
+        assert_eq!(
+            fs::read_to_string(staged.join("deps/auxiliary/net-transport.wit")).unwrap(),
+            AUX_NET_TRANSPORT_WIT_SOURCE
+        );
+        assert_eq!(
+            fs::read_to_string(staged.join("deps/auxiliary/process.wit")).unwrap(),
+            AUX_PROCESS_WIT_SOURCE
         );
         assert_eq!(
             fs::read_to_string(staged.join("deps/host/host.wit")).unwrap(),
             HOST_WIT_SOURCE
         );
         assert_eq!(
-            fs::read_to_string(staged.join("deps/session-api/session.wit")).unwrap(),
+            fs::read_to_string(staged.join("deps/session/session.wit")).unwrap(),
             SESSION_WIT_SOURCE
         );
 
@@ -119,5 +219,42 @@ mod tests {
         assert_eq!(world_meta_before, world_meta_after);
 
         let _ = fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    fn semver_compatibility_matches_dynamically_for_pre_and_post_v1() {
+        assert_eq!(parse_semver("0.12.3"), Some((0, 12, 3)));
+        assert_eq!(parse_semver("0.12"), None);
+        assert_eq!(parse_semver("0.12.0-alpha"), None);
+
+        // Pre-1.0: same 0.y and candidate patch <= runtime patch
+        assert!(is_compatible_version("0.12.0", "0.12.0"));
+        assert!(is_compatible_version("0.12.0", "0.12.2"));
+        assert!(is_compatible_version("0.12.2", "0.12.2"));
+        assert!(!is_compatible_version("0.12.3", "0.12.2"));
+        assert!(!is_compatible_version("0.11.0", "0.12.0"));
+        assert!(!is_compatible_version("0.13.0", "0.12.0"));
+
+        // Post-1.0: same major x and (minor, patch) <= runtime
+        assert!(is_compatible_version("1.0.0", "1.2.1"));
+        assert!(is_compatible_version("1.2.0", "1.2.1"));
+        assert!(is_compatible_version("1.2.1", "1.2.1"));
+        assert!(!is_compatible_version("1.2.2", "1.2.1"));
+        assert!(!is_compatible_version("1.3.0", "1.2.1"));
+        assert!(!is_compatible_version("2.0.0", "1.2.1"));
+
+        // Dynamic matching against ABI_VERSION
+        assert_eq!(
+            match_agent_interface(MUTATION_INTERFACE, MUTATION_INTERFACE_NAME),
+            Some(MUTATION_INTERFACE)
+        );
+        assert_eq!(
+            match_agent_interface("microcrab:agent/mutation@0.11.0", MUTATION_INTERFACE_NAME),
+            None
+        );
+        assert_eq!(
+            match_agent_interface("microcrab:agent/lifecycle@0.12.0", MUTATION_INTERFACE_NAME),
+            None
+        );
     }
 }
