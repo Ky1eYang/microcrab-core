@@ -1,0 +1,81 @@
+[package]
+name = "microcrab"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+description = "Embeddable, auditable AI agent runtime with WASM Component Model guests and dual-channel model transports"
+keywords = ["ai", "agent", "wasm", "runtime", "microcrab"]
+categories = ["asynchronous", "wasm"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[features]
+default = ["wasm", "native-host", "storage-file", "creator"]
+wasm = ["microcrab-session/wasm", "dep:sha2"]
+native-host = ["dep:microcrab-host-native"]
+storage-file = ["microcrab-storage/storage-file", "microcrab-creator?/storage-file"]
+storage-sqlite-bundled = [
+    "microcrab-storage/storage-sqlite-bundled",
+    "microcrab-creator?/storage-sqlite-bundled",
+]
+storage-sqlite-system = [
+    "microcrab-storage/storage-sqlite-system",
+    "microcrab-creator?/storage-sqlite-system",
+]
+creator = ["dep:microcrab-creator"]
+tls-rustls = [
+    "microcrab-transport-common/tls-rustls",
+    "microcrab-generate-transport/tls-rustls",
+    "microcrab-decision-transport/tls-rustls",
+]
+tls-native = [
+    "microcrab-transport-common/tls-native",
+    "microcrab-generate-transport/tls-native",
+    "microcrab-decision-transport/tls-native",
+]
+
+[dependencies]
+microcrab-protocol.workspace = true
+microcrab-permission.workspace = true
+microcrab-auditor.workspace = true
+microcrab-transport-common.workspace = true
+microcrab-generate-transport.workspace = true
+microcrab-decision-transport.workspace = true
+microcrab-host-api.workspace = true
+microcrab-agent-types.workspace = true
+microcrab-session.workspace = true
+microcrab-storage.workspace = true
+microcrab-host-native = { workspace = true, optional = true }
+microcrab-creator = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+
+[dev-dependencies]
+async-trait.workspace = true
+serde_json.workspace = true
+tempfile = "3"
+tokio.workspace = true
+tokio-util.workspace = true
+
+[[example]]
+name = "minimal_session"
+required-features = ["native-host", "creator"]
+
+[[example]]
+name = "auditable_session"
+required-features = ["native-host", "creator", "storage-file"]
+
+[[example]]
+name = "wasm_agent"
+required-features = ["wasm", "native-host", "creator"]
+
+[[example]]
+name = "decision_routing"
+required-features = []
+
+[lints]
+workspace = true

@@ -8,8 +8,9 @@ WebAssembly agents.
 
 | Area | Responsibility |
 | --- | --- |
+| [`microcrab`](crates/microcrab) | Thin public facade crate re-exporting the minimal embedder loop, WASM loader, and dual transports |
 | [`session`](crates/session) | Session lifecycle, context, budgets, execution and policy |
-| [`creator`](crates/creator), [`storage`](crates/storage) | Session assembly, persistence and recovery |
+| [`creator`](crates/creator), [`storage`](crates/storage) | Session assembly, persistence (`storage-file`, `storage-sqlite-bundled`, `storage-sqlite-system`) and recovery |
 | [`transport`](crates/transport) | Shared HTTP/TLS (`common`), System 2 streaming (`generate`), and System 1 decision (`decision`) model transports |
 | [`host`](crates/host) | Host interfaces and cross-platform native OS implementation (`microcrab-host-api`, `microcrab-host-native`) |
 | [`agent`](crates/agent) | Shared agent types, WIT contracts and the Universal WASM agent |
@@ -20,18 +21,16 @@ Server applications, the web UI and Python bindings are maintained separately.
 
 ## Use
 
-Add the packages required by your application as Git dependencies:
+Add the `microcrab` facade crate (from `crates.io` once published, or via Git while tracking unreleased commits):
 
 ```toml
 [dependencies]
-microcrab-session = { git = "https://github.com/Ky1eYang/microcrab-core", branch = "main" }
-microcrab-host-native = { git = "https://github.com/Ky1eYang/microcrab-core", branch = "main" }
+microcrab = { version = "0.6.2", features = ["storage-sqlite-bundled", "tls-rustls"] }
+# Or while tracking unreleased commits:
+# microcrab = { git = "https://github.com/Ky1eYang/microcrab-core", branch = "main", features = ["storage-sqlite-bundled", "tls-rustls"] }
 ```
 
-Use the same Git URL and revision for all core packages. Commit your application's
-lockfile; use a fixed `rev` when an explicitly pinned source revision is required.
-Embedding applications configure their Host, model transport, permissions and
-tracing subscriber.
+Select `storage-sqlite-bundled` for zero-system-dependency builds (embedders, Python/Node native extensions) or `storage-sqlite-system` for OS-managed SQLite linkage (`winsqlite3` / system `libsqlite3`). Select `tls-rustls` or `tls-native` depending on your certificate store requirements. Advanced consumers can also depend on individual sub-crates (`microcrab-session`, `microcrab-generate-transport`, `microcrab-decision-transport`, etc.) using the exact same revision or published `0.6.2` series. See [docs/releasing.md](docs/releasing.md) for the topological `crates.io` release order.
 
 ## Development
 
