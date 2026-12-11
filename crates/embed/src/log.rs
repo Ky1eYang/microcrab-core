@@ -4,18 +4,44 @@ use crate::error::EmbedError;
 use crate::types::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc::{self, error::TrySendError};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tracing::field::{Field, Visit};
 use tracing::{Dispatch, Event, Level, Subscriber};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::Registry;
 use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 use tracing_subscriber::registry::LookupSpan;
+
+thread_local! {
+    static IN_LOG_EVENT: Cell<bool> = const { Cell::new(false) };
+}
+
+struct ReentrancyGuard;
+
+impl ReentrancyGuard {
+    fn enter() -> Option<Self> {
+        IN_LOG_EVENT.with(|flag| {
+            if flag.get() {
+                None
+            } else {
+                flag.set(true);
+                Some(Self)
+            }
+        })
+    }
+}
+
+impl Drop for ReentrancyGuard {
+    fn drop(&mut self) {
+        IN_LOG_EVENT.with(|flag| flag.set(false));
+    }
+}
 
 /// Log severity level matching `tracing::Level`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -78,17 +104,27 @@ pub trait EmbedLogSink: Send + Sync + 'static {
     fn on_log(&self, record: EmbedLogRecord) -> BoxFuture<()>;
 }
 
-enum LogCmd {
-    Record(EmbedLogRecord),
+enum LogCtrl {
     Flush(oneshot::Sender<()>),
-    Shutdown(oneshot::Sender<()>),
+    Shutdown,
+}
+
+struct WorkerDoneGuard(watch::Sender<bool>);
+
+impl Drop for WorkerDoneGuard {
+    fn drop(&mut self) {
+        self.0.send_replace(true);
+    }
 }
 
 struct BridgeState {
     filter: EmbedLogFilter,
-    sender: mpsc::Sender<LogCmd>,
+    data_tx: mpsc::Sender<EmbedLogRecord>,
+    ctrl_tx: mpsc::UnboundedSender<LogCtrl>,
+    done_rx: watch::Receiver<bool>,
     dropped_count: AtomicU64,
-    worker_closed: Mutex<bool>,
+    closing: AtomicBool,
+    shutdown_sent: AtomicBool,
 }
 
 /// Asynchronous, bounded-queue bridge from `tracing` events to an [`EmbedLogSink`].
@@ -109,20 +145,47 @@ impl EmbedLogBridge {
                 .map_err(|err| EmbedError::Config(format!("invalid env_filter: {err}")))?;
         }
         let capacity = filter.queue_capacity.max(1);
-        let (tx, mut rx) = mpsc::channel::<LogCmd>(capacity);
+        let (data_tx, mut data_rx) = mpsc::channel::<EmbedLogRecord>(capacity);
+        let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<LogCtrl>();
+        let (done_tx, done_rx) = watch::channel(false);
 
         handle.spawn(async move {
-            while let Some(cmd) = rx.recv().await {
-                match cmd {
-                    LogCmd::Record(record) => {
-                        sink.on_log(record).await;
+            let _done_guard = WorkerDoneGuard(done_tx);
+            let mut data_open = true;
+            let mut ctrl_open = true;
+
+            while data_open || ctrl_open {
+                tokio::select! {
+                    biased;
+                    maybe_rec = data_rx.recv(), if data_open => {
+                        match maybe_rec {
+                            Some(record) => {
+                                sink.on_log(record).await;
+                            }
+                            None => {
+                                data_open = false;
+                            }
+                        }
                     }
-                    LogCmd::Flush(reply) => {
-                        let _ = reply.send(());
-                    }
-                    LogCmd::Shutdown(reply) => {
-                        let _ = reply.send(());
-                        break;
+                    maybe_ctrl = ctrl_rx.recv(), if ctrl_open => {
+                        match maybe_ctrl {
+                            Some(LogCtrl::Flush(reply)) => {
+                                while let Ok(record) = data_rx.try_recv() {
+                                    sink.on_log(record).await;
+                                }
+                                let _ = reply.send(());
+                            }
+                            Some(LogCtrl::Shutdown) => {
+                                data_rx.close();
+                                while let Some(record) = data_rx.recv().await {
+                                    sink.on_log(record).await;
+                                }
+                                break;
+                            }
+                            None => {
+                                ctrl_open = false;
+                            }
+                        }
                     }
                 }
             }
@@ -131,9 +194,12 @@ impl EmbedLogBridge {
         Ok(Self {
             state: Arc::new(BridgeState {
                 filter,
-                sender: tx,
+                data_tx,
+                ctrl_tx,
+                done_rx,
                 dropped_count: AtomicU64::new(0),
-                worker_closed: Mutex::new(false),
+                closing: AtomicBool::new(false),
+                shutdown_sent: AtomicBool::new(false),
             }),
         })
     }
@@ -172,39 +238,45 @@ impl EmbedLogBridge {
 
     /// Flush all log events already queued prior to this call.
     pub async fn flush(&self) -> Result<(), EmbedError> {
-        if *self
-            .state
-            .worker_closed
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-        {
+        let mut done_rx = self.state.done_rx.clone();
+        if *done_rx.borrow() {
             return Ok(());
         }
-        let (tx, rx) = oneshot::channel();
-        if self.state.sender.send(LogCmd::Flush(tx)).await.is_err() {
+        let (tx, mut rx) = oneshot::channel();
+        if self.state.ctrl_tx.send(LogCtrl::Flush(tx)).is_err() {
+            if *done_rx.borrow() {
+                return Ok(());
+            }
             return Err(EmbedError::Runtime("log bridge worker stopped".into()));
         }
-        rx.await
-            .map_err(|_| EmbedError::Runtime("log bridge dropped flush ack".into()))
+        let done_fallback = done_rx.clone();
+        tokio::select! {
+            biased;
+            res = &mut rx => res.map_err(|_| {
+                if *done_fallback.borrow() {
+                    EmbedError::Runtime("log bridge shutdown during flush".into())
+                } else {
+                    EmbedError::Runtime("log bridge dropped flush ack".into())
+                }
+            }),
+            waited = done_rx.wait_for(|done| *done) => match waited {
+                Ok(_) => Ok(()),
+                Err(_) => Err(EmbedError::Runtime("log bridge worker stopped".into())),
+            }
+        }
     }
 
     /// Drain queued events and terminate the log worker cleanly.
     pub async fn shutdown(&self) -> Result<(), EmbedError> {
-        {
-            let mut closed = self
-                .state
-                .worker_closed
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if *closed {
-                return Ok(());
-            }
-            *closed = true;
+        self.state.closing.store(true, Ordering::Release);
+        if !self.state.shutdown_sent.swap(true, Ordering::AcqRel) {
+            let _ = self.state.ctrl_tx.send(LogCtrl::Shutdown);
         }
-        let (tx, rx) = oneshot::channel();
-        if self.state.sender.send(LogCmd::Shutdown(tx)).await.is_ok() {
-            let _ = rx.await;
+        let mut done_rx = self.state.done_rx.clone();
+        if *done_rx.borrow() {
+            return Ok(());
         }
+        let _ = done_rx.wait_for(|done| *done).await;
         Ok(())
     }
 }
@@ -217,6 +289,9 @@ pub struct EmbedLogLayer {
 
 impl EmbedLogLayer {
     fn accepts(&self, level: Level, target: &str) -> bool {
+        if self.state.closing.load(Ordering::Acquire) {
+            return false;
+        }
         let mapped = EmbedLogLevel::from_tracing(level);
         if mapped > self.state.filter.max_level {
             return false;
@@ -245,6 +320,9 @@ where
         if !self.accepts(*metadata.level(), metadata.target()) {
             return;
         }
+        let Some(_reentrancy_guard) = ReentrancyGuard::enter() else {
+            return;
+        };
         let mut visitor = FieldVisitor::default();
         event.record(&mut visitor);
         let message = visitor.message.unwrap_or_default();
@@ -259,7 +337,7 @@ where
             message,
             fields: visitor.fields,
         };
-        match self.state.sender.try_send(LogCmd::Record(record)) {
+        match self.state.data_tx.try_send(record) {
             Ok(()) => {}
             Err(TrySendError::Full(_)) | Err(TrySendError::Closed(_)) => {
                 self.state.dropped_count.fetch_add(1, Ordering::AcqRel);

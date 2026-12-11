@@ -357,7 +357,11 @@ impl EmbedModelClientAdapter {
                 ModelEvent::ReasoningDelta { .. } => {}
             }
             if let Some(tx) = &events {
-                let _ = tx.send(event).await;
+                tokio::select! {
+                    biased;
+                    _ = cancellation.cancelled() => return Err(TransportError::Cancelled),
+                    _ = tx.send(event) => {}
+                }
             }
         }
 

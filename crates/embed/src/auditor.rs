@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc::{self, error::TrySendError};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
 /// Configuration for [`EmbedAuditorBridge`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,10 +77,9 @@ pub trait EmbedAuditor: Send + Sync + 'static {
     }
 }
 
-enum AuditCmd {
-    Record(Box<AuditRecord>),
+enum AuditCtrl {
     Flush(oneshot::Sender<Result<(), AuditorError>>),
-    Close(oneshot::Sender<Result<(), AuditorError>>),
+    Close,
 }
 
 struct ProducerSlot {
@@ -88,15 +87,36 @@ struct ProducerSlot {
     rx: mpsc::UnboundedReceiver<AuditRecord>,
 }
 
+struct WorkerSettlementGuard {
+    sticky_error: Arc<Mutex<Option<AuditorError>>>,
+    settled_tx: watch::Sender<Option<Result<(), AuditorError>>>,
+    completed: bool,
+}
+
+impl Drop for WorkerSettlementGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            latch_error(
+                &self.sticky_error,
+                AuditorError("audit worker terminated unexpectedly".into()),
+            );
+            let res = take_sticky_or_ok(&self.sticky_error);
+            self.settled_tx.send_replace(Some(res));
+        }
+    }
+}
+
 /// Bridges Core's `Auditor` trait to a bounded async [`EmbedAuditor`] worker task.
 pub struct EmbedAuditorBridge {
     inner: Arc<dyn EmbedAuditor>,
     producer: Mutex<ProducerSlot>,
-    sender: mpsc::Sender<AuditCmd>,
+    data_tx: mpsc::Sender<Box<AuditRecord>>,
+    ctrl_tx: mpsc::UnboundedSender<AuditCtrl>,
     sticky_error: Arc<Mutex<Option<AuditorError>>>,
+    settled_rx: watch::Receiver<Option<Result<(), AuditorError>>>,
     dropped_count: AtomicU64,
     closing: AtomicBool,
-    settled: AtomicBool,
+    close_sent: AtomicBool,
 }
 
 impl EmbedAuditorBridge {
@@ -108,38 +128,77 @@ impl EmbedAuditorBridge {
     ) -> Arc<Self> {
         let capacity = config.queue_capacity.max(1);
         let (unbounded_tx, unbounded_rx) = mpsc::unbounded_channel();
-        let (bounded_tx, mut bounded_rx) = mpsc::channel::<AuditCmd>(capacity);
+        let (data_tx, mut data_rx) = mpsc::channel::<Box<AuditRecord>>(capacity);
+        let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<AuditCtrl>();
+        let (settled_tx, settled_rx) = watch::channel(None);
         let sticky_error = Arc::new(Mutex::new(None));
 
         let worker_inner = Arc::clone(&inner);
         let worker_error = Arc::clone(&sticky_error);
         handle.spawn(async move {
-            while let Some(cmd) = bounded_rx.recv().await {
-                match cmd {
-                    AuditCmd::Record(record) => {
-                        if let Err(err) = worker_inner.on_audit(*record).await {
-                            latch_error(&worker_error, err);
+            let mut guard = WorkerSettlementGuard {
+                sticky_error: Arc::clone(&worker_error),
+                settled_tx: settled_tx.clone(),
+                completed: false,
+            };
+
+            let mut data_open = true;
+            let mut ctrl_open = true;
+            while data_open || ctrl_open {
+                tokio::select! {
+                    biased;
+                    maybe_rec = data_rx.recv(), if data_open => {
+                        match maybe_rec {
+                            Some(record) => {
+                                if let Err(err) = worker_inner.on_audit(*record).await {
+                                    latch_error(&worker_error, err);
+                                }
+                            }
+                            None => {
+                                data_open = false;
+                            }
                         }
                     }
-                    AuditCmd::Flush(reply) => {
-                        let flush_res = worker_inner.flush().await;
-                        if let Err(err) = flush_res {
-                            latch_error(&worker_error, err);
+                    maybe_ctrl = ctrl_rx.recv(), if ctrl_open => {
+                        match maybe_ctrl {
+                            Some(AuditCtrl::Flush(reply)) => {
+                                while let Ok(record) = data_rx.try_recv() {
+                                    if let Err(err) = worker_inner.on_audit(*record).await {
+                                        latch_error(&worker_error, err);
+                                    }
+                                }
+                                if let Err(err) = worker_inner.flush().await {
+                                    latch_error(&worker_error, err);
+                                }
+                                let _ = reply.send(take_sticky_or_ok(&worker_error));
+                            }
+                            Some(AuditCtrl::Close) => {
+                                data_rx.close();
+                                while let Some(record) = data_rx.recv().await {
+                                    if let Err(err) = worker_inner.on_audit(*record).await {
+                                        latch_error(&worker_error, err);
+                                    }
+                                }
+                                if let Err(err) = worker_inner.flush().await {
+                                    latch_error(&worker_error, err);
+                                }
+                                settled_tx.send_replace(Some(take_sticky_or_ok(&worker_error)));
+                                guard.completed = true;
+                                return;
+                            }
+                            None => {
+                                ctrl_open = false;
+                            }
                         }
-                        let result = take_sticky_or_ok(&worker_error);
-                        let _ = reply.send(result);
-                    }
-                    AuditCmd::Close(reply) => {
-                        let flush_res = worker_inner.flush().await;
-                        if let Err(err) = flush_res {
-                            latch_error(&worker_error, err);
-                        }
-                        let result = take_sticky_or_ok(&worker_error);
-                        let _ = reply.send(result);
-                        break;
                     }
                 }
             }
+
+            if let Err(err) = worker_inner.flush().await {
+                latch_error(&worker_error, err);
+            }
+            settled_tx.send_replace(Some(take_sticky_or_ok(&worker_error)));
+            guard.completed = true;
         });
 
         Arc::new(Self {
@@ -148,43 +207,19 @@ impl EmbedAuditorBridge {
                 channel: ChannelAuditor::from_sender(unbounded_tx),
                 rx: unbounded_rx,
             }),
-            sender: bounded_tx,
+            data_tx,
+            ctrl_tx,
             sticky_error,
+            settled_rx,
             dropped_count: AtomicU64::new(0),
             closing: AtomicBool::new(false),
-            settled: AtomicBool::new(false),
+            close_sent: AtomicBool::new(false),
         })
     }
 
     /// Number of published audit records dropped because the bounded queue filled or closed.
     pub fn dropped_count(&self) -> u64 {
         self.dropped_count.load(Ordering::Acquire)
-    }
-
-    async fn flush_internal(&self, terminal: bool) -> Result<(), AuditorError> {
-        if let Some(err) = self.current_error()
-            && terminal
-            && self.settled.load(Ordering::Acquire)
-        {
-            return Err(err);
-        }
-
-        let (tx, rx) = oneshot::channel();
-        let cmd = if terminal {
-            AuditCmd::Close(tx)
-        } else {
-            AuditCmd::Flush(tx)
-        };
-        if self.sender.send(cmd).await.is_err() {
-            return Err(self
-                .current_error()
-                .unwrap_or_else(|| AuditorError("audit worker terminated before flush".into())));
-        }
-        rx.await.unwrap_or_else(|_| {
-            Err(self
-                .current_error()
-                .unwrap_or_else(|| AuditorError("audit worker dropped flush reply".into())))
-        })
     }
 
     fn current_error(&self) -> Option<AuditorError> {
@@ -227,7 +262,7 @@ impl Auditor for EmbedAuditorBridge {
         let Some(record) = record else {
             return;
         };
-        match self.sender.try_send(AuditCmd::Record(Box::new(record))) {
+        match self.data_tx.try_send(Box::new(record)) {
             Ok(()) => {}
             Err(TrySendError::Full(_)) => {
                 let dropped = self.dropped_count.fetch_add(1, Ordering::AcqRel) + 1;
@@ -280,17 +315,53 @@ impl Auditor for EmbedAuditorBridge {
     }
 
     fn flush(&self) -> microcrab_auditor::BoxFuture<'_, Result<(), AuditorError>> {
-        Box::pin(async move { self.flush_internal(false).await })
+        Box::pin(async move {
+            let mut settled_rx = self.settled_rx.clone();
+            if let Some(res) = settled_rx.borrow().clone() {
+                return res;
+            }
+            let (tx, mut rx) = oneshot::channel();
+            if self.ctrl_tx.send(AuditCtrl::Flush(tx)).is_err() {
+                if let Some(res) = settled_rx.borrow().clone() {
+                    return res;
+                }
+                return Err(self.current_error().unwrap_or_else(|| {
+                    AuditorError("audit worker terminated before flush".into())
+                }));
+            }
+            let settled_fallback = settled_rx.clone();
+            tokio::select! {
+                biased;
+                res = &mut rx => res.unwrap_or_else(|_| {
+                    settled_fallback.borrow().clone().unwrap_or_else(|| {
+                        Err(self.current_error().unwrap_or_else(|| {
+                            AuditorError("audit worker dropped flush reply".into())
+                        }))
+                    })
+                }),
+                waited = settled_rx.wait_for(|v| v.is_some()) => match waited {
+                    Ok(val) => val.clone().unwrap_or(Ok(())),
+                    Err(_) => Err(self.current_error().unwrap_or_else(|| {
+                        AuditorError("audit worker terminated before flush".into())
+                    })),
+                }
+            }
+        })
     }
 
     fn settle_terminal(&self) -> microcrab_auditor::BoxFuture<'_, Result<(), AuditorError>> {
         Box::pin(async move {
             self.closing.store(true, Ordering::Release);
-            let first = !self.settled.swap(true, Ordering::AcqRel);
-            if first {
-                self.flush_internal(true).await
-            } else {
-                take_sticky_or_ok(&self.sticky_error)
+            if !self.close_sent.swap(true, Ordering::AcqRel) {
+                let _ = self.ctrl_tx.send(AuditCtrl::Close);
+            }
+            let mut settled_rx = self.settled_rx.clone();
+            if let Some(res) = settled_rx.borrow().clone() {
+                return res;
+            }
+            match settled_rx.wait_for(|v| v.is_some()).await {
+                Ok(val) => val.clone().unwrap_or(Ok(())),
+                Err(_) => take_sticky_or_ok(&self.sticky_error),
             }
         })
     }

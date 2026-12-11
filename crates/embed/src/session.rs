@@ -125,7 +125,7 @@ impl EmbedTurn {
             .recv()
             .await
             .map(|res| res.map(EmbedEvent::from).map_err(EmbedError::from));
-        if next.is_none() || matches!(next, Some(Err(_))) {
+        if next.is_none() || matches!(next, Some(Err(_)) | Some(Ok(EmbedEvent::Finished { .. }))) {
             self.guard.clear();
         }
         next
@@ -149,7 +149,7 @@ pub struct EmbedSession {
     initial_mode: Option<String>,
     wasm_agent_digest: Option<String>,
     active_turn: Arc<Mutex<Option<(u64, CancellationToken)>>>,
-    started: AtomicBool,
+    start_gate: tokio::sync::Mutex<bool>,
     closed: AtomicBool,
 }
 
@@ -255,7 +255,7 @@ impl EmbedSession {
             initial_mode: config.initial_mode,
             wasm_agent_digest,
             active_turn: Arc::new(Mutex::new(None)),
-            started: AtomicBool::new(false),
+            start_gate: tokio::sync::Mutex::new(false),
             closed: AtomicBool::new(false),
         };
 
@@ -281,17 +281,18 @@ impl EmbedSession {
 
     /// Start the underlying runtime (and select `initial_mode` if configured).
     pub async fn start(&self) -> Result<(), EmbedError> {
+        let mut started = self.start_gate.lock().await;
         if self.closed.load(Ordering::Acquire) {
             return Err(EmbedError::Closed);
         }
-        if self.started.load(Ordering::Acquire) {
+        if *started {
             return Ok(());
         }
         self.session.start().await?;
         if let Some(mode) = &self.initial_mode {
             self.session.select_mode(mode.clone()).await?;
         }
-        self.started.store(true, Ordering::Release);
+        *started = true;
         Ok(())
     }
 

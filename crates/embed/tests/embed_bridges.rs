@@ -996,3 +996,200 @@ async fn auditor_intervene_rejects_unauthorized_system_rewrite() {
     );
     let _ = session.close().await;
 }
+
+#[tokio::test]
+async fn concurrent_settle_terminal_and_panicking_callbacks_never_deadlock() {
+    struct PanickingAuditor;
+    impl EmbedAuditor for PanickingAuditor {
+        fn on_audit(&self, _record: AuditRecord) -> BoxFuture<Result<(), AuditorError>> {
+            Box::pin(async { panic!("simulated audit sink panic") })
+        }
+    }
+
+    struct PanickingLogSink;
+    impl EmbedLogSink for PanickingLogSink {
+        fn on_log(&self, _record: EmbedLogRecord) -> BoxFuture<()> {
+            Box::pin(async { panic!("simulated log sink panic") })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let engine = engine_with_current_runtime();
+
+    // 1) Panicking audit sink must latch error and settle cleanly instead of hanging flush/close.
+    let model = Arc::new(ScriptedModel::new(vec![vec![
+        ModelEvent::TextDelta { text: "hi".into() },
+        ModelEvent::Finished {
+            usage: Usage::default(),
+        },
+    ]]));
+    let mut cfg = engine.session_config(dir.path().to_path_buf(), EmbedModelSource::Custom(model));
+    cfg.auditor = Some(Arc::new(PanickingAuditor));
+    let session = engine.open_session(cfg).await.unwrap();
+    session.start().await.unwrap();
+    let mut turn = session
+        .submit_text("trigger audit panic".into())
+        .await
+        .unwrap();
+    while let Some(ev) = turn.next().await {
+        ev.unwrap();
+    }
+
+    let (flush_res, close_res) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(session.flush_audit(), session.close())
+    })
+    .await
+    .expect("concurrent flush_audit + close after panicking auditor must not hang");
+    assert!(flush_res.is_err());
+    assert!(close_res.is_err());
+
+    // 2) Panicking log sink must wake flush/shutdown cleanly without deadlock.
+    let log_engine = EmbedEngine::new(EngineConfig {
+        runtime_handle: Some(tokio::runtime::Handle::current()),
+        log_filter: Some(EmbedLogFilter {
+            max_level: EmbedLogLevel::Info,
+            target_prefixes: vec!["microcrab_embed_test::panic".into()],
+            env_filter: None,
+            queue_capacity: 4,
+        }),
+        log_sink: Some(Arc::new(PanickingLogSink)),
+        install_global_logger: false,
+        ..EngineConfig::default()
+    })
+    .unwrap();
+    let bridge = log_engine.log_bridge().unwrap();
+    let dispatch = bridge.dispatch().unwrap();
+    tracing::dispatcher::with_default(&dispatch, || {
+        tracing::info!(target: "microcrab_embed_test::panic", "trigger log panic");
+    });
+
+    let (log_flush, log_shutdown_a, log_shutdown_b) =
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(bridge.flush(), bridge.shutdown(), log_engine.shutdown())
+        })
+        .await
+        .expect("concurrent log flush + shutdown after panicking sink must not hang");
+    let _ = log_flush;
+    log_shutdown_a.unwrap();
+    log_shutdown_b.unwrap();
+}
+
+#[tokio::test]
+async fn blocking_engine_methods_reject_tokio_context_without_panicking() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = EmbedEngine::new(EngineConfig {
+        runtime_handle: Some(tokio::runtime::Handle::current()),
+        ..EngineConfig::default()
+    })
+    .unwrap();
+    let cfg = engine.session_config(
+        dir.path().to_path_buf(),
+        EmbedModelSource::Custom(Arc::new(ScriptedModel::new(vec![]))),
+    );
+    match engine.open_session_blocking(cfg) {
+        Err(EmbedError::Runtime(msg)) => assert!(msg.contains("Tokio runtime"), "got: {msg}"),
+        Err(other) => panic!("expected Runtime guard error, got {other:?}"),
+        Ok(_) => panic!("open_session_blocking should reject Tokio runtime thread"),
+    }
+    match engine.shutdown_blocking() {
+        Err(EmbedError::Runtime(msg)) => assert!(msg.contains("Tokio runtime"), "got: {msg}"),
+        Err(other) => panic!("expected Runtime guard error, got {other:?}"),
+        Ok(()) => panic!("shutdown_blocking should reject Tokio runtime thread"),
+    }
+}
+
+#[tokio::test]
+async fn stream_backpressure_cancellation_never_deadlocks() {
+    struct FloodStreamModel;
+    impl EmbedModelClient for FloodStreamModel {
+        fn stream(
+            &self,
+            _request: EmbedModelRequest,
+            _cancel: CancellationToken,
+        ) -> BoxFuture<Result<BoxStream<Result<ModelEvent, EmbedError>>, EmbedError>> {
+            Box::pin(async move {
+                let s = stream::iter((0..1000).map(|i| {
+                    Ok(ModelEvent::TextDelta {
+                        text: format!("chunk-{i} "),
+                    })
+                }));
+                Ok(Box::pin(s) as BoxStream<Result<ModelEvent, EmbedError>>)
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let engine = engine_with_current_runtime();
+    let cfg = engine.session_config(
+        dir.path().to_path_buf(),
+        EmbedModelSource::Custom(Arc::new(FloodStreamModel)),
+    );
+    let session = engine.open_session(cfg).await.unwrap();
+    session.start().await.unwrap();
+
+    let mut turn = session.submit_text("flood".into()).await.unwrap();
+    // Read one item to ensure streaming started, keep `turn` alive (stopped reading), then cancel.
+    let first = tokio::time::timeout(std::time::Duration::from_secs(5), turn.next())
+        .await
+        .expect("first chunk must arrive promptly");
+    assert!(first.is_some());
+
+    assert!(session.cancel_turn());
+    tokio::time::timeout(std::time::Duration::from_secs(5), async move {
+        while turn.next().await.is_some() {}
+    })
+    .await
+    .expect("cancelled backpressured stream must drain promptly without deadlock");
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), session.close())
+        .await
+        .expect("close must complete promptly")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn concurrent_start_and_finished_turn_slot_release() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = engine_with_current_runtime();
+    let model = Arc::new(ScriptedModel::new(vec![
+        vec![
+            ModelEvent::TextDelta {
+                text: "turn-1".into(),
+            },
+            ModelEvent::Finished {
+                usage: Usage::default(),
+            },
+        ],
+        vec![
+            ModelEvent::TextDelta {
+                text: "turn-2".into(),
+            },
+            ModelEvent::Finished {
+                usage: Usage::default(),
+            },
+        ],
+    ]));
+    let cfg = engine.session_config(dir.path().to_path_buf(), EmbedModelSource::Custom(model));
+    let session = engine.open_session(cfg).await.unwrap();
+
+    let (s1, s2) = tokio::join!(session.start(), session.start());
+    s1.unwrap();
+    s2.unwrap();
+
+    // Keep `_t1` alive past observing EmbedEvent::Finished; `_t1` must already release the slot!
+    let mut t1 = session.submit_text("one".into()).await.unwrap();
+    while let Some(ev) = t1.next().await {
+        if matches!(ev.unwrap(), EmbedEvent::Finished { .. }) {
+            break;
+        }
+    }
+    let mut t2 = session
+        .submit_text("two".into())
+        .await
+        .expect("slot must be cleared immediately when Finished arrives");
+    while let Some(ev) = t2.next().await {
+        ev.unwrap();
+    }
+    drop(t1);
+    session.close().await.unwrap();
+}

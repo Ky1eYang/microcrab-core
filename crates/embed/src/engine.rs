@@ -133,6 +133,11 @@ impl EmbedEngine {
         &self,
         config: EmbedSessionConfig,
     ) -> Result<EmbedSession, EmbedError> {
+        if Handle::try_current().is_ok() {
+            return Err(EmbedError::Runtime(
+                "open_session_blocking cannot be called inside a Tokio runtime thread; use open_session().await".into(),
+            ));
+        }
         let handle = self.handle.clone();
         handle.block_on(EmbedSession::open(config, self.handle.clone()))
     }
@@ -147,6 +152,11 @@ impl EmbedEngine {
 
     /// Drop any runtime owned directly by this engine cleanly from a synchronous context.
     pub fn shutdown_blocking(&self) -> Result<(), EmbedError> {
+        if Handle::try_current().is_ok() {
+            return Err(EmbedError::Runtime(
+                "shutdown_blocking cannot be called inside a Tokio runtime thread; use shutdown().await".into(),
+            ));
+        }
         if let Some(bridge) = &self.log_bridge {
             self.handle.block_on(bridge.shutdown())?;
         }
