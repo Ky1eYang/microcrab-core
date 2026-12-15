@@ -87,6 +87,56 @@ pub struct DelegationRelationship {
 pub struct Session {
     pub(crate) inner: Arc<SessionInner>,
 }
+
+/// A settled source capture consumed once by the destination. Resolve and
+/// installation must not independently read a mutable source Session.
+pub struct PreparedFork {
+    source: Session,
+    recover: Recover,
+}
+
+impl PreparedFork {
+    /// Persist the inherited prefix before admitting any destination Guest work.
+    /// The creator owns the fresh Journal and the exact destination pin.
+    #[cfg(feature = "wasm")]
+    pub fn into_pending_agent_fork(mut self, destination: &str) -> Result<Recover, Error> {
+        if destination.is_empty() || destination == self.source.process_control().session_id()
+            || self.recover.state.agent_component.is_none()
+        {
+            return Err(Error::config("pending Agent fork requires a fresh identity and a pinned Guest"));
+        }
+        Self::reset_ownership(&mut self.recover, SessionKind::Interactive, true);
+        self.recover.validate()?;
+        Ok(self.recover)
+    }
+
+    fn reset_ownership(recover: &mut Recover, kind: SessionKind, pending: bool) {
+        recover.state.agent_init.clear();
+        recover.state.dialogue_turn = None;
+        recover.state.dialogue_turn_live = false;
+        recover.state.active_external_dialogues.clear();
+        recover.state.parent_relationship = None;
+        recover.state.consecutive_agent_wakes = 0;
+        recover.state.last_agent_wake = None;
+        recover.state.communication = Some(crate::state::communication::CommunicationState::fresh(
+            0,
+            crate::state::communication::SessionInteraction::Persistent,
+        ));
+        recover.state.session_kind = Some(kind);
+        recover.state.agent_initialization_pending = pending;
+        recover.state.agent_fork_pending = pending;
+    }
+
+    #[cfg(feature = "wasm")]
+    pub fn resolve_bootstrap(&self) -> Result<crate::runtime::wasm::ResolveBootstrap, Error> {
+        crate::runtime::wasm::ResolveBootstrap::from_recover(&self.recover)
+    }
+
+    pub async fn build(self, builder: SessionBuilder) -> Result<Session, Error> {
+        self.source.install_fork(builder, self.recover).await
+    }
+}
+
 impl Clone for Session {
     fn clone(&self) -> Self {
         Self {
@@ -723,7 +773,7 @@ impl Session {
         &self,
         input: crate::SessionInput,
         operation_id: String,
-        source: microcrab_transport::UserSource,
+        source: microcrab_generate_transport::UserSource,
         activate_if_idle: bool,
     ) -> Result<(), Error> {
         self.queue_submission_with_resolver_and_source(
@@ -759,7 +809,7 @@ impl Session {
         steer: bool,
         activate_if_idle: bool,
         resolver: Option<Arc<dyn crate::InputAdmissionResolver>>,
-        source: Option<microcrab_transport::UserSource>,
+        source: Option<microcrab_generate_transport::UserSource>,
     ) -> Result<(), Error> {
         self.require_interactive()?;
         if activate_if_idle {
@@ -970,6 +1020,16 @@ impl Session {
             .await
     }
     /// Generate a validated title without changing conversation or epoch state.
+    pub fn take_pending_rename(&self) -> bool {
+        self.inner
+            .pending_rename_requested
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+    }
+
+    pub fn latest_user_text_for_rename(&self) -> Option<String> {
+        self.inner.latest_user_text_for_rename()
+    }
+
     pub async fn rename_with_model(
         &self,
         user_input: impl Into<String>,
@@ -1082,7 +1142,23 @@ impl Session {
     /// supply fresh kinds for independently bound Host/source-writer callbacks.
     /// As with restore, call start before use; creators must commit a destination
     /// checkpoint to establish its independent history root before publication.
-    pub async fn fork(&self, mut builder: SessionBuilder) -> Result<Self, Error> {
+    pub async fn fork(&self, builder: SessionBuilder) -> Result<Self, Error> {
+        self.prepare_fork(None).await?.build(builder).await
+    }
+
+    /// Capture the current settled prefix and inherited State without a
+    /// source checkpoint. A creator may supply its selected Journal mode when
+    /// a manual preference has since changed the live mode.
+    pub async fn prepare_fork(&self, selected_mode: Option<&str>) -> Result<PreparedFork, Error> {
+        let mut recover = self.inner.fork_recover().await?;
+        if let Some(mode) = selected_mode {
+            self.validate_mode(mode)?;
+            recover.state.selected_mode = Some(mode.to_owned());
+        }
+        Ok(PreparedFork { source: self.clone(), recover })
+    }
+
+    async fn install_fork(&self, mut builder: SessionBuilder, mut recover: Recover) -> Result<Self, Error> {
         if builder.session_id == self.process_control().session_id()
             || builder.processes_parent.is_some()
             || builder.permission_parent.is_some()
@@ -1092,26 +1168,11 @@ impl Session {
                 "fork requires fresh identity, Journal and independent execution wiring",
             ));
         }
-        let mut recover = self.inner.fork_recover().await?;
-        // A fork is a new Session invocation owner, not a replay of source init.
-        // Retain source exclusions only to validate the inherited frozen catalog.
-        let source_init = recover.state.agent_init.clone();
-        recover.state.agent_init.clear();
-        recover.state.parent_relationship = None;
-        recover.state.communication = Some(crate::state::communication::CommunicationState::fresh(
-            0,
-            crate::state::communication::SessionInteraction::Persistent,
-        ));
-        recover.state.session_kind = Some(builder.kind.unwrap_or(SessionKind::Interactive));
         #[cfg(feature = "wasm")]
-        {
-            recover.state.agent_initialization_pending =
-                !builder.runtime.wasm_lifecycles().is_empty();
-        }
+        let pending = builder.runtime.agent_binding().is_some();
         #[cfg(not(feature = "wasm"))]
-        {
-            recover.state.agent_initialization_pending = false;
-        }
+        let pending = false;
+        PreparedFork::reset_ownership(&mut recover, builder.kind.unwrap_or(SessionKind::Interactive), pending);
         if builder.references.is_empty() {
             builder.references = recover.state.references.iter().cloned().collect();
             if builder.default_writable_reference.is_none() {
@@ -1119,29 +1180,14 @@ impl Session {
                     self.inner.state_handle().default_writable_kind();
             }
         }
-        let session = Self::restore_with_init_exclusions(builder, recover, Some(source_init)).await?;
-        #[cfg(feature = "wasm")]
-        session
-            .inner
-            .state_handle()
-            .wasm_instances()
-            .require_fresh_initialization();
-        Ok(session)
+        Self::restore(builder, recover).await
     }
 
     /// Construct a Session from a recovery value selected by the caller.
     /// This validates and installs runtime state without publishing a Journal head
     /// move. Initialization loads live references and emits SessionRestored when
     /// the Session starts; legacy workspace bytes remain inert.
-    pub async fn restore(builder: SessionBuilder, recover: Recover) -> Result<Self, Error> {
-        Self::restore_with_init_exclusions(builder, recover, None).await
-    }
-
-    async fn restore_with_init_exclusions(
-        mut builder: SessionBuilder,
-        recover: Recover,
-        init_exclusions: Option<Vec<crate::runtime::journal::AgentInitRecord>>,
-    ) -> Result<Self, Error> {
+    pub async fn restore(mut builder: SessionBuilder, recover: Recover) -> Result<Self, Error> {
         if let Some(owner) = &builder.model_admission {
             crate::admission::model::reject_retired(owner.as_ref(), &recover)?;
         }
@@ -1160,10 +1206,7 @@ impl Session {
         }
         tokio::spawn(async move {
             let session = builder.build()?;
-            session
-                .inner
-                .install_initial_with_init_exclusions(recover, init_exclusions.as_deref())
-                .await?;
+            session.inner.install_initial(recover).await?;
             Ok(session)
         })
         .await
@@ -1329,8 +1372,11 @@ impl SessionBuilder {
                 .unwrap_or(self.kind.map_or(self.processes_parent.is_none(), |kind| {
                     kind == SessionKind::Interactive
                 }));
+        let agent = self.agent;
+        #[cfg(feature = "wasm")]
+        let agent = self.runtime.resolve_agent_binding(agent)?;
         if self.kind == Some(SessionKind::OneShot)
-            && (!self.runtime.definitions().is_empty() || self.agent.is_some())
+            && (!self.runtime.definitions().is_empty() || agent.is_some())
         {
             return Err(Error::config(
                 "one-shot functional Sessions cannot install Agent/tool dispatch",
@@ -1402,7 +1448,7 @@ impl SessionBuilder {
                 prompt_provenance: self.prompt_provenance,
                 materialized_system: self.materialized_system,
                 limits: self.limits,
-                agent: self.agent,
+                agent,
                 auditor: self.auditor,
                 journal: self.journal,
                 host: self.host,

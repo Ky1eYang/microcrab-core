@@ -30,7 +30,7 @@ impl Client for Once {
         _: &dyn Auditor,
         _: &dyn VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         Ok(Response {
             provider_metadata: None,
             content: "settled".into(),
@@ -56,8 +56,10 @@ async fn fixture(root: &tempfile::TempDir, command: &str) -> (Session, Arc<Nativ
             .collect(),
         Arc::new(DenyAll),
     )
+    .unwrap()
+    .with_agent_binding(agent.lifecycle())
     .unwrap();
-    let permissions = serde_json::from_value(json!({"initialization":"allow","overrides":[
+    let permissions = serde_json::from_value(json!({"overrides":[
         {"tool":{"kind":"exact","value":shell},"action":"allow"}
     ]}))
     .unwrap();

@@ -858,6 +858,9 @@ impl SqliteJournal {
             let Some(connection) = crate::sqlite::open_read_only_deferred(&path)? else {
                 return Ok(None);
             };
+            if !table_exists_tx(&connection, "journal_heads")? {
+                return Ok(None);
+            }
             let Some(cursor) = read_head(&connection, &session_id)?.cursor else {
                 return Ok(None);
             };
@@ -886,6 +889,10 @@ impl SqliteJournal {
             let Some(connection) = crate::sqlite::open_read_only_deferred(&path)? else {
                 return Ok(None);
             };
+            // A creator directory may precede the first Journal in this database.
+            if !table_exists_tx(&connection, "journal_heads")? {
+                return Ok(None);
+            }
             Ok(read_head(&connection, &session_id)?.cursor)
         }).await.map_err(|_| Error::Protocol("SQLite cursor inspection worker failed".into()))?
     }

@@ -1,0 +1,19 @@
+[
+  {
+    "name": "hello-guest",
+    "modes": [
+      {
+        "name": "default",
+        "description": "Starter greeting agent",
+        "prompt": "Use the `greet` tool when asked to greet someone.",
+        "role": "main_agent"
+      },
+      {
+        "name": "talk",
+        "description": "Conversation with greeting calls denied by default.",
+        "prompt": "Greet the user in conversation.",
+        "role": "both"
+      }
+    ]
+  }
+]

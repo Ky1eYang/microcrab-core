@@ -3,7 +3,7 @@ use microcrab_session::Error;
 use microcrab_storage::display::{
     ArchiveRecord, DisplayGraph, DisplayHeadTransition, DisplaySource, DisplayStore,
 };
-use microcrab_transport::{ModelObservation, ModelRecording, ObservationState};
+use microcrab_generate_transport::{ModelObservation, ModelRecording, ObservationState};
 use serde_json::Value;
 use std::{
     collections::HashMap,

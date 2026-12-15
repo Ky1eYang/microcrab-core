@@ -36,7 +36,7 @@ impl Client for Model {
         _: &dyn Auditor,
         _: &dyn VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         self.requests.lock().unwrap().push(content.clone());
         let first = self.calls.fetch_add(1, Ordering::SeqCst) == 0;
         Ok(Response {
@@ -572,7 +572,7 @@ impl Client for ReadPagesModel {
         _: &dyn Auditor,
         _: &dyn VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         self.requests.lock().unwrap().push(content.clone());
         let round = self.rounds.fetch_add(1, Ordering::SeqCst);
         let calls = if round == 0 {

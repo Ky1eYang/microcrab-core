@@ -71,6 +71,16 @@ impl Auditor for FunctionalAudit {
     ) -> microcrab_auditor::BoxFuture<'_, Result<(), microcrab_auditor::AuditorError>> {
         self.raw.flush()
     }
+    fn observes_lifecycle(&self) -> bool {
+        self.raw.observes_lifecycle()
+    }
+    fn publish_lifecycle(&self, mut span: microcrab_auditor::LifecycleSpan) {
+        if self.raw.observes_lifecycle() {
+            span.subagent_id
+                .get_or_insert_with(|| self.definition.clone());
+            self.raw.publish_lifecycle(span);
+        }
+    }
 }
 
 #[async_trait::async_trait]

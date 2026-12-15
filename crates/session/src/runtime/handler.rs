@@ -51,6 +51,12 @@ impl Auditor for UsageRequestAuditor<'_> {
     fn flush(&self) -> BoxFuture<'_, Result<(), AuditorError>> {
         self.inner.flush()
     }
+    fn observes_lifecycle(&self) -> bool {
+        self.inner.observes_lifecycle()
+    }
+    fn publish_lifecycle(&self, span: microcrab_auditor::LifecycleSpan) {
+        self.inner.publish_lifecycle(span);
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,6 +93,8 @@ pub struct Runtime {
     tools: Arc<std::sync::RwLock<permissions::AppliedCatalog>>,
     #[cfg(feature = "wasm")]
     provisioned_wasm: Vec<Arc<dyn super::tool::Tool>>,
+    #[cfg(feature = "wasm")]
+    agent_binding: Option<super::wasm::AgentLifecycle>,
     controls:
         std::sync::RwLock<Option<std::sync::Weak<dyn super::tool::switch_mode::SessionControl>>>,
     reply_owner: std::sync::OnceLock<std::sync::Weak<dyn DialogueReplyOwner>>,
@@ -133,12 +141,29 @@ impl Runtime {
             ))),
             #[cfg(feature = "wasm")]
             provisioned_wasm,
+            #[cfg(feature = "wasm")]
+            agent_binding: None,
             controls: std::sync::RwLock::new(None),
             reply_owner: std::sync::OnceLock::new(),
             permission: controller,
             delegate: None,
         })
     }
+    /// Bind the loaded Guest independently of the current tool projection.
+    #[cfg(feature = "wasm")]
+    pub fn with_agent_binding(mut self, binding: super::wasm::AgentLifecycle) -> Result<Self, Error> {
+        if self.agent_binding.is_some() {
+            return Err(Error::config("Runtime already has an Agent binding"));
+        }
+        if self.provisioned_wasm.iter().any(|tool| {
+            tool.wasm_lifecycle().is_none_or(|owner| owner.identity() != binding.identity())
+        }) {
+            return Err(Error::config("WASM tool does not belong to the bound Agent instance"));
+        }
+        self.agent_binding = Some(binding);
+        Ok(self)
+    }
+
     /// Admit a direct invocation already reserved in this State's execution owner.
     /// Callers must pass the same original arguments to the registered tool; WASM
     /// validates these against the proof before entering the component.
@@ -261,95 +286,25 @@ impl Runtime {
     /// Admit a direct lifecycle attempt for an exact registered component. The
     /// embedder retains responsibility for acknowledged intent and settlement.
     #[cfg(feature = "wasm")]
-    pub async fn admit_initialization(
+    pub fn admit_initialization(
         &self,
         lifecycle: &super::wasm::AgentLifecycle,
         invocation: &mut ToolContext,
-        issuer: &crate::context::Content,
     ) -> Result<(), crate::policy::PermissionError> {
-        use crate::policy::{InvocationSubject, PermissionError, PermissionRequest};
-        let registry = self.registry();
-        let registered = registry
-            .wasm_lifecycles()
-            .into_iter()
-            .find(|candidate| candidate.identity() == lifecycle.identity())
-            .ok_or_else(|| {
-                PermissionError::InvalidConfiguration(
-                    "initialization component is not registered in this Runtime".into(),
-                )
-            })?;
-        let InvocationSubject::AgentInit {
-            component,
-            generation,
-            attempt,
-        } = &invocation.subject
-        else {
+        use crate::policy::{InvocationSubject, PermissionError};
+        let InvocationSubject::AgentInit { generation, attempt, .. } = &invocation.subject else {
             return Err(PermissionError::InvalidConfiguration(
                 "initialization requires an AgentInit subject".into(),
             ));
         };
-        if component != registered.component()
-            || *attempt == 0
-            || !invocation.tool.is_empty()
-            || *generation
-                != registered
-                    .generation(&invocation.state)
-                    .map_err(|e| PermissionError::InvalidConfiguration(e.to_string()))?
-        {
-            return Err(PermissionError::InvalidConfiguration("initialization component, generation or attempt does not match registered lifecycle".into()));
-        }
-        let id = invocation.execution_id.ok_or_else(|| {
-            PermissionError::InvalidConfiguration(
-                "initialization admission requires a reserved execution identity".into(),
-            )
-        })?;
-        let row = invocation
-            .state
-            .executions()
-            .get(id)
-            .map_err(|e| PermissionError::InvalidConfiguration(e.to_string()))?;
-        if row.session_id != invocation.session_id
-            || row.call_id != invocation.call_id
-            || row.agent != invocation.agent
-            || row.mode != invocation.mode
-            || row.subject != invocation.subject
-            || !row.tool.is_empty()
-            || !row.status.is_pending()
+        if *attempt == 0 || *generation != lifecycle.generation(&invocation.state)
+            .map_err(|error| PermissionError::InvalidConfiguration(error.to_string()))?
         {
             return Err(PermissionError::InvalidConfiguration(
-                "initialization admission execution identity mismatch".into(),
+                "initialization generation or attempt does not match registered lifecycle".into(),
             ));
         }
-        let snapshot = self.permission.snapshot()?;
-        invocation.tool_description = Some(
-            "Initialize the registered WASM agent component within its declared host import scope."
-                .into(),
-        );
-        let request = PermissionRequest {
-            subject: invocation.subject.clone(),
-            session_id: invocation.session_id.clone(),
-            call_id: invocation.call_id.clone(),
-            agent: snapshot.config.agent,
-            mode: snapshot.config.mode,
-            tool: String::new(),
-            revision: snapshot.revision,
-            arguments: serde_json::json!({"component":registered.component(),"imports":registered.import_scope(),"trust":"Approval trusts this component to use its linked Host imports during this initialization attempt."}),
-            confirmation: None,
-        };
-        let proof = self
-            .permission
-            .admit(
-                &request,
-                invocation,
-                issuer,
-                Some(registered.admission_identity().into()),
-            )
-            .await?;
-        if !Arc::ptr_eq(&registry, &self.registry()) {
-            return Err(PermissionError::StalePolicy);
-        }
-        invocation.admission = Some(proof);
-        Ok(())
+        self.admit_lifecycle(lifecycle, invocation)
     }
 
     /// Admit a lifecycle hook invocation for an exact registered WASM component.
@@ -359,23 +314,34 @@ impl Runtime {
         lifecycle: &super::wasm::AgentLifecycle,
         invocation: &mut ToolContext,
     ) -> Result<(), crate::policy::PermissionError> {
-        use crate::policy::{InvocationSubject, PermissionError};
-        let registry = self.registry();
-        let registered = registry
-            .wasm_lifecycles()
-            .into_iter()
-            .find(|candidate| candidate.identity() == lifecycle.identity())
+        use crate::policy::PermissionError;
+        let registered = self
+            .agent_binding()
+            .filter(|candidate| candidate.identity() == lifecycle.identity())
             .ok_or_else(|| {
                 PermissionError::InvalidConfiguration(
                     "lifecycle component is not registered in this Runtime".into(),
                 )
             })?;
-        let InvocationSubject::AgentLifecycle { component, .. } = &invocation.subject else {
+        self.admit_guest_execution(registered.component(), registered.admission_identity(), invocation)
+    }
+
+    #[cfg(feature = "wasm")]
+    pub(super) fn admit_guest_execution(
+        &self,
+        digest: &str,
+        admission_identity: &str,
+        invocation: &mut ToolContext,
+    ) -> Result<(), crate::policy::PermissionError> {
+        use crate::policy::{InvocationSubject, PermissionError};
+        let registry = self.registry();
+        let (InvocationSubject::AgentLifecycle { component, .. }
+            | InvocationSubject::AgentInit { component, .. }) = &invocation.subject else {
             return Err(PermissionError::InvalidConfiguration(
-                "lifecycle admission requires an AgentLifecycle subject".into(),
+                "lifecycle admission requires a registered non-tool subject".into(),
             ));
         };
-        if component != registered.component() || !invocation.tool.is_empty() {
+        if component != digest || !invocation.tool.is_empty() {
             return Err(PermissionError::InvalidConfiguration(
                 "lifecycle component does not match registered lifecycle".into(),
             ));
@@ -404,7 +370,7 @@ impl Runtime {
         }
         let proof = self
             .permission
-            .admit_lifecycle(invocation, registered.admission_identity().into())?;
+            .admit_lifecycle(invocation, admission_identity.into())?;
         if !Arc::ptr_eq(&registry, &self.registry()) {
             return Err(PermissionError::StalePolicy);
         }
@@ -519,80 +485,43 @@ impl Runtime {
         self.delegate.is_some() && self.origin("delegate").is_some()
     }
     #[cfg(feature = "wasm")]
-    pub(crate) fn wasm_lifecycles(&self) -> Vec<super::wasm::AgentLifecycle> {
-        self.registry().wasm_lifecycles()
+    pub(crate) fn agent_binding(&self) -> Option<&super::wasm::AgentLifecycle> {
+        self.agent_binding.as_ref()
+    }
+    /// An embedder can register a strict subset of a Guest's tools. Only a
+    /// complete registration follows newly available environment tools.
+    #[cfg(feature = "wasm")]
+    pub(crate) fn retain_provisioned_tools(&self, tools: &mut Vec<Arc<dyn super::tool::Tool>>) {
+        let Some(binding) = &self.agent_binding else { return };
+        let original = binding.agents().iter().map(|agent| agent.tools.len()).sum::<usize>();
+        if self.provisioned_wasm.len() < original {
+            let names = self.provisioned_wasm.iter().map(|tool| tool.definition().name)
+                .collect::<std::collections::HashSet<_>>();
+            tools.retain(|tool| names.contains(&tool.definition().name));
+        }
     }
     #[cfg(feature = "wasm")]
-    pub(crate) fn provisioned_wasm(&self) -> &[Arc<dyn super::tool::Tool>] {
-        &self.provisioned_wasm
-    }
-    #[cfg(feature = "wasm")]
-    pub(crate) fn has_excluded_wasm_tools(&self, component_identity: &str) -> bool {
-        let registry = self.registry();
-        self.provisioned_wasm.iter().any(|tool| {
-            tool.wasm_lifecycle()
-                .is_some_and(|lifecycle| lifecycle.admission_identity() == component_identity)
-                && registry.origin(&tool.definition().name).is_none()
-        })
-    }
-    #[cfg(feature = "wasm")]
-    pub(crate) fn apply_init_excluded_tools(
+    pub(crate) fn resolve_agent_binding(
         &self,
-        component_identity: &str,
-        excluded: &std::collections::BTreeSet<String>,
-        agent: Option<&crate::AgentInfo>,
-        selected_mode: Option<&str>,
-    ) -> Result<Arc<ToolRegistry>, Error> {
-        let registry = Arc::new(
-            self.registry()
-                .with_wasm_tools_for_component(component_identity, &self.provisioned_wasm)?
-                .excluding_wasm_tools(component_identity, excluded)?,
-        );
-        let provider = registry.provider_defaults()?;
-        let guest = agent
-            .and_then(|agent| {
-                agent
-                    .modes
-                    .iter()
-                    .find(|mode| Some(mode.name.as_str()) == selected_mode)
-            })
-            .map(|mode| mode.permissions.as_slice())
-            .unwrap_or(&[]);
-        let agent_name = agent.map_or("", |agent| agent.name.as_str());
-        let mut published = false;
-        for _ in 0..3 {
-            let policy = self
-                .permission
-                .tool_config_for_mode(
-                    &registry.origins(),
-                    &provider,
-                    guest,
-                    agent_name,
-                    selected_mode.unwrap_or(""),
-                )
-                .map_err(|error| {
-                    Error::config_with_private(error.public_reason(), error.to_string())
-                })?;
-            match self.publish_catalog(registry.clone(), provider.clone(), policy) {
-                Ok(()) => {
-                    published = true;
-                    break;
-                }
-                Err(crate::policy::PermissionError::StalePolicy) => continue,
-                Err(error) => {
-                    return Err(Error::config_with_private(
-                        error.public_reason(),
-                        error.to_string(),
+        selected: Option<crate::AgentInfo>,
+    ) -> Result<Option<crate::AgentInfo>, Error> {
+        if let Some(binding) = &self.agent_binding {
+            match (selected.as_ref(), binding.agents()) {
+                (Some(info), agents) if !agents.contains(info) => {
+                    return Err(Error::config(
+                        "Session Agent metadata differs from the loaded component",
                     ));
                 }
+                (None, [only]) => return Ok(Some(only.clone())),
+                (None, _) => {
+                    return Err(Error::config("Select one Agent from the loaded component"));
+                }
+                _ => {}
             }
+        } else if self.provisioned_wasm.iter().any(|tool| tool.wasm_lifecycle().is_some()) {
+            return Err(Error::config("WASM Agent tools require an explicit Runtime Agent binding"));
         }
-        if !published {
-            return Err(Error::config(
-                "permission policy changed during init tool publication",
-            ));
-        }
-        Ok(registry)
+        Ok(selected)
     }
     pub fn definitions(&self) -> Vec<ToolDefinition> {
         self.registry().definitions()
@@ -835,6 +764,77 @@ impl Runtime {
             let mut content = context.content(output_tokens)?;
             content.turn_id = state.snapshot().turn_id;
             content.round = Some(round as u64);
+            #[cfg(feature = "wasm")]
+            let (
+                round_hook_binding,
+                round_agent_name,
+                round_agent_mode,
+                before_subscribed,
+                after_subscribed,
+            ) = if let Some(binding) = self.agent_binding() {
+                let snap = self.permission.snapshot().map_err(|error| {
+                    Error::config_with_private(error.public_reason(), error.to_string())
+                })?;
+                let agent_name = snap.config.agent;
+                let mode = (!snap.config.mode.is_empty()).then_some(snap.config.mode);
+                let before = binding.subscribes_to_round(
+                    &agent_name,
+                    microcrab_agent_types::RoundEdge::BeforeRound,
+                );
+                let after = binding.subscribes_to_round(
+                    &agent_name,
+                    microcrab_agent_types::RoundEdge::AfterRound,
+                );
+                (Some(binding.clone()), agent_name, mode, before, after)
+            } else {
+                (None, String::new(), None, false, false)
+            };
+            #[cfg(feature = "wasm")]
+            let mut staged_vars = (before_subscribed || after_subscribed).then(|| {
+                Arc::new(std::sync::Mutex::new(
+                    super::round_snapshot::StagedRoundVars::new(state),
+                ))
+            });
+            #[cfg(feature = "wasm")]
+            if before_subscribed
+                && let (Some(binding), Some(staged)) =
+                    (round_hook_binding.as_ref(), staged_vars.as_ref())
+            {
+                match self
+                    .run_before_round(
+                        state,
+                        binding,
+                        &round_agent_name,
+                        round_agent_mode.clone(),
+                        round as u64,
+                        &content,
+                        &limits,
+                        Arc::clone(staged),
+                        auditor,
+                        &cancellation,
+                    )
+                    .await
+                {
+                    Ok(Some(patched)) => content = patched,
+                    Ok(None) => {}
+                    Err(error) => {
+                        recorder
+                            .record(
+                                context,
+                                Some(RoundContinuation {
+                                    next_round: round,
+                                    unattended_rounds: unattended - 1,
+                                    usage: usage.clone(),
+                                    request_prepared: true,
+                                    state_observation_pending: false,
+                                }),
+                            )
+                            .await?;
+                        recorder.set_model_retry_ready(true);
+                        return Err(error);
+                    }
+                }
+            }
             let usage_request = context.capture_usage_request(recorder.request_route(&content)?)?;
             let usage_auditor = UsageRequestAuditor {
                 inner: auditor,
@@ -846,11 +846,43 @@ impl Runtime {
             // Only this model wait and pure response validation certify no admitted batch.
             const MAX_DOOM_RETRIES: u8 = 2;
             let mut doom_retry_count: u8 = 0;
-            let (response, attempt) = loop {
+            #[cfg_attr(not(feature = "wasm"), allow(unused_mut))]
+            let (mut response, attempt) = loop {
+                #[cfg(feature = "wasm")]
+                let staged_view =
+                    super::round_snapshot::StagedVariableView::new(state, staged_vars.as_ref());
+                #[cfg(feature = "wasm")]
+                let attempt_vars: &dyn microcrab_auditor::VariableView = &staged_view;
+                #[cfg(not(feature = "wasm"))]
+                let attempt_vars: &dyn microcrab_auditor::VariableView = state;
+                #[cfg(feature = "wasm")]
+                let attempt_events = if after_subscribed { None } else { events.clone() };
+                #[cfg(not(feature = "wasm"))]
+                let attempt_events = events.clone();
+                let mut attempt_guard = crate::observation::lifecycle::LifecycleSpanGuard::start(
+                    auditor,
+                    microcrab_auditor::LifecycleSpanKind::RoundAttempt,
+                    || {
+                        let snap = state.snapshot();
+                        crate::observation::lifecycle::SpanMeta {
+                            cause: (doom_retry_count > 0).then(|| microcrab_auditor::SpanCause {
+                                kind: microcrab_auditor::SpanCauseKind::Retry,
+                                parent_span_id: None,
+                                detail: Some("resample".into()),
+                            }),
+                            session_id: Some(state.processes().session_id().to_owned()),
+                            epoch: Some(snap.epoch_id),
+                            turn: snap.turn_id,
+                            round: Some(round as u64),
+                            attempt: Some(u32::from(doom_retry_count) + 1),
+                            ..Default::default()
+                        }
+                    },
+                );
                 let candidate: Result<_, Error> = async {
                     let outcome = tokio::select! { biased;
-                        _ = cancellation.cancelled() => Err(microcrab_transport::Error::Cancelled),
-                        result = client.stream_admitted_outcome(&content, &usage_auditor, state, cancellation.clone(), events.clone()) => result,
+                        _ = cancellation.cancelled() => Err(microcrab_generate_transport::Error::Cancelled),
+                        result = client.stream_admitted_outcome(&content, &usage_auditor, attempt_vars, cancellation.clone(), attempt_events) => result,
                     }.map_err(Error::from)?;
                     let response = outcome.response;
                     if cancellation.is_cancelled() {
@@ -860,6 +892,7 @@ impl Runtime {
                     Ok((response, outcome.attempt))
                 }
                 .await;
+                attempt_guard.finish_result(&candidate);
                 match candidate {
                     Ok(outcome) => break outcome,
                     Err(error) => {
@@ -925,8 +958,74 @@ impl Runtime {
                 recorder.set_model_retry_ready(true);
                 return Err(Error::Cancelled);
             }
+            #[cfg(feature = "wasm")]
+            if after_subscribed
+                && let (Some(binding), Some(staged)) =
+                    (round_hook_binding.as_ref(), staged_vars.as_ref())
+            {
+                match self
+                    .run_after_round(
+                        state,
+                        binding,
+                        &round_agent_name,
+                        round_agent_mode,
+                        round as u64,
+                        &response,
+                        &limits,
+                        Arc::clone(staged),
+                        auditor,
+                        &cancellation,
+                    )
+                    .await
+                    .and_then(|patched| {
+                        if let Some(patched) = patched {
+                            context.validate_response_candidate(&patched)?;
+                            Ok(Some(patched))
+                        } else {
+                            Ok(None)
+                        }
+                    }) {
+                    Ok(Some(patched)) => response = patched,
+                    Ok(None) => {}
+                    Err(error) => {
+                        recorder
+                            .record(
+                                context,
+                                Some(RoundContinuation {
+                                    next_round: round,
+                                    unattended_rounds: unattended - 1,
+                                    usage: usage.clone(),
+                                    request_prepared: true,
+                                    state_observation_pending: false,
+                                }),
+                            )
+                            .await?;
+                        recorder.set_model_retry_ready(true);
+                        return Err(error);
+                    }
+                }
+            }
             // Effectful interventions are outside the safe retry region.
             recorder.set_model_retry_ready(false);
+            #[cfg(feature = "wasm")]
+            {
+                let staged_view =
+                    super::round_snapshot::StagedVariableView::new(state, staged_vars.as_ref());
+                crate::observation::hooks::intervene_with_view(
+                    auditor,
+                    state,
+                    &staged_view,
+                    Moment::RoundCompleted,
+                    HookPayload::RoundCompleted {
+                        response: Some(response.clone()),
+                        status: None,
+                        usage: Some(response.usage.clone()),
+                    },
+                    &cancellation,
+                )
+                .await?;
+            }
+            #[cfg(not(feature = "wasm"))]
             crate::observation::hooks::intervene(
                 auditor,
                 state,
@@ -942,8 +1041,43 @@ impl Runtime {
             if cancellation.is_cancelled() {
                 return Err(Error::Cancelled);
             }
+            #[cfg(feature = "wasm")]
+            if let Some(staged) = staged_vars.take() {
+                let changes = staged.lock().unwrap_or_else(|e| e.into_inner()).take_changes();
+                if !changes.is_empty() {
+                    if state.is_attached() {
+                        crate::state::wasm::SessionBinding::from_state(state.clone())
+                            .change_batch(changes, cancellation.clone())
+                            .await?;
+                    } else {
+                        state.apply_change_batch(
+                            changes,
+                            microcrab_protocol::VariableRole::Agent,
+                        )?;
+                    }
+                }
+            }
             let assistant_index = context.admitted_items().1.len();
             context.append_response(&response)?;
+            #[cfg(feature = "wasm")]
+            if after_subscribed && let Some(tx) = &events {
+                if !response.content.is_empty() {
+                    let _ = tx.try_send(ModelEvent::TextDelta {
+                        text: response.content.clone(),
+                    });
+                }
+                for (index, call) in response.tool_calls.iter().enumerate() {
+                    let _ = tx.try_send(ModelEvent::ToolCallDelta {
+                        index: u32::try_from(index).unwrap_or(u32::MAX),
+                        id: Some(call.id.clone()),
+                        name: Some(call.name.clone()),
+                        arguments: call.arguments.to_string(),
+                    });
+                }
+                let _ = tx.try_send(ModelEvent::Finished {
+                    usage: response.usage.clone(),
+                });
+            }
             recorder.set_model_retry_ready(false);
             recorder.observe_context(context)?;
             let (epoch, items) = context.admitted_items();
@@ -1065,6 +1199,248 @@ impl Runtime {
         }
     }
 
+    #[cfg(feature = "wasm")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Before-round hook borrows distinct Context request, agent binding, limits and staged Vars"
+    )]
+    async fn run_before_round(
+        &self,
+        state: &State,
+        binding: &super::wasm::AgentLifecycle,
+        agent_name: &str,
+        mode: Option<String>,
+        round_id: u64,
+        content: &microcrab_generate_transport::Content,
+        limits: &crate::Limits,
+        staged_vars: Arc<std::sync::Mutex<super::round_snapshot::StagedRoundVars>>,
+        auditor: &dyn Auditor,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<microcrab_generate_transport::Content>, Error> {
+        let snapshot_state = state.snapshot();
+        let identity = super::round_snapshot::RoundSnapshotIdentity {
+            session_id: state.processes().session_id().to_owned(),
+            epoch_id: snapshot_state.epoch_id,
+            turn_id: snapshot_state.turn_id.unwrap_or(0),
+            round_id,
+            edge: microcrab_agent_types::RoundEdge::BeforeRound,
+        };
+        let max_bytes = if content.max_bytes > 0 {
+            limits.max_context_bytes.min(content.max_bytes)
+        } else {
+            limits.max_context_bytes
+        };
+        let snapshot_limits =
+            super::round_snapshot::RoundSnapshotLimits::for_context_budget(max_bytes);
+        let handle = super::round_snapshot::RoundSnapshotHandle::from_content(
+            identity,
+            content,
+            snapshot_limits,
+        )?;
+        let _guard = super::round_snapshot::RoundSnapshotGuard::new(handle.clone());
+        self.dispatch_round_edge(
+            state,
+            binding,
+            agent_name,
+            mode,
+            microcrab_agent_types::RoundEdge::BeforeRound,
+            round_id,
+            handle.clone(),
+            staged_vars,
+            auditor,
+            cancellation,
+        )
+        .await?;
+        let metrics = handle.metrics();
+        tracing::debug!(
+            edge = "before-round",
+            round_id,
+            copied_bytes = metrics.copied_bytes,
+            total_patches = metrics.total_patches,
+            revision = metrics.revision,
+            "Completed before-round guest hook"
+        );
+        handle.apply_to_content_if_changed(content)
+    }
+
+    #[cfg(feature = "wasm")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "After-round hook borrows distinct Response, agent binding, limits and staged Vars"
+    )]
+    async fn run_after_round(
+        &self,
+        state: &State,
+        binding: &super::wasm::AgentLifecycle,
+        agent_name: &str,
+        mode: Option<String>,
+        round_id: u64,
+        response: &Response,
+        limits: &crate::Limits,
+        staged_vars: Arc<std::sync::Mutex<super::round_snapshot::StagedRoundVars>>,
+        auditor: &dyn Auditor,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<Response>, Error> {
+        let snapshot_state = state.snapshot();
+        let identity = super::round_snapshot::RoundSnapshotIdentity {
+            session_id: state.processes().session_id().to_owned(),
+            epoch_id: snapshot_state.epoch_id,
+            turn_id: snapshot_state.turn_id.unwrap_or(0),
+            round_id,
+            edge: microcrab_agent_types::RoundEdge::AfterRound,
+        };
+        let snapshot_limits =
+            super::round_snapshot::RoundSnapshotLimits::for_context_budget(limits.max_context_bytes);
+        let handle = super::round_snapshot::RoundSnapshotHandle::from_response(
+            identity,
+            response,
+            snapshot_limits,
+        )?;
+        let _guard = super::round_snapshot::RoundSnapshotGuard::new(handle.clone());
+        self.dispatch_round_edge(
+            state,
+            binding,
+            agent_name,
+            mode,
+            microcrab_agent_types::RoundEdge::AfterRound,
+            round_id,
+            handle.clone(),
+            staged_vars,
+            auditor,
+            cancellation,
+        )
+        .await?;
+        let metrics = handle.metrics();
+        tracing::debug!(
+            edge = "after-round",
+            round_id,
+            copied_bytes = metrics.copied_bytes,
+            total_patches = metrics.total_patches,
+            revision = metrics.revision,
+            "Completed after-round guest hook"
+        );
+        handle.apply_to_response_if_changed(response)
+    }
+
+    #[cfg(feature = "wasm")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Round dispatch reserves execution identity, admits lifecycle scope and joins callback"
+    )]
+    async fn dispatch_round_edge(
+        &self,
+        state: &State,
+        binding: &super::wasm::AgentLifecycle,
+        agent_name: &str,
+        mode: Option<String>,
+        edge: microcrab_agent_types::RoundEdge,
+        round_id: u64,
+        snapshot: super::round_snapshot::RoundSnapshotHandle,
+        staged_vars: Arc<std::sync::Mutex<super::round_snapshot::StagedRoundVars>>,
+        auditor: &dyn Auditor,
+        cancellation: &CancellationToken,
+    ) -> Result<(), Error> {
+        use crate::policy::InvocationSubject;
+        use crate::runtime::execution::{ExecutionSnapshot, FinalOutput};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static ROUND_SEQ: AtomicU64 = AtomicU64::new(1);
+
+        if cancellation.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let snapshot_state = state.snapshot();
+        let session_id = state.processes().session_id().to_owned();
+        let timeout_ms = snapshot_state.limits.lifecycle_timeout_ms;
+        let seq = ROUND_SEQ.fetch_add(1, Ordering::Relaxed);
+        let subject = InvocationSubject::AgentLifecycle {
+            component: binding.component().into(),
+            event: format!("round:{}", edge.as_str()),
+        };
+        let call_id = format!("agent-round:{seq}:{}", binding.component());
+        let mut row = ExecutionSnapshot::new(
+            session_id.clone(),
+            call_id.clone(),
+            String::new(),
+            agent_name.to_owned(),
+            mode.clone(),
+        );
+        row.subject = subject.clone();
+        let executions = state.executions();
+        let execution_id = executions.admit_detached(row, cancellation.clone())?;
+
+        let mut invocation = ToolContext::new(
+            state.clone(),
+            state.processes(),
+            cancellation.child_token(),
+            call_id,
+            String::new(),
+            session_id.clone(),
+            agent_name.to_owned(),
+            mode,
+        );
+        invocation.subject = subject;
+        invocation.execution_id = Some(execution_id);
+
+        if let Err(err) = self.admit_lifecycle(binding, &mut invocation) {
+            let runtime_err = err.into_runtime_error();
+            executions.finish_error(execution_id, &runtime_err).await;
+            return Err(runtime_err);
+        }
+
+        let event = super::wasm::round_hooks::RoundHookEvent {
+            session_id,
+            epoch_id: snapshot_state.epoch_id,
+            turn_id: snapshot_state.turn_id.unwrap_or(0),
+            round_id,
+            edge,
+            revision: 1,
+        };
+        let mut round_hook_guard = crate::observation::lifecycle::LifecycleSpanGuard::start(
+            auditor,
+            microcrab_auditor::LifecycleSpanKind::RoundHook,
+            || crate::observation::lifecycle::SpanMeta {
+                session_id: Some(event.session_id.clone()),
+                epoch: Some(event.epoch_id),
+                turn: (event.turn_id != 0).then_some(event.turn_id),
+                round: Some(round_id),
+                call_id: Some(invocation.call_id.clone()),
+                hook_name: Some(edge.as_str().into()),
+                ..Default::default()
+            },
+        );
+        let dispatch_result = binding
+            .dispatch_round(invocation, event, snapshot, staged_vars, timeout_ms)
+            .await;
+        if matches!(
+            &dispatch_result,
+            Err(Error::Cancelled | Error::ExecutionInterrupted | Error::Closed)
+        ) || cancellation.is_cancelled()
+        {
+            round_hook_guard.request_cancel(Some("cancelled"));
+        }
+        round_hook_guard.finish_result(&dispatch_result);
+        match dispatch_result {
+            Ok(()) => {
+                executions
+                    .complete_detached(
+                        execution_id,
+                        FinalOutput {
+                            content: "Agent round hook settled".into(),
+                            failure: None,
+                            attachments: Vec::new(),
+                        },
+                    )
+                    .await?;
+                Ok(())
+            }
+            Err(err) => {
+                executions.finish_error(execution_id, &err).await;
+                Err(err)
+            }
+        }
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "Execution borrows the real client admission observation port"
@@ -1100,6 +1476,7 @@ impl Runtime {
                     None,
                     super::tool::injection::LiteralMask::default(),
                     0usize,
+                    None::<crate::observation::lifecycle::LifecycleSpanGuard<&dyn Auditor>>,
                 )
             })
             .collect::<std::collections::VecDeque<_>>();
@@ -1109,11 +1486,30 @@ impl Runtime {
             prepared,
             mut literal_mask,
             mut text_conversions,
+            deferred_guard,
         )) = pending.pop_front()
         {
             if cancellation.is_cancelled() {
                 return Err(Error::Cancelled);
             }
+            let mut tool_guard = deferred_guard.unwrap_or_else(|| {
+                crate::observation::lifecycle::LifecycleSpanGuard::start(
+                    auditor,
+                    microcrab_auditor::LifecycleSpanKind::ToolInvocation,
+                    || {
+                        let snap = state.snapshot();
+                        crate::observation::lifecycle::SpanMeta {
+                            session_id: Some(state.processes().session_id().to_owned()),
+                            epoch: Some(snap.epoch_id),
+                            turn: snap.turn_id,
+                            round: snap.round_id,
+                            call_id: Some(normalized.id.clone()),
+                            tool_name: Some(normalized.name.clone()),
+                            ..Default::default()
+                        }
+                    },
+                )
+            });
             // One admission clock survives a deferred pending-work wait. It measures this
             // foreground invocation through its returned result/receipt, not the
             // lifetime of background work represented by that receipt.
@@ -1128,7 +1524,7 @@ impl Runtime {
             });
             let mut expansion_error = None;
             if prepared.is_none() {
-                let injection = crate::observation::hooks::intervene_recorded(
+                let hook_res = crate::observation::hooks::intervene_recorded(
                     auditor,
                     state,
                     Moment::ToolCall,
@@ -1144,7 +1540,14 @@ impl Runtime {
                         ..Default::default()
                     },
                 )
-                .await?;
+                .await;
+                let injection = match hook_res {
+                    Ok(injection) => injection,
+                    Err(error) => {
+                        tool_guard.finish_error(&error);
+                        return Err(error);
+                    }
+                };
                 if let Some(arguments) = injection.tool_arguments {
                     normalized.arguments = arguments;
                 }
@@ -1183,7 +1586,7 @@ impl Runtime {
                     if is_pending_work_wait(&normalized)
                         && pending
                             .iter()
-                            .any(|(_, call, _, _, _)| !is_pending_work_wait(call))
+                            .any(|(_, call, _, _, _, _)| !is_pending_work_wait(call))
                     {
                         pending.push_back((
                             call_index,
@@ -1191,6 +1594,7 @@ impl Runtime {
                             Some(clock),
                             literal_mask,
                             text_conversions,
+                            Some(tool_guard),
                         ));
                         continue;
                     }
@@ -1428,10 +1832,33 @@ impl Runtime {
                                 // for a question or a long tool is not Runtime timeout evidence.
                                 let redirect = call.name == "job"
                                     && super::execution::job::is_redirect(&call.arguments);
+                                let mut join_guard =
+                                    crate::observation::lifecycle::LifecycleSpanGuard::start(
+                                        auditor,
+                                        microcrab_auditor::LifecycleSpanKind::JoinWait,
+                                        || {
+                                            let snap = state.snapshot();
+                                            crate::observation::lifecycle::SpanMeta {
+                                                parent_span_id: tool_guard.span_id(),
+                                                session_id: Some(
+                                                    state.processes().session_id().to_owned(),
+                                                ),
+                                                epoch: Some(snap.epoch_id),
+                                                turn: snap.turn_id,
+                                                round: snap.round_id,
+                                                call_id: Some(call.id.clone()),
+                                                tool_name: Some(call.name.clone()),
+                                                hook_name: Some("tool_wait".into()),
+                                                ..Default::default()
+                                            }
+                                        },
+                                    );
                                 let (result, cleanup_unacknowledged) = loop {
                                     tokio::select! {
                                         biased;
                                         _ = cancellation.cancelled() => {
+                                            tool_guard.request_cancel(Some("cancelled"));
+                                            join_guard.request_cancel(Some("cancelled"));
                                             let cancelled = executions.cancel(execution.id).await;
                                             let (result, cleanup_unacknowledged) = execution.wait_output().await;
                                             if redirect {
@@ -1451,6 +1878,7 @@ impl Runtime {
                                         },
                                     }
                                 };
+                                join_guard.finish_result(&result);
                                 // A Buffered return transfers lifetime to its Session owner.
                                 execution.detach();
                                 worker_cleanup_unacknowledged = cleanup_unacknowledged;
@@ -1539,6 +1967,15 @@ impl Runtime {
                     ..Default::default()
                 },
             );
+            if matches!(terminal_status, Some("cancelled") | Some("interrupted")) {
+                tool_guard.request_cancel(terminal_status);
+                tool_guard.complete(
+                    microcrab_auditor::LifecycleSpanOutcome::Cancelled,
+                    terminal_status,
+                );
+            } else {
+                tool_guard.finish_result(&result);
+            }
             if let Err(fault) = recorder.check_tool_settlement(cleanup_unacknowledged) {
                 return Err(result.err().unwrap_or(fault));
             }

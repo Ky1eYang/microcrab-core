@@ -7,7 +7,7 @@ use microcrab_session::{
     Client, Session,
     runtime::{BuiltinTool, Runtime, ToolRegistration},
 };
-use microcrab_transport::Content;
+use microcrab_generate_transport::Content;
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
@@ -70,10 +70,10 @@ impl Script {
             .find_map(|request| {
                 request.items.iter().rev().find_map(|item| match item {
                     microcrab_session::context::ContentItem::State(
-                        microcrab_transport::StateFrame::StateSnapshot { state },
+                        microcrab_generate_transport::StateFrame::StateSnapshot { state },
                     ) => state.get("permission").cloned(),
                     microcrab_session::context::ContentItem::State(
-                        microcrab_transport::StateFrame::StatePatch { set, .. },
+                        microcrab_generate_transport::StateFrame::StatePatch { set, .. },
                     ) => set.get("permission").cloned(),
                     _ => None,
                 })
@@ -89,7 +89,7 @@ impl Client for Script {
         _: &dyn Auditor,
         _: &dyn VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         self.requests.lock().unwrap().push(content.clone());
         Ok(self
             .responses
@@ -382,7 +382,7 @@ async fn declarative_child_job_permissions_keep_the_live_parent_ceiling() {
             name: "execute".into(), description: "Inspect the owned producer.".into(),
             prompt: "Follow parent assignments without exceeding the parent permission ceiling.".into(),
             role: AgentRole::SubAgent, permissions: vec![],
-        }], tools: vec![], variables: Default::default(), prompt_overrides: None, lifecycle_events: vec![] };
+        }], tools: vec![], variables: Default::default(), prompt_overrides: None, lifecycle_events: vec![], round_hooks: vec![], collaboration_events: vec![] };
         let parent_runtime = Runtime::new(vec![
             ToolRegistration::Builtin(BuiltinTool::Delegate),
             ToolRegistration::Builtin(BuiltinTool::Job),

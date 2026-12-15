@@ -7,7 +7,7 @@ use std::sync::Arc;
 fn actual_coding_omits_legacy_read_image() {
     let artifact = std::fs::read(
         std::env::var_os("MICROCRAB_CODING_WASM")
-            .expect("parent gate supplies the current ABI0.11 Coding Component"),
+            .expect("parent gate supplies the current Coding Component"),
     )
     .unwrap();
     let workspace = tempfile::tempdir().unwrap();
@@ -15,7 +15,7 @@ fn actual_coding_omits_legacy_read_image() {
         microcrab_host_native::NativeHost::new_filesystem(workspace.path(), Default::default())
             .unwrap(),
     );
-    let agent = WasmAgent::load(&artifact, WasmLimits::default(), host).unwrap();
+    let agent = WasmAgent::load_selected(&artifact, WasmLimits::default(), host, "coding", "build").unwrap();
     assert_eq!(agent.modes(), ["plan", "build"]);
     let info = &agent.agents()[0];
     for name in ["read", "write", "edit", "patch", "apply_patch", "glob", "grep"] {

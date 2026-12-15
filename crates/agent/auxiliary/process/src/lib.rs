@@ -7,17 +7,13 @@ pub mod logic;
 
 #[cfg(target_arch = "wasm32")]
 mod component {
-    wit_bindgen::generate!({
-        path: "wit",
-        world: "process",
-        generate_all,
-    });
+    include!(concat!(env!("OUT_DIR"), "/aux-bindings.rs"));
 
     use crate::logic::{
         PostPrefixDecision, ProbeWaitDecision, ShortState, clamp_probe_timeout_ms,
         decide_post_prefix, decide_probe_wait, prefix_cap,
     };
-    use exports::microcrab::process::runner::{
+    use exports::microcrab::auxiliary::process::{
         Guest, JobHandoff, ObserveOptions, ProbeResult, ProcessError, RunOutcome, ShortResult,
         Stage,
     };

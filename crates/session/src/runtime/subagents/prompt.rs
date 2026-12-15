@@ -3,7 +3,7 @@ use super::{ContextMode, Definition};
 use crate::Error;
 use crate::context::{Content, ContentItem};
 use microcrab_protocol::InputPart;
-use microcrab_transport::render_ast;
+use microcrab_generate_transport::render_ast;
 
 impl Definition {
     /// Render caller-supplied Markdown with only explicitly declared variables.

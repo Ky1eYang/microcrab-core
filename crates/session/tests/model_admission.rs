@@ -122,7 +122,7 @@ impl Client for Provider {
         _: &dyn Auditor,
         _: &dyn VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         assert_eq!(self.markers.load(Ordering::SeqCst), 1);
         let (respond, response) = tokio::sync::oneshot::channel();
         self.calls
@@ -136,7 +136,7 @@ impl Client for Provider {
                 usage: Default::default(),
             })
         } else {
-            Err(microcrab_transport::Error::ProviderTimeout)
+            Err(microcrab_generate_transport::Error::ProviderTimeout)
         }
     }
 }

@@ -22,7 +22,7 @@ impl Client for UnusedClient {
         _: &dyn Auditor,
         _: &dyn microcrab_auditor::VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         panic!("persistence transaction test must not request a model");
     }
 }
@@ -114,11 +114,11 @@ impl Client for BlockingClient {
         _: &dyn Auditor,
         _: &dyn microcrab_auditor::VariableView,
         token: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         self.entered.notify_one();
         tokio::select! {
             biased;
-            _ = token.cancelled() => Err(microcrab_transport::Error::Cancelled),
+            _ = token.cancelled() => Err(microcrab_generate_transport::Error::Cancelled),
             permit = self.release.acquire() => {
                 permit.expect("release semaphore remains open").forget();
                 Ok(text_response("independent turn completed"))
@@ -229,10 +229,10 @@ async fn finished_stream_releases_admission_before_the_next_turn() {
 
 struct ScriptedClient {
     responses:
-        std::sync::Mutex<std::collections::VecDeque<Result<Response, microcrab_transport::Error>>>,
+        std::sync::Mutex<std::collections::VecDeque<Result<Response, microcrab_generate_transport::Error>>>,
 }
 impl ScriptedClient {
-    fn new(responses: Vec<Result<Response, microcrab_transport::Error>>) -> Self {
+    fn new(responses: Vec<Result<Response, microcrab_generate_transport::Error>>) -> Self {
         Self {
             responses: std::sync::Mutex::new(responses.into()),
         }
@@ -246,7 +246,7 @@ impl Client for ScriptedClient {
         _: &dyn Auditor,
         _: &dyn microcrab_auditor::VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         self.responses
             .lock()
             .unwrap()
@@ -307,7 +307,7 @@ async fn rejected_submit_preserves_restored_turn_identity_for_another_settled_to
         let original = Session::builder(
             ScriptedClient::new(vec![
                 Ok(request_counter("before-recovery")),
-                Err(microcrab_transport::Error::Protocol(
+                Err(microcrab_generate_transport::Error::Protocol(
                     "stop after first settled tool round".into(),
                 )),
             ]),

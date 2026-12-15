@@ -19,6 +19,8 @@ fn agent(rules: usize, payload: Value) -> AgentInfo {
         variables,
         prompt_overrides: None,
         lifecycle_events: vec![],
+        round_hooks: vec![],
+        collaboration_events: vec![],
     }
 }
 

@@ -19,11 +19,11 @@ use std::sync::{
 use tokio_util::sync::CancellationToken;
 
 struct Script {
-    responses: Mutex<VecDeque<Result<Response, microcrab_transport::Error>>>,
+    responses: Mutex<VecDeque<Result<Response, microcrab_generate_transport::Error>>>,
     seen: Mutex<Vec<Content>>,
 }
 impl Script {
-    fn new(responses: Vec<Result<Response, microcrab_transport::Error>>) -> Self {
+    fn new(responses: Vec<Result<Response, microcrab_generate_transport::Error>>) -> Self {
         Self {
             responses: Mutex::new(responses.into()),
             seen: Mutex::new(vec![]),
@@ -38,7 +38,7 @@ impl Client for Script {
         _: &dyn Auditor,
         _: &dyn microcrab_auditor::VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         self.seen.lock().unwrap().push(content.clone());
         self.responses
             .lock()
@@ -100,7 +100,7 @@ async fn restore_is_unstarted_and_announces_restoration_when_started() {
 
 #[tokio::test]
 async fn execution_capacity_arrives_as_next_model_patch_after_legacy_restore() {
-    use microcrab_transport::{StateFrame, apply_state_patch};
+    use microcrab_generate_transport::{StateFrame, apply_state_patch};
 
     let limits = microcrab_session::Limits {
         max_execution_buffers: 1,
@@ -331,7 +331,7 @@ async fn route_recovery_refreshes_only_live_epoch_and_never_replays_effects() {
     let source = Session::builder(
         Script::new(vec![
             Ok(request_effect()),
-            Err(microcrab_transport::Error::Transport),
+            Err(microcrab_generate_transport::Error::Transport),
         ]),
         effect_runtime(effects.clone(), None),
     )
@@ -418,7 +418,7 @@ async fn restored_round_continuation_does_not_replay_settled_tools_or_user_input
     let original = Session::builder(
         Script::new(vec![
             Ok(request_effect()),
-            Err(microcrab_transport::Error::Protocol(
+            Err(microcrab_generate_transport::Error::Protocol(
                 "injected second-round failure".into(),
             )),
         ]),
@@ -500,7 +500,7 @@ async fn model_failure_retry_after_tools_reuses_request_without_replaying_effect
     let effects = Arc::new(AtomicUsize::new(0));
     let client = Arc::new(Script::new(vec![
         Ok(request_effect()),
-        Err(microcrab_transport::Error::Transport),
+        Err(microcrab_generate_transport::Error::Transport),
         Ok(answer("retried")),
     ]));
     let session = Session::builder_arc(client.clone(), effect_runtime(effects.clone(), None))
@@ -537,7 +537,7 @@ impl Client for IdleTimeoutThenAnswer {
         _: &dyn Auditor,
         _: &dyn microcrab_auditor::VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         self.seen
             .lock()
             .unwrap()
@@ -554,8 +554,8 @@ impl Client for IdleTimeoutThenAnswer {
                 // Timeout belongs to the model client/transport. The historical
                 // turn_timeout_ms no longer terminates an incomplete response.
                 tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-                Err(microcrab_transport::Error::ProviderIdleTimeout(
-                    microcrab_transport::IdleTimeout {
+                Err(microcrab_generate_transport::Error::ProviderIdleTimeout(
+                    microcrab_generate_transport::IdleTimeout {
                         timeout_ms: 25,
                         elapsed_ms: 25,
                         first_token_ms: Some(5),

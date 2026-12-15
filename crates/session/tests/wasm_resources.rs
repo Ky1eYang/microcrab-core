@@ -168,7 +168,7 @@ fn component(resource: Option<Resource>, invoke_probe: &str) -> Vec<u8> {
         catalog_len = catalog.len(),
         outside_path = outside_path(),
     );
-    typed_agent_fixture::component(&text)
+    typed_agent_fixture::resolved_component(&text, typed_agent_fixture::READY_INIT_BODY, &catalog)
 }
 
 fn context() -> ToolContext {
@@ -320,7 +320,7 @@ async fn linked_target_boundary_and_policy_denial_remain_distinct_in_context_and
             _: &dyn Auditor,
             _: &dyn microcrab_session::VariableView,
             _: CancellationToken,
-        ) -> Result<Response, microcrab_transport::Error> {
+        ) -> Result<Response, microcrab_generate_transport::Error> {
             let mut called = self.0.lock().unwrap();
             let first = !*called;
             *called = true;
@@ -381,10 +381,11 @@ async fn linked_target_boundary_and_policy_denial_remain_distinct_in_context_and
                 .collect(),
             Arc::new(AllowTools::new(["read"])),
         )
+        .unwrap()
+        .with_agent_binding(agent.lifecycle())
         .unwrap();
         let audit = Arc::new(Audit::default());
         let permissions = serde_json::from_value(json!({
-            "initialization":"allow",
             "overrides":[{"tool":{"kind":"exact","value":"read"},"action":if outside {"allow"} else {"deny"}}]
         })).unwrap();
         let session = Session::builder(Model(Mutex::new(false)), runtime)

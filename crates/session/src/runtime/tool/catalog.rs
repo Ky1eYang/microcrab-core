@@ -197,73 +197,26 @@ impl ToolRegistry {
         Self::new(registrations)
     }
     #[cfg(feature = "wasm")]
-    pub(crate) fn with_wasm_tools(&self, wasm_tools: &[Arc<dyn Tool>]) -> Result<Self, Error> {
-        let mut registrations = self
-            .entries
-            .values()
-            .filter_map(|entry| match &entry.implementation {
-                Implementation::Wasm(_) => None,
-                implementation => Some(implementation.registration()),
-            })
-            .collect::<Vec<_>>();
-        registrations.extend(wasm_tools.iter().cloned().map(ToolRegistration::Wasm));
+    pub(crate) fn replacing_agent(&self, identity: usize, tools: Vec<Arc<dyn Tool>>) -> Result<Self, Error> {
+        let mut registrations = self.entries.values().filter_map(|entry| match &entry.implementation {
+            Implementation::Wasm(tool) if tool.wasm_lifecycle()
+                .is_some_and(|owner| owner.identity() == identity) => None,
+            implementation => Some(implementation.registration()),
+        }).collect::<Vec<_>>();
+        registrations.extend(tools.into_iter().map(ToolRegistration::Wasm));
         Self::new(registrations)
     }
     #[cfg(feature = "wasm")]
-    pub(crate) fn with_wasm_tools_for_component(
-        &self,
-        component_identity: &str,
-        wasm_tools: &[Arc<dyn Tool>],
-    ) -> Result<Self, Error> {
-        let mut registrations = self
-            .entries
-            .values()
-            .filter_map(|entry| match &entry.implementation {
-                Implementation::Wasm(tool)
-                    if tool
-                        .wasm_lifecycle()
-                        .is_some_and(|lifecycle| lifecycle.admission_identity() == component_identity) =>
-                {
-                    None
-                }
-                implementation => Some(implementation.registration()),
-            })
-            .collect::<Vec<_>>();
-        registrations.extend(
-            wasm_tools
-                .iter()
-                .filter(|tool| {
-                    tool.wasm_lifecycle()
-                        .is_some_and(|lifecycle| lifecycle.admission_identity() == component_identity)
-                })
-                .cloned()
-                .map(ToolRegistration::Wasm),
-        );
-        Self::new(registrations)
-    }
-    #[cfg(feature = "wasm")]
-    pub(crate) fn excluding_wasm_tools(
-        &self,
-        component_identity: &str,
-        excluded: &std::collections::BTreeSet<String>,
-    ) -> Result<Self, Error> {
-        let registrations = self
-            .entries
-            .iter()
-            .filter_map(|(name, entry)| {
-                let remove = !excluded.is_empty()
-                    && excluded.contains(name)
-                    && matches!(
-                        &entry.implementation,
-                        Implementation::Wasm(tool)
-                            if tool
-                                .wasm_lifecycle()
-                                .is_some_and(|lifecycle| lifecycle.admission_identity() == component_identity)
-                    );
-                (!remove).then(|| entry.implementation.registration())
-            })
-            .collect();
-        Self::new(registrations)
+    pub(crate) fn agent_tool_names(&self, identity: usize) -> Vec<String> {
+        let mut names = self.entries.iter().filter_map(|(name, entry)| {
+            match &entry.implementation {
+                Implementation::Wasm(tool) if tool.wasm_lifecycle()
+                    .is_some_and(|owner| owner.identity() == identity) => Some(name.clone()),
+                _ => None,
+            }
+        }).collect::<Vec<_>>();
+        names.sort_unstable();
+        names
     }
     pub(crate) fn validate_model_owner(
         &self,
@@ -400,18 +353,6 @@ impl ToolRegistry {
         self.entries
             .get(name)
             .map(|entry| entry.implementation.origin())
-    }
-    #[cfg(feature = "wasm")]
-    pub(crate) fn wasm_lifecycles(&self) -> Vec<super::super::wasm::AgentLifecycle> {
-        let mut seen = std::collections::HashSet::new();
-        self.entries
-            .values()
-            .filter_map(|entry| match &entry.implementation {
-                Implementation::Wasm(tool) => tool.wasm_lifecycle(),
-                _ => None,
-            })
-            .filter(|lifecycle| seen.insert(lifecycle.identity()))
-            .collect()
     }
     pub(crate) fn tool_names(&self) -> impl ExactSizeIterator<Item = &str> {
         self.entries.keys().map(String::as_str)

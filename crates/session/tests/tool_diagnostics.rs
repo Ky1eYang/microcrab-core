@@ -107,7 +107,7 @@ impl Client for Model {
         _: &dyn Auditor,
         _: &dyn microcrab_session::VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         let mut once = self.once.lock().unwrap();
         let calls = if !*once {
             *once = true;
@@ -161,6 +161,8 @@ async fn current_guest_launch_failure_retains_host_facts_in_context_and_audit() 
             .collect(),
         Arc::new(AllowTools::new([name])),
     )
+    .unwrap()
+    .with_agent_binding(agent.lifecycle())
     .unwrap();
     let session = Session::builder(
         Model {
@@ -170,7 +172,6 @@ async fn current_guest_launch_failure_retains_host_facts_in_context_and_audit() 
         runtime,
     )
     .host(host)
-    .permissions(serde_json::from_value(json!({"initialization":"allow"})).unwrap())
     .agent(agent.agents()[0].clone())
     .auditor(audit.clone())
     .build()

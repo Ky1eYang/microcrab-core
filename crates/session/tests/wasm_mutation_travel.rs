@@ -11,7 +11,7 @@ use microcrab_protocol::{Response, ToolCall, Usage};
 use microcrab_session::{
     Auditor, Client, Recover, Session, TravelOutcome, TravelPlan,
     context::{Content, ContentItem},
-    policy::{Action, PermissionConfig, SessionPermission},
+    policy::{PermissionConfig, SessionPermission},
     runtime::{
         Runtime, ToolRegistration, TurnOutcome,
         journal::{
@@ -138,6 +138,9 @@ impl HostAPI for AuthorityHost {
     fn capabilities(&self) -> &microcrab_host_api::Capabilities {
         self.0.capabilities()
     }
+    fn supports(&self, operation: &str) -> bool {
+        !operation.starts_with("process.") && self.0.supports(operation)
+    }
 }
 
 #[async_trait::async_trait]
@@ -222,7 +225,7 @@ impl Client for ScriptedModel {
         _: &dyn Auditor,
         _: &dyn microcrab_auditor::VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         for item in &content.items {
             if let ContentItem::Tool { content, .. } = item {
                 self.tool_outputs.lock().unwrap().push(content.clone());
@@ -262,8 +265,8 @@ const FS_IMPORT: &str = r#"
       (alias export $fs "atomic-write" (func $atomic_write))
 "#;
 
-fn component_with_travel(wat: &str, init: &str, travel_body: &str) -> String {
-    let mut text = typed_agent_fixture::component_text_with_init(wat, init);
+fn component_with_travel(wat: &str, init: &str, travel_body: &str, catalog: &str) -> String {
+    let mut text = typed_agent_fixture::resolved_text(wat, init, catalog, 0, true);
     let export = format!(
         r#"
       (type $mt_dir (enum "undo" "redo"))
@@ -315,7 +318,7 @@ fn component_with_travel(wat: &str, init: &str, travel_body: &str) -> String {
         (export "request" (type $mt_req))
         (export "failure" (type $mt_fail))
         (export "travel-mutation" (func $travel_mutation)))
-      (export "microcrab:agent/mutation@0.11.0" (instance $mt_inst))
+      (export "microcrab:agent/mutation@0.13.0" (instance $mt_inst))
     )"#
     );
     text.pop();
@@ -497,7 +500,7 @@ fn mutation_component_wat() -> String {
         "(local $result i32)",
         "(local $result i32) i32.const 0 i32.const 0 i32.const 0 i32.const 0 i32.const 0 i32.const 0 call $invoke drop",
     );
-    component_with_travel(&wat_base, &init_body, "travel_ok")
+    component_with_travel(&wat_base, &init_body, "travel_ok", &catalog)
 }
 
 async fn run_mode(
@@ -530,9 +533,10 @@ async fn run_mode(
             .collect(),
         permission.clone(),
     )
+    .unwrap()
+    .with_agent_binding(agent.lifecycle())
     .unwrap();
     let perms = PermissionConfig {
-        initialization: Action::Allow,
         overrides: permission.initial_overrides(),
         ..Default::default()
     };
@@ -732,7 +736,7 @@ impl Client for MultiTurnToolModel {
         _: &dyn Auditor,
         _: &dyn microcrab_auditor::VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         for item in &content.items {
             if let ContentItem::Tool { content, .. } = item {
                 self.outputs.lock().unwrap().push(content.clone());
@@ -1042,7 +1046,7 @@ fn travel_test_component_bytes() -> Vec<u8> {
         "(local $result i32)",
         "(local $result i32) i32.const 0 i32.const 0 i32.const 0 i32.const 0 i32.const 0 i32.const 0 call $invoke drop",
     );
-    wat::parse_str(component_with_travel(&wat_base, &init_body, "travel_exec")).unwrap()
+    wat::parse_str(component_with_travel(&wat_base, &init_body, "travel_exec", &catalog)).unwrap()
 }
 
 fn hex_head(tag: &str) -> String {
@@ -1068,9 +1072,10 @@ fn setup_travel_session(
             .collect(),
         permission.clone(),
     )
+    .unwrap()
+    .with_agent_binding(agent.lifecycle())
     .unwrap();
     let perms = PermissionConfig {
-        initialization: Action::Allow,
         overrides: permission.initial_overrides(),
         ..Default::default()
     };
@@ -1082,6 +1087,17 @@ fn setup_travel_session(
         .permissions(perms)
         .build()
         .unwrap()
+}
+
+fn initial_published_checkpoint(
+    checkpoints: &[(Recover, Vec<AgentMutationRecord>)],
+) -> Recover {
+    checkpoints
+        .iter()
+        .find(|(rec, _)| rec.state.agent_startup() == microcrab_session::state::AgentStartup::Published)
+        .expect("initial Published checkpoint")
+        .0
+        .clone()
 }
 
 #[tokio::test]
@@ -1141,7 +1157,7 @@ async fn joint_travel_undo_redo_and_cold_recovery_on_session() {
     }
     let m1 = muts[step1_idx.unwrap()].clone();
     let m2 = muts[step2_idx.unwrap()].clone();
-    let r_init = checkpoints[0].0.clone();
+    let r_init = initial_published_checkpoint(&checkpoints);
     let r_turn2 = turn2_recover.unwrap();
     assert_eq!(r_turn2.state.agent_seed(), ledger.seed.as_deref());
 
@@ -1198,6 +1214,8 @@ async fn joint_travel_undo_redo_and_cold_recovery_on_session() {
             .collect(),
         permission2.clone(),
     )
+    .unwrap()
+    .with_agent_binding(agent2.lifecycle())
     .unwrap();
     let builder2 = Session::builder_arc(model, runtime2)
         .session_id("sess-joint-travel")
@@ -1205,7 +1223,6 @@ async fn joint_travel_undo_redo_and_cold_recovery_on_session() {
         .host(host2)
         .agent(agent2.agents()[0].clone())
         .permissions(PermissionConfig {
-            initialization: Action::Allow,
             overrides: permission2.initial_overrides(),
             ..Default::default()
         });
@@ -1255,7 +1272,7 @@ async fn joint_travel_rejects_pre_effect_and_compensates_mid_travel_failure() {
     assert_eq!(std::fs::read_to_string(dir.path().join("note.txt")).unwrap(), "world");
 
     let checkpoints = journal.checkpoints.lock().unwrap().clone();
-    let r_init = checkpoints[0].0.clone();
+    let r_init = initial_published_checkpoint(&checkpoints);
     let muts: Vec<AgentMutationRecord> = checkpoints
         .iter()
         .flat_map(|(_, b)| b.iter().cloned())
@@ -1348,7 +1365,7 @@ async fn joint_travel_failed_unverified_fences_history_until_successor_branch_se
     assert_eq!(std::fs::read_to_string(dir.path().join("note.txt")).unwrap(), "world");
 
     let checkpoints = journal.checkpoints.lock().unwrap().clone();
-    let r_init = checkpoints[0].0.clone();
+    let r_init = initial_published_checkpoint(&checkpoints);
     let muts: Vec<AgentMutationRecord> = checkpoints
         .iter()
         .flat_map(|(_, b)| b.iter().cloned())
@@ -1422,9 +1439,8 @@ async fn joint_travel_failed_unverified_fences_history_until_successor_branch_se
 
 #[tokio::test]
 async fn real_coding_wasm_round_trips_write_edit_patch_apply_patch_and_rejections() {
-    let Some(wasm_path) = std::env::var_os("MICROCRAB_CODING_WASM") else {
-        return;
-    };
+    let wasm_path = std::env::var_os("MICROCRAB_CODING_WASM")
+        .expect("set MICROCRAB_CODING_WASM to the current Coding component for mutation travel");
     let bytes = std::fs::read(&wasm_path).expect("read MICROCRAB_CODING_WASM");
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("big.bin"), vec![b'x'; 1_048_577]).unwrap();
@@ -1443,7 +1459,7 @@ async fn real_coding_wasm_round_trips_write_edit_patch_apply_patch_and_rejection
             _: &dyn Auditor,
             _: &dyn microcrab_auditor::VariableView,
             _: CancellationToken,
-        ) -> Result<Response, microcrab_transport::Error> {
+        ) -> Result<Response, microcrab_generate_transport::Error> {
             let mut latest_hash = None;
             let mut recorded_outputs = Vec::new();
             for item in &content.items {
@@ -1566,7 +1582,7 @@ async fn real_coding_wasm_round_trips_write_edit_patch_apply_patch_and_rejection
 
     let local = Arc::new(NativeHost::new(dir.path(), Default::default()).unwrap());
     let host: Arc<dyn Host> = Arc::new(AuthorityHost(local));
-    let agent = WasmAgent::load(&bytes, WasmLimits::default(), host.clone()).unwrap();
+    let agent = WasmAgent::load_selected(&bytes, WasmLimits::default(), host.clone(), "coding", "build").unwrap();
     let model = Arc::new(CodingScriptedModel {
         step: Mutex::new("init".into()),
         phase: AtomicUsize::new(0),
@@ -1584,9 +1600,10 @@ async fn real_coding_wasm_round_trips_write_edit_patch_apply_patch_and_rejection
             .collect(),
         permission.clone(),
     )
+    .unwrap()
+    .with_agent_binding(agent.lifecycle())
     .unwrap();
     let perms = PermissionConfig {
-        initialization: Action::Allow,
         overrides: permission.initial_overrides(),
         ..Default::default()
     };
@@ -1636,7 +1653,7 @@ async fn real_coding_wasm_round_trips_write_edit_patch_apply_patch_and_rejection
         "rejected >1 MiB overwrite must produce zero mutation records"
     );
 
-    let r_init = checkpoints[0].0.clone();
+    let r_init = initial_published_checkpoint(&checkpoints);
     let muts: Vec<AgentMutationRecord> = checkpoints
         .iter()
         .flat_map(|(_, b)| b.iter().cloned())

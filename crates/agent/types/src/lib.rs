@@ -2,6 +2,9 @@
 //! Values remain JSON values throughout injection and template extraction.
 #![forbid(unsafe_code)]
 
+pub mod catalog;
+pub mod resolution;
+
 use microcrab_protocol::ToolDefinition;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
@@ -53,6 +56,8 @@ pub enum LifecycleEventKind {
     BeforeSessionClose,
     OnTurnEnded,
     OnModeChanged,
+    BeforeTurnComplete,
+    OnTurnStarted,
 }
 
 impl LifecycleEventKind {
@@ -64,6 +69,46 @@ impl LifecycleEventKind {
             Self::BeforeSessionClose => "before-session-close",
             Self::OnTurnEnded => "on-turn-ended",
             Self::OnModeChanged => "on-mode-changed",
+            Self::BeforeTurnComplete => "before-turn-complete",
+            Self::OnTurnStarted => "on-turn-started",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RoundEdge {
+    BeforeRound,
+    AfterRound,
+}
+
+impl RoundEdge {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::BeforeRound => "before-round",
+            Self::AfterRound => "after-round",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CollaborationEventKind {
+    ChildCreated,
+    ChildTurnSettled,
+    ChildClosed,
+    PeerEdgeChanged,
+    MessageReceived,
+}
+
+impl CollaborationEventKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ChildCreated => "child-created",
+            Self::ChildTurnSettled => "child-turn-settled",
+            Self::ChildClosed => "child-closed",
+            Self::PeerEdgeChanged => "peer-edge-changed",
+            Self::MessageReceived => "message-received",
         }
     }
 }
@@ -84,6 +129,7 @@ pub enum EpochReason {
     Rollback,
     EnvironmentRefresh,
     ProtocolChange,
+    Initial,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -97,6 +143,10 @@ pub struct AgentInfo {
     pub prompt_overrides: Option<AgentPromptOverrides>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lifecycle_events: Vec<LifecycleEventKind>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub round_hooks: Vec<RoundEdge>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub collaboration_events: Vec<CollaborationEventKind>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,6 +169,16 @@ pub enum AgentRole {
     MainAgent,
     SubAgent,
     Both,
+}
+
+impl AgentRole {
+    pub fn allows_main(self) -> bool {
+        matches!(self, Self::MainAgent | Self::Both)
+    }
+
+    pub fn allows_delegation(self) -> bool {
+        matches!(self, Self::SubAgent | Self::Both)
+    }
 }
 
 /// Independent agent-owned variables; deserialization rejects non-object JSON.
@@ -306,5 +366,64 @@ mod mode_metadata_tests {
             ]
         );
         assert_eq!(serde_json::to_value(&parsed_hooked).unwrap(), with_events);
+    }
+
+    #[test]
+    fn round_hooks_round_trip_and_skip_when_empty() {
+        let bare = serde_json::json!({
+            "name": "bare",
+            "modes": [],
+            "tools": [],
+            "variables": {}
+        });
+        let parsed_bare: AgentInfo = serde_json::from_value(bare.clone()).unwrap();
+        assert!(parsed_bare.round_hooks.is_empty());
+        assert_eq!(serde_json::to_value(&parsed_bare).unwrap(), bare);
+
+        let with_rounds = serde_json::json!({
+            "name": "round-hooked",
+            "modes": [],
+            "tools": [],
+            "variables": {},
+            "round_hooks": ["before-round", "after-round"]
+        });
+        let parsed: AgentInfo = serde_json::from_value(with_rounds.clone()).unwrap();
+        assert_eq!(
+            parsed.round_hooks,
+            vec![RoundEdge::BeforeRound, RoundEdge::AfterRound]
+        );
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), with_rounds);
+    }
+
+    #[test]
+    fn collaboration_events_round_trip_and_skip_when_empty() {
+        let bare = serde_json::json!({
+            "name": "bare",
+            "modes": [],
+            "tools": [],
+            "variables": {}
+        });
+        let parsed_bare: AgentInfo = serde_json::from_value(bare.clone()).unwrap();
+        assert!(parsed_bare.collaboration_events.is_empty());
+        assert_eq!(serde_json::to_value(&parsed_bare).unwrap(), bare);
+
+        let with_collab = serde_json::json!({
+            "name": "orch",
+            "modes": [],
+            "tools": [],
+            "variables": {},
+            "collaboration_events": ["child-created", "child-turn-settled", "peer-edge-changed", "message-received"]
+        });
+        let parsed: AgentInfo = serde_json::from_value(with_collab.clone()).unwrap();
+        assert_eq!(
+            parsed.collaboration_events,
+            vec![
+                CollaborationEventKind::ChildCreated,
+                CollaborationEventKind::ChildTurnSettled,
+                CollaborationEventKind::PeerEdgeChanged,
+                CollaborationEventKind::MessageReceived,
+            ]
+        );
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), with_collab);
     }
 }

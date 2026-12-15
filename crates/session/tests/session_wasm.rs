@@ -12,6 +12,14 @@ mod wasm_hostless;
 mod wasm_init;
 #[path = "wasm_lifecycle_hooks.rs"]
 mod wasm_lifecycle_hooks;
+#[path = "wasm_lifecycle_observation.rs"]
+mod wasm_lifecycle_observation;
+#[path = "wasm_agent_wake.rs"]
+mod wasm_agent_wake;
+#[path = "wasm_round_hooks.rs"]
+mod wasm_round_hooks;
+#[path = "wasm_collaboration_lifecycle.rs"]
+mod wasm_collaboration_lifecycle;
 #[path = "wasm_mutation_travel.rs"]
 mod wasm_mutation_travel;
 #[path = "wasm_self_compact.rs"]

@@ -7,7 +7,7 @@ mod builtins;
 
 use super::{
     CancelOnDrop, Phase, RuntimeState,
-    microcrab::session0_6_0::session::{ErrorCode, SessionError},
+    microcrab::session::session::{ErrorCode, SessionError},
     references,
 };
 use crate::Error;
@@ -18,7 +18,7 @@ use rhai::{
 };
 use serde_json::Value;
 use std::cell::RefCell;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 use wasmtime::{
@@ -36,20 +36,25 @@ const MAX_RHAI_STRING_BYTES: usize = 2 * 1024 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ScriptProfile {
     Standard,
+    Creation,
+    TurnCompletion,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CapabilityGroup {
     VarsReadWrite,
     CallFacts,
-    RefsReadCreate,
-    RefsManageAndMount,
+    RefsRead,
+    RefsReadAndMount,
+    RefsSharedWrite,
     StateRead,
+    RoundSnapshot,
     SessionControlBuiltin,
+    AgentWake,
     SelfCompact,
+    SessionRename,
     ModeSwitch,
     ConditionalConfirmation,
-    InitToolCatalog,
     MutationSeedInit,
     MutationProof,
 }
@@ -63,12 +68,15 @@ pub(super) struct ScriptRuntimeContext {
     pub(super) references: Option<references::Ingress>,
     pub(super) mutation_owner: Option<Arc<super::MutationOwner>>,
     pub(super) mutation_scope: Option<super::MutationScope>,
+    pub(super) round_snapshot: Option<crate::runtime::round_snapshot::RoundSnapshotHandle>,
+    pub(super) staged_round_vars:
+        Option<Arc<Mutex<crate::runtime::round_snapshot::StagedRoundVars>>>,
+    pub(super) staged_wake:
+        Option<Arc<Mutex<Option<crate::runtime::lifecycle::StagedWakeIntent>>>>,
     pub(super) host: Option<Arc<dyn microcrab_host_api::Host>>,
     pub(super) runtime: Option<tokio::runtime::Handle>,
     pub(super) cancellation: CancellationToken,
     pub(super) epoch_cancellation: CancellationToken,
-    pub(super) owned_tool_names: std::collections::BTreeSet<String>,
-    pub(super) init_excluded_tools: Vec<String>,
     pub(super) waited_ns: u64,
 }
 
@@ -200,7 +208,7 @@ impl ScriptFault {
 
 fn check_capability(
     phase: Phase,
-    _profile: ScriptProfile,
+    profile: ScriptProfile,
     group: CapabilityGroup,
 ) -> Result<(), ScriptFault> {
     if phase == Phase::Travel {
@@ -211,22 +219,28 @@ fn check_capability(
             )),
         };
     }
+    if phase == Phase::Round {
+        return match group {
+            CapabilityGroup::RoundSnapshot
+            | CapabilityGroup::VarsReadWrite
+            | CapabilityGroup::StateRead
+            | CapabilityGroup::RefsRead
+            | CapabilityGroup::MutationProof => Ok(()),
+            _ => Err(ScriptFault::denied(
+                "action is not allowed during round hooks",
+            )),
+        };
+    }
     match group {
+        CapabilityGroup::RoundSnapshot => Err(ScriptFault::denied(
+            "round snapshot access is only allowed during round hooks",
+        )),
         CapabilityGroup::MutationSeedInit => {
             if phase == Phase::Init {
                 Ok(())
             } else {
                 Err(ScriptFault::denied(
                     "mutation::init_seed is only allowed during init",
-                ))
-            }
-        }
-        CapabilityGroup::InitToolCatalog => {
-            if phase == Phase::Init {
-                Ok(())
-            } else {
-                Err(ScriptFault::denied(
-                    "session::exclude_tools is only allowed during init",
                 ))
             }
         }
@@ -239,12 +253,30 @@ fn check_capability(
                 ))
             }
         }
+        CapabilityGroup::AgentWake => {
+            if phase == Phase::Lifecycle && profile == ScriptProfile::TurnCompletion {
+                Ok(())
+            } else {
+                Err(ScriptFault::denied(
+                    "session::request_wake is only allowed during before-turn-complete",
+                ))
+            }
+        }
         CapabilityGroup::SelfCompact => {
             if phase == Phase::Invoke {
                 Ok(())
             } else {
                 Err(ScriptFault::denied(
                     "session::request_compact is only allowed during invoke",
+                ))
+            }
+        }
+        CapabilityGroup::SessionRename => {
+            if phase == Phase::Invoke {
+                Ok(())
+            } else {
+                Err(ScriptFault::denied(
+                    "session::rename is only allowed during invoke",
                 ))
             }
         }
@@ -266,11 +298,17 @@ fn check_capability(
                 Ok(())
             }
         }
+        CapabilityGroup::RefsSharedWrite if profile == ScriptProfile::Creation => {
+            Err(ScriptFault::denied(
+                "shared reference writes require a committed Session; use a local mount during creation",
+            ))
+        }
         CapabilityGroup::SessionControlBuiltin
         | CapabilityGroup::MutationProof
         | CapabilityGroup::VarsReadWrite
-        | CapabilityGroup::RefsReadCreate
-        | CapabilityGroup::RefsManageAndMount
+        | CapabilityGroup::RefsRead
+        | CapabilityGroup::RefsReadAndMount
+        | CapabilityGroup::RefsSharedWrite
         | CapabilityGroup::StateRead => Ok(()),
     }
 }
@@ -282,17 +320,20 @@ fn classify_call(ns: &str, name: &str) -> Result<CapabilityGroup, ScriptFault> {
             "vars",
             "has" | "get" | "get_all" | "metadata" | "set" | "set_scoped" | "remove" | "change",
         ) => Ok(CapabilityGroup::VarsReadWrite),
-        ("refs", "list" | "expand" | "create" | "create_base64") => {
-            Ok(CapabilityGroup::RefsReadCreate)
+        ("refs", "list" | "expand") => Ok(CapabilityGroup::RefsRead),
+        ("refs", "refresh" | "mount_host" | "mount_inline") => {
+            Ok(CapabilityGroup::RefsReadAndMount)
         }
-        ("refs", "refresh" | "mount_host" | "mount_inline" | "remove") => {
-            Ok(CapabilityGroup::RefsManageAndMount)
+        ("refs", "create" | "create_base64" | "remove") => {
+            Ok(CapabilityGroup::RefsSharedWrite)
         }
+        ("round", "fields" | "grep" | "text" | "patch") => Ok(CapabilityGroup::RoundSnapshot),
         ("state", "mode" | "session_id") => Ok(CapabilityGroup::StateRead),
         ("session", "random_bytes" | "now_unix_ms") => Ok(CapabilityGroup::VarsReadWrite),
-        ("session", "exclude_tools") => Ok(CapabilityGroup::InitToolCatalog),
         ("session", "confirm_conditional") => Ok(CapabilityGroup::ConditionalConfirmation),
+        ("session", "request_wake") => Ok(CapabilityGroup::AgentWake),
         ("session", "request_compact") => Ok(CapabilityGroup::SelfCompact),
+        ("session", "rename") => Ok(CapabilityGroup::SessionRename),
         ("session", "switch_mode") => Ok(CapabilityGroup::ModeSwitch),
         ("session", "capture_file") => Ok(CapabilityGroup::SessionControlBuiltin),
         ("session", "delegate" | "job" | "send_message" | "report" | "sleep") => {
@@ -384,6 +425,10 @@ static SHARED_ENGINE: LazyLock<Arc<Engine>> = LazyLock::new(|| {
     builtins::register_mutation(&mut mutation);
     engine.register_static_module("mutation", mutation.into());
 
+    let mut round = Module::new();
+    builtins::register_round(&mut round);
+    engine.register_static_module("round", round.into());
+
     Arc::new(engine)
 });
 
@@ -448,6 +493,8 @@ fn eval_call(
         .is_some_and(|scope| scope.is_travel())
     {
         Phase::Travel
+    } else if caller.data().round_snapshot.is_some() {
+        Phase::Round
     } else {
         caller
             .data()
@@ -484,29 +531,21 @@ fn eval_call(
         references: caller.data().references.clone(),
         mutation_owner,
         mutation_scope: caller.data().mutation_scope.clone(),
+        round_snapshot: caller.data().round_snapshot.clone(),
+        staged_round_vars: caller.data().staged_round_vars.clone(),
+        staged_wake: caller.data().staged_wake.clone(),
         host: caller.data().host.clone(),
         runtime: caller.data().runtime.clone(),
         cancellation: caller.data().cancellation.clone(),
         epoch_cancellation: caller.data().epoch_cancellation.clone(),
-        owned_tool_names: caller.data().init_owned_tools.clone(),
-        init_excluded_tools: Vec::new(),
         waited_ns: 0,
     };
-    let result = evaluate_script_with_exclusions(ctx, &script, args_json.as_deref());
-    let (reply, waited_ns, excluded) = match result {
-        Ok((json, waited, excluded)) => (Ok(json), waited, excluded),
-        Err((err, waited)) => (Err(err), waited, Vec::new()),
+    let (reply, waited_ns) = match evaluate_script(ctx, &script, args_json.as_deref()) {
+        Ok((json, waited)) => (Ok(json), waited),
+        Err((err, waited)) => (Err(err), waited),
     };
     if waited_ns > 0 {
         caller.data_mut().deadline += std::time::Duration::from_nanos(waited_ns);
-    }
-    if !excluded.is_empty() {
-        let target = &mut caller.data_mut().init_excluded_tools;
-        for name in excluded {
-            if !target.contains(&name) && target.len() < 64 {
-                target.push(name);
-            }
-        }
     }
     bound_result(reply, max_out)
 }
@@ -544,22 +583,29 @@ fn bound_result(result: Result<String, SessionError>, limit: usize) -> Result<St
     })
 }
 
-#[cfg(test)]
 fn evaluate_script(
-    ctx: ScriptRuntimeContext,
+    mut ctx: ScriptRuntimeContext,
     script: &str,
     args_json: Option<&str>,
 ) -> Result<(String, u64), (SessionError, u64)> {
-    evaluate_script_with_exclusions(ctx, script, args_json)
-        .map(|(encoded, waited, _)| (encoded, waited))
-}
-
-fn evaluate_script_with_exclusions(
-    ctx: ScriptRuntimeContext,
-    script: &str,
-    args_json: Option<&str>,
-) -> Result<(String, u64, Vec<String>), (SessionError, u64)> {
     let phase = ctx.phase;
+    if phase == Phase::Init
+        || (phase == Phase::Lifecycle
+            && ctx.tool_context.as_ref().is_some_and(|tc| {
+                matches!(&tc.subject, crate::policy::InvocationSubject::AgentLifecycle { event, .. }
+                    if event == microcrab_agent_types::LifecycleEventKind::BeforeEnterEpoch.as_str())
+                    && tc.state.agent_initialization_pending()
+            }))
+    {
+        ctx.profile = ScriptProfile::Creation;
+    } else if phase == Phase::Lifecycle
+        && ctx.tool_context.as_ref().is_some_and(|tc| {
+            matches!(&tc.subject, crate::policy::InvocationSubject::AgentLifecycle { event, .. }
+                if event == microcrab_agent_types::LifecycleEventKind::BeforeTurnComplete.as_str())
+        })
+    {
+        ctx.profile = ScriptProfile::TurnCompletion;
+    }
     let profile = ctx.profile;
     if ctx.cancellation.is_cancelled() || ctx.epoch_cancellation.is_cancelled() {
         return Err((
@@ -615,10 +661,8 @@ fn evaluate_script_with_exclusions(
 
     let _guard = ContextGuard::enter(ctx);
     let eval_result = engine.eval_ast_with_scope::<Dynamic>(&mut scope, &ast);
-    let (waited, excluded) = ACTIVE_SCRIPT_CTX.with(|slot| {
-        slot.borrow().as_ref().map_or((0, Vec::new()), |active| {
-            (active.waited_ns, active.init_excluded_tools.clone())
-        })
+    let waited = ACTIVE_SCRIPT_CTX.with(|slot| {
+        slot.borrow().as_ref().map_or(0, |active| active.waited_ns)
     });
     let output = eval_result.map_err(|e| (ScriptFault::from_rhai(*e), waited))?;
     let json_val: Value = from_dynamic(&output).map_err(|e| {
@@ -639,7 +683,7 @@ fn evaluate_script_with_exclusions(
             waited,
         )
     })?;
-    Ok((encoded, waited, excluded))
+    Ok((encoded, waited))
 }
 
 fn block_on_session<T: Send, F, Fut>(

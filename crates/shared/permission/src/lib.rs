@@ -312,9 +312,6 @@ pub struct PermissionConfig {
     pub defaults: Vec<Permission>,
     #[serde(default)]
     pub overrides: Vec<Permission>,
-    /// Independent component-level lifecycle gate; tool rules never affect it.
-    #[serde(default = "initialization_default")]
-    pub initialization: Action,
     #[serde(default = "enabled")]
     pub review: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -322,9 +319,6 @@ pub struct PermissionConfig {
 }
 fn enabled() -> bool {
     true
-}
-fn initialization_default() -> Action {
-    Action::Allow
 }
 impl Default for PermissionConfig {
     fn default() -> Self {
@@ -334,7 +328,6 @@ impl Default for PermissionConfig {
             provider_defaults: vec![],
             defaults: vec![],
             overrides: vec![],
-            initialization: Action::Allow,
             review: true,
             review_model: None,
         }
@@ -831,11 +824,7 @@ pub fn evaluate(
         return Err(failure("stale permission revision"));
     }
     if !request.subject.is_tool() {
-        return Ok(Decision::new(
-            snapshot.config.initialization,
-            "component initialization lifecycle gate",
-            "lifecycle",
-        ));
+        return Err(failure("tool policy cannot authorize a Guest lifecycle subject"));
     }
     let policy = compile(snapshot, &request.tool)?;
     let (action, source, _) = evaluate_node(&policy, &request.arguments, &mut MAX_MATCH_WORK.clone())?;

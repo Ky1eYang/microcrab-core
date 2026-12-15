@@ -243,7 +243,7 @@ mod tests {
             _: &dyn Auditor,
             _: &dyn microcrab_auditor::VariableView,
             _: CancellationToken,
-        ) -> Result<microcrab_protocol::Response, microcrab_transport::Error> {
+        ) -> Result<microcrab_protocol::Response, microcrab_generate_transport::Error> {
             assert_eq!(request.subagent.as_deref(), Some("action_review"));
             assert_eq!(request.max_output_tokens, 128);
             assert!(request.tools.is_empty());
@@ -381,7 +381,7 @@ mod tests {
             input(None, "old"),
             input(None, "latest"),
             input(
-                Some(microcrab_transport::UserSource::Framework),
+                Some(microcrab_generate_transport::UserSource::Framework),
                 "framework",
             ),
             ContentItem::Tool {
@@ -396,28 +396,14 @@ mod tests {
     }
 
     #[test]
-    fn tool_and_initialization_review_exclude_compaction_summary_and_framework_carriers() {
+    fn tool_review_excludes_compaction_summary_and_framework_carriers() {
         let mut context = crate::context::Context::new("parent".into(), vec![], 65_536).unwrap();
         let state = serde_json::json!({});
         context.compact("summary".into(), &state).unwrap();
         assert_eq!(latest_user_text(&context.review_issuer(128)), "");
-        assert_eq!(
-            latest_user_text(&context.initialization_review_issuer(128).unwrap()),
-            ""
-        );
         context.admit_user("direct intent", &state).unwrap();
-        context
-            .admit_framework("framework notice".into(), &state)
-            .unwrap();
-        assert_eq!(
-            latest_user_text(&context.review_issuer(128)),
-            "direct intent"
-        );
-        assert_eq!(
-            latest_user_text(&context.initialization_review_issuer(128).unwrap()),
-            "direct intent"
-        );
-        assert!(context.initialization_review_issuer(0).is_err());
+        context.admit_framework("framework notice".into(), &state).unwrap();
+        assert_eq!(latest_user_text(&context.review_issuer(128)), "direct intent");
     }
 
     #[test]

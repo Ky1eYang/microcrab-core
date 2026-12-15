@@ -22,7 +22,7 @@ impl Client for Answer {
         _: &dyn Auditor,
         _: &dyn VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         Ok(Response {
             provider_metadata: None,
             content: "answer".into(),
@@ -69,13 +69,15 @@ fn catalog() -> Vec<microcrab_agent_types::AgentInfo> {
         variables: Default::default(),
         prompt_overrides: None,
         lifecycle_events: vec![],
+        round_hooks: vec![],
+        collaboration_events: vec![],
     }]
 }
 fn has_model_permission(session: &Session, name: &str) -> bool {
     let mut state = json!({});
     for item in session.messages() {
         if let microcrab_session::context::ContentItem::State(frame) = item {
-            microcrab_transport::apply_state_patch(&mut state, &frame).unwrap();
+            microcrab_generate_transport::apply_state_patch(&mut state, &frame).unwrap();
         }
     }
     state["permission"].as_array().unwrap().iter().any(|row| {

@@ -10,6 +10,7 @@
 //! capability contract instead of adding an Agent-specific exception.
 
 mod actor;
+pub(crate) mod collaboration_hooks;
 mod references;
 mod stream_job;
 #[cfg(test)]
@@ -24,6 +25,7 @@ mod lifecycle;
 pub(crate) mod lifecycle_hooks;
 pub(crate) mod mutation_scope;
 pub(crate) mod mutation_travel;
+pub(crate) mod round_hooks;
 #[cfg(test)]
 mod media_tests;
 #[cfg(test)]
@@ -58,10 +60,11 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
-use wasmtime::component::{Accessor, Component, Linker, TypedFunc, types::ComponentItem};
+use wasmtime::component::{Accessor, Component, Linker, types::ComponentItem};
 use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder, UpdateDeadline};
 
 include!(concat!(env!("OUT_DIR"), "/runtime-bindings.rs"));
+use creation::{Creation, CreationOrigin, InitResult};
 use microcrab_agent_wit::{
     HOST_FS_ASYNC_INTERFACE, HOST_FS_INTERFACE, HOST_INFO_INTERFACE, HOST_NET_INTERFACE,
     HOST_PROCESS_INTERFACE, SESSION_TYPES_INTERFACE,
@@ -166,134 +169,132 @@ fn decode_diagnostic(message: &str) -> Option<crate::observation::diagnostics::T
     serde_json::from_str(message.strip_prefix("tool_diagnostic:")?).ok()
 }
 
-#[derive(Clone, Copy)]
-enum AgentAbi {
-    Current,
-    Legacy,
+pub(super) fn find_unique_agent_interface<'a>(
+    items: impl Iterator<Item = &'a str>,
+    interface_name: &str,
+    direction: &str,
+) -> Result<Option<String>, Error> {
+    let mut matched: Option<&'a str> = None;
+    for name in items {
+        if let Some(found) = microcrab_agent_wit::match_agent_interface(name, interface_name) {
+            if matched.is_some() {
+                return Err(Error::Wasm(
+                    format!(
+                        "component declares multiple compatible {direction} {interface_name} interfaces"
+                    )
+                    .into(),
+                ));
+            }
+            matched = Some(found);
+        }
+    }
+    Ok(matched.map(str::to_owned))
 }
 
-impl AgentAbi {
-    const LEGACY_TYPES: &'static str = "microcrab:session/types@0.5.0";
-    const LEGACY_SESSION: &'static str = "microcrab:session/session@0.5.0";
-    const LEGACY_MUTATION: &'static str = "microcrab:agent/mutation@0.10.0";
-
-    fn types(self) -> &'static str {
-        match self {
-            Self::Current => SESSION_TYPES_INTERFACE,
-            Self::Legacy => Self::LEGACY_TYPES,
-        }
-    }
-
-    fn session(self) -> &'static str {
-        match self {
-            Self::Current => microcrab_agent_wit::SESSION_INTERFACE,
-            Self::Legacy => Self::LEGACY_SESSION,
-        }
-    }
-
-    fn mutation(self) -> &'static str {
-        match self {
-            Self::Current => microcrab_agent_wit::MUTATION_INTERFACE,
-            Self::Legacy => Self::LEGACY_MUTATION,
-        }
-    }
-}
+type InlineInvoke = wasmtime::component::TypedFunc<
+    (String, String),
+    (Result<AbiToolOutput, AbiToolFailure>,),
+>;
 
 struct GuestBindings {
-    inline: InlineBindings,
+    essential: Runtime,
+    creation: Option<Creation>,
+    project: Option<wasmtime::component::TypedFunc<(), (Result<String, String>,)>>,
+    inline: Option<InlineInvoke>,
     framed: Option<framed::Invoke>,
     lifecycle: Option<lifecycle_hooks::OnEventFunc>,
+    round: Option<round_hooks::OnRoundFunc>,
+    collaboration: Option<collaboration_hooks::OnCollaborationFunc>,
 }
 
-enum InlineBindings {
-    Current(Runtime),
-    Legacy {
-        describe: TypedFunc<(), (Result<String, String>,)>,
-        init: TypedFunc<(), (InitResult,)>,
-        invoke: TypedFunc<(String, String), (Result<output::LegacyToolOutput, AbiToolFailure>,)>,
-    },
-}
-
-use microcrab::session0_6_0::types::{ToolFailure as AbiToolFailure, ToolOutput as AbiToolOutput};
+use microcrab::session::types::{ToolFailure as AbiToolFailure, ToolOutput as AbiToolOutput};
 
 impl GuestBindings {
     fn new(
         store: &mut Store<RuntimeState>,
         instance: &wasmtime::component::Instance,
-        abi: AgentAbi,
-        framed_invoke: bool,
-        has_lifecycle: bool,
+        framed: Option<&framed::FramedInterfaces>,
+        lifecycle_interface: Option<&str>,
+        round_interface: Option<&str>,
+        collaboration_interface: Option<&str>,
     ) -> wasmtime::Result<Self> {
-        let inline = match abi {
-            AgentAbi::Current => InlineBindings::Current(Runtime::new(&mut *store, instance)?),
-            AgentAbi::Legacy => InlineBindings::Legacy {
-                describe: instance.get_typed_func(&mut *store, "describe")?,
-                init: instance.get_typed_func(&mut *store, "init")?,
-                invoke: instance.get_typed_func(&mut *store, "invoke")?,
-            },
-        };
-        let framed = framed_invoke.then(|| framed::bind(store, instance)).transpose()?;
-        let lifecycle = has_lifecycle
-            .then(|| lifecycle_hooks::bind(store, instance))
+        let essential = Runtime::new(&mut *store, instance)?;
+        let creation = instance
+            .get_export_index(&mut *store, None, "on-session-created")
+            .map(|_| Creation::new(&mut *store, instance))
+            .transpose()?;
+        let project = instance
+            .get_export_index(&mut *store, None, "project-tools")
+            .map(|index| instance.get_typed_func(&mut *store, index))
+            .transpose()?;
+        let inline = instance
+            .get_export_index(&mut *store, None, "invoke")
+            .map(|index| instance.get_typed_func(&mut *store, index))
+            .transpose()?;
+        let framed = framed
+            .map(|interfaces| framed::bind(store, instance, &interfaces.framed_invoke))
+            .transpose()?;
+        let lifecycle = lifecycle_interface
+            .map(|interface| lifecycle_hooks::bind(store, instance, interface))
+            .transpose()?;
+        let round = round_interface
+            .map(|interface| round_hooks::bind(store, instance, interface))
+            .transpose()?;
+        let collaboration = collaboration_interface
+            .map(|interface| collaboration_hooks::bind(store, instance, interface))
             .transpose()?;
         Ok(Self {
+            essential,
+            creation,
+            project,
             inline,
             framed,
             lifecycle,
+            round,
+            collaboration,
         })
     }
 
-    async fn call_describe(&self, accessor: &Accessor<RuntimeState>) -> wasmtime::Result<Result<String, String>> {
-        match &self.inline {
-            InlineBindings::Current(bindings) => bindings.call_describe(accessor).await,
-            InlineBindings::Legacy { describe, .. } => describe.call_concurrent(accessor, ()).await.map(|(result,)| result),
-        }
-    }
-
-    async fn call_init(&self, accessor: &Accessor<RuntimeState>) -> wasmtime::Result<InitResult> {
-        match &self.inline {
-            InlineBindings::Current(bindings) => bindings.call_init(accessor).await,
-            InlineBindings::Legacy { init, .. } => init.call_concurrent(accessor, ()).await.map(|(result,)| result),
-        }
-    }
-
     async fn call_invoke(&self, accessor: &Accessor<RuntimeState>, name: String, arguments: String) -> wasmtime::Result<Result<AbiToolOutput, AbiToolFailure>> {
-        match &self.inline {
-            InlineBindings::Current(bindings) => bindings.call_invoke(accessor, name, arguments).await,
-            InlineBindings::Legacy { invoke, .. } => invoke.call_concurrent(accessor, (name, arguments)).await.map(|(result,)| result.map(Into::into)),
-        }
+        let invoke = self.inline.ok_or_else(|| wasmtime::Error::msg("Agent has no invoke export"))?;
+        let (result,) = invoke.call_concurrent(accessor, (name, arguments)).await?;
+        Ok(result)
     }
 }
 
 struct Compiled {
+    source: Arc<[u8]>,
+    identities: Arc<microcrab_agent_types::catalog::StaticCatalog>,
     engine: Engine,
     component: Component,
-    abi: AgentAbi,
-    framed_invoke: bool,
+    framed: Option<framed::FramedInterfaces>,
     limits: WasmLimits,
     host: Option<Arc<dyn Host>>,
-    host_info_json: Result<String, String>,
+    host_info_json: Arc<Result<String, String>>,
     session_script: bool,
     script_profile: script::ScriptProfile,
     evidence_component: String,
     // Unique registered component/Host binding; code hashes are descriptive only.
     admission_identity: String,
-    owned_tool_names: std::sync::OnceLock<std::collections::BTreeSet<String>>,
     glob_paths_linked: bool,
-    mutation_travel: bool,
-    has_lifecycle: bool,
-    lifecycle_subscriptions:
-        std::sync::OnceLock<HashMap<String, Vec<microcrab_agent_types::LifecycleEventKind>>>,
+    mutation_interface: Option<String>,
+    lifecycle_interface: Option<String>,
+    round_interface: Option<String>,
+    collaboration_interface: Option<String>,
+    agents: std::sync::OnceLock<Vec<AgentInfo>>,
+    resolved_mode: String,
 }
 
 /// An immutable agent catalog. Cloned tool handles share compiled code and Host;
 /// Session managers own epoch instances and direct invocations use fresh stores.
 pub struct WasmAgent {
-    agents: Vec<AgentInfo>,
+    lifecycle: AgentLifecycle,
     modes: Vec<String>,
     tools: Vec<Arc<dyn Tool>>,
     mutation_travel: bool,
     has_lifecycle: bool,
+    has_round_hooks: bool,
+    has_collaboration_hooks: bool,
 }
 /// Structured read-only probe report for uploaded or shared Agent WASM components.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -307,6 +308,7 @@ pub struct WasmProbeReport {
     pub declared_imports: Vec<String>,
     #[serde(default)]
     pub capabilities: Vec<String>,
+    /// One read-only projection per (Agent, mode), in static declaration order.
     #[serde(default)]
     pub agents: Vec<AgentInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -317,29 +319,100 @@ pub struct WasmProbeReport {
     pub diagnostic: Option<String>,
 }
 
+/// An owned, redacted view for a blocking Resolve worker. Do not pass the
+/// Journal or an unrestricted State handle across the Guest boundary.
+pub struct ResolveBootstrap {
+    component: String,
+    agent: String,
+    mode: String,
+    variables: String,
+}
+
+impl ResolveBootstrap {
+    pub fn agent(&self) -> &str {
+        &self.agent
+    }
+
+    pub fn mode(&self) -> &str {
+        &self.mode
+    }
+
+    pub fn from_recover(recover: &crate::runtime::journal::Recover) -> Result<Self, Error> {
+        recover.validate()?;
+        let component = recover.state.agent_component()
+            .ok_or_else(|| Error::config("Resolve requires a frozen Agent component"))?;
+        let agent = recover.agent.as_ref()
+            .ok_or_else(|| Error::config("Resolve requires a frozen Agent identity"))?.current()?;
+        let mode = recover.state.selected_mode.as_ref()
+            .ok_or_else(|| Error::config("Resolve requires a retained Agent mode"))?;
+        if !agent.modes.iter().any(|entry| entry.name == *mode) {
+            return Err(Error::config("Retained mode is absent from the frozen Agent"));
+        }
+        Ok(Self {
+            component: component.to_owned(),
+            agent: agent.name,
+            mode: mode.clone(),
+            variables: recover.state.variables.resolve_bootstrap()?,
+        })
+    }
+}
+
 impl WasmAgent {
     /// Load administrator-provisioned bytes and discover the catalog without
     /// executing Host capabilities. Callers may run this synchronous work on a
     /// worker; no Tokio runtime is needed.
     pub fn load(bytes: &[u8], limits: WasmLimits, host: Arc<dyn Host>) -> Result<Self, Error> {
-        inspect_component(bytes, limits, host)
+        inspect_component(bytes, limits, host, None, None)
             .map(|inspected| inspected.agent)
             .map_err(|failure| failure.error)
     }
 
+    /// Compile and validate the selected registration without instantiating the
+    /// component or executing any Guest export. Listing uses `static_catalog`.
+    pub fn prepare_selected(
+        bytes: &[u8], limits: WasmLimits, host: Arc<dyn Host>, agent: &str, mode: &str,
+    ) -> Result<PreparedSelection, Error> {
+        prepare_component(bytes, limits, host, Some((agent, mode)), None)
+            .map_err(|failure| failure.error)
+    }
+
+    /// Select exactly one identity before running Guest preparation.
+    pub fn load_selected(
+        bytes: &[u8], limits: WasmLimits, host: Arc<dyn Host>, agent: &str, mode: &str,
+    ) -> Result<Self, Error> {
+        Self::prepare_selected(bytes, limits, host, agent, mode)?.discover()
+    }
+
+    /// Reuse exactly the snapshot selected for this restoration attempt.
+    pub fn prepare_restored(
+        bytes: &[u8], limits: WasmLimits, host: Arc<dyn Host>, agent: &str, mode: &str,
+        bootstrap: &ResolveBootstrap,
+    ) -> Result<PreparedSelection, Error> {
+        prepare_component(bytes, limits, host, Some((agent, mode)), Some(bootstrap))
+            .map_err(|failure| failure.error)
+    }
+
+    /// Discover a retained selection without granting Session authority.
+    pub fn load_restored(
+        bytes: &[u8], limits: WasmLimits, host: Arc<dyn Host>, agent: &str, mode: &str,
+        bootstrap: &ResolveBootstrap,
+    ) -> Result<Self, Error> {
+        Self::prepare_restored(bytes, limits, host, agent, mode, bootstrap)?.discover()
+    }
+
     /// Read-only bounded probe inspecting component compilation, WIT imports,
-    /// linker instantiation, and `describe()` catalog without calling `init()`.
+    /// linker instantiation and resolution without running creation hooks.
     pub fn probe(bytes: &[u8], limits: WasmLimits, host: Arc<dyn Host>) -> WasmProbeReport {
         let digest = crate::observation::wasm::digest(bytes);
-        match inspect_component(bytes, limits, host) {
-            Ok(inspected) => WasmProbeReport {
+        match probe_selections(bytes, limits, host) {
+            Ok((inspected, agents)) => WasmProbeReport {
                 healthy: true,
                 digest,
                 bytes: bytes.len(),
                 abi_version: Some(inspected.abi_version),
                 declared_imports: inspected.declared_imports,
                 capabilities: inspected.capabilities,
-                agents: inspected.agent.agents,
+                agents,
                 failure_phase: None,
                 failure_code: None,
                 diagnostic: None,
@@ -369,8 +442,30 @@ impl WasmAgent {
         self.has_lifecycle
     }
 
+    /// The component exports the versioned round hook interface.
+    pub fn supports_round_hooks(&self) -> bool {
+        self.has_round_hooks
+    }
+
+    /// The component exports the versioned collaboration interface.
+    pub fn supports_collaboration_hooks(&self) -> bool {
+        self.has_collaboration_hooks
+    }
+
     pub fn agents(&self) -> &[AgentInfo] {
-        &self.agents
+        self.lifecycle.agents()
+    }
+    /// All selectable identities in declaration order. Only the active Agent
+    /// has executable metadata; every delegate must resolve independently.
+    pub fn selection_catalog(&self) -> Vec<AgentInfo> {
+        self.lifecycle.compiled.identities.agents().iter().map(|identity| {
+            self.agents().iter().find(|agent| agent.name == identity.name)
+                .cloned().unwrap_or_else(|| identity.unresolved())
+        }).collect()
+    }
+    /// Retains the exact loaded component even when it advertises no tools.
+    pub fn lifecycle(&self) -> AgentLifecycle {
+        self.lifecycle.clone()
     }
     pub fn modes(&self) -> &[String] {
         &self.modes
@@ -385,12 +480,13 @@ struct WasmTool {
     definition: ToolDefinition,
 }
 
+#[derive(Clone)]
 struct CachedComponent {
-    bytes: Vec<u8>,
+    bytes: Arc<[u8]>,
     component: Component,
 }
 
-fn get_or_compile_component(bytes: &[u8]) -> Result<(Engine, Component), Error> {
+fn get_or_compile_component(bytes: &[u8]) -> Result<(Engine, CachedComponent), Error> {
     static SHARED_ENGINE: OnceLock<Engine> = OnceLock::new();
     static COMPONENT_CACHE: OnceLock<Mutex<HashMap<u64, CachedComponent>>> = OnceLock::new();
 
@@ -413,9 +509,9 @@ fn get_or_compile_component(bytes: &[u8]) -> Result<(Engine, Component), Error> 
     // and create requests cannot compile the same large component repeatedly.
     let mut guard = cache.lock().unwrap_or_else(|error| error.into_inner());
     if let Some(cached) = guard.get(&hash)
-        && cached.bytes.as_slice() == bytes
+        && cached.bytes.as_ref() == bytes
     {
-        return Ok((engine.clone(), cached.component.clone()));
+        return Ok((engine.clone(), cached.clone()));
     }
     let component = Component::new(engine, bytes).map_err(|error| {
         crate::observation::wasm::EvidenceBoundary::new(
@@ -430,18 +526,88 @@ fn get_or_compile_component(bytes: &[u8]) -> Result<(Engine, Component), Error> 
     {
         guard.remove(&oldest_key);
     }
-    guard.insert(
-        hash,
-        CachedComponent {
-            bytes: bytes.to_vec(),
-            component: component.clone(),
-        },
-    );
-    Ok((engine.clone(), component))
+    let cached = CachedComponent { bytes: Arc::from(bytes), component };
+    guard.insert(hash, cached.clone());
+    Ok((engine.clone(), cached))
+}
+
+/// Owns the exact compiled bytes, Host and selection, but no invocation authority.
+/// Consuming the selection allows a single Resolve and optional projection.
+pub struct PreparedSelection {
+    compiled: Arc<Compiled>,
+    agent_index: usize,
+    variables: Option<String>,
+    has_invoke: bool,
+    abi_version: String,
+    declared_imports: Vec<String>,
+    reported_capabilities: Vec<String>,
+}
+
+impl PreparedSelection {
+    pub fn resolution_subject(&self) -> crate::policy::InvocationSubject {
+        crate::policy::InvocationSubject::AgentLifecycle {
+            component: self.compiled.evidence_component.clone(),
+            event: "resolve".into(),
+        }
+    }
+
+    /// Discover without an admitted Session. Host effects remain unavailable.
+    pub fn discover(self) -> Result<WasmAgent, Error> {
+        inspect_selection(self, None)
+            .map(|inspected| inspected.agent)
+            .map_err(|failure| failure.error)
+    }
+
+    /// The embedder reserves a lifecycle execution and records intent before
+    /// calling this method. It owns durable settlement, including on interruption.
+    pub async fn resolve(
+        self,
+        runtime: &super::Runtime,
+        mut invocation: ToolContext,
+    ) -> Result<WasmAgent, Error> {
+        let compiled = &self.compiled;
+        let selected = &compiled.identities.agents()[self.agent_index];
+        if invocation.subject != self.resolution_subject() {
+            return Err(Error::lifecycle("Resolve requires its own lifecycle execution"));
+        }
+        if invocation.agent != selected.name || invocation.mode.as_ref() != Some(&compiled.resolved_mode) {
+            return Err(Error::lifecycle("Resolve Agent or mode differs from the prepared selection"));
+        }
+        if invocation.processes.session_id() != invocation.session_id {
+            return Err(Error::lifecycle("Resolve process owner differs from the execution Session"));
+        }
+        let host = invocation.processes.registry().source_host()?;
+        if !compiled.host.as_ref().is_some_and(|bound| Arc::ptr_eq(bound, &host)) {
+            return Err(Error::lifecycle("Resolve requires the selected Host"));
+        }
+        runtime.resolve_agent_binding(None)?;
+        if let Some(binding) = runtime.agent_binding()
+            && (binding.component() != compiled.evidence_component
+                || !binding.agents().iter().any(|agent| agent.name == selected.name)
+                || !binding.compiled.host.as_ref().is_some_and(|bound| Arc::ptr_eq(bound, &host)))
+        {
+            return Err(Error::lifecycle("Resolve differs from the registered Runtime binding"));
+        }
+        runtime.admit_guest_execution(
+            &compiled.evidence_component, &compiled.admission_identity, &mut invocation,
+        ).map_err(admission_error)?;
+        invocation.begin_dispatch(Some(&compiled.admission_identity)).map_err(admission_error)?;
+        invocation.cancellation = invocation.cancellation.child_token();
+        let _cancel = CancelOnDrop(invocation.cancellation.clone());
+        let dispatch = tracing::dispatcher::get_default(Clone::clone);
+        tokio::task::spawn_blocking(move || {
+            tracing::dispatcher::with_default(&dispatch, || {
+                inspect_selection(self, Some(invocation))
+                    .map(|inspected| inspected.agent)
+                    .map_err(|failure| failure.error)
+            })
+        }).await.map_err(|cause| Error::config_with_private("Resolve worker failed", cause.to_string()))?
+    }
 }
 
 struct InspectedComponent {
     agent: WasmAgent,
+    preparation_bytes: usize,
     abi_version: String,
     declared_imports: Vec<String>,
     capabilities: Vec<String>,
@@ -491,14 +657,8 @@ impl ProbeFailure {
     }
 }
 
-fn inspect_component(
-    bytes: &[u8],
-    limits: WasmLimits,
-    host: Arc<dyn Host>,
-) -> Result<InspectedComponent, Box<ProbeFailure>> {
-    limits
-        .validate()
-        .map_err(|err| ProbeFailure::simple("size", "size_exceeded", err))?;
+fn validate_component_size(bytes: &[u8], limits: &WasmLimits) -> Result<(), Error> {
+    limits.validate()?;
     crate::budget::check(
         crate::LimitKind::WasmBytes,
         bytes.len(),
@@ -508,70 +668,228 @@ fn inspect_component(
         Error::Limit(limit) => Error::Limit(limit.with_label("WASM artifact bytes")),
         error => error,
     })
-    .map_err(|err| ProbeFailure::simple("size", "size_exceeded", err))?;
+}
+
+/// Read display metadata without compiling or instantiating a Guest.
+pub fn static_catalog(
+    bytes: &[u8],
+    limits: WasmLimits,
+) -> Result<microcrab_agent_types::catalog::StaticCatalog, Error> {
+    validate_component_size(bytes, &limits)?;
+    microcrab_agent_types::catalog::StaticCatalog::from_component(bytes)
+        .map_err(|cause| Error::config_with_private("Cannot read static Agent catalog", cause))
+}
+
+/// Probe each identity in its own instance. Never turn the union of different
+/// modes into a Session binding, or report a healthy prefix on failure.
+fn probe_selections(
+    bytes: &[u8],
+    limits: WasmLimits,
+    host: Arc<dyn Host>,
+) -> Result<(InspectedComponent, Vec<AgentInfo>), Box<ProbeFailure>> {
+    let catalog = match static_catalog(bytes, limits.clone()) {
+        Ok(catalog) => catalog,
+        Err(error) => {
+            // Preserve the loader's size, compilation and legacy ABI diagnostics.
+            inspect_component(bytes, limits, host, None, None)?;
+            return Err(ProbeFailure::simple("validate", "invalid_catalog", error));
+        }
+    };
+    // As for a single execution load, compilation precedes the Guest deadline.
+    let _cached = get_or_compile_component(bytes)
+        .map_err(|err| ProbeFailure::simple("compile", "compile_failed", err))?;
+    let deadline = Instant::now() + Duration::from_millis(limits.timeout_ms);
+    let mut remaining = limits.max_output_bytes;
+    let mut projections = Vec::new();
+    let mut last: Option<InspectedComponent> = None;
+    for agent in catalog.agents() {
+        for mode in &agent.modes {
+            let mut budget = limits.clone();
+            let available = deadline.saturating_duration_since(Instant::now());
+            if available.is_zero() || remaining == 0 {
+                return Err(ProbeFailure::simple(
+                    "resolve",
+                    "probe_budget_exceeded",
+                    Error::wasm("Component probe exhausted its shared time or response budget"),
+                ));
+            }
+            budget.timeout_ms = available.as_nanos().div_ceil(1_000_000) as u64;
+            budget.max_output_bytes = remaining;
+            let inspected = inspect_component(bytes, budget, host.clone(),
+                Some((&agent.name, &mode.name)), None).map_err(|mut failure| {
+                failure.diagnostic = format!("{}/{}: {}", agent.name, mode.name, failure.diagnostic);
+                failure
+            })?;
+            if Instant::now() >= deadline {
+                return Err(ProbeFailure::simple(
+                    "resolve",
+                    "probe_budget_exceeded",
+                    Error::wasm("Component probe exhausted its shared time budget"),
+                ));
+            }
+            remaining = remaining.saturating_sub(inspected.preparation_bytes);
+            // Selections are contiguous by Agent. Compare the complete policy
+            // table before reducing each report row to its selected mode.
+            let current = &inspected.agent.agents()[0];
+            if let Some(previous) = last.as_ref().map(|item| &item.agent.agents()[0])
+                && previous.name == current.name
+                && (previous.tools != current.tools || previous.modes != current.modes)
+            {
+                let changed = if previous.tools != current.tools {
+                    "tool definitions"
+                } else {
+                    "mode permissions"
+                };
+                return Err(ProbeFailure::detailed(
+                    Phase::ProjectTools.label(),
+                    "inconsistent_mode_projection",
+                    Error::Wasm(format!("{}/{}: {changed} differ across initial modes", agent.name, mode.name).into()),
+                    &inspected.abi_version,
+                    &inspected.declared_imports,
+                    &inspected.capabilities,
+                ));
+            }
+            let mut projection = current.clone();
+            projection.modes.retain(|item| item.name == mode.name);
+            projections.push(projection);
+            last = Some(inspected);
+        }
+    }
+    Ok((last.expect("validated catalogs contain at least one mode"), projections))
+}
+
+fn inspect_component(
+    bytes: &[u8],
+    limits: WasmLimits,
+    host: Arc<dyn Host>,
+    selection: Option<(&str, &str)>,
+    bootstrap: Option<&ResolveBootstrap>,
+) -> Result<InspectedComponent, Box<ProbeFailure>> {
+    let prepared = prepare_component(bytes, limits, host, selection, bootstrap)?;
+    inspect_selection(prepared, None)
+}
+
+fn prepare_component(
+    bytes: &[u8],
+    limits: WasmLimits,
+    host: Arc<dyn Host>,
+    selection: Option<(&str, &str)>,
+    bootstrap: Option<&ResolveBootstrap>,
+) -> Result<PreparedSelection, Box<ProbeFailure>> {
+    validate_component_size(bytes, &limits)
+        .map_err(|err| ProbeFailure::simple("size", "size_exceeded", err))?;
     let evidence_component = crate::observation::wasm::digest(bytes);
-    let (engine, component) = get_or_compile_component(bytes)
+    if let Some(view) = bootstrap {
+        if view.component != evidence_component
+            || selection != Some((view.agent.as_str(), view.mode.as_str()))
+        {
+            return Err(ProbeFailure::simple("validate", "bootstrap_identity_mismatch",
+                Error::config("Resolve bootstrap requires the exact retained component, Agent and mode")));
+        }
+        crate::budget::check(crate::LimitKind::WasmBytes, view.variables.len(), limits.max_input_bytes)
+            .map_err(|error| ProbeFailure::simple("resolve", "bootstrap_size_exceeded", error))?;
+    }
+    let (engine, CachedComponent { bytes: source, component }) = get_or_compile_component(bytes)
         .map_err(|err| ProbeFailure::simple("compile", "compile_failed", err))?;
     let component_type = component.component_type();
-    match component_type.get_export(&engine, "describe").map(|item| item.ty) {
+    let abi_version = microcrab_agent_wit::ABI_VERSION.to_owned();
+    if component_type.get_export(&engine, "describe").is_some() {
+        return Err(ProbeFailure::simple("abi", "unsupported_abi", Error::Wasm(
+            format!("unsupported Agent ABI: microcrab:agent@0.12.0 describe is not executable; expected {abi_version} Resolve").into(),
+        )));
+    }
+    match component_type.get_export(&engine, "resolve").map(|item| item.ty) {
         Some(ComponentItem::ComponentFunc(func))
-            if !func.async_() && func.params().len() == 0 && func.results().len() == 1 => {}
+            if func.async_() && func.params().len() == 3 && func.results().len() == 1 => {}
         _ => {
             return Err(ProbeFailure::simple(
                 "abi",
                 "unsupported_abi",
-                Error::wasm(
-                    "unsupported Agent ABI: required zero-argument describe export (0.11.0)",
+                Error::Wasm(
+                    format!(
+                        "unsupported Agent ABI: required async resolve export ({abi_version})"
+                    )
+                    .into(),
                 ),
             ));
         }
     }
-    match component_type.get_export(&engine, "init").map(|item| item.ty) {
-        Some(ComponentItem::ComponentFunc(func))
-            if func.async_() && func.params().len() == 0 && func.results().len() == 1 => {}
-        _ => {
-            return Err(ProbeFailure::simple(
-                "abi",
-                "unsupported_abi",
-                Error::wasm(
-                    "unsupported Agent ABI: required async init export is absent (expected 0.11.0)",
-                ),
-            ));
+    let identity = Arc::new(static_catalog(bytes, limits.clone())
+        .map_err(|err| ProbeFailure::simple("validate", "invalid_catalog", err))?);
+    let invalid = |reason| ProbeFailure::simple("validate", "invalid_selection", Error::wasm(reason));
+    let (agent_index, mode) = match selection {
+        Some((name, mode)) => {
+            let index = identity.agents().iter().position(|agent| agent.name == name)
+                .ok_or_else(|| invalid("Selected Agent is absent from the static catalog"))?;
+            if !identity.agents()[index].modes.iter().any(|entry| entry.name == mode) {
+                return Err(invalid("Selected mode is absent from the static catalog"));
+            }
+            (index, mode)
         }
-    }
-    match component_type.get_export(&engine, "invoke").map(|item| item.ty) {
-        Some(ComponentItem::ComponentFunc(func))
-            if func.async_() && func.params().len() == 2 && func.results().len() == 1 => {}
-        _ => {
-            return Err(ProbeFailure::simple(
-                "abi",
-                "unsupported_abi",
-                Error::wasm(
-                    "unsupported Agent ABI: required async invoke export is absent (expected 0.11.0)",
-                ),
-            ));
+        None => {
+            let [agent] = identity.agents() else {
+                return Err(invalid("Multiple Agents require an explicit selection"));
+            };
+            let [mode] = agent.modes.as_slice() else {
+                return Err(invalid("Multiple modes require an explicit selection"));
+            };
+            (0, mode.name.as_str())
         }
-    }
-    let abi = if component_type.imports(&engine).any(|(name, _)| name == AgentAbi::LEGACY_TYPES) {
-        AgentAbi::Legacy
-    } else {
-        AgentAbi::Current
     };
-    let abi_version = match abi {
-        AgentAbi::Legacy => "0.11.0".to_owned(),
-        AgentAbi::Current => "0.11.1".to_owned(),
+    if component_type.get_export(&engine, "init").is_some() {
+        return Err(ProbeFailure::simple("abi", "unsupported_abi", Error::Wasm(
+            format!("unsupported Agent ABI: retired init export; expected {abi_version} on-session-created").into(),
+        )));
+    }
+    match component_type.get_export(&engine, "on-session-created").map(|item| item.ty) {
+        None => {}
+        Some(ComponentItem::ComponentFunc(func))
+            if func.async_() && func.params().len() == 1 && func.results().len() == 1 => {}
+        _ => {
+            return Err(ProbeFailure::simple(
+                "abi",
+                "unsupported_abi",
+                Error::Wasm(
+                    format!(
+                        "unsupported Agent ABI: invalid async on-session-created export (expected {abi_version})"
+                    )
+                    .into(),
+                ),
+            ));
+        }
+    }
+    let has_invoke = match component_type.get_export(&engine, "invoke").map(|item| item.ty) {
+        None => false,
+        Some(ComponentItem::ComponentFunc(func))
+            if func.async_() && func.params().len() == 2 && func.results().len() == 1 => true,
+        _ => {
+            return Err(ProbeFailure::simple(
+                "abi",
+                "unsupported_abi",
+                Error::Wasm(
+                    format!(
+                        "unsupported Agent ABI: invalid async invoke export (expected {abi_version})"
+                    )
+                    .into(),
+                ),
+            ));
+        }
     };
     let declared_imports: Vec<String> = component_type
         .imports(&engine)
         .map(|(name, _)| name.to_owned())
         .collect();
-    let framed_invoke = framed::discover(&component_type, &engine)
+    let framed = framed::discover(&component_type, &engine)
         .map_err(|err| ProbeFailure::detailed("abi", "unsupported_abi", err, &abi_version, &declared_imports, &[]))?;
-    let mutation_travel =
-        mutation_travel::discover(&component_type, &engine, abi.mutation()).map_err(|err| {
+    let mutation_interface =
+        mutation_travel::discover(&component_type, &engine).map_err(|err| {
             ProbeFailure::detailed("abi", "unsupported_abi", err, &abi_version, &declared_imports, &[])
         })?;
-    let has_lifecycle = lifecycle_hooks::discover(&component_type, &engine)
+    let lifecycle_interface = lifecycle_hooks::discover(&component_type, &engine)
+        .map_err(|err| ProbeFailure::detailed("abi", "unsupported_abi", err, &abi_version, &declared_imports, &[]))?;
+    let round_interface = round_hooks::discover(&component_type, &engine)
+        .map_err(|err| ProbeFailure::detailed("abi", "unsupported_abi", err, &abi_version, &declared_imports, &[]))?;
+    let collaboration_interface = collaboration_hooks::discover(&component_type, &engine)
         .map_err(|err| ProbeFailure::detailed("abi", "unsupported_abi", err, &abi_version, &declared_imports, &[]))?;
     let mut capabilities = Vec::new();
     let mut linked_operations = HashSet::new();
@@ -579,14 +897,21 @@ fn inspect_component(
     let mut has_process02 = false;
     let mut glob_paths_linked = false;
     for (name, import) in component_type.imports(&engine) {
-        if name == microcrab_agent_wit::TOOL_CONTENT_INTERFACE && framed_invoke {
+        if framed
+            .as_ref()
+            .is_some_and(|interfaces| interfaces.tool_content == name)
+        {
             continue;
         }
         if name == HOST_INFO_INTERFACE {
             host_info_linked = true;
         } else if name.starts_with("microcrab:agent/") {
-            let err = Error::wasm(
-                "unsupported Agent ABI: execution requires 0.11.0; historical Component pins must be migrated explicitly",
+            let err = Error::Wasm(
+                format!(
+                    "unsupported Agent ABI: execution requires {} ({abi_version}); historical Component pins must be migrated explicitly",
+                    microcrab_agent_wit::ESSENTIAL_WORLD,
+                )
+                .into(),
             );
             return Err(ProbeFailure::detailed(
                 "abi",
@@ -599,7 +924,7 @@ fn inspect_component(
         }
         let owner = match name {
             HOST_INFO_INTERFACE | "microcrab:host/types@0.2.0" => None,
-            name if name == abi.types() => None,
+            SESSION_TYPES_INTERFACE => None,
             HOST_PROCESS_INTERFACE => {
                 has_process02 = true;
                 Some("process02")
@@ -607,12 +932,16 @@ fn inspect_component(
             HOST_FS_INTERFACE => Some("fs02"),
             HOST_FS_ASYNC_INTERFACE => Some("fs_async02"),
             HOST_NET_INTERFACE => Some("net02"),
-            "tool-output" | "tool-failure" | "init-result" | "init-error"
+            "tool-output" | "tool-failure" | "init-result" | "init-error" | "creation-origin"
                 if matches!(&import.ty, ComponentItem::Type(_)) =>
             {
                 None
             }
-            name if name == abi.session() && script::valid_import(name, &import.ty, &engine) => None,
+            name if name == microcrab_agent_wit::SESSION_INTERFACE
+                && script::valid_import(name, &import.ty, &engine) =>
+            {
+                None
+            }
             _ => {
                 let err = Error::wasm(
                     "unsupported component import; only current explicitly supported agent/Host/Session interfaces are allowed; WASI is disabled",
@@ -785,42 +1114,61 @@ fn inspect_component(
         })?;
     let session_script = component_type
         .imports(&engine)
-        .any(|(name, _)| name == abi.session());
+        .any(|(name, _)| name == microcrab_agent_wit::SESSION_INTERFACE);
     let script_profile = script::ScriptProfile::Standard;
     let compiled = Arc::new(Compiled {
+        source,
+        identities: identity.clone(),
         engine,
         component,
-        abi,
-        framed_invoke,
+        framed,
         limits,
         host: Some(host),
-        host_info_json,
+        host_info_json: Arc::new(host_info_json),
         session_script,
         script_profile,
         evidence_component,
         admission_identity: format!("wasm-instance:{admission_id}"),
-        owned_tool_names: std::sync::OnceLock::new(),
         glob_paths_linked,
-        mutation_travel,
-        has_lifecycle,
-        lifecycle_subscriptions: std::sync::OnceLock::new(),
+        mutation_interface,
+        lifecycle_interface,
+        round_interface,
+        collaboration_interface,
+        agents: std::sync::OnceLock::new(),
+        resolved_mode: mode.to_owned(),
     });
-    let catalog = compiled.discover().map_err(|err| {
-        let (phase, code) = match &err {
-            Error::Diagnostic(diag)
+    Ok(PreparedSelection {
+        variables: bootstrap.map(|view| view.variables.clone()),
+        compiled, agent_index, has_invoke, abi_version, declared_imports, reported_capabilities,
+    })
+}
+
+fn inspect_selection(
+    prepared: PreparedSelection,
+    invocation: Option<ToolContext>,
+) -> Result<InspectedComponent, Box<ProbeFailure>> {
+    let PreparedSelection {
+        compiled, agent_index, variables, has_invoke, abi_version, declared_imports, reported_capabilities,
+    } = prepared;
+    let variables = variables.as_deref().unwrap_or("{}");
+    let selected = &compiled.identities.agents()[agent_index];
+    let mode = &compiled.resolved_mode;
+    let mutation_travel = compiled.mutation_interface.is_some();
+    let has_lifecycle = compiled.lifecycle_interface.is_some();
+    let has_round_hooks = compiled.round_interface.is_some();
+    let has_collaboration_hooks = compiled.collaboration_interface.is_some();
+    let (resolved, preparation_bytes) = compiled.discover(selected, mode, variables, invocation).map_err(|(phase, err)| {
+        let code = match (phase, &err) {
+            (Phase::Instantiate, Error::Diagnostic(diag))
                 if diag.layer == crate::observation::diagnostics::DiagnosticLayer::Runtime
-                    && diag.phase == crate::observation::diagnostics::DiagnosticPhase::Unknown =>
-            {
-                if diag.wasm_failure.is_none() {
-                    ("instantiate", "incompatible_wit")
-                } else {
-                    ("instantiate", "instantiate_failed")
-                }
-            }
-            _ => ("describe", "describe_failed"),
+                    && diag.phase == crate::observation::diagnostics::DiagnosticPhase::Unknown
+                    && diag.wasm_failure.is_none() => "incompatible_wit",
+            (Phase::Instantiate, _) => "instantiate_failed",
+            (Phase::ProjectTools, _) => "project_tools_failed",
+            _ => "resolve_failed",
         };
         ProbeFailure::detailed(
-            phase,
+            phase.label(),
             code,
             err,
             &abi_version,
@@ -830,6 +1178,7 @@ fn inspect_component(
     })?;
     compiled
         .host_info_json
+        .as_ref()
         .as_ref()
         .map_err(|error| {
             ProbeFailure::detailed(
@@ -841,37 +1190,8 @@ fn inspect_component(
                 &reported_capabilities,
             )
         })?;
-    let agents: Vec<AgentInfo> = match abi {
-        AgentAbi::Current => serde_json::from_str(&catalog),
-        AgentAbi::Legacy => {
-            let mut rows: Vec<serde_json::Map<String, Value>> =
-                serde_json::from_str(&catalog).map_err(|err| {
-                    ProbeFailure::detailed(
-                        "validate",
-                        "invalid_catalog",
-                        Error::from(err),
-                        &abi_version,
-                        &declared_imports,
-                        &reported_capabilities,
-                    )
-                })?;
-            rows.iter_mut().for_each(|row| {
-                row.remove("tool_media_output_bytes");
-            });
-            serde_json::to_value(rows).and_then(serde_json::from_value)
-        }
-    }
-    .map_err(|err| {
-        ProbeFailure::detailed(
-            "validate",
-            "invalid_catalog",
-            Error::from(err),
-            &abi_version,
-            &declared_imports,
-            &reported_capabilities,
-        )
-    })?;
-    validate_agents(&agents, has_lifecycle).map_err(|err| {
+    let agents = vec![resolved];
+    validate_agents(&agents, has_lifecycle, has_round_hooks, has_collaboration_hooks).map_err(|err| {
         ProbeFailure::detailed(
             "validate",
             "invalid_catalog",
@@ -881,12 +1201,6 @@ fn inspect_component(
             &reported_capabilities,
         )
     })?;
-    let subscriptions: HashMap<String, Vec<microcrab_agent_types::LifecycleEventKind>> = agents
-        .iter()
-        .filter(|agent| !agent.lifecycle_events.is_empty())
-        .map(|agent| (agent.name.clone(), agent.lifecycle_events.clone()))
-        .collect();
-    let _ = compiled.lifecycle_subscriptions.set(subscriptions);
     let definitions: Vec<ToolDefinition> = agents
         .iter()
         .flat_map(|agent| agent.tools.iter().cloned())
@@ -931,9 +1245,6 @@ fn inspect_component(
             ));
         }
     }
-    let _ = compiled
-        .owned_tool_names
-        .set(names.into_iter().collect());
     for definition in &definitions {
         if definition.parameters.get("type").and_then(Value::as_str) != Some("object") {
             return Err(ProbeFailure::detailed(
@@ -962,6 +1273,17 @@ fn inspect_component(
             )
         })?;
     }
+    if !has_invoke && compiled.framed.is_none() && !definitions.is_empty() {
+        return Err(ProbeFailure::detailed(
+            "validate",
+            "missing_tool_implementation",
+            Error::wasm("Agent declares tools without invoke or invoke-framed"),
+            &abi_version,
+            &declared_imports,
+            &reported_capabilities,
+        ));
+    }
+    compiled.agents.get_or_init(|| agents);
     let tools = definitions
         .into_iter()
         .map(|definition| {
@@ -972,12 +1294,15 @@ fn inspect_component(
         })
         .collect();
     Ok(InspectedComponent {
+        preparation_bytes,
         agent: WasmAgent {
-            agents,
+            lifecycle: AgentLifecycle { compiled },
             modes,
             tools,
             mutation_travel,
             has_lifecycle,
+            has_round_hooks,
+            has_collaboration_hooks,
         },
         abi_version,
         declared_imports,
@@ -985,17 +1310,16 @@ fn inspect_component(
     })
 }
 
-fn valid_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 64
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-}
+use microcrab_agent_types::catalog::{MAX_AGENTS, MAX_MODES, valid_name};
 
-fn validate_agents(agents: &[AgentInfo], has_lifecycle: bool) -> Result<(), Error> {
-    if agents.is_empty() || agents.len() > 32 {
-        return Err(Error::wasm("describe must contain 1..=32 agents"));
+fn validate_agents(
+    agents: &[AgentInfo],
+    has_lifecycle: bool,
+    has_round_hooks: bool,
+    has_collaboration_hooks: bool,
+) -> Result<(), Error> {
+    if agents.is_empty() || agents.len() > MAX_AGENTS {
+        return Err(Error::wasm("resolution must contain 1..=32 agents"));
     }
     let mut names = HashSet::new();
     for agent in agents {
@@ -1007,7 +1331,7 @@ fn validate_agents(agents: &[AgentInfo], has_lifecycle: bool) -> Result<(), Erro
         }
         let mut modes = HashSet::new();
         if agent.modes.is_empty()
-            || agent.modes.len() > 32
+            || agent.modes.len() > MAX_MODES
             || agent
                 .modes
                 .iter()
@@ -1020,14 +1344,52 @@ fn validate_agents(agents: &[AgentInfo], has_lifecycle: bool) -> Result<(), Erro
         }
         if !agent.lifecycle_events.is_empty() {
             if !has_lifecycle {
-                return Err(Error::wasm(
-                    "agent declares lifecycle_events but component does not export microcrab:agent/lifecycle@0.11.2",
+                return Err(Error::Wasm(
+                    format!(
+                        "agent declares lifecycle_events but component does not export a compatible {}",
+                        microcrab_agent_wit::LIFECYCLE_INTERFACE,
+                    )
+                    .into(),
                 ));
             }
             let mut seen_events = HashSet::new();
             for kind in &agent.lifecycle_events {
                 if !seen_events.insert(*kind) {
                     return Err(Error::wasm("duplicate entry in agent lifecycle_events"));
+                }
+            }
+        }
+        if !agent.round_hooks.is_empty() {
+            if !has_round_hooks {
+                return Err(Error::Wasm(
+                    format!(
+                        "agent declares round_hooks but component does not export a compatible {}",
+                        microcrab_agent_wit::ROUND_INTERFACE,
+                    )
+                    .into(),
+                ));
+            }
+            let mut seen_edges = HashSet::new();
+            for edge in &agent.round_hooks {
+                if !seen_edges.insert(*edge) {
+                    return Err(Error::wasm("duplicate entry in agent round_hooks"));
+                }
+            }
+        }
+        if !agent.collaboration_events.is_empty() {
+            if !has_collaboration_hooks {
+                return Err(Error::Wasm(
+                    format!(
+                        "agent declares collaboration_events but component does not export a compatible {}",
+                        microcrab_agent_wit::COLLABORATION_INTERFACE,
+                    )
+                    .into(),
+                ));
+            }
+            let mut seen_collab = HashSet::new();
+            for kind in &agent.collaboration_events {
+                if !seen_collab.insert(*kind) {
+                    return Err(Error::wasm("duplicate entry in agent collaboration_events"));
                 }
             }
         }
@@ -1084,9 +1446,10 @@ struct RuntimeState {
     references: Option<references::Ingress>,
     framed_content: Option<framed::Content>,
     mutation_scope: Option<MutationScope>,
+    round_snapshot: Option<crate::runtime::round_snapshot::RoundSnapshotHandle>,
+    staged_round_vars: Option<Arc<Mutex<crate::runtime::round_snapshot::StagedRoundVars>>>,
+    staged_wake: Option<Arc<Mutex<Option<crate::runtime::lifecycle::StagedWakeIntent>>>>,
     script_profile: script::ScriptProfile,
-    init_owned_tools: std::collections::BTreeSet<String>,
-    init_excluded_tools: Vec<String>,
     // Handles minted by the current authorized process execution only.
     borrowed_processes: HashSet<u64>,
     // Normalized creation metadata follows handles for cleanup/output transfer.
@@ -1101,7 +1464,7 @@ struct RuntimeState {
     operation_diagnostic_authoritative: bool,
     operation_diagnostic: Option<(crate::observation::diagnostics::ToolDiagnostic, String)>,
     known_write_committed: bool,
-    host_info_json: Result<String, String>,
+    host_info_json: Arc<Result<String, String>>,
     runtime: Option<tokio::runtime::Handle>,
     runtime_persistent: Option<tokio::runtime::Handle>,
     idle_background: bool,
@@ -1372,8 +1735,9 @@ fn clear_foreground_state(state: &mut RuntimeState) {
     state.operation_scope = None;
     state.references = None;
     state.mutation_scope = None;
-    state.init_owned_tools.clear();
-    state.init_excluded_tools.clear();
+    state.round_snapshot = None;
+    state.staged_round_vars = None;
+    state.staged_wake = None;
     state.process_grants.clear();
     state.private_process_grants.clear();
     state.admitted_process_scope = None;
@@ -1428,17 +1792,17 @@ fn prepare_foreground_store(
         }
         state.runtime = runtime;
         state.binding = binding;
+        if let Some(invocation) = &tool_context {
+            state.host_info_json = invocation.state.wasm_instances().host_info(compiled);
+        }
         state.tool_context = tool_context;
         state.operation_scope = operation_scope;
         state.references = None;
         state.mutation_scope = None;
+        state.round_snapshot = None;
+        state.staged_round_vars = None;
+        state.staged_wake = None;
         state.script_profile = compiled.script_profile;
-        state.init_owned_tools = compiled
-            .owned_tool_names
-            .get()
-            .cloned()
-            .unwrap_or_default();
-        state.init_excluded_tools.clear();
         state.process_grants.clear();
         state.private_process_grants.clear();
         state.admitted_process_scope = None;
@@ -1623,42 +1987,99 @@ impl Compiled {
         boundary.execution_failure(error, phase, self.limits.timeout_ms)
     }
 
-    fn discover(&self) -> Result<String, Error> {
-        self.run(
+    fn preparation_output(&self, result: Result<String, String>, used: usize) -> Result<String, Error> {
+        let bytes = match &result {
+            Ok(value) | Err(value) => value.len(),
+        };
+        crate::budget::check(
+            crate::LimitKind::ToolOutput,
+            used.saturating_add(bytes),
+            self.limits.max_output_bytes,
+        )
+        .map_err(|error| match error {
+            Error::Limit(limit) => Error::Limit(limit.with_label("WASM response bytes")),
+            error => error,
+        })?;
+        result.map_err(|error| Error::Wasm(error.chars().take(512).collect::<String>().into()))
+    }
+
+    fn discover(
+        &self,
+        selected: &microcrab_agent_types::catalog::AgentIdentity,
+        mode: &str,
+        bootstrap: &str,
+        invocation: Option<ToolContext>,
+    ) -> Result<(AgentInfo, usize), (Phase, Error)> {
+        let mut phase = Phase::Instantiate;
+        let cancellation = invocation.as_ref().map(|ctx| ctx.cancellation.child_token()).unwrap_or_default();
+        let runtime = invocation.as_ref().map(|_| tokio::runtime::Handle::current());
+        let scope = invocation.as_ref().map(|_| (String::new(), Value::Null));
+        let host_info_json = if invocation.is_some() {
+            Arc::new(self.host_info_json.as_ref().clone().and_then(|json| {
+                let mut info: microcrab_agent_types::HostInfo =
+                    serde_json::from_str(&json).map_err(|error| error.to_string())?;
+                if !info.capabilities.iter().any(|cap| cap == "resolve.probes") {
+                    info.capabilities.push("resolve.probes".into());
+                    info.capabilities.sort_unstable();
+                }
+                serde_json::to_string(&info).map_err(|error| error.to_string())
+            }))
+        } else {
+            self.host_info_json.clone()
+        };
+        self.run_with_instance(
             &mut None,
+            host_info_json,
+            cancellation,
             CancellationToken::new(),
-            CancellationToken::new(),
+            runtime.clone(),
             None,
-            None,
-            None,
-            None,
-            |bindings, store, boundary| {
-                let result = run_async(None, async {
+            invocation,
+            scope,
+            |instance, boundary| {
+                let bindings = &instance.bindings;
+                let store = &mut instance.store;
+                phase = Phase::Resolve;
+                let result = run_async(runtime.as_ref(), async {
                     store
-                        .run_concurrent(async |accessor| bindings.call_describe(accessor).await)
+                        .run_concurrent(async |accessor| {
+                            bindings.essential.call_resolve(
+                                accessor, selected.name.clone(), mode.to_owned(), bootstrap.to_owned(),
+                            ).await
+                        })
                         .await
                 })
                 .and_then(|res| res)
-                .map_err(|error| self.execution_failure(boundary, error, Phase::Describe))?;
-                let bytes = match &result {
-                    Ok(value) | Err(value) => value.len(),
+                .map_err(|error| self.execution_failure(boundary, error, Phase::Resolve))?;
+                let json = self.preparation_output(result, 0)?;
+                let resolved: microcrab_agent_types::resolution::ResolvedAgent = serde_json::from_str(&json)?;
+                if &resolved.identity != selected || resolved.mode != mode {
+                    return Err(Error::wasm("Resolved Agent or mode differs from the selected static identity"));
+                }
+                let mut used = json.len();
+                let projection = if let Some(project) = bindings.project {
+                    phase = Phase::ProjectTools;
+                    let (result,) = run_async(runtime.as_ref(), async {
+                        store.run_concurrent(async |accessor| project.call_concurrent(accessor, ()).await).await
+                    }).and_then(|res| res)
+                        .map_err(|error| self.execution_failure(boundary, error, Phase::ProjectTools))?;
+                    let projected = self.preparation_output(result, json.len())?;
+                    used += projected.len();
+                    Some(serde_json::from_str(&projected)?)
+                } else {
+                    None
                 };
-                crate::budget::check(
-                    crate::LimitKind::ToolOutput,
-                    bytes,
-                    self.limits.max_output_bytes,
-                )
-                .map_err(|error| match error {
-                    Error::Limit(limit) => Error::Limit(limit.with_label("WASM response bytes")),
-                    error => error,
-                })?;
-                result.map_err(|error| Error::Wasm(error.into()))
+                resolved.bind(selected, mode, projection)
+                    .map(|agent| (agent, used))
+                    .map_err(|reason| Error::Wasm(reason.into()))
             },
         )
+        .map_err(|error| (phase, error))
     }
 
     fn instantiate(
         &self,
+        host_info_json: Arc<Result<String, String>>,
         cancellation: CancellationToken,
         epoch_cancellation: CancellationToken,
         deadline: Instant,
@@ -1667,12 +2088,13 @@ impl Compiled {
     ) -> Result<Instance, Error> {
         run_async(
             runtime,
-            self.instantiate_async(cancellation, epoch_cancellation, deadline, runtime, boundary),
+            self.instantiate_async(host_info_json, cancellation, epoch_cancellation, deadline, runtime, boundary),
         )
     }
 
     async fn instantiate_async(
         &self,
+        host_info_json: Arc<Result<String, String>>,
         cancellation: CancellationToken,
         epoch_cancellation: CancellationToken,
         deadline: Instant,
@@ -1697,9 +2119,10 @@ impl Compiled {
                 references: None,
                 framed_content: None,
                 mutation_scope: None,
+                round_snapshot: None,
+                staged_round_vars: None,
+                staged_wake: None,
                 script_profile: self.script_profile,
-                init_owned_tools: Default::default(),
-                init_excluded_tools: Vec::new(),
                 borrowed_processes: HashSet::new(),
                 admitted_process_scope: None,
                 process_launch_uncertain: false,
@@ -1710,7 +2133,7 @@ impl Compiled {
                 operation_diagnostic: None,
                 operation_diagnostic_authoritative: false,
                 known_write_committed: false,
-                host_info_json: self.host_info_json.clone(),
+                host_info_json,
                 runtime: runtime.cloned(),
                 runtime_persistent: runtime.cloned(),
                 idle_background: false,
@@ -1750,11 +2173,13 @@ impl Compiled {
             }
         });
         let mut linker = Linker::new(&self.engine);
-        if self.framed_invoke {
-            framed::link(&mut linker).map_err(|error| boundary.failure(error, Phase::Instantiate))?;
+        if let Some(interfaces) = &self.framed {
+            framed::link(&mut linker, &interfaces.tool_content)
+                .map_err(|error| boundary.failure(error, Phase::Instantiate))?;
         }
         if self.session_script {
-            script::link(&mut linker, self.abi.session()).map_err(|error| boundary.failure(error, Phase::Instantiate))?;
+            script::link(&mut linker, microcrab_agent_wit::SESSION_INTERFACE)
+                .map_err(|error| boundary.failure(error, Phase::Instantiate))?;
         }
         if self.host.is_some() {
             linker
@@ -1786,9 +2211,10 @@ impl Compiled {
         let bindings = GuestBindings::new(
             &mut store,
             &component_instance,
-            self.abi,
-            self.framed_invoke,
-            self.has_lifecycle,
+            self.framed.as_ref(),
+            self.lifecycle_interface.as_deref(),
+            self.round_interface.as_deref(),
+            self.collaboration_interface.as_deref(),
         )
             .map_err(|error| self.execution_failure(boundary, error, Phase::Instantiate))?;
         Ok(Instance {
@@ -1805,40 +2231,10 @@ impl Compiled {
         clippy::too_many_arguments,
         reason = "Guest calls carry distinct execution and epoch cancellation plus independently optional Session capabilities"
     )]
-    fn run<T>(
-        &self,
-        cached: &mut Option<Instance>,
-        cancellation: CancellationToken,
-        epoch_cancellation: CancellationToken,
-        runtime: Option<tokio::runtime::Handle>,
-        binding: Option<SessionBinding>,
-        tool_context: Option<ToolContext>,
-        operation_scope: Option<(String, Value)>,
-        call: impl FnOnce(
-            &GuestBindings,
-            &mut Store<RuntimeState>,
-            &crate::observation::wasm::EvidenceBoundary,
-        ) -> Result<T, Error>,
-    ) -> Result<T, Error> {
-        self.run_with_instance(
-            cached,
-            cancellation,
-            epoch_cancellation,
-            runtime,
-            binding,
-            tool_context,
-            operation_scope,
-            |instance, boundary| call(&instance.bindings, &mut instance.store, boundary),
-        )
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Guest calls carry distinct execution and epoch cancellation plus independently optional Session capabilities"
-    )]
     fn run_with_instance<T>(
         &self,
         cached: &mut Option<Instance>,
+        host_info_json: Arc<Result<String, String>>,
         cancellation: CancellationToken,
         epoch_cancellation: CancellationToken,
         runtime: Option<tokio::runtime::Handle>,
@@ -1867,6 +2263,7 @@ impl Compiled {
         let _ticker = EpochTicker::start(self.engine.clone())?;
         if cached.is_none() {
             *cached = Some(self.instantiate(
+                host_info_json,
                 cancellation.clone(),
                 epoch_cancellation.clone(),
                 deadline,
@@ -2122,7 +2519,7 @@ impl WasmTool {
             return Err(Error::Tool("WASM arguments must be an object".into()));
         }
         let arguments = serde_json::to_string(&arguments)?;
-        let argument_limit = if self.compiled.framed_invoke {
+        let argument_limit = if self.compiled.framed.is_some() {
             self.compiled.limits.memory_bytes
         } else {
             self.compiled.limits.max_input_bytes
@@ -2191,7 +2588,7 @@ impl WasmTool {
         } else {
             None
         };
-        let mutation_scope = if compiled.mutation_travel
+        let mutation_scope = if compiled.mutation_interface.is_some()
             && let Some(owner) = invocation.state.mutation_owner()
             && owner.supports_mutations()
             && let Some(host) = compiled.host.clone()
@@ -2326,17 +2723,18 @@ pub(super) mod tests {
             tool_context: invoked.then_some(invocation),
             operation_scope: invoked.then(|| ("read".into(), json!({"path": "allowed"}))),
             references: None,
-                framed_content: None,
+            framed_content: None,
             mutation_scope: None,
+            round_snapshot: None,
+            staged_round_vars: None,
+            staged_wake: None,
             script_profile: crate::runtime::wasm::script::ScriptProfile::Standard,
-            init_owned_tools: Default::default(),
-            init_excluded_tools: Vec::new(),
             confinement_diagnostic: None,
             operation_cancelled: false,
             operation_diagnostic: None,
             operation_diagnostic_authoritative: false,
             known_write_committed: false,
-            host_info_json: Err("unavailable".into()),
+            host_info_json: Arc::new(Err("unavailable".into())),
             runtime: None,
             runtime_persistent: None,
             idle_background: false,

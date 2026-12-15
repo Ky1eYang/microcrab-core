@@ -16,9 +16,10 @@ pub(crate) struct EpochInstances {
 
 #[derive(Default)]
 struct EpochState {
+    // One Session's published Resolve snapshot survives store replacement.
+    host_info: Option<(String, Arc<Result<String, String>>)>,
     next_generation: u64,
     initialization_complete: bool,
-    fresh_initialization_required: bool,
     closed: bool,
     slots: HashMap<usize, Arc<Slot>>,
 }
@@ -91,18 +92,18 @@ impl Worker {
 }
 
 impl EpochInstances {
-    pub(crate) fn require_fresh_initialization(&self) {
-        self.state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .fresh_initialization_required = true;
+    pub(crate) fn publish_host_info(&self, binding: &str, info: Arc<Result<String, String>>) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.host_info = Some((binding.to_owned(), info));
     }
-    pub(crate) fn fresh_initialization_required(&self) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .fresh_initialization_required
+
+    pub(super) fn host_info(&self, compiled: &Compiled) -> Arc<Result<String, String>> {
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.host_info.as_ref()
+            .filter(|(binding, _)| binding == &compiled.admission_identity)
+            .map_or_else(|| compiled.host_info_json.clone(), |(_, info)| info.clone())
     }
+
     pub(crate) fn initialization_complete(&self) -> bool {
         self.state
             .lock()
@@ -114,15 +115,6 @@ impl EpochInstances {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .initialization_complete = true;
-    }
-    pub(super) fn is_initialized_for_close(&self, compiled: &Arc<Compiled>) -> bool {
-        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        if state.closed {
-            return false;
-        }
-        let key = Arc::as_ptr(compiled) as usize;
-        state.slots.contains_key(&key)
-            || (state.initialization_complete && !state.fresh_initialization_required)
     }
     pub(super) fn slot(&self, compiled: &Arc<Compiled>) -> Result<Arc<Slot>, Error> {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());

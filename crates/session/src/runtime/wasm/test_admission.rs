@@ -22,13 +22,20 @@ pub(crate) fn admit_arguments(
     let controller = Arc::new(PermissionController::new(Arc::new(
         crate::runtime::tool::DenyAll,
     )));
+    if let crate::policy::InvocationSubject::AgentInit { component: identity, .. }
+        | crate::policy::InvocationSubject::AgentLifecycle { component: identity, .. } = &context.subject
+    {
+        context.admission = Some(controller
+            .admit_lifecycle(context, component.unwrap_or_else(|| identity.clone()))
+            .expect("fixture reserves a detached Guest execution"));
+        return;
+    }
     controller
         .replace(
             1,
             PermissionConfig {
                 agent: context.agent.clone(),
                 mode: context.mode.clone().unwrap_or_default(),
-                initialization: Action::Allow,
                 review: false,
                 overrides: vec![Permission {
                     agent: None,

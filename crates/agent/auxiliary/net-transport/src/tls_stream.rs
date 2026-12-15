@@ -2,7 +2,7 @@
 //! Uses `UnbufferedClientConnection` (`rustls` without `std`) so `wasm32-unknown-unknown`
 //! never references `UnixTime::now()`, and never holds a `RefCell` borrow across `.await`.
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::VecDeque,
     future::poll_fn,
     net::IpAddr,
@@ -17,7 +17,7 @@ use rustls::{
     unbuffered::{ConnectionState, EncodeError, EncryptError},
 };
 use crate::entropy::SessionTimeProvider;
-use crate::exports::microcrab::net_transport::transport::TransportError;
+use crate::exports::microcrab::auxiliary::net_transport::TransportError;
 use crate::microcrab::host::net::{self, SocketAddr, SocketHandle};
 use crate::microcrab::host::types::{ErrorCategory, HostError};
 
@@ -78,6 +78,7 @@ struct TlsState {
 #[derive(Clone)]
 pub struct SharedIo {
     socket: SocketHandle,
+    close_sent: Rc<Cell<bool>>,
     rx_buf: Rc<RefCell<Vec<u8>>>,
     write_queue: Rc<RefCell<WriteQueue>>,
     tls: Option<Rc<RefCell<TlsState>>>,
@@ -92,6 +93,16 @@ enum StepEffect {
 }
 
 impl SharedIo {
+    fn new(socket: SocketHandle) -> Self {
+        Self {
+            socket,
+            close_sent: Rc::new(Cell::new(false)),
+            rx_buf: Rc::new(RefCell::new(Vec::new())),
+            write_queue: Rc::new(RefCell::new(WriteQueue::default())),
+            tls: None,
+        }
+    }
+
     pub async fn wait_for_receive_timeout(&self, timeout_ms: u32) -> Result<(), TransportError> {
         net::wait_for_receive_timeout(self.socket, timeout_ms)
             .await
@@ -104,13 +115,7 @@ impl SharedIo {
             .await
             .map_err(map_host_error)?;
 
-        let write_queue = Rc::new(RefCell::new(WriteQueue::default()));
-        let io = Self {
-            socket,
-            rx_buf: Rc::new(RefCell::new(Vec::new())),
-            write_queue: write_queue.clone(),
-            tls: None,
-        };
+        let mut io = Self::new(socket);
 
         if !use_tls {
             return Ok(io);
@@ -152,24 +157,19 @@ impl SharedIo {
             }
         };
 
-        let tls_io = Self {
-            socket,
-            rx_buf: Rc::new(RefCell::new(Vec::new())),
-            write_queue,
-            tls: Some(Rc::new(RefCell::new(TlsState {
-                conn,
-                incoming_tls: Vec::new(),
-                outgoing_tls: Vec::new(),
-                peer_closed: false,
-                closed: false,
-            }))),
-        };
+        io.tls = Some(Rc::new(RefCell::new(TlsState {
+            conn,
+            incoming_tls: Vec::new(),
+            outgoing_tls: Vec::new(),
+            peer_closed: false,
+            closed: false,
+        })));
 
-        if let Err(err) = tls_io.finish_handshake().await {
+        if let Err(err) = io.finish_handshake().await {
             let _ = net::close_socket(socket).await;
             return Err(err);
         }
-        Ok(tls_io)
+        Ok(io)
     }
 
     async fn acquire_write(&self) -> WriteGuard {
@@ -508,6 +508,12 @@ impl SharedIo {
         }
     }
 
+    // Foreground invalidation and stream teardown can race on the same socket.
+    // Claim the Host close only at dispatch, after any cancellable TLS writes.
+    fn take_close(&self) -> Option<SocketHandle> {
+        (!self.close_sent.replace(true)).then_some(self.socket)
+    }
+
     pub async fn close(&self) -> Result<(), TransportError> {
         if let Some(tls) = &self.tls {
             let _guard = self.acquire_write().await;
@@ -543,6 +549,30 @@ impl SharedIo {
                 let _ = self.write_raw_locked(&wire).await;
             }
         }
-        net::close_socket(self.socket).await.map_err(map_host_error)
+        if let Some(socket) = self.take_close() {
+            net::close_socket(socket).await.map_err(map_host_error)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn foreground_and_stream_share_one_close_per_socket_generation() {
+        for stream_first in [false, true] {
+            let foreground = SharedIo::new(SocketHandle { id: 7 });
+            let stream = foreground.clone();
+            let (first, second) = if stream_first {
+                (&stream, &foreground)
+            } else {
+                (&foreground, &stream)
+            };
+            assert_eq!(first.take_close().map(|socket| socket.id), Some(7));
+            assert!(second.take_close().is_none());
+            assert!(first.take_close().is_none());
+        }
     }
 }

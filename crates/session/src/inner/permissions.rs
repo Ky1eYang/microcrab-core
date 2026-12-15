@@ -2,11 +2,29 @@
 use super::*;
 use crate::policy::{
     CurrentPermissionList, CurrentToolPermission, ListBudget, Matcher, PermissionConfig,
-    PermissionController, PermissionError, PermissionInitialization, PermissionInventory,
+    PermissionController, PermissionError, PermissionInventory,
     PermissionInventoryMode, PermissionInventoryRule, PermissionInventoryTool, PermissionList,
     PermissionListError, PermissionListView, PolicySnapshot,
 };
 use crate::runtime::handler::permissions::AppliedCatalog;
+
+#[cfg(feature = "wasm")]
+pub(super) struct ProjectionGuard<'a>(&'a AtomicBool);
+
+#[cfg(feature = "wasm")]
+impl Drop for ProjectionGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+pub(super) struct AgentRefresh {
+    #[cfg(feature = "wasm")]
+    host_info: Arc<Result<String, String>>,
+    pub(super) mode: String,
+    pub(super) agent: AgentInfo,
+    owned: Vec<String>,
+}
 
 impl SessionInner {
     pub(crate) fn permission_list(
@@ -48,7 +66,7 @@ impl SessionInner {
             },
             None => PermissionList::Current { current },
         };
-        // Include envelope, config, collection delimiters and initialization in
+        // Include envelope, config and collection delimiters in
         // the exact byte bound. No response allocation is needed for counting.
         ListBudget::new().charge(&list)?;
         let (latest_generation, latest_position, latest_catalog, latest_policy) =
@@ -115,9 +133,6 @@ impl SessionInner {
         current_rows: &[CurrentToolPermission],
         budget: &mut ListBudget,
     ) -> Result<PermissionInventory, PermissionListError> {
-        let mut initialization = Vec::with_capacity(lineage.len() + 1);
-        initialization.push(policy.into());
-        initialization.extend(lineage.iter().map(|(_, snapshot)| snapshot.into()));
         let origins = catalog.registry().origins();
         let mut modes = Vec::new();
         let mut add_mode = |name: &str,
@@ -184,7 +199,7 @@ impl SessionInner {
             Ok(())
         };
         let mut found_current = false;
-        if let Some(agent) = &self.agent {
+        if let Some(agent) = self.state.agent_metadata() {
             for mode in &agent.modes {
                 if crate::session::mode_role_eligible(self.is_main, mode.role) {
                     found_current |= policy.config.mode == mode.name;
@@ -198,9 +213,6 @@ impl SessionInner {
         Ok(PermissionInventory {
             agent: policy.config.agent.clone(),
             modes,
-            initialization: PermissionInitialization::AllOf {
-                policies: initialization,
-            },
         })
     }
 
@@ -249,19 +261,91 @@ impl SessionInner {
         *configured = Some((generation, tools));
         Ok(())
     }
+    #[cfg(feature = "wasm")]
+    pub(super) async fn prepare_agent_refresh(
+        &self,
+        catalog: &mut (Arc<crate::runtime::tool::ToolRegistry>, Context),
+    ) -> Result<Option<(ProjectionGuard<'_>, AgentRefresh)>, Error> {
+        let mut projection_guard = crate::observation::lifecycle::LifecycleSpanGuard::start(
+            self.auditor.as_ref(),
+            microcrab_auditor::LifecycleSpanKind::ToolProjection,
+            || crate::observation::lifecycle::SpanMeta {
+                session_id: Some(self.state.processes().session_id().to_owned()),
+                subagent_id: self.lifecycle_subagent_id(),
+                epoch: Some(self.state().epoch_id),
+                hook_name: Some("agent_refresh".into()),
+                ..Default::default()
+            },
+        );
+        let result = self.prepare_agent_refresh_inner(catalog).await;
+        projection_guard.finish_result(&result);
+        result
+    }
+    #[cfg(feature = "wasm")]
+    async fn prepare_agent_refresh_inner(
+        &self,
+        catalog: &mut (Arc<crate::runtime::tool::ToolRegistry>, Context),
+    ) -> Result<Option<(ProjectionGuard<'_>, AgentRefresh)>, Error> {
+        let Some(binding) = self.runtime.agent_binding() else { return Ok(None) };
+        let (guard, mode) = {
+            let _configured = lock_unpoisoned(&self.mode_config.configured_mode);
+            let Some(mode) = self.state().selected_mode else { return Ok(None) };
+            if self.mode_config.refreshing_agent.swap(true, Ordering::AcqRel) {
+                return Err(Error::StateObservationConflict);
+            }
+            (ProjectionGuard(&self.mode_config.refreshing_agent), mode)
+        };
+        let mut recover = crate::runtime::journal::Recover {
+            state: self.state.recovery_snapshot(),
+            context: lock_unpoisoned(&self.context).snapshot()?,
+            continuation: lock_unpoisoned(&self.navigation.continuation).clone(),
+            workspace: None,
+            cache_report: None,
+            agent: self.state.agent_metadata().map(Into::into),
+            prompt_config: Some(self.prompt_config.clone()),
+        };
+        if recover.continuation.is_none() {
+            recover.state.turn_id = None;
+            recover.state.round_id = None;
+        }
+        let bootstrap = crate::runtime::wasm::ResolveBootstrap::from_recover(&recover)?;
+        let owner = binding.clone();
+        let (agent, mut tools, host_info) = tokio::task::spawn_blocking(move || owner.refresh_projection(bootstrap))
+            .await.map_err(|error| Error::config_with_private("Agent refresh worker failed", error.to_string()))??;
+        self.runtime.retain_provisioned_tools(&mut tools);
+        let registry = Arc::new(catalog.0.replacing_agent(binding.identity(), tools)?);
+        if let Some(owner) = &self.model_admission {
+            registry.validate_model_owner(owner.as_ref())?;
+        }
+        recover.context = catalog.1.snapshot()?;
+        use super::recovery::ProjectionChange;
+        if let ProjectionChange::Prefix = self.compare_agent_projection(&mut recover, &registry, Some(&agent))? {
+            *catalog = (registry.clone(), Context::from_snapshot(recover.context)?);
+        }
+        let owned = registry.agent_tool_names(binding.identity());
+        Ok(Some((guard, AgentRefresh { mode, agent, owned, host_info })))
+    }
+
     pub(super) async fn apply_catalog(
         &self,
         registry: Arc<crate::runtime::tool::ToolRegistry>,
         context: Context,
+        hook: Option<super::lifecycle::PreparedEpochHook>,
+        refresh: Option<&AgentRefresh>,
     ) -> Result<(), Error> {
         let _fence = self.endpoint.fence().await?;
-        let controller = self.runtime.permission_controller();
         let provider = registry.provider_defaults()?;
         let mut state = self.state.recovery_snapshot();
         state.turn_id = None;
         state.round_id = None;
-        let guest = self
-            .agent
+        let agent = refresh.map(|entry| entry.agent.clone()).or_else(|| self.state.agent_metadata());
+        if let Some(entry) = refresh {
+            if state.selected_mode.as_deref() != Some(&entry.mode) {
+                return Err(Error::StateObservationConflict);
+            }
+            state.agent_tools = Some(entry.owned.clone());
+        }
+        let guest = agent
             .as_ref()
             .and_then(|agent| {
                 agent
@@ -271,58 +355,41 @@ impl SessionInner {
             })
             .map(|mode| mode.permissions.as_slice())
             .unwrap_or(&[]);
-        controller
-            .tool_config(&registry.origins(), &provider, guest)
+        let reserved = self.runtime
+            .reserve_catalog(registry, provider, guest, state.selected_mode.as_deref())
             .map_err(|error| {
                 Error::config_with_private(error.public_reason(), error.to_string())
             })?;
-        let task_generation = self.state.executions().generation();
-        let recover = crate::runtime::journal::Recover {
-            state,
-            context: context.snapshot()?,
-            continuation: None,
-            workspace: None,
-            cache_report: None,
-            agent: self.agent.clone().map(Into::into),
-            prompt_config: Some(self.prompt_config.clone()),
-        };
-        recover.validate()?;
         let mut guard = FaultOnDrop {
             faulted: &self.faulted,
             armed: true,
         };
-        self.commit_recover(recover).await?;
-        self.acknowledge_checkpoint(task_generation);
-        // User overrides can change while storage commits. Rebase the immutable
-        // catalog on the latest user revision without losing a concurrent revoke.
-        let mut published = false;
-        for _ in 0..3 {
-            let policy = controller
-                .tool_config(&registry.origins(), &provider, guest)
-                .map_err(|error| {
-                    Error::config_with_private(error.public_reason(), error.to_string())
-                })?;
-            match self
-                .runtime
-                .publish_catalog(registry.clone(), provider.clone(), policy)
-            {
-                Ok(()) => {
-                    published = true;
-                    break;
-                }
-                Err(PermissionError::StalePolicy) => continue,
-                Err(error) => {
-                    return Err(Error::config_with_private(
-                        error.public_reason(),
-                        error.to_string(),
-                    ));
-                }
-            }
+        if context.epoch() != state.epoch_id {
+            self.commit_epoch_entry_fenced(&context, state, hook, agent.clone()).await?;
+        } else {
+            // Explicit reconciliation can publish a pending catalog before input.
+            let task_generation = self.state.executions().generation();
+            let recover = crate::runtime::journal::Recover {
+                state,
+                context: context.snapshot()?,
+                continuation: None,
+                workspace: None,
+                cache_report: None,
+                agent: agent.clone().map(Into::into),
+                prompt_config: Some(self.prompt_config.clone()),
+            };
+            recover.validate()?;
+            self.commit_recover(recover).await?;
+            self.acknowledge_checkpoint(task_generation);
         }
-        if !published {
-            return Err(Error::config(
-                "permission policy changed during tool admission",
-            ));
+        reserved.publish();
+        if let Some(entry) = refresh {
+            #[cfg(feature = "wasm")]
+            if let Some(binding) = self.runtime.agent_binding() {
+                self.state.wasm_instances().publish_host_info(binding.admission_identity(), entry.host_info.clone());
+            }
+            self.state.install_agent_metadata(Some(entry.agent.clone()));
+            self.state.update(|state| state.agent_tools = Some(entry.owned.clone()));
         }
         self.state
             .set_model_permission_names(context.frozen_tools());
@@ -337,11 +404,15 @@ impl SessionInner {
                 self.kind,
                 context.frozen_tools(),
             ));
+        // Materialized transitions already released the previous instance at
+        // EpochEnded. Only an explicitly staged new Epoch still needs release.
+        if context.pending_epoch() {
+            self.state.end_wasm_epoch();
+        }
         *self
             .context
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = context;
-        self.state.end_wasm_epoch();
         self.state.refresh_preview(Boundary::SessionRestored)?;
         guard.armed = false;
         Ok(())

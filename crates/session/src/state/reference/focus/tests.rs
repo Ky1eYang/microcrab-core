@@ -122,6 +122,7 @@ async fn library_ref_shared_readonly_and_merge_preserves_installed_kinds() {
     let allowed = mem
         .add(
             crate::state::reference::ReferenceWrite {
+                id: None,
                 title: Some("Allowed Spec".into()),
                 media_type: "text/plain".into(),
                 payload: crate::state::reference::ReferencePayload::Text("shared payload".into()),
@@ -134,6 +135,7 @@ async fn library_ref_shared_readonly_and_merge_preserves_installed_kinds() {
     let secret = mem
         .add(
             crate::state::reference::ReferenceWrite {
+                id: None,
                 title: Some("Unshared".into()),
                 media_type: "text/plain".into(),
                 payload: crate::state::reference::ReferencePayload::Text("private payload".into()),

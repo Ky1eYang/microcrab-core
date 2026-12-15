@@ -1,6 +1,6 @@
 //! Atomic carrier admission and explicit State-frame regressions.
 use super::*;
-use microcrab_transport::{CarrierEnvelopeVersion, UserSource};
+use microcrab_generate_transport::{CarrierEnvelopeVersion, UserSource};
 use serde_json::json;
 
 fn context() -> Context {
@@ -37,7 +37,7 @@ fn important_is_counted_and_frozen_with_the_exact_user_for_recovery() {
             .undo_boundary_matches(&snapshot, earlier.items.len() + 1)
             .unwrap()
     );
-    let wire = microcrab_transport::render_ast(&ctx.content(1).unwrap()).unwrap();
+    let wire = microcrab_generate_transport::render_ast(&ctx.content(1).unwrap()).unwrap();
     let bytes = serde_json::to_vec(&snapshot).unwrap();
     let mut restored = Context::from_snapshot(serde_json::from_slice(&bytes).unwrap()).unwrap();
     assert_eq!(
@@ -46,7 +46,7 @@ fn important_is_counted_and_frozen_with_the_exact_user_for_recovery() {
     );
     assert_eq!(
         serde_json::to_vec(
-            &microcrab_transport::render_ast(&restored.content(1).unwrap()).unwrap()
+            &microcrab_generate_transport::render_ast(&restored.content(1).unwrap()).unwrap()
         )
         .unwrap(),
         serde_json::to_vec(&wire).unwrap()
@@ -54,7 +54,7 @@ fn important_is_counted_and_frozen_with_the_exact_user_for_recovery() {
     restored.refresh_recovery_epoch().unwrap();
     let refreshed = restored.snapshot().unwrap();
     let refreshed = Context::from_snapshot(refreshed).unwrap();
-    microcrab_transport::render_ast(&refreshed.content(1).unwrap()).unwrap();
+    microcrab_generate_transport::render_ast(&refreshed.content(1).unwrap()).unwrap();
 
     let mut without_notice_frame = snapshot.clone();
     without_notice_frame.items.remove(earlier.items.len());
@@ -65,7 +65,7 @@ fn important_is_counted_and_frozen_with_the_exact_user_for_recovery() {
     tight
         .admit_user_with_important("input".into(), &json!({}), Some(notice))
         .unwrap();
-    let expanded = microcrab_transport::render_ast(&tight.content(1).unwrap()).unwrap();
+    let expanded = microcrab_generate_transport::render_ast(&tight.content(1).unwrap()).unwrap();
     let bytes = serde_json::to_string(&expanded).unwrap();
     assert!(bytes.len() > 512);
     assert!(bytes.contains(&"&amp;".repeat(100)));
@@ -172,8 +172,8 @@ fn carrier_run_is_one_atomic_frame_with_repeated_identities() {
         frozen
     );
     assert_eq!(
-        microcrab_transport::render_ast(&restored.content(32).unwrap()).unwrap(),
-        microcrab_transport::render_ast(&context.content(32).unwrap()).unwrap()
+        microcrab_generate_transport::render_ast(&restored.content(32).unwrap()).unwrap(),
+        microcrab_generate_transport::render_ast(&context.content(32).unwrap()).unwrap()
     );
     let prior = context.items.clone();
     context.admit_user("direct", &state()).unwrap();
@@ -258,7 +258,7 @@ fn compaction_summary_keeps_unversioned_literal_framing() {
         &context.items[1],
         ContentItem::User { envelope: None, .. }
     ));
-    let request = microcrab_transport::render_ast(&context.content(32).unwrap()).unwrap();
+    let request = microcrab_generate_transport::render_ast(&context.content(32).unwrap()).unwrap();
     let microcrab_protocol::Message::User { parts } = &request.messages[1] else {
         panic!("summary")
     };

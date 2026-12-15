@@ -14,16 +14,17 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 fn component(body: &str) -> Vec<u8> {
-    let inline = typed_agent_fixture::component_text_with_init(
-        &component_source("unreachable", 1, false),
+    let inline = typed_agent_fixture::resolved_text(
+        &component_source("unreachable", 1),
         typed_agent_fixture::READY_INIT_BODY,
+        &super::fixture_catalog(), 0, true,
     );
     let (inline, _) = inline.trim_end().rsplit_once(')').unwrap();
     wat::parse_str(format!(r#"{inline}
       (alias export $fixture_session_types "attachment-type" (type $framed_attachment_type))
       (alias export $fixture_session_types "process-job" (type $framed_process_job))
       (alias export $fixture_session_types "stream-job" (type $framed_stream_job))
-      (import "microcrab:agent/tool-content@0.11.1" (instance $content
+      (import "microcrab:agent/tool-content@0.13.0" (instance $content
         (export "attachment-type" (type $kind (eq $framed_attachment_type)))
         (export "invocation" (type $resource (sub resource)))
         (type $error (enum "unavailable" "invalid" "limit" "cancelled"))
@@ -92,7 +93,7 @@ fn component(body: &str) -> Vec<u8> {
         (export "stream-job" (type $framed_stream_job))
         (export "completion" (type $completion))
         (export "invoke-framed" (func $framed_func)))
-      (export "microcrab:agent/framed-invoke@0.11.1" (instance $framed_exports)))"#)).unwrap()
+      (export "microcrab:agent/framed-invoke@0.13.0" (instance $framed_exports)))"#)).unwrap()
 }
 
 const BEGIN: &str = "local.get $call i32.const 1 i32.const 3 i32.const 64 i32.const 24 i32.const 32 call $write\n i32.const 32 i32.load8_u if unreachable end";

@@ -32,7 +32,7 @@ impl Client for Script {
         _: &dyn Auditor,
         _: &dyn VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         Ok(Response {
             provider_metadata: None,
             content: "done".into(),
@@ -492,7 +492,11 @@ async fn actual_guest_yields_partial_output_without_process_lifetime_budget(envi
             .unwrap();
     let root = tempfile::tempdir().unwrap();
     let host = Arc::new(NativeHost::new(root.path(), ResourceLimits::default()).unwrap());
-    let agent = WasmAgent::load(&bytes, WasmLimits::default(), host.clone()).unwrap();
+    let agent = if environment == "MICROCRAB_CODING_WASM" {
+        WasmAgent::load_selected(&bytes, WasmLimits::default(), host.clone(), "coding", "build").unwrap()
+    } else {
+        WasmAgent::load(&bytes, WasmLimits::default(), host.clone()).unwrap()
+    };
     let shell = if cfg!(windows) { "pwsh" } else { "bash" };
     let command = if cfg!(windows) {
         "[Console]::Out.WriteLine('guest-start'); [Console]::Error.WriteLine('guest-warning'); $line = [Console]::ReadLine(); [Console]::Out.WriteLine($line)"
@@ -508,6 +512,8 @@ async fn actual_guest_yields_partial_output_without_process_lifetime_budget(envi
             .collect(),
         Arc::new(AllowTools::new([shell, "sleep"])),
     )
+    .unwrap()
+    .with_agent_binding(agent.lifecycle())
     .unwrap();
     let session = Session::builder(
         Script(Mutex::new(Some(vec![
@@ -529,7 +535,6 @@ async fn actual_guest_yields_partial_output_without_process_lifetime_budget(envi
     .host(host)
     .agent(agent.agents()[0].clone())
     .permissions(PermissionConfig {
-        initialization: Action::Allow,
         overrides: vec![Permission {
             agent: None,
             mode: None,
@@ -567,9 +572,25 @@ async fn actual_guest_yields_partial_output_without_process_lifetime_budget(envi
     });
     let inspection = if let Some(receipt) = receipt.as_ref() {
         let id = receipt["id"].as_str().expect("canonical execution address");
+        // A running receipt snapshots the ring while the pipe readers may still be starting.
+        // Observe both streams on this execution before cancelling its stdin-held producer.
+        let mut changed = session.executions().subscribe();
+        let output = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let page = action(&session, id, "read", json!({})).await;
+                if page["closed"] == true
+                    || (channel(&page, "stdout").contains("guest-start")
+                        && channel(&page, "stderr").contains("guest-warning"))
+                {
+                    break page;
+                }
+                changed.changed().await.unwrap();
+            }
+        })
+        .await;
         let status = action(&session, id, "status", json!({})).await;
         let cancelled = action(&session, id, "cancel", json!({})).await;
-        Some((status, cancelled))
+        Some((output, status, cancelled))
     } else {
         None
     };
@@ -608,15 +629,22 @@ async fn actual_guest_yields_partial_output_without_process_lifetime_budget(envi
         receipt.get("pid").is_none(),
         "generic receipt does not expose process identity"
     );
-    assert!(
-        channel(&receipt["initial"], "stdout").contains("guest-start"),
-        "{receipt}"
-    );
-    assert!(
-        channel(&receipt["initial"], "stderr").contains("guest-warning"),
-        "{receipt}"
-    );
-    let (status, cancelled) = inspection.expect("receipt identifies its execution");
+    let (output, status, cancelled) = inspection.expect("receipt identifies its execution");
+    let output = output.expect("running guest must produce both output channels");
+    let initial = &receipt["initial"];
+    assert_eq!(initial["execution_id"], receipt["execution_id"]);
+    assert_eq!(initial["end_cursor"], receipt["output"]["end_cursor"]);
+    // A running receipt may precede the first pipe read. These small markers
+    // fit in one page, so account for every byte already advertised.
+    assert_eq!(initial["cursor"], 0);
+    assert_eq!(initial["next_cursor"], initial["end_cursor"]);
+    let bytes = channel(initial, "stdout").len() + channel(initial, "stderr").len();
+    assert_eq!(initial["next_cursor"], bytes);
+    for (name, marker) in [("stdout", "guest-start"), ("stderr", "guest-warning")] {
+        let retained = channel(&output, name);
+        assert!(retained.starts_with(&channel(initial, name)), "{receipt}");
+        assert!(retained.contains(marker), "{output}");
+    }
     assert_eq!(
         status["status"], "running",
         "tool budgets must not kill an owned producer"

@@ -2,8 +2,13 @@
 name = "microcrab-permission"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
+description = "Strict Allow/Ask/Deny rule evaluation and bounded policy composition for MicroCrab agent sessions"
+keywords = ["ai", "agent", "permission", "policy", "microcrab"]
+categories = ["config", "development-tools"]
 
 [dependencies]
 serde.workspace = true

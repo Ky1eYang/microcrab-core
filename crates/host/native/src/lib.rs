@@ -5,6 +5,8 @@
 //! workspace-relative without links. Process resources are bounded via OS limits.
 
 mod cache;
+#[cfg(windows)]
+mod detached;
 mod file;
 mod filesystem;
 mod jobs;
@@ -20,5 +22,7 @@ mod shell;
 mod text;
 mod workspace;
 
+#[cfg(windows)]
+pub use detached::DetachedChild;
 pub use resource_policy::ResourceLimits;
 pub use shell::NativeHost;

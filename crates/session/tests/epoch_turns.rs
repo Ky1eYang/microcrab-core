@@ -5,7 +5,7 @@ use microcrab_protocol::Response;
 use microcrab_session::context::{Content, ContentItem};
 use microcrab_session::runtime::{Runtime, tool::DenyAll};
 use microcrab_session::{Auditor, Client, Session};
-use microcrab_transport::StateFrame;
+use microcrab_generate_transport::StateFrame;
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
@@ -20,7 +20,7 @@ impl Client for Capture {
         _: &dyn Auditor,
         _: &dyn microcrab_auditor::VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         self.0.lock().unwrap().push(content.clone());
         Ok(Response {
             provider_metadata: None,

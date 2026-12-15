@@ -2,8 +2,13 @@
 name = "microcrab-host-native"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
+description = "Cross-platform native OS Host implementation for MicroCrab (Unix and Windows)"
+keywords = ["ai", "agent", "host", "filesystem", "microcrab"]
+categories = ["os", "asynchronous"]
 autotests = false
 
 [[test]]

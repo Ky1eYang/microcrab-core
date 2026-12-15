@@ -133,7 +133,7 @@ mod maintained_guests {
             _: &dyn Auditor,
             _: &dyn VariableView,
             _: CancellationToken,
-        ) -> Result<Response, microcrab_transport::Error> {
+        ) -> Result<Response, microcrab_generate_transport::Error> {
             Ok(Response {
                 provider_metadata: None,
                 content: "done".into(),
@@ -150,7 +150,11 @@ mod maintained_guests {
         .unwrap();
         let root = tempfile::tempdir().unwrap();
         let host = Arc::new(NativeHost::new(root.path(), ResourceLimits::default()).unwrap());
-        let agent = WasmAgent::load(&bytes, WasmLimits::default(), host.clone()).unwrap();
+        let agent = if environment == "MICROCRAB_CODING_WASM" {
+            WasmAgent::load_selected(&bytes, WasmLimits::default(), host.clone(), "coding", "build").unwrap()
+        } else {
+            WasmAgent::load(&bytes, WasmLimits::default(), host.clone()).unwrap()
+        };
         let shell = if cfg!(windows) { "pwsh" } else { "bash" };
         let runtime = Runtime::new(
             agent
@@ -160,6 +164,8 @@ mod maintained_guests {
                 .collect(),
             Arc::new(AllowTools::new([shell])),
         )
+        .unwrap()
+        .with_agent_binding(agent.lifecycle())
         .unwrap();
         let maximum = 1024;
         let session = Session::builder(
@@ -175,7 +181,6 @@ mod maintained_guests {
         .host(host)
         .agent(agent.agents()[0].clone())
         .permissions(PermissionConfig {
-            initialization: Action::Allow,
             overrides: vec![Permission {
                 agent: None,
                 mode: None,
@@ -283,6 +288,8 @@ mod maintained_guests {
                 .collect(),
             Arc::new(AllowTools::new([shell])),
         )
+        .unwrap()
+        .with_agent_binding(agent.lifecycle())
         .unwrap();
         let session = Session::builder(Model(Mutex::new(Some(ToolCall {
             provider_metadata: None,
@@ -293,7 +300,6 @@ mod maintained_guests {
             .host(host)
             .agent(agent.agents()[0].clone())
             .permissions(PermissionConfig {
-                initialization: Action::Allow,
                 overrides: vec![Permission { tool: Some(Matcher::Exact(shell.into())), agent: None, mode: None, args: vec![], action: Action::Allow }],
                 ..PermissionConfig::default()
             })
@@ -417,7 +423,7 @@ mod maintained_guests {
                 _: &dyn Auditor,
                 _: &dyn VariableView,
                 _: CancellationToken,
-            ) -> Result<Response, microcrab_transport::Error> {
+            ) -> Result<Response, microcrab_generate_transport::Error> {
                 Ok(Response {
                     provider_metadata: None,
                     content: "done".into(),
@@ -434,7 +440,12 @@ mod maintained_guests {
         .unwrap();
         let root = tempfile::tempdir().unwrap();
         let host = Arc::new(NativeHost::new(root.path(), ResourceLimits::default()).unwrap());
-        let agent = WasmAgent::load(&bytes, WasmLimits::default(), host.clone()).unwrap();
+        let agent = if environment == "MICROCRAB_CODING_WASM" {
+            WasmAgent::load_selected(&bytes, WasmLimits::default(), host.clone(), "coding", mode)
+                .unwrap()
+        } else {
+            WasmAgent::load(&bytes, WasmLimits::default(), host.clone()).unwrap()
+        };
         let shell = if cfg!(windows) { "pwsh" } else { "bash" };
         let mut registrations: Vec<_> = agent
             .tools()
@@ -446,6 +457,8 @@ mod maintained_guests {
             registrations,
             Arc::new(AllowTools::new([shell, "job"])),
         )
+        .unwrap()
+        .with_agent_binding(agent.lifecycle())
         .unwrap();
         let queue = Arc::new(QueueModel(Mutex::new(VecDeque::new())));
         let session = Session::builder_arc(queue.clone(), runtime)
@@ -453,7 +466,6 @@ mod maintained_guests {
             .host(host)
             .agent(agent.agents()[0].clone())
             .permissions(PermissionConfig {
-                initialization: Action::Allow,
                 overrides: vec![
                     Permission {
                         agent: None,

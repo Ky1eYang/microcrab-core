@@ -61,9 +61,11 @@ pub struct SessionRecord {
     pub auto_compaction: Option<microcrab_session::context::AutoCompactionPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_config: Option<microcrab_session::context::system::PromptConfig>,
+    /// Creation operation awaiting its first admitted Guest resolution. Missing
+    /// legacy prompts are not permission to resolve or rewrite a frozen record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_resolution: Option<String>,
     pub permissions: Vec<Permission>,
-    #[serde(default = "default_initialization")]
-    pub initialization: microcrab_permission::Action,
     pub review: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_model: Option<microcrab_permission::ReviewModelSelection>,
@@ -249,10 +251,6 @@ pub(crate) fn decode_session(bytes: &[u8]) -> Result<SessionRecord, Error> {
     Ok(serde_json::from_value(value)?)
 }
 
-fn default_initialization() -> microcrab_permission::Action {
-    microcrab_permission::Action::Ask
-}
-
 impl SessionRecord {
     pub fn validate(&self) -> Result<(), Error> {
         if self.version != RECORD_VERSION
@@ -266,6 +264,12 @@ impl SessionRecord {
             || self.updated_at_ms < self.created_at_ms
             || self.agent.as_ref().is_some_and(|value| !text(value, 256))
             || self.mode.as_ref().is_some_and(|value| !text(value, 256))
+            || self.pending_resolution.as_ref().is_some_and(|operation| {
+                !text(operation, 256)
+                    || self.agent.is_none()
+                    || self.mode.is_none()
+                    || self.prompt_config.is_some()
+            })
         {
             return Err(invalid());
         }
@@ -289,7 +293,6 @@ impl SessionRecord {
             agent: self.agent.clone().unwrap_or_default(),
             mode: self.mode.clone().unwrap_or_default(),
             overrides: self.permissions.clone(),
-            initialization: self.initialization,
             review: self.review,
             review_model: self.review_model.clone(),
             ..Default::default()
@@ -299,6 +302,17 @@ impl SessionRecord {
     }
     pub(crate) fn replacement(&self, owner: &str, revision: u64, next: &Self) -> Result<(), Error> {
         next.validate()?;
+        let valid_prompt_transition = match &self.pending_resolution {
+            Some(operation) => {
+                self.agent == next.agent
+                    && self.mode == next.mode
+                    && match &next.pending_resolution {
+                        Some(pending) => pending == operation,
+                        None => next.prompt_config.is_some(),
+                    }
+            }
+            None => next.pending_resolution.is_none() && self.prompt_config == next.prompt_config,
+        };
         if self.owner != owner
             || next.owner != owner
             || self.id != next.id
@@ -306,7 +320,7 @@ impl SessionRecord {
             || revision.checked_add(1) != Some(next.revision)
             || self.project_id != next.project_id
             || self.project_root != next.project_root
-            || self.prompt_config != next.prompt_config
+            || !valid_prompt_transition
             || self.created_at_ms != next.created_at_ms
             || next.updated_at_ms < self.updated_at_ms
         {

@@ -14,10 +14,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub(crate) enum Phase {
     Compile,
     Instantiate,
-    Describe,
+    Resolve,
+    ProjectTools,
     Init,
     Invoke,
     Lifecycle,
+    Round,
     Travel,
 }
 impl Phase {
@@ -25,10 +27,12 @@ impl Phase {
         match self {
             Self::Compile => "compile",
             Self::Instantiate => "instantiate",
-            Self::Describe => "describe",
+            Self::Resolve => "resolve",
+            Self::ProjectTools => "project-tools",
             Self::Init => "init",
             Self::Invoke => "invoke",
             Self::Lifecycle => "lifecycle",
+            Self::Round => "round",
             Self::Travel => "travel",
         }
     }

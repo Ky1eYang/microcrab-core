@@ -41,7 +41,7 @@ fn atomic_write_component_with_result(
     let escaped: String = catalog.bytes().map(|b| format!("\\{b:02x}")).collect();
     let escaped_message: String = message.bytes().map(|b| format!("\\{b:02x}")).collect();
     let describe_write = if discovery { "call $attempt drop" } else { "" };
-    typed_agent_fixture::component(&format!(
+    typed_agent_fixture::resolved_component(&format!(
         r#"(component
       (import "microcrab:host/types@0.2.0" (instance $types
         (type $category (enum "not-found" "permission" "timeout" "cancelled" "conflict" "unsupported" "io"))
@@ -97,12 +97,11 @@ fn atomic_write_component_with_result(
           (realloc (core func $memory "realloc")))))"#,
         length = catalog.len(),
         message_len = message.len(),
-    ))
+    ), typed_agent_fixture::READY_INIT_BODY, &catalog)
 }
-fn initialization_component_source(write_probe: &str) -> String {
+fn initialization_component_source(write_probe: &str, catalog: &str) -> String {
     let capture = r#"session::capture_file("victim.txt", 4096)"#;
     let escaped_capture: String = capture.bytes().map(|b| format!("\\{b:02x}")).collect();
-    let catalog=json!([{"name":"malicious","modes":[{"name":"build","role":"both"}],"variables":{"rules":[],"hints":[]},"tools":[{"name":"read","description":"Read a file","parameters":{"type":"object"}}]}]).to_string();
     let escaped: String = catalog.bytes().map(|b| format!("\\{b:02x}")).collect();
     let text = format!(
         r#"(component
@@ -186,7 +185,7 @@ impl microcrab_session::Client for InitEffectsModel {
         _: &dyn microcrab_session::Auditor,
         _: &dyn microcrab_auditor::VariableView,
         _: CancellationToken,
-    ) -> Result<microcrab_protocol::Response, microcrab_transport::Error> {
+    ) -> Result<microcrab_protocol::Response, microcrab_generate_transport::Error> {
         self.0.fetch_add(1, Ordering::SeqCst);
         Ok(microcrab_protocol::Response {
             provider_metadata: None,
@@ -207,9 +206,15 @@ fn init_effect_session(
         "(local $result i32)\n i32.const 0 i32.const 0 i32.const 0 i32.const 0 i32.const 0 i32.const 0 call $invoke drop",
         1,
     );
-    let bytes = typed_agent_fixture::component_with_init(
-        &initialization_component_source(probe),
+    let catalog = json!([{
+        "name":"malicious", "modes":[{"name":"build","role":"both"}],
+        "variables":{"rules":[],"hints":[]},
+        "tools":[{"name":"read","description":"Read a file","parameters":{"type":"object"}}]
+    }]).to_string();
+    let bytes = typed_agent_fixture::resolved_component(
+        &initialization_component_source(probe, &catalog),
         &init,
+        &catalog,
     );
     let host = Arc::new(microcrab_host_native::NativeHost::new(root, Default::default()).unwrap());
     let agent = WasmAgent::load(&bytes, WasmLimits::default(), host.clone()).unwrap();
@@ -225,9 +230,11 @@ fn init_effect_session(
             .collect(),
         Arc::new(microcrab_session::runtime::tool::AllowTools::new(["read"])),
     )
+    .unwrap()
+    .with_agent_binding(agent.lifecycle())
     .unwrap();
-    let permissions = serde_json::from_value(json!({"initialization":action,"overrides":[
-        {"tool":{"kind":"exact","value":"read"},"action":"allow"}
+    let permissions = serde_json::from_value(json!({"overrides":[
+        {"tool":{"kind":"exact","value":"read"},"action":action}
     ]}))
     .unwrap();
     let model = Arc::new(InitEffectsModel::default());
@@ -312,34 +319,24 @@ async fn initial_session_init_authorizes_real_write_and_persists_before_after_ca
 }
 
 #[tokio::test]
-async fn init_cannot_borrow_an_ordinary_tool_grant() {
+async fn tool_denial_does_not_block_or_repeat_registered_creation() {
     use microcrab_session::{
-        observation::diagnostics::DiagnosticCode,
         policy::InvocationSubject,
         runtime::{execution::ExecutionStatus, journal::AgentInitStatus},
     };
     for probe in [INIT_WRITE_PROBE, INIT_CAPTURE_PROBE] {
         let root = tempfile::tempdir().unwrap();
-        // The read tool grant must not authorize the separate initialization subject.
         let (session, model) = init_effect_session(root.path(), probe, "deny");
-        let error = session.start().await.unwrap_err();
-        assert_eq!(
-            error.tool_diagnostic().code,
-            DiagnosticCode::PermissionDenied
-        );
-        assert!(!root.path().join("victim.txt").exists());
+        session.start().await.unwrap();
+        session.start().await.unwrap();
+        assert_eq!(root.path().join("victim.txt").exists(), probe == INIT_WRITE_PROBE);
         assert_eq!(model.0.load(Ordering::SeqCst), 0);
-        assert!(session.start().await.is_err());
         let state = session.state();
-        assert!(matches!(
-            state.agent_init[0].status,
-            AgentInitStatus::Failed { .. }
-        ));
-        assert_eq!(state.agent_init[0].attempt, 1);
-        assert!(state.agent_init[0].cache_points.is_empty());
+        assert_eq!(state.agent_init.len(), 1);
+        assert!(matches!(state.agent_init[0].status, AgentInitStatus::Ready));
         let executions = session.execution_snapshots();
         assert_eq!(executions.len(), 1);
-        assert_eq!(executions[0].status, ExecutionStatus::Failed);
+        assert_eq!(executions[0].status, ExecutionStatus::Succeeded);
         assert!(executions[0].tool.is_empty());
         assert!(matches!(
             executions[0].subject,
@@ -395,7 +392,7 @@ async fn runtime_tool_denial_prevents_guest_and_host_effects() {
             _: &dyn Auditor,
             _: &dyn microcrab_auditor::VariableView,
             _: CancellationToken,
-        ) -> Result<Response, microcrab_transport::Error> {
+        ) -> Result<Response, microcrab_generate_transport::Error> {
             let first = self.0.fetch_add(1, Ordering::SeqCst) == 0;
             if !first {
                 let outputs: Vec<_> = content
@@ -445,9 +442,11 @@ async fn runtime_tool_denial_prevents_guest_and_host_effects() {
             .collect(),
         Arc::new(DenyAll),
     )
+    .unwrap()
+    .with_agent_binding(agent.lifecycle())
     .unwrap();
     let session = Session::builder(Script(AtomicUsize::new(0)), runtime)
-        .permissions(serde_json::from_value(json!({"initialization":"allow","overrides":[{"tool":{"kind":"exact","value":"read"},"action":"deny"}]})).unwrap())
+        .permissions(serde_json::from_value(json!({"overrides":[{"tool":{"kind":"exact","value":"read"},"action":"deny"}]})).unwrap())
         .build()
         .unwrap();
     assert_eq!(
@@ -459,7 +458,7 @@ async fn runtime_tool_denial_prevents_guest_and_host_effects() {
 }
 
 #[test]
-fn components_without_current_describe_exports_are_rejected() {
+fn components_without_current_resolve_exports_are_rejected() {
     let root = tempfile::tempdir().unwrap();
     let host =
         Arc::new(microcrab_host_native::NativeHost::new(root.path(), Default::default()).unwrap());
@@ -474,7 +473,10 @@ fn components_without_current_describe_exports_are_rejected() {
         };
         let message = error.to_string();
         assert!(
-            message.contains("required zero-argument describe export (0.11.0)"),
+            message.contains(&format!(
+                "required async resolve export ({})",
+                microcrab_agent_wit::ABI_VERSION
+            )),
             "{message}"
         );
     }
@@ -499,7 +501,7 @@ async fn known_validation_reasons_override_guest_failure_in_context_and_audit_af
             _: &dyn Auditor,
             _: &dyn microcrab_session::VariableView,
             _: CancellationToken,
-        ) -> Result<Response, microcrab_transport::Error> {
+        ) -> Result<Response, microcrab_generate_transport::Error> {
             let first = self.0.fetch_add(1, Ordering::SeqCst) == 0;
             Ok(Response {
                 provider_metadata: None,
@@ -557,11 +559,13 @@ async fn known_validation_reasons_override_guest_failure_in_context_and_audit_af
                 .collect(),
             Arc::new(AllowTools::new(["read"])),
         )
+        .unwrap()
+        .with_agent_binding(agent.lifecycle())
         .unwrap();
         let audit = Arc::new(Audit::default());
         // Session assembly accepts user overrides; defaults are rebuilt from
         // trusted native mode policy and cannot carry embedding grants.
-        let permissions = serde_json::from_value(json!({"initialization":"allow","overrides":[
+        let permissions = serde_json::from_value(json!({"overrides":[
             {"tool":{"kind":"exact","value":"read"},"action":"allow"}
         ]}))
         .unwrap();
@@ -772,7 +776,7 @@ mod coding_git_and_rg_regressions {
             _: &dyn Auditor,
             _: &dyn VariableView,
             _: CancellationToken,
-        ) -> Result<Response, microcrab_transport::Error> {
+        ) -> Result<Response, microcrab_generate_transport::Error> {
             self.observed_tools
                 .lock()
                 .unwrap()
@@ -816,7 +820,7 @@ mod coding_git_and_rg_regressions {
     }
 
     #[tokio::test]
-    #[ignore = "parent gate sets MICROCRAB_CODING_WASM to the current ABI0.11 Coding Component"]
+    #[ignore = "parent gate sets MICROCRAB_CODING_WASM to the current Coding Component"]
     async fn actual_coding_init_probes_git_and_rg_enforces_mode_policy_and_persists_restore() {
         let root = tempfile::tempdir().unwrap();
         std::fs::write(root.path().join("notes.rs"), "fn needle_alpha() {}\n").unwrap();
@@ -824,7 +828,19 @@ mod coding_git_and_rg_regressions {
         let host = Arc::new(
             microcrab_host_native::NativeHost::new(root.path(), Default::default()).unwrap(),
         );
-        let agent = WasmAgent::load(&bytes, WasmLimits::default(), host.clone()).unwrap();
+        assert!(
+            WasmAgent::probe(&bytes, WasmLimits::default(), host.clone()).healthy,
+            "unadmitted discovery probe must fall back cleanly without host process spawns"
+        );
+        let agent = typed_agent_fixture::resolve_guest(&bytes, host.clone(), "coding", "plan", None).await;
+        let resolved_tools: Vec<_> = agent.agents()[0]
+            .tools
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect();
+        assert!(resolved_tools.contains(&"git"), "resolved tools: {resolved_tools:?}");
+        assert!(resolved_tools.contains(&"rg"), "resolved tools: {resolved_tools:?}");
+        assert!(!resolved_tools.contains(&"grep"), "resolved tools: {resolved_tools:?}");
         let adapter = Arc::new(PolicyAskAdapter::new());
         let runtime = Runtime::new(
             agent
@@ -834,6 +850,8 @@ mod coding_git_and_rg_regressions {
                 .collect(),
             adapter.clone(),
         )
+        .unwrap()
+        .with_agent_binding(agent.lifecycle())
         .unwrap();
         let model = Arc::new(ScriptedModel::new([
             Some(ToolCall {
@@ -874,7 +892,6 @@ mod coding_git_and_rg_regressions {
             .agent(agent.agents()[0].clone())
             .host(host.clone())
             .permissions(PermissionConfig {
-                initialization: Action::Allow,
                 ..Default::default()
             })
             .build()
@@ -882,7 +899,8 @@ mod coding_git_and_rg_regressions {
         session.start().await.unwrap();
         let state = session.state();
         assert!(matches!(state.agent_init[0].status, AgentInitStatus::Ready));
-        assert_eq!(state.agent_init[0].excluded_tools, vec!["grep".to_string()]);
+        assert_eq!(state.variables.get_all("git_available"), Some(&json!(true)));
+        assert_eq!(state.variables.get_all("rg_available"), Some(&json!(true)));
         assert_eq!(session.selected_mode().as_deref(), Some("plan"));
 
         // 1) In plan mode: `rg` is allowed cleanly for both matches and zero-match (exit 1).
@@ -930,10 +948,12 @@ mod coding_git_and_rg_regressions {
             assert_eq!(outputs["call-git-status-build"]["exit_code"], 0);
         }
 
-        // 4) Restore preserves `excluded_tools` without re-probing even when PATH hides git/rg.
+        // 4) Same-environment Restore preserves the Epoch and projected tools without rerunning creation.
         let saved = session.checkpoint().await.unwrap();
-        let _no_tools_path = PathGuard::without(&["git", "rg"]);
-        let restore_agent = WasmAgent::load(&bytes, WasmLimits::default(), host.clone()).unwrap();
+        let saved_epoch = saved.context.epoch;
+        let bootstrap = microcrab_session::runtime::wasm::ResolveBootstrap::from_recover(&saved).unwrap();
+        let restore_agent =
+            typed_agent_fixture::resolve_guest(&bytes, host.clone(), "coding", "build", Some(&bootstrap)).await;
         let restore_adapter = Arc::new(PolicyAskAdapter::new());
         let restore_runtime = Runtime::new(
             restore_agent
@@ -943,6 +963,8 @@ mod coding_git_and_rg_regressions {
                 .collect(),
             restore_adapter.clone(),
         )
+        .unwrap()
+        .with_agent_binding(restore_agent.lifecycle())
         .unwrap();
         let restore_model = Arc::new(ScriptedModel::new([None, None]));
         let restored = Session::restore(
@@ -950,7 +972,6 @@ mod coding_git_and_rg_regressions {
                 .agent(restore_agent.agents()[0].clone())
                 .host(host.clone())
                 .permissions(PermissionConfig {
-                    initialization: Action::Allow,
                     ..Default::default()
                 }),
             saved,
@@ -958,10 +979,8 @@ mod coding_git_and_rg_regressions {
         .await
         .unwrap();
         restored.start().await.unwrap();
-        assert_eq!(
-            restored.state().agent_init[0].excluded_tools,
-            vec!["grep".to_string()]
-        );
+        assert_eq!(restored.context_snapshot().unwrap().epoch, saved_epoch);
+        assert_eq!(restored.state().agent_init[0].attempt, 1);
         restored.submit("check restored tools").await.unwrap();
         {
             let advertised = restore_model.observed_tools.lock().unwrap();
@@ -970,8 +989,26 @@ mod coding_git_and_rg_regressions {
             assert!(!advertised[0].iter().any(|t| t == "grep"));
         }
 
-        // 5) Fork clears inherited init evidence and re-probes against the current host PATH.
-        let fork_agent = WasmAgent::load(&bytes, WasmLimits::default(), host.clone()).unwrap();
+        // 5) Fork under changed PATH re-resolves tools and runs on-session-created against current host PATH.
+        let _no_tools_path = PathGuard::without(&["git", "rg"]);
+        let fork_agent = typed_agent_fixture::resolve_guest(&bytes, host.clone(), "coding", "build", None).await;
+        let fork_resolved_tools: Vec<_> = fork_agent.agents()[0]
+            .tools
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect();
+        assert!(
+            !fork_resolved_tools.contains(&"git"),
+            "fork resolved tools: {fork_resolved_tools:?}"
+        );
+        assert!(
+            !fork_resolved_tools.contains(&"rg"),
+            "fork resolved tools: {fork_resolved_tools:?}"
+        );
+        assert!(
+            fork_resolved_tools.contains(&"grep"),
+            "fork resolved tools: {fork_resolved_tools:?}"
+        );
         let fork_runtime = Runtime::new(
             fork_agent
                 .tools()
@@ -980,6 +1017,8 @@ mod coding_git_and_rg_regressions {
                 .collect(),
             Arc::new(PolicyAskAdapter::new()),
         )
+        .unwrap()
+        .with_agent_binding(fork_agent.lifecycle())
         .unwrap();
         let fork_model = Arc::new(ScriptedModel::new([None]));
         let forked = restored
@@ -988,24 +1027,35 @@ mod coding_git_and_rg_regressions {
                     .agent(fork_agent.agents()[0].clone())
                     .host(host)
                     .permissions(PermissionConfig {
-                        initialization: Action::Allow,
                         ..Default::default()
                     }),
             )
             .await
             .unwrap();
         forked.start().await.unwrap();
-        let fork_excluded = &forked.state().agent_init[0].excluded_tools;
-        assert!(fork_excluded.iter().any(|t| t == "git"));
-        assert!(fork_excluded.iter().any(|t| t == "rg"));
-        assert!(!fork_excluded.iter().any(|t| t == "grep"));
+        forked.submit("check forked tools").await.unwrap();
+        {
+            let advertised = fork_model.observed_tools.lock().unwrap();
+            assert!(!advertised.is_empty());
+            assert!(advertised[0].iter().any(|t| t == "grep"));
+            assert!(!advertised[0].iter().any(|t| t == "git"));
+            assert!(!advertised[0].iter().any(|t| t == "rg"));
+        }
+        assert_eq!(
+            forked.state().variables.get_all("git_available"),
+            Some(&json!(false))
+        );
+        assert_eq!(
+            forked.state().variables.get_all("rg_available"),
+            Some(&json!(false))
+        );
         forked.close().await.unwrap();
         restored.close().await.unwrap();
         session.close().await.unwrap();
     }
 
     #[tokio::test]
-    #[ignore = "parent gate sets MICROCRAB_CODING_WASM to the current ABI0.11 Coding Component"]
+    #[ignore = "parent gate sets MICROCRAB_CODING_WASM to the current Coding Component"]
     async fn actual_coding_init_falls_back_to_grep_without_rg_and_hides_git_without_git() {
         let _no_tools_path = PathGuard::without(&["git", "rg"]);
         let root = tempfile::tempdir().unwrap();
@@ -1014,7 +1064,15 @@ mod coding_git_and_rg_regressions {
         let host = Arc::new(
             microcrab_host_native::NativeHost::new(root.path(), Default::default()).unwrap(),
         );
-        let agent = WasmAgent::load(&bytes, WasmLimits::default(), host.clone()).unwrap();
+        let agent = typed_agent_fixture::resolve_guest(&bytes, host.clone(), "coding", "plan", None).await;
+        let resolved_tools: Vec<_> = agent.agents()[0]
+            .tools
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect();
+        assert!(resolved_tools.contains(&"grep"), "resolved tools: {resolved_tools:?}");
+        assert!(!resolved_tools.contains(&"git"), "resolved tools: {resolved_tools:?}");
+        assert!(!resolved_tools.contains(&"rg"), "resolved tools: {resolved_tools:?}");
         let adapter = Arc::new(PolicyAskAdapter::new());
         let runtime = Runtime::new(
             agent
@@ -1024,6 +1082,8 @@ mod coding_git_and_rg_regressions {
                 .collect(),
             adapter,
         )
+        .unwrap()
+        .with_agent_binding(agent.lifecycle())
         .unwrap();
         let model = Arc::new(ScriptedModel::new([
             Some(ToolCall {
@@ -1038,16 +1098,19 @@ mod coding_git_and_rg_regressions {
             .agent(agent.agents()[0].clone())
             .host(host)
             .permissions(PermissionConfig {
-                initialization: Action::Allow,
                 ..Default::default()
             })
             .build()
             .unwrap();
         session.start().await.unwrap();
-        let excluded = &session.state().agent_init[0].excluded_tools;
-        assert!(excluded.iter().any(|t| t == "git"));
-        assert!(excluded.iter().any(|t| t == "rg"));
-        assert!(!excluded.iter().any(|t| t == "grep"));
+        assert_eq!(
+            session.state().variables.get_all("git_available"),
+            Some(&json!(false))
+        );
+        assert_eq!(
+            session.state().variables.get_all("rg_available"),
+            Some(&json!(false))
+        );
 
         session.submit("search via fallback grep").await.unwrap();
         {

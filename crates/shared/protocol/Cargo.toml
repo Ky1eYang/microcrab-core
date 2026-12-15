@@ -2,8 +2,13 @@
 name = "microcrab-protocol"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
+description = "Provider-neutral protocol DTOs, tool definitions, hook vocabulary, and versioned application envelopes for MicroCrab"
+keywords = ["ai", "agent", "protocol", "llm", "microcrab"]
+categories = ["data-structures", "development-tools"]
 
 [dependencies]
 serde.workspace = true

@@ -1,0 +1,122 @@
+package microcrab:agent@0.13.2;
+
+/// Optional generalized Agent lifecycle event handler.
+@since(version = 0.12.0)
+interface lifecycle {
+  @since(version = 0.12.0)
+  enum compact-trigger {
+    user,
+    auto,
+    self-triggered,
+  }
+
+  @since(version = 0.12.0)
+  enum epoch-reason {
+    compact,
+    rollback,
+    environment-refresh,
+    protocol-change,
+    initial,
+  }
+
+  @since(version = 0.12.0)
+  record compact-summary-event {
+    trigger: compact-trigger,
+    summary: string,
+    instructions: option<string>,
+    hint-json: option<string>,
+  }
+
+  @since(version = 0.12.0)
+  record enter-epoch-event {
+    epoch-id: u64,
+    reason: epoch-reason,
+  }
+
+  @since(version = 0.12.0)
+  record session-restored-event {
+    epoch-id: u64,
+  }
+
+  @since(version = 0.12.0)
+  record session-close-event {
+    epoch-id: u64,
+  }
+
+  /// Source of the first admitted input, including for a batched Inbox delivery.
+  @since(version = 0.13.0)
+  enum turn-origin {
+    user,
+    framework,
+    agent,
+    external,
+  }
+
+  @since(version = 0.13.0)
+  record turn-started-event {
+    epoch-id: u64,
+    turn-id: u64,
+    origin: turn-origin,
+  }
+
+  /// A suspended request is not a terminal outcome.
+  @since(version = 0.13.0)
+  enum turn-settlement {
+    completed,
+    cancelled,
+    failed,
+    budget-ended,
+  }
+
+  @since(version = 0.13.0)
+  record turn-ended-event {
+    epoch-id: u64,
+    turn-id: u64,
+    outcome: turn-settlement,
+  }
+
+  /// Normal completion is pending. This notification cannot veto it or schedule work.
+  @since(version = 0.13.0)
+  record turn-completion-event {
+    epoch-id: u64,
+    turn-id: u64,
+  }
+
+  @since(version = 0.12.0)
+  record mode-changed-event {
+    from-mode: option<string>,
+    to-mode: string,
+  }
+
+  @since(version = 0.12.0)
+  variant lifecycle-event {
+    after-compact-summary(compact-summary-event),
+    before-enter-epoch(enter-epoch-event),
+    on-session-restored(session-restored-event),
+    before-session-close(session-close-event),
+    on-turn-ended(turn-ended-event),
+    on-mode-changed(mode-changed-event),
+    before-turn-complete(turn-completion-event),
+    on-turn-started(turn-started-event),
+  }
+
+  @since(version = 0.12.0)
+  record compact-decision {
+    summary: option<string>,
+  }
+
+  @since(version = 0.12.0)
+  variant lifecycle-outcome {
+    ack,
+    compact(compact-decision),
+  }
+
+  @since(version = 0.12.0)
+  record failure {
+    code: string,
+    message: string,
+  }
+
+  @since(version = 0.12.0)
+  on-event: async func(event: lifecycle-event) -> result<lifecycle-outcome, failure>;
+}

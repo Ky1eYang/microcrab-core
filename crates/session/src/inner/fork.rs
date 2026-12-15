@@ -16,6 +16,9 @@ impl SessionInner {
         let _operation = self.reserve().await?;
         self.ensure_open()?;
         let _fence = self.endpoint.fence().await?;
+        if !self.agent_initialization_complete() {
+            return Err(Error::lifecycle("fork requires successful source Agent initialization"));
+        }
         if self.has_continuation() || self.state.executions().has_pending() {
             return Err(Error::config(
                 "fork requires settled invocation tasks and no suspended turn",
@@ -23,6 +26,11 @@ impl SessionInner {
         }
         let context = self.context_snapshot()?;
         let mut state = self.state();
+        #[cfg(feature = "wasm")]
+        if let Some(binding) = self.runtime.agent_binding() {
+            state.agent_component = Some(binding.component().to_owned());
+            state.agent_tools = Some(self.runtime.registry().agent_tool_names(binding.identity()));
+        }
         // Preserve allocation positions and the complete frozen prefix. Old State
         // frames may describe source jobs; they are evidence, not target handles.
         state.epoch_id = context.epoch;
@@ -39,7 +47,7 @@ impl SessionInner {
             continuation: None,
             workspace: None,
             cache_report: None,
-            agent: self.agent.clone().map(Into::into),
+            agent: self.state.agent_metadata().map(Into::into),
             prompt_config: Some(self.prompt_config.clone()),
         };
         recover.validate()?;

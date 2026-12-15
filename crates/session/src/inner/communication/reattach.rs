@@ -140,11 +140,11 @@ impl SessionInner {
         ) || !matches!(
             child.current_agent_role()?,
             AgentRole::SubAgent | AgentRole::Both
-        ) || self
+        ) || !self
             .catalog
             .iter()
             .find(|entry| entry.name == child_agent.name)
-            != Some(child_agent)
+            .is_some_and(|expected| self.admits_child_agent(child, expected, child_agent))
         {
             return Err(Error::denied(
                 "recovered child Agent and current modes are outside the current parent authority",

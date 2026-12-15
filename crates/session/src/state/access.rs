@@ -300,6 +300,74 @@ impl State {
         self.wasm_instances().close();
     }
 
+    /// Keep the live execution and control ports, but isolate preparation writes.
+    pub(crate) fn lifecycle_candidate(
+        &self,
+        closed: Arc<AtomicBool>,
+        faulted: Arc<AtomicBool>,
+    ) -> (State, State, Arc<VariableEndpoint>) {
+        let original = self.preview();
+        let mut candidate = self.clone();
+        candidate.inner = original.preview().inner;
+        let (candidate, endpoint) = candidate.bind_writer(closed, faulted);
+        (original, candidate, endpoint)
+    }
+
+    #[cfg(feature = "wasm")]
+    pub(crate) fn agent_initialization_pending(&self) -> bool {
+        lock_unpoisoned(&self.inner).snapshot.agent_initialization_pending
+    }
+
+    pub(crate) fn validate_preparation(&self, original: &State) -> Result<(), Error> {
+        let before = lock_unpoisoned(&original.inner);
+        let live = lock_unpoisoned(&self.inner);
+        Self::validate_preparation_witness(&before, &live)
+    }
+
+    fn validate_preparation_witness(before: &LiveState, live: &LiveState) -> Result<(), Error> {
+        if before.runtime_instance_id != live.runtime_instance_id
+            || before.variables_revision != live.variables_revision
+            || before.references.revision != live.references.revision
+            || before.references.projection != live.references.projection
+            || before.snapshot.selected_mode != live.snapshot.selected_mode
+            || before.snapshot.epoch_id != live.snapshot.epoch_id
+        {
+            return Err(Error::StateObservationConflict);
+        }
+        Ok(())
+    }
+
+    /// The caller holds the live variable fence through the Ready acknowledgement.
+    pub(crate) fn publish_creation(&self, candidate: &State, publish_mode: bool) {
+        let staged = lock_unpoisoned(&candidate.inner);
+        let mut live = lock_unpoisoned(&self.inner);
+        if publish_mode {
+            live.snapshot.selected_mode = staged.snapshot.selected_mode.clone();
+            live.builtins = staged.builtins.clone();
+        }
+        live.snapshot.agent_init = staged.snapshot.agent_init.clone();
+        live.snapshot.agent_initialization_pending = false;
+        live.snapshot.agent_fork_pending = false;
+        Self::publish_lifecycle_writes(&mut live, &staged);
+    }
+
+    pub(crate) fn commit_epoch_hook(&self, original: &State, candidate: &State) -> Result<(), Error> {
+        let before = lock_unpoisoned(&original.inner);
+        let staged = lock_unpoisoned(&candidate.inner);
+        let mut live = lock_unpoisoned(&self.inner);
+        Self::validate_preparation_witness(&before, &live)?;
+        Self::publish_lifecycle_writes(&mut live, &staged);
+        Ok(())
+    }
+
+    fn publish_lifecycle_writes(live: &mut LiveState, staged: &LiveState) {
+        live.snapshot.variables = staged.snapshot.variables.clone();
+        live.variables_revision = staged.variables_revision;
+        live.snapshot.dynamic_reference_mounts = staged.snapshot.dynamic_reference_mounts.clone();
+        live.snapshot.references = staged.snapshot.references.clone();
+        live.references = staged.references.clone();
+    }
+
     /// Share this store with a nongeneric writer without retaining the Session owner.
     pub(crate) fn bind_writer(
         &self,
@@ -560,8 +628,10 @@ impl State {
             .unwrap_or_else(|e| e.into_inner())
             .processes = processes;
     }
-    /// Immutable selected Agent metadata; mode names and instructions are derived
-    /// from the same selected_mode observation, including after restore.
+    pub(crate) fn agent_metadata(&self) -> Option<microcrab_agent_types::AgentInfo> {
+        lock_unpoisoned(&self.inner).capabilities.agent.clone()
+    }
+    /// Selected Agent metadata changes only with an admitted projection.
     pub(crate) fn install_agent_metadata(&self, agent: Option<microcrab_agent_types::AgentInfo>) {
         lock_unpoisoned(&self.inner).capabilities.agent = agent;
     }
@@ -777,6 +847,24 @@ impl State {
             )),
         }
     }
+    pub(crate) async fn change_batch(&self, changes: Vec<VariablesChange>) -> Result<(), Error> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        for change in &changes {
+            validate_change(change)?;
+            self.reject_reference_keys(change)?;
+        }
+        match &self.writer {
+            Writer::Session(owner) => {
+                let owner = owner.upgrade().ok_or(Error::Closed)?;
+                owner.change_batch(changes, self.actor).await
+            }
+            Writer::Detached => Err(Error::config(
+                "State is not attached to a Session command channel",
+            )),
+        }
+    }
     pub async fn change_checked(
         &self,
         change: VariablesChange,
@@ -803,6 +891,37 @@ impl State {
     pub(crate) fn apply_change(&self, change: VariablesChange) -> Result<(), Error> {
         self.apply_change_checked(change, self.actor, None)
             .map(|_| ())
+    }
+    pub(crate) fn apply_change_batch(
+        &self,
+        changes: Vec<VariablesChange>,
+        actor: VariableRole,
+    ) -> Result<(), Error> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        for change in &changes {
+            validate_change(change)?;
+        }
+        let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for change in &changes {
+            reject_owned_keys(&state.snapshot.references, change)?;
+        }
+        let mut variables = state.snapshot.variables.clone();
+        for change in &changes {
+            variables.change(change, actor)?;
+        }
+        if variables != state.snapshot.variables {
+            state.variables_revision =
+                state.variables_revision.checked_add(1).ok_or_else(|| {
+                    crate::budget::reject(
+                        crate::LimitKind::Arithmetic,
+                        "variable revision overflow",
+                    )
+                })?;
+            state.snapshot.variables = variables;
+        }
+        Ok(())
     }
     pub(super) fn apply_change_checked(
         &self,
@@ -857,6 +976,8 @@ impl State {
             || live.snapshot.selected_mode != original.snapshot.selected_mode
             || live.snapshot.epoch_id != original.snapshot.epoch_id
             || live.snapshot.last_turn_id != original.snapshot.last_turn_id
+            || live.snapshot.consecutive_agent_wakes != original.snapshot.consecutive_agent_wakes
+            || live.snapshot.last_agent_wake != original.snapshot.last_agent_wake
             || live.snapshot.limits != original.snapshot.limits
             || live.short_model_refs != original.short_model_refs
             || live.references.projection != original.references.projection
@@ -872,6 +993,8 @@ impl State {
         live.snapshot.turn_id = candidate.snapshot.turn_id;
         live.snapshot.round_id = candidate.snapshot.round_id;
         live.snapshot.last_turn_id = candidate.snapshot.last_turn_id;
+        live.snapshot.consecutive_agent_wakes = candidate.snapshot.consecutive_agent_wakes;
+        live.snapshot.last_agent_wake = candidate.snapshot.last_agent_wake;
         live.builtins = candidate.builtins;
         live.references.projection = candidate.references.projection;
         true
@@ -926,7 +1049,7 @@ impl State {
         Ok(())
     }
 
-    fn reject_reference_keys(&self, change: &VariablesChange) -> Result<(), Error> {
+    pub(crate) fn reject_reference_keys(&self, change: &VariablesChange) -> Result<(), Error> {
         let state = lock_unpoisoned(&self.inner);
         reject_owned_keys(&state.snapshot.references, change)
     }

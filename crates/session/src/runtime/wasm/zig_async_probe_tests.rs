@@ -4,10 +4,10 @@
 //! terminal outcomes, concurrent single-`Store` re-entry, and pending cancellation.
 
 use super::{
-    InitResult, Runtime,
+    Creation, CreationOrigin, InitResult, Runtime,
     microcrab::{
         host::{host_info, net, types as host_types},
-        session0_6_0::types as abi,
+        session::types as abi,
     },
 };
 use std::{
@@ -413,7 +413,6 @@ enum ProbeInvokeOutcome {
 
 enum ActorCmd {
     Init(oneshot::Sender<wasmtime::Result<InitResult>>),
-    Describe(oneshot::Sender<wasmtime::Result<Result<String, String>>>),
     Invoke {
         name: String,
         args: String,
@@ -423,33 +422,20 @@ enum ActorCmd {
 }
 
 struct InitTask {
-    bindings: Arc<Runtime>,
+    bindings: Arc<Creation>,
     reply: oneshot::Sender<wasmtime::Result<InitResult>>,
 }
 
 impl AccessorTask<ProbeState> for InitTask {
     async fn run(self, accessor: &Accessor<ProbeState>) -> wasmtime::Result<()> {
-        let res = self.bindings.call_init(accessor).await;
-        let _ = self.reply.send(res);
-        Ok(())
-    }
-}
-
-struct DescribeTask {
-    bindings: Arc<Runtime>,
-    reply: oneshot::Sender<wasmtime::Result<Result<String, String>>>,
-}
-
-impl AccessorTask<ProbeState> for DescribeTask {
-    async fn run(self, accessor: &Accessor<ProbeState>) -> wasmtime::Result<()> {
-        let res = self.bindings.call_describe(accessor).await;
+        let res = self.bindings.call_on_session_created(accessor, CreationOrigin::New).await;
         let _ = self.reply.send(res);
         Ok(())
     }
 }
 
 struct InvokeTask {
-    bindings: Arc<Runtime>,
+    invoke: super::InlineInvoke,
     name: String,
     args: String,
     stream_cap: usize,
@@ -459,7 +445,8 @@ struct InvokeTask {
 
 impl AccessorTask<ProbeState> for InvokeTask {
     async fn run(self, accessor: &Accessor<ProbeState>) -> wasmtime::Result<()> {
-        let outcome = match self.bindings.call_invoke(accessor, self.name, self.args).await {
+        let result = self.invoke.call_concurrent(accessor, (self.name, self.args)).await;
+        let outcome = match result.map(|(result,)| result) {
             Err(err) => ProbeInvokeOutcome::WasmError(format!("{err:?}")),
             Ok(Err(failure)) => ProbeInvokeOutcome::ToolFailure(failure),
             Ok(Ok(abi::ToolOutput::Final(final_out))) => {
@@ -568,6 +555,25 @@ impl ProbeHarness {
             .await
             .expect("instantiate async-probe");
         let bindings = Arc::new(Runtime::new(&mut store, &instance).expect("Runtime bindings"));
+        let creation = Arc::new(Creation::new(&mut store, &instance).expect("probe creation binding"));
+        let project = instance
+            .get_typed_func::<(), (Result<String, String>,)>(&mut store, "project-tools")
+            .expect("probe project-tools");
+        store.run_concurrent(async |accessor| {
+            let metadata = bindings.call_resolve(
+                accessor, "async-probe".into(), "default".into(), "{}".into(),
+            ).await.expect("probe resolve call").expect("probe resolution");
+            let resolved: microcrab_agent_types::resolution::ResolvedAgent =
+                serde_json::from_str(&metadata).unwrap();
+            assert_eq!(resolved.identity.name, "async-probe");
+            let (projection,) = project.call_concurrent(accessor, ()).await.expect("probe projection call");
+            let projection: microcrab_agent_types::resolution::ToolProjection =
+                serde_json::from_str(&projection.expect("probe projection")).unwrap();
+            let identity = resolved.identity.clone();
+            let agent = resolved.bind(&identity, "default", Some(projection)).unwrap();
+            assert_eq!(agent.tools.len(), 3);
+        }).await.expect("probe preparation");
+        let invoke = instance.get_typed_func(&mut store, "invoke").expect("probe invoke");
 
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<ActorCmd>();
         let actor_net = net.clone();
@@ -579,15 +585,7 @@ impl ProbeHarness {
                         match cmd {
                             ActorCmd::Init(reply) => {
                                 if let Ok(j) = accessor.spawn(InitTask {
-                                    bindings: bindings.clone(),
-                                    reply,
-                                }) {
-                                    joins.push(j);
-                                }
-                            }
-                            ActorCmd::Describe(reply) => {
-                                if let Ok(j) = accessor.spawn(DescribeTask {
-                                    bindings: bindings.clone(),
+                                    bindings: creation.clone(),
                                     reply,
                                 }) {
                                     joins.push(j);
@@ -600,7 +598,7 @@ impl ProbeHarness {
                                 reply,
                             } => {
                                 if let Ok(j) = accessor.spawn(InvokeTask {
-                                    bindings: bindings.clone(),
+                                    invoke,
                                     name,
                                     args,
                                     stream_cap,
@@ -632,15 +630,6 @@ impl ProbeHarness {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx.send(ActorCmd::Init(tx)).unwrap();
         rx.await.unwrap().expect("init call ok")
-    }
-
-    async fn describe(&self) -> String {
-        let (tx, rx) = oneshot::channel();
-        self.cmd_tx.send(ActorCmd::Describe(tx)).unwrap();
-        rx.await
-            .unwrap()
-            .expect("describe call ok")
-            .expect("describe catalog ok")
     }
 
     async fn invoke(
@@ -724,8 +713,6 @@ async fn zig_async_probe_readiness_concurrent_reentry_and_ok_terminal() {
 
     let harness = ProbeHarness::start().await;
     assert!(matches!(harness.init().await, InitResult::Ready));
-    let catalog: serde_json::Value = serde_json::from_str(&harness.describe().await).unwrap();
-    assert_eq!(catalog[0]["tools"].as_array().unwrap().len(), 3);
 
     let (conn_id, mut events, terminal) = match harness
         .invoke(

@@ -24,10 +24,10 @@ impl Client for Once {
         _: &dyn Auditor,
         _: &dyn microcrab_auditor::VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         let mut responses = self.response.lock().unwrap();
         if responses.is_empty() {
-            return Err(microcrab_transport::Error::Config(
+            return Err(microcrab_generate_transport::Error::Config(
                 "unexpected extra model request".into(),
             ));
         }
@@ -553,6 +553,8 @@ async fn invalid_delegate_schema_records_failed_call_without_dispatch() {
                 variables: Default::default(),
                 prompt_overrides: None,
                 lifecycle_events: vec![],
+                round_hooks: vec![],
+                collaboration_events: vec![],
             }])
             .build()
             .unwrap();

@@ -134,6 +134,46 @@ async fn exercise_backend(lib: &dyn PersonalLibrary) {
         lib.list_session_mounts("alice", "s2").await.unwrap().len(),
         1
     );
+
+    // Caller-supplied preferred library ID is preserved and duplicates are rejected.
+    let preferred_id = "ref_0123456789abcdef01234567";
+    let custom = lib
+        .create(
+            "alice",
+            limits,
+            CreateLibraryObject::LocalBlob {
+                id: Some(preferred_id.into()),
+                title: "custom-id".into(),
+                media_type: "text/plain".into(),
+                data: b"hello".to_vec(),
+                origin: LocalBlobOrigin::ToolCapture,
+                origin_execution_id: Some("exec-1".into()),
+            },
+            Some("s1"),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(custom.summary.id, preferred_id);
+    let dup = lib
+        .create(
+            "alice",
+            limits,
+            CreateLibraryObject::LocalBlob {
+                id: Some(preferred_id.into()),
+                title: "dup".into(),
+                media_type: "text/plain".into(),
+                data: b"world".to_vec(),
+                origin: LocalBlobOrigin::ToolCapture,
+                origin_execution_id: Some("exec-2".into()),
+            },
+            Some("s1"),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(dup, Error::Config(_)), "expected collision error: {dup:?}");
+    assert!(lib.delete("alice", &custom.summary.id).await.unwrap());
 }
 
 struct TestTempDir(std::path::PathBuf);

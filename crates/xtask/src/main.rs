@@ -21,12 +21,14 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
         Some("build-wasm") => build_wasm::run(args),
+        Some("package-agent") => build_wasm::package_agent(args),
         Some("build-auxiliary") => build_auxiliary::run(args),
         Some("check-session") => check_session::run(args),
         Some("--help" | "-h") | None => {
             check_session::help();
             println!();
             build_wasm::help();
+            println!("cargo xtask package-agent COMPONENT CATALOG_JSON OUTPUT");
             println!("cargo xtask build-auxiliary <net-transport|process|fs-lister|mcp> OUTPUT_DIR");
             Ok(())
         }

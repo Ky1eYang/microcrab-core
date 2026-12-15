@@ -22,11 +22,39 @@ pub struct PeerLinkSpec {
     pub direction: PeerDirection,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DelegateContextMode {
+    #[default]
+    Clean,
+    History,
+    LatestK(usize),
+}
+
+impl DelegateContextMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Clean => "clean",
+            Self::History => "history",
+            Self::LatestK(_) => "latest_k",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CapturedContextSeed {
+    pub mode: DelegateContextMode,
+    pub markdown: Option<String>,
+    pub copied_rounds: usize,
+    pub omitted_rounds: usize,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct DelegateStartOptions {
     pub role: Option<String>,
     pub peers: Vec<PeerLinkSpec>,
     pub auto_allow: Vec<crate::policy::Permission>,
+    pub model_id: Option<String>,
+    pub context_seed: DelegateContextMode,
 }
 
 /// Own child assembly/execution through cancellation and deadline cleanup. Runtime
@@ -205,16 +233,18 @@ impl Delegate {
         ToolDefinition {
             attachment_types: Vec::new(),
             name: "delegate".into(),
-            description: "Start an eligible sub-agent in an isolated child conversation sharing the authorized workspace without gaining permissions, or link/unlink same-lineage persistent sibling peers. The assembled executor returns a background execution handle; use job for committed replies and updates. State reports metadata, not reply bodies.".into(),
+            description: "Manage depth-1 sub-agents in isolated child conversations sharing the authorized workspace without gaining permissions. action=start creates a child and submits its first task (returning a background handle, not the child answer); action=follow_up appends input as a new User message on an existing persistent child preserving its history, mode, model, and context without inheriting parent context (receipt means submitted; read replies via reply channel or job); action=resume continues an existing child without new input (receipt reports resumed:true); action=close interrupts the child and waits for acknowledged cleanup (safe to retry); action=link/unlink edits same-lineage persistent sibling peer edges without creating, submitting, or closing a child. State reports metadata, not reply bodies.".into(),
             parameters: json!({
                 "type": "object",
                 "additionalProperties": false,
                 "allOf": [
                     {"if":{"properties":{"action":{"enum":["link","unlink"]}},"required":["action"]},"then":{"required":["peer_agent_id"]},"else":{"required":["target"]}},
-                    {"if":{"properties":{"action":{"enum":["close","resume","link","unlink"]}},"required":["action"]},"then":{},"else":{"required":["input"]}}
+                    {"if":{"properties":{"action":{"enum":["close","resume","link","unlink"]}},"required":["action"]},"then":{"not":{"required":["references"]}},"else":{"required":["input"]}},
+                    {"if":{"properties":{"action":{"enum":["follow_up","resume","close","link","unlink"]}},"required":["action"]},"then":{"not":{"anyOf":[{"required":["model_id"]},{"required":["context_mode"]},{"required":["context_k"]},{"required":["mode"]},{"required":["interaction"]},{"required":["auto_allow"]},{"required":["role"]},{"required":["peers"]},{"required":["timeout_ms"]}]}}},
+                    {"if":{"properties":{"context_mode":{"const":"latest_k"}},"required":["context_mode"]},"then":{"required":["context_k"]},"else":{"not":{"required":["context_k"]}}}
                 ],
                 "properties": {
-                    "action": {"type":"string","enum":["start","follow_up","resume","close","link","unlink"],"default":"start","description":"start creates a long-lived child; follow_up submits another child Turn; close waits for acknowledged cleanup; link/unlink manages same-lineage peer messaging edges."},
+                    "action": {"type":"string","enum":["start","follow_up","resume","close","link","unlink"],"default":"start","description":"start creates a depth-1 child and submits its first task; follow_up appends a new User message to an existing persistent child; resume continues an existing child without new input; close interrupts and waits for acknowledged cleanup; link/unlink edits same-lineage peer edges."},
                     "child_id": {"type":"string","minLength":1,"description":"Exact child identity owned by this Session; required for follow_up/resume/close, optional source selector for link/unlink."},
                     "source_agent_id": {"type":"string","pattern":"^agt_[a-f0-9]{16}$","description":"Source persistent child AgentId for action=link/unlink when child_id is omitted."},
                     "peer_agent_id": {"type":"string","pattern":"^agt_[a-f0-9]{16}$","description":"Target persistent sibling AgentId for action=link/unlink."},
@@ -222,23 +252,23 @@ impl Delegate {
                     "target": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Eligible agent or mode name listed in <state><delegatable_agents>. Required for start/follow_up/resume/close; null is invalid."
+                        "description": "Eligible agent or mode name listed in <state><delegatable_agents>. On start, may be a canonical agent name or an eligible mode name resolving to exactly one agent; if multiple agents expose that mode, pass the canonical agent name plus an explicit mode. On follow_up/resume/close, must match the child's recorded target and does not reassign it; null is invalid."
                     },
                     "input": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Focused task wording, 1..8192 UTF-8 bytes; mount longer material using references."
+                        "description": "Focused task wording for start or new User turn text for follow_up, 1..8192 UTF-8 bytes; mount longer material using references."
                     },
                     "role": {
                         "type": "string",
                         "minLength": 1,
                         "maxLength": 64,
-                        "description": "Optional teammate role label recorded on correspondent disclosures for action=start."
+                        "description": "Optional teammate role label recorded on correspondent disclosures for action=start only."
                     },
                     "peers": {
                         "type": "array",
                         "maxItems": 16,
-                        "description": "Optional live persistent sibling peers to link with this child on action=start.",
+                        "description": "Optional live persistent sibling peers to link with this child on action=start only.",
                         "items": {
                             "type": "object",
                             "additionalProperties": false,
@@ -249,26 +279,38 @@ impl Delegate {
                             }
                         }
                     },
-                    "interaction": {"type":"string","enum":["persistent","return"],"default":"persistent"},
-                    "references": {"type":"array","maxItems":32,"uniqueItems":true,"items":{"oneOf":[
+                    "interaction": {"type":"string","enum":["persistent","return"],"default":"persistent","description":"Child interaction mode for action=start only."},
+                    "references": {"type":"array","maxItems":32,"uniqueItems":true,"description":"Optional focused references for action=start or action=follow_up (up to 32 entries within the 1 MiB focus budget). Not allowed on resume, close, link, or unlink.","items":{"oneOf":[
                         {"type":"object","required":["section_id"],"additionalProperties":false,"properties":{"section_id":{"type":"string","minLength":1}}},
                         {"type":"object","required":["path"],"additionalProperties":false,"properties":{"path":{"type":"string","minLength":1}}},
                         {"type":"object","required":["ref_id"],"additionalProperties":false,"properties":{"ref_id":{"type":"string","minLength":1,"maxLength":256}}}
                     ]}},
                     "mode": {
                         "type": "string",
-                        "description": "Child mode. Omission selects the mode matching target, otherwise the first eligible mode in catalog order. Empty/whitespace-only strings also mean omission; null is invalid in the schema."
+                        "description": "Child mode for action=start only. Omission selects the mode matching target, otherwise the first eligible mode in catalog order. Empty/whitespace-only strings also mean omission; null is invalid."
+                    },
+                    "model_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 512,
+                        "description": "Optional exact user-provided model catalog identifier for action=start only, formatted as 'provider/model[@variant]' or 'user:provider/model[@variant]'. Copy only a user-supplied value; never invent one. Omission keeps the parent model frozen at child creation."
                     },
                     "context_mode": {
                         "type": "string",
-                        "enum": ["clean"],
+                        "enum": ["clean", "history", "latest_k"],
                         "default": "clean",
-                        "description": "Initialize from input without copying the caller conversation. Omission defaults to 'clean', the only supported value; null is invalid."
+                        "description": "Start-only child context seeding mode. 'clean' (default) uses only the child's own system and input; 'history' seeds all settled parent User/Assistant dialogue rendered as Markdown (fails if empty or over budget); 'latest_k' seeds the latest context_k settled User/Assistant rounds without tool_use/tool_result (requires context_k). Null is invalid."
+                    },
+                    "context_k": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 16,
+                        "description": "Number of latest settled parent User/Assistant rounds (1..16) to seed when action=start and context_mode='latest_k'. Invalid for clean and history."
                     },
                     "timeout_ms": {
                         "type": "integer",
                         "minimum": 1,
-                        "description": "Positive child deadline in milliseconds (unsigned 64-bit). Omission sets no deadline; null is invalid. The child executor handles deadline and cancellation cleanup before returning a settled timeout."
+                        "description": "Positive child deadline in milliseconds (unsigned 64-bit) for action=start only. Omission sets no deadline; null is invalid. The child executor handles deadline and cancellation cleanup before returning a settled timeout."
                     },
                     "auto_allow": auto_allow_schema
                 }
@@ -373,13 +415,21 @@ async fn execute_inner(
         .get("action")
         .and_then(Value::as_str)
         .unwrap_or("start");
-    if matches!(action, "link" | "unlink") {
-        if arguments.get("auto_allow").is_some()
+    let has_start_only = |arguments: &Value| {
+        arguments.get("auto_allow").is_some()
             || arguments.get("peers").is_some()
             || arguments.get("role").is_some()
-        {
+            || arguments.get("model_id").is_some()
+            || arguments.get("context_mode").is_some()
+            || arguments.get("context_k").is_some()
+            || arguments.get("mode").is_some()
+            || arguments.get("interaction").is_some()
+            || arguments.get("timeout_ms").is_some()
+    };
+    if matches!(action, "link" | "unlink") {
+        if has_start_only(arguments) || arguments.get("references").is_some() {
             return Err(Error::tool(
-                "delegate link/unlink does not accept start-only options",
+                "delegate link/unlink does not accept start-only options or references",
             ));
         }
         let source_child_id = arguments
@@ -427,12 +477,9 @@ async fn execute_inner(
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| Error::tool("delegate requires target"))?;
     if action != "start" {
-        if arguments.get("auto_allow").is_some()
-            || arguments.get("peers").is_some()
-            || arguments.get("role").is_some()
-        {
+        if has_start_only(arguments) {
             return Err(Error::tool(
-                "delegate auto_allow, role, and peers are valid only for action=start",
+                "delegate start-only options (model_id, context_mode, context_k, mode, interaction, timeout_ms, auto_allow, role, peers) are valid only for action=start",
             ));
         }
         let child_id = arguments
@@ -440,19 +487,19 @@ async fn execute_inner(
             .and_then(Value::as_str)
             .filter(|id| !id.is_empty())
             .ok_or_else(|| Error::tool("delegate control requires child_id"))?;
+        if arguments.get("references").is_some() && action != "follow_up" {
+            return Err(Error::tool(
+                "delegate references on control actions are valid only for action=follow_up",
+            ));
+        }
         let references: Vec<crate::state::reference::focus::FocusSelection> = arguments
             .get("references")
             .map(|value| serde_json::from_value(value.clone()))
             .transpose()?
             .unwrap_or_default();
-        if !references.is_empty() && action != "follow_up" {
+        if references.len() > crate::state::reference::focus::MAX_FOCUS_REFERENCES {
             return Err(Error::tool(
-                "delegate references on control actions are valid only for action=follow_up",
-            ));
-        }
-        if references.len() > 16 {
-            return Err(Error::tool(
-                "delegate follow_up references exceeds 16 entries",
+                "delegate follow_up references exceeds 32 entries",
             ));
         }
         return executor
@@ -476,26 +523,79 @@ async fn execute_inner(
         .get("mode")
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty());
-    let context_mode = arguments
-        .get("context_mode")
-        .and_then(Value::as_str)
-        .unwrap_or("clean");
-    if context_mode != "clean" {
-        return Err(Error::tool(
-            "unsupported context_mode; currently only 'clean' is supported",
-        ));
-    }
+    let model_id = match arguments.get("model_id") {
+        None => None,
+        Some(value) => {
+            let raw = value
+                .as_str()
+                .ok_or_else(|| Error::tool("delegate model_id must be a non-empty string"))?;
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > 512
+                || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
+            {
+                return Err(Error::tool(
+                    "delegate model_id must be 1..512 printable UTF-8 bytes",
+                ));
+            }
+            Some(trimmed.to_owned())
+        }
+    };
+    let context_mode = match arguments.get("context_mode") {
+        None => "clean",
+        Some(value) => value
+            .as_str()
+            .ok_or_else(|| Error::tool("delegate context_mode must be a string"))?,
+    };
+    let context_seed = match context_mode {
+        "clean" => {
+            if arguments.get("context_k").is_some() {
+                return Err(Error::tool(
+                    "delegate context_k is valid only when context_mode is 'latest_k'",
+                ));
+            }
+            DelegateContextMode::Clean
+        }
+        "history" => {
+            if arguments.get("context_k").is_some() {
+                return Err(Error::tool(
+                    "delegate context_k is valid only when context_mode is 'latest_k'",
+                ));
+            }
+            DelegateContextMode::History
+        }
+        "latest_k" => {
+            let raw_k = arguments.get("context_k").ok_or_else(|| {
+                Error::tool("delegate context_mode 'latest_k' requires context_k in 1..=16")
+            })?;
+            let k = raw_k
+                .as_u64()
+                .filter(|v| (1..=16).contains(v))
+                .ok_or_else(|| Error::tool("delegate context_k must be an integer in 1..=16"))?;
+            DelegateContextMode::LatestK(k as usize)
+        }
+        _ => {
+            return Err(Error::tool(
+                "unsupported context_mode; expected 'clean', 'history', or 'latest_k'",
+            ));
+        }
+    };
     crate::budget::check(crate::LimitKind::InputBytes, input.len(), 8192)?;
     let interaction = arguments
         .get("interaction")
         .map(|value| serde_json::from_value(value.clone()))
         .transpose()?
         .unwrap_or(crate::state::communication::SessionInteraction::Persistent);
-    let references = arguments
+    let references: Vec<crate::state::reference::focus::FocusSelection> = arguments
         .get("references")
         .map(|value| serde_json::from_value(value.clone()))
         .transpose()?
         .unwrap_or_default();
+    if references.len() > crate::state::reference::focus::MAX_FOCUS_REFERENCES {
+        return Err(Error::tool(
+            "delegate start references exceeds 32 entries",
+        ));
+    }
     let role = arguments
         .get("role")
         .map(|value| {
@@ -532,6 +632,8 @@ async fn execute_inner(
                 role,
                 peers,
                 auto_allow,
+                model_id,
+                context_seed,
             },
             invocation,
         )
@@ -613,6 +715,18 @@ pub trait DelegateParent: Send + Sync {
         selections: Vec<crate::state::reference::focus::FocusSelection>,
         invocation: &ToolContext,
     ) -> Result<crate::state::reference::focus::CapturedFocus, Error>;
+    fn capture_context_seed(
+        &self,
+        mode: DelegateContextMode,
+        _invocation: &ToolContext,
+    ) -> Result<CapturedContextSeed, Error> {
+        match mode {
+            DelegateContextMode::Clean => Ok(CapturedContextSeed::default()),
+            DelegateContextMode::History | DelegateContextMode::LatestK(_) => Err(Error::tool(
+                "delegate parent does not support context seeding",
+            )),
+        }
+    }
     fn adopt_child(
         &self,
         target: &str,
@@ -637,6 +751,20 @@ pub trait DelegateParent: Send + Sync {
         target: &str,
         result: Result<(), crate::observation::diagnostics::ToolDiagnostic>,
     );
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Forwards committed child Turn settlement coordinates without exposing internal DTOs on the public trait"
+    )]
+    fn child_turn_settled(
+        &self,
+        _child_id: &str,
+        _child_agent_id: Option<&str>,
+        _target: &str,
+        _execution_id: u64,
+        _turn_id: Option<u64>,
+        _succeeded: bool,
+        _cancelled: bool,
+    ) {}
     async fn submit_child(
         &self,
         child_id: &str,
@@ -661,4 +789,205 @@ pub trait DelegateParent: Send + Sync {
         target: &str,
     ) -> Result<crate::runtime::TurnOutcome, Error>;
     async fn close_child(&self, child_id: &str, target: &str) -> Result<(), Error>;
+}
+
+#[cfg(test)]
+mod v0619_contract_tests {
+    use super::*;
+    use crate::runtime::execution::process::ProcessRegistry;
+    use crate::state::State;
+    use tokio_util::sync::CancellationToken;
+
+    struct NoopExecutor;
+    #[async_trait]
+    impl DelegateExecutor for NoopExecutor {
+        async fn execute(
+            &self,
+            _: &str,
+            _: &str,
+            _: Option<&str>,
+            _: &str,
+            _: Option<u64>,
+            _: ToolContext,
+        ) -> Result<String, Error> {
+            Ok("ok".into())
+        }
+        async fn control_with_references(
+            &self,
+            action: &str,
+            child_id: &str,
+            _: &str,
+            _: Option<&str>,
+            references: Vec<crate::state::reference::focus::FocusSelection>,
+            _: ToolContext,
+        ) -> Result<crate::runtime::tool::ToolOutput, Error> {
+            Ok(crate::runtime::tool::ToolOutput::text(
+                json!({"action": action, "child_id": child_id, "refs": references.len()})
+                    .to_string(),
+            ))
+        }
+        async fn execute_team_output(
+            &self,
+            target: &str,
+            _: &str,
+            _: Option<&str>,
+            context_mode: &str,
+            _: Option<u64>,
+            _: crate::state::communication::SessionInteraction,
+            references: Vec<crate::state::reference::focus::FocusSelection>,
+            options: DelegateStartOptions,
+            _: ToolContext,
+        ) -> Result<crate::runtime::tool::ToolOutput, Error> {
+            Ok(crate::runtime::tool::ToolOutput::text(
+                json!({
+                    "target": target,
+                    "context_mode": context_mode,
+                    "context_seed": format!("{:?}", options.context_seed),
+                    "model_id": options.model_id,
+                    "refs": references.len(),
+                })
+                .to_string(),
+            ))
+        }
+    }
+
+    fn tc() -> ToolContext {
+        let state = State::new(crate::Limits::default());
+        ToolContext::new(
+            state,
+            ProcessRegistry::detached(Default::default()),
+            CancellationToken::new(),
+            "c1".into(),
+            "delegate".into(),
+            "sess-1".into(),
+            String::new(),
+            None,
+        )
+    }
+
+    fn refs(n: usize) -> Value {
+        Value::Array(
+            (0..n)
+                .map(|i| json!({"path": format!("file_{i}.rs")}))
+                .collect(),
+        )
+    }
+
+    #[tokio::test]
+    async fn delegate_v0619_references_and_start_only_validation() {
+        let exec = NoopExecutor;
+        // 32 references accepted on start and follow_up
+        assert!(
+            execute_admitted(
+                Some(&exec),
+                &json!({"action":"start","target":"coding","input":"go","references":refs(32)}),
+                tc(),
+            )
+            .await
+            .is_ok()
+        );
+        assert!(
+            execute_admitted(
+                Some(&exec),
+                &json!({"action":"follow_up","target":"coding","child_id":"ch1","input":"more","references":refs(32)}),
+                tc(),
+            )
+            .await
+            .is_ok()
+        );
+        // 33 references rejected on both start and follow_up
+        assert!(
+            execute_admitted(
+                Some(&exec),
+                &json!({"action":"start","target":"coding","input":"go","references":refs(33)}),
+                tc(),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            execute_admitted(
+                Some(&exec),
+                &json!({"action":"follow_up","target":"coding","child_id":"ch1","input":"more","references":refs(33)}),
+                tc(),
+            )
+            .await
+            .is_err()
+        );
+        // resume and close reject references
+        assert!(
+            execute_admitted(
+                Some(&exec),
+                &json!({"action":"resume","target":"coding","child_id":"ch1","references":[]}),
+                tc(),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            execute_admitted(
+                Some(&exec),
+                &json!({"action":"close","target":"coding","child_id":"ch1","references":[]}),
+                tc(),
+            )
+            .await
+            .is_err()
+        );
+        // follow_up rejects model_id and context_mode
+        assert!(
+            execute_admitted(
+                Some(&exec),
+                &json!({"action":"follow_up","target":"coding","child_id":"ch1","input":"more","model_id":"openai/gpt-4o"}),
+                tc(),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            execute_admitted(
+                Some(&exec),
+                &json!({"action":"follow_up","target":"coding","child_id":"ch1","input":"more","context_mode":"history"}),
+                tc(),
+            )
+            .await
+            .is_err()
+        );
+        // latest_k requires context_k in 1..=16; clean/history reject context_k
+        assert!(
+            execute_admitted(
+                Some(&exec),
+                &json!({"action":"start","target":"coding","input":"go","context_mode":"latest_k"}),
+                tc(),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            execute_admitted(
+                Some(&exec),
+                &json!({"action":"start","target":"coding","input":"go","context_mode":"latest_k","context_k":17}),
+                tc(),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            execute_admitted(
+                Some(&exec),
+                &json!({"action":"start","target":"coding","input":"go","context_mode":"history","context_k":2}),
+                tc(),
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            execute_admitted(
+                Some(&exec),
+                &json!({"action":"start","target":"coding","input":"go","context_mode":"latest_k","context_k":3,"model_id":"openai/gpt-4o@high"}),
+                tc(),
+            )
+            .await
+            .is_ok()
+        );
+    }
 }

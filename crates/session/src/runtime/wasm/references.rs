@@ -18,6 +18,7 @@ const MAX_INLINE_CONTENT_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Clone)]
 struct StagedCreateEntry {
+    id: String,
     title: String,
     media_type: String,
     data: Vec<u8>,
@@ -106,6 +107,7 @@ impl Ingress {
         guard.used_entries = next_entries;
         guard.used_bytes = next_bytes;
         guard.creates.push(StagedCreateEntry {
+            id: id.clone(),
             title: trimmed.to_owned(),
             media_type: canonical_mime,
             data,
@@ -242,6 +244,7 @@ impl StagedReferences {
             };
             let target_kind = (is_image && has_writable_media).then_some("media");
             let write = ReferenceWrite {
+                id: Some(entry.id),
                 title: Some(entry.title),
                 media_type: entry.media_type,
                 payload,

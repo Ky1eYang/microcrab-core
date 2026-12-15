@@ -129,7 +129,7 @@ async fn incomplete_http_error_bodies_preserve_status_and_retry_counts_for_all_p
                     fixture.stop.cancel();
                     fixture.worker.await.unwrap();
                     assert!(
-                        matches!(result, Err(Error::ProviderStatus { status: actual }) if actual == status),
+                        matches!(result, Err(Error::ProviderStatus { status: actual, .. }) if actual == status),
                         "{protocol} {fault:?} status={status} streaming={streaming}: {result:?}"
                     );
                     assert_eq!(
@@ -265,7 +265,7 @@ fn protocol_client(endpoint: String, protocol: Protocol) -> RetryingClient {
 
 fn request() -> Content {
     let mut request = content();
-    request.items.push(microcrab_transport::ContentItem::User {
+    request.items.push(microcrab_generate_transport::ContentItem::User {
         envelope: None,
         source: None,
         parts: vec![microcrab_protocol::InputPart::Text {
@@ -541,7 +541,7 @@ async fn oversized_http_error_body_does_not_hide_retryable_or_permanent_status()
                 )
                 .await;
             assert!(
-                matches!(result, Err(Error::ProviderStatus { status: actual }) if actual == status),
+                matches!(result, Err(Error::ProviderStatus { status: actual, .. }) if actual == status),
                 "{protocol}: {result:?}"
             );
             server.await.unwrap();

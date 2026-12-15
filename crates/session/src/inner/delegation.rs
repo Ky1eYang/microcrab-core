@@ -1,5 +1,6 @@
 //! Session owns child construction, parent control and acknowledged cleanup.
 mod background;
+mod context_seed;
 mod control;
 mod focus;
 #[cfg(test)]
@@ -39,6 +40,35 @@ pub struct ChildSession {
 /// ChildSession that was already returned before reporting completion.
 #[async_trait]
 pub trait ChildFactory: Send + Sync {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Preserves separate target, mode, context_mode, optional model_id, process scope and issuer epoch"
+    )]
+    async fn create_for_request(
+        &self,
+        caller_mode: Option<&str>,
+        target: &str,
+        requested_mode: Option<&str>,
+        context_mode: &str,
+        model_id: Option<&str>,
+        parent_processes: Arc<dyn ProcessControl>,
+        issuer_epoch: u64,
+    ) -> Result<ChildSession, Error> {
+        if model_id.is_some() {
+            return Err(Error::tool(
+                "delegate child factory does not support model_id selection",
+            ));
+        }
+        self.create_for_epoch(
+            caller_mode,
+            target,
+            requested_mode,
+            context_mode,
+            parent_processes,
+            issuer_epoch,
+        )
+        .await
+    }
     /// Capture route-sensitive assembly from the issuing operation's epoch before
     /// later asynchronous filesystem/audit work can observe another main Turn.
     async fn create_for_epoch(
@@ -147,10 +177,14 @@ impl DelegateExecutor for OwnedDelegateExecutor {
             .as_ref()
             .and_then(std::sync::Weak::upgrade)
             .ok_or_else(|| Error::Closed)?;
-        let preview = if action == "follow_up" || action == "resume" {
-            json!({"child_id":child_id,"submitted":true,"reply_channel":"reply","closed":false})
-        } else {
-            json!({"child_id":child_id,"closed":true,"cleanup_acknowledged":true})
+        let preview = match action {
+            "follow_up" => {
+                json!({"child_id":child_id,"submitted":true,"reply_channel":"reply","closed":false})
+            }
+            "resume" => {
+                json!({"child_id":child_id,"resumed":true,"reply_channel":"reply","closed":false})
+            }
+            _ => json!({"child_id":child_id,"closed":true,"cleanup_acknowledged":true}),
         };
         crate::budget::check(
             crate::LimitKind::ToolOutput,
@@ -179,7 +213,7 @@ impl DelegateExecutor for OwnedDelegateExecutor {
             }
             "resume" => {
                 let _outcome = parent.resume_child(child_id, target).await?;
-                json!({"child_id":child_id,"submitted":true,"reply_channel":"reply","closed":false})
+                json!({"child_id":child_id,"resumed":true,"reply_channel":"reply","closed":false})
             }
             "close" => {
                 parent.close_child(child_id, target).await?;
@@ -267,6 +301,7 @@ impl DelegateExecutor for OwnedDelegateExecutor {
             .as_ref()
             .and_then(std::sync::Weak::upgrade)
             .ok_or(Error::Closed)?;
+        let context_seed = parent.capture_context_seed(options.context_seed, &invocation)?;
         let focus = parent.capture_focus(references, &invocation).await?;
         background::start(
             self,
@@ -277,6 +312,7 @@ impl DelegateExecutor for OwnedDelegateExecutor {
             timeout_ms,
             interaction,
             focus,
+            context_seed,
             options,
             invocation,
         )
@@ -300,6 +336,7 @@ impl DelegateExecutor for OwnedDelegateExecutor {
             timeout_ms,
             crate::state::communication::SessionInteraction::Persistent,
             crate::state::reference::focus::CapturedFocus::default(),
+            crate::runtime::tool::delegate::CapturedContextSeed::default(),
             crate::runtime::tool::delegate::DelegateStartOptions::default(),
             invocation,
         )

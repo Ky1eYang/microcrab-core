@@ -1,5 +1,6 @@
 //! Own admitted work through caller cancellation, including Host-backed input preparation.
 use super::*;
+use crate::runtime::lifecycle::{LifecycleEventKind, TurnEndedEvent, TurnSettlement};
 use crate::{SessionInput, state::communication::reply::DialogueTerminalReason};
 use tracing::Instrument;
 
@@ -25,6 +26,7 @@ pub(crate) struct OperationReservation {
     resume_pending: bool,
     pub(crate) user_target: Option<bool>,
     pub(crate) carrier_run: Vec<crate::admission::inbox::IdleCarrier>,
+    pub(crate) agent_wake: Option<crate::admission::inbox::AgentWakeEntry>,
     pub(super) model_admission: Option<crate::PreparedModelAdmission>,
     _operation: tokio::sync::OwnedMutexGuard<()>,
     _foreground: tokio::sync::OwnedMutexGuard<()>,
@@ -39,12 +41,23 @@ struct InboxTurn {
 impl InboxTurn {
     fn finish(&mut self, pause: bool) {
         let inner = &self.turn.inner;
-        inner
+        let cleared_wake = inner
             .inbox
             .state
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .end_turn(pause);
+        if let Some(anchor) = cleared_wake.and_then(|wake| wake.span_anchor) {
+            crate::observation::lifecycle::complete_wake_delivery(
+                inner.auditor.as_ref(),
+                anchor,
+                inner.state.processes().session_id(),
+                inner.lifecycle_subagent_id().as_deref(),
+                None,
+                microcrab_auditor::LifecycleSpanOutcome::Cancelled,
+                Some("paused"),
+            );
+        }
         self.finished = true;
         inner.publish_activity();
         inner.inbox.changed.notify_one();
@@ -64,6 +77,10 @@ impl Drop for InboxTurn {
                 self.turn
                     .inner
                     .self_compacted_this_turn
+                    .store(false, Ordering::Release);
+                self.turn
+                    .inner
+                    .rename_requested_this_turn
                     .store(false, Ordering::Release);
             }
             if self.turn.clear {
@@ -106,6 +123,7 @@ impl OperationReservation {
             resume_pending: false,
             user_target: None,
             carrier_run: Vec::new(),
+            agent_wake: None,
             model_admission: None,
         }
     }
@@ -154,7 +172,21 @@ impl SessionInner {
             .clone()
             .try_lock_owned()
             .map_err(|_| Error::Busy)?;
-        let operation = self.operation.clone().lock_owned().await;
+        let operation = {
+            let queue_guard = crate::observation::lifecycle::LifecycleSpanGuard::start(
+                self.auditor.as_ref(),
+                microcrab_auditor::LifecycleSpanKind::QueueWait,
+                || crate::observation::lifecycle::SpanMeta {
+                    session_id: Some(self.state.processes().session_id().to_owned()),
+                    subagent_id: self.lifecycle_subagent_id(),
+                    hook_name: Some("operation_queue".into()),
+                    ..Default::default()
+                },
+            );
+            let operation = self.operation.clone().lock_owned().await;
+            queue_guard.complete(microcrab_auditor::LifecycleSpanOutcome::Ok, None);
+            operation
+        };
         self.ensure_open()?;
         if self.replacing.load(Ordering::Acquire) {
             return Err(Error::Cancelled);
@@ -320,11 +352,42 @@ impl SessionInner {
         entry: crate::admission::inbox::TurnEntry,
         mut reservation: OperationReservation,
     ) -> Result<TurnOutcome, Error> {
-        if let crate::admission::inbox::TurnEntry::Carriers(run) = &entry {
-            reservation.carrier_run = run.clone();
+        match &entry {
+            crate::admission::inbox::TurnEntry::Carriers(run) => {
+                reservation.carrier_run = run.clone();
+            }
+            crate::admission::inbox::TurnEntry::AgentWake(wake) => {
+                reservation.agent_wake = Some(wake.clone());
+            }
+            _ => {}
         }
+        let input = match entry.input() {
+            Ok(input) => input,
+            Err(error) => {
+                if let Some(wake) = &reservation.agent_wake {
+                    let cleared = self
+                        .inbox
+                        .state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clear_agent_wake_if(&wake.operation_id);
+                    if let Some(anchor) = cleared.and_then(|w| w.span_anchor) {
+                        crate::observation::lifecycle::complete_wake_delivery(
+                            self.auditor.as_ref(),
+                            anchor,
+                            self.state.processes().session_id(),
+                            self.lifecycle_subagent_id().as_deref(),
+                            None,
+                            microcrab_auditor::LifecycleSpanOutcome::Cancelled,
+                            Some("input_failed"),
+                        );
+                    }
+                }
+                return Err(error);
+            }
+        };
         self.execute(
-            Some(entry.input()?),
+            Some(input),
             None,
             Some((Arc::new(reservation), CancellationToken::new())),
             Some(entry.id()),
@@ -340,9 +403,45 @@ impl SessionInner {
         mut queued: Option<u64>,
         mut framework: bool,
     ) -> Result<TurnOutcome, Error> {
-        let mut claim = queued
-            .filter(|_| !framework)
-            .map(|id| self.input_claim(vec![id]));
+        struct WakeClaimGuard {
+            inbox: Arc<crate::admission::inbox::Inbox>,
+            auditor: Arc<dyn microcrab_auditor::Auditor>,
+            session_id: String,
+            subagent_id: Option<String>,
+            operation_id: Option<String>,
+        }
+        impl Drop for WakeClaimGuard {
+            fn drop(&mut self) {
+                if let Some(op_id) = self.operation_id.take() {
+                    let cleared = self
+                        .inbox
+                        .state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clear_agent_wake_if(&op_id);
+                    if let Some(anchor) = cleared.and_then(|w| w.span_anchor) {
+                        crate::observation::lifecycle::complete_wake_delivery(
+                            self.auditor.as_ref(),
+                            anchor,
+                            &self.session_id,
+                            self.subagent_id.as_deref(),
+                            None,
+                            microcrab_auditor::LifecycleSpanOutcome::Cancelled,
+                            Some("wake_aborted"),
+                        );
+                    }
+                }
+            }
+        }
+        let mut wake_claim = WakeClaimGuard {
+            inbox: self.inbox.clone(),
+            auditor: self.auditor.clone(),
+            session_id: self.state.processes().session_id().to_owned(),
+            subagent_id: self.lifecycle_subagent_id(),
+            operation_id: reservation
+                .as_ref()
+                .and_then(|(owner, _)| owner.agent_wake.as_ref().map(|w| w.operation_id.clone())),
+        };
         self.ensure_model_open()?;
         self.start_inbox_dispatcher();
         let resume_pending = reservation
@@ -358,7 +457,12 @@ impl SessionInner {
             ),
         };
         let mut selected_carriers = operation.carrier_run.clone();
-        {
+        let mut selected_agent_wake = operation.agent_wake.clone();
+        wake_claim.operation_id = selected_agent_wake.as_ref().map(|w| w.operation_id.clone());
+        let mut claim = (!framework && selected_agent_wake.is_none())
+            .then(|| queued.map(|id| self.input_claim(vec![id])))
+            .flatten();
+        let cleared_unclaimed_wake = {
             // Publish cancellation while sharing interrupt's active mutex. Close
             // can seal before this lock or cancel the installed token afterward;
             // there is no unobservable token-installation gap.
@@ -375,7 +479,7 @@ impl SessionInner {
                 token.cancel();
                 return Err(Error::Cancelled);
             }
-            if resume_pending && token.is_cancelled() {
+            if token.is_cancelled() {
                 return Err(Error::Cancelled);
             }
             let mut inbox = self.inbox.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -390,20 +494,45 @@ impl SessionInner {
                 && (!self.has_continuation() || (!explicit_retry && self.retry_ready()))
                 && let Some(entry) = inbox.next_turn()
             {
-                if let crate::admission::inbox::TurnEntry::Carriers(run) = &entry {
-                    selected_carriers = run.clone();
+                match &entry {
+                    crate::admission::inbox::TurnEntry::Carriers(run) => {
+                        selected_carriers = run.clone();
+                    }
+                    crate::admission::inbox::TurnEntry::AgentWake(wake) => {
+                        selected_agent_wake = Some(wake.clone());
+                        wake_claim.operation_id = Some(wake.operation_id.clone());
+                    }
+                    _ => {}
                 }
                 input = Some(entry.input()?);
                 queued = Some(entry.id());
                 framework = entry.framework();
-                claim = (!framework).then(|| self.input_claim(vec![entry.id()]));
+                claim = (!framework && selected_agent_wake.is_none())
+                    .then(|| self.input_claim(vec![entry.id()]));
             }
+            let cleared_unclaimed = if input.is_some() && queued.is_none() && !framework {
+                inbox.clear_unclaimed_agent_wake()
+            } else {
+                None
+            };
             inbox.begin_turn();
             inbox.activate_notices();
             *active = Some(super::commands::ActiveOperation {
                 token: token.clone(),
                 reason: operation.interrupt_reason.clone(),
             });
+            cleared_unclaimed
+        };
+        if let Some(anchor) = cleared_unclaimed_wake.and_then(|w| w.span_anchor) {
+            crate::observation::lifecycle::complete_wake_delivery(
+                self.auditor.as_ref(),
+                anchor,
+                self.state.processes().session_id(),
+                self.lifecycle_subagent_id().as_deref(),
+                None,
+                microcrab_auditor::LifecycleSpanOutcome::Cancelled,
+                Some("preempted"),
+            );
         }
         let inbox_turn = InboxTurn {
             turn: TurnGuard {
@@ -420,7 +549,16 @@ impl SessionInner {
         }
         self.inbox_validation_failed.store(false, Ordering::SeqCst);
         let (submission_operation_id, admission_resolver, user_source) =
-            if let Some(id) = queued.filter(|_| !framework) {
+            if let Some(wake) = &selected_agent_wake {
+                (
+                    Some(wake.operation_id.clone()),
+                    None,
+                    Some(microcrab_generate_transport::UserSource::Agent {
+                        agent_id: wake.source_agent_id.clone(),
+                        exchange: None,
+                    }),
+                )
+            } else if let Some(id) = queued.filter(|_| !framework) {
                 let inbox = self.inbox.state.lock().unwrap_or_else(|e| e.into_inner());
                 inbox.claimed_user(id).map_or((None, None, None), |entry| {
                     (
@@ -445,17 +583,53 @@ impl SessionInner {
             epoch_id = self.state().epoch_id
         );
         let worker = tokio::spawn(async move {
+            let mut turn_guard = crate::observation::lifecycle::LifecycleSpanGuard::start(
+                inner.auditor.clone(),
+                microcrab_auditor::LifecycleSpanKind::Turn,
+                || {
+                    let cause = if let Some(wake) = &selected_agent_wake {
+                        Some(microcrab_auditor::SpanCause {
+                            kind: microcrab_auditor::SpanCauseKind::AgentWake,
+                            parent_span_id: wake.span_anchor.map(|a| a.span_id),
+                            detail: Some(wake.operation_id.clone()),
+                        })
+                    } else if explicit_retry {
+                        Some(microcrab_auditor::SpanCause {
+                            kind: microcrab_auditor::SpanCauseKind::Retry,
+                            parent_span_id: None,
+                            detail: None,
+                        })
+                    } else {
+                        Some(microcrab_auditor::SpanCause {
+                            kind: microcrab_auditor::SpanCauseKind::UserInput,
+                            parent_span_id: None,
+                            detail: None,
+                        })
+                    };
+                    let snap = inner.state();
+                    crate::observation::lifecycle::SpanMeta {
+                        cause,
+                        session_id: Some(inner.state.processes().session_id().to_owned()),
+                        subagent_id: inner.lifecycle_subagent_id(),
+                        epoch: Some(snap.epoch_id),
+                        turn: snap.turn_id,
+                        ..Default::default()
+                    }
+                },
+            );
+            let wake_claim = wake_claim;
             let mut inbox_turn = inbox_turn;
-            let user_target = inbox_turn
-                .operation
-                .user_target
-                .or_else(|| (queued.is_some() && !framework).then_some(false));
+            let user_target = inbox_turn.operation.user_target.or_else(|| {
+                (queued.is_some() && !framework && selected_agent_wake.is_none()).then_some(false)
+            });
             let carrier_run = selected_carriers;
             let _claim = claim;
+            let mut start_rejected = false;
             let result = AssertUnwindSafe(inner.run_turn(
                 input,
                 worker_token,
                 &mut inbox_turn.turn.clear,
+                &mut start_rejected,
                 events,
                 queued,
                 framework,
@@ -464,10 +638,14 @@ impl SessionInner {
                 user_source,
                 user_target,
                 carrier_run.clone(),
+                selected_agent_wake.as_ref(),
                 inbox_turn.operation.model_admission.as_ref(),
             ))
             .catch_unwind()
             .await;
+            let turn_snap = inner.state();
+            turn_guard.set_epoch(Some(turn_snap.epoch_id));
+            turn_guard.set_turn(turn_snap.turn_id);
             let admitted = inbox_turn.turn.clear;
             let compact_aborted = inner
                 .compact_boundary_aborted
@@ -481,17 +659,79 @@ impl SessionInner {
                     Err(Error::tool("session turn panicked"))
                 }
             };
+            let staged_wake = if admitted
+                && outcome.as_ref().is_ok_and(|result| {
+                    result.stop_reason == crate::runtime::TurnStopReason::ModelCompleted
+                })
+                && !inner.faulted.load(Ordering::Acquire)
+                && !inner.closed.load(Ordering::Acquire)
+                && inner.has_lifecycle_subscriber(LifecycleEventKind::BeforeTurnComplete)
+            {
+                use crate::runtime::lifecycle::{LifecycleEvent, TurnCompletionEvent};
+                let slot = Arc::new(Mutex::new(None));
+                let snapshot = inner.state();
+                if let Err(error) = inner
+                    .dispatch_lifecycle_on_with_wake(
+                        &inner.state,
+                        LifecycleEvent::BeforeTurnComplete(TurnCompletionEvent {
+                            epoch_id: snapshot.epoch_id,
+                            turn_id: snapshot.turn_id.unwrap_or(snapshot.last_turn_id),
+                        }),
+                        &turn_end_token,
+                        None,
+                        Some(Arc::clone(&slot)),
+                    )
+                    .await
+                {
+                    let reason: String = error.diagnostic_reason().chars().take(256).collect();
+                    tracing::warn!(event = "before-turn-complete", %reason, "Agent lifecycle notification failed");
+                    None
+                } else if turn_end_token.is_cancelled() {
+                    None
+                } else {
+                    slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+                }
+            } else {
+                None
+            };
             if admitted {
                 // TurnEnded only refreshes the local State projection. Keep the
                 // settled outcome and the last verified reference projection if
                 // a reference source fails or unwinds during this read.
+                let proj_guard = crate::observation::lifecycle::LifecycleSpanGuard::start(
+                    inner.auditor.as_ref(),
+                    microcrab_auditor::LifecycleSpanKind::ToolProjection,
+                    || crate::observation::lifecycle::SpanMeta {
+                        session_id: Some(inner.state.processes().session_id().to_owned()),
+                        subagent_id: inner.lifecycle_subagent_id(),
+                        epoch: Some(inner.state().epoch_id),
+                        turn: inner.state().turn_id,
+                        hook_name: Some("turn_ended".into()),
+                        ..Default::default()
+                    },
+                );
                 let projection = std::panic::catch_unwind(AssertUnwindSafe(|| {
                     inner.state.refresh(Boundary::TurnEnded)
                 }));
                 let projection_error = match projection {
-                    Ok(Ok(())) => None,
-                    Ok(Err(error)) => Some(error.diagnostic_reason()),
-                    Err(_) => Some("reference projection panicked".to_owned()),
+                    Ok(Ok(())) => {
+                        proj_guard.complete(microcrab_auditor::LifecycleSpanOutcome::Ok, None);
+                        None
+                    }
+                    Ok(Err(error)) => {
+                        proj_guard.complete(
+                            microcrab_auditor::LifecycleSpanOutcome::Error,
+                            Some("reference_projection"),
+                        );
+                        Some(error.diagnostic_reason())
+                    }
+                    Err(_) => {
+                        proj_guard.complete(
+                            microcrab_auditor::LifecycleSpanOutcome::Error,
+                            Some("reference_projection_panicked"),
+                        );
+                        Some("reference projection panicked".to_owned())
+                    }
                 };
                 if let Some(reason) = projection_error {
                     tracing::warn!(%reason, "Turn-ended State projection failed");
@@ -504,6 +744,7 @@ impl SessionInner {
                 // uncertain tool, protocol and lifecycle failures stay quarantined.
                 if !inner.inbox_validation_failed.load(Ordering::SeqCst)
                     && !compact_aborted
+                    && !start_rejected
                     && outcome.as_ref().is_err_and(|error| {
                         !(inner.model_retry_ready.load(Ordering::Acquire) && inner.retry_ready())
                             && !matches!(
@@ -521,29 +762,6 @@ impl SessionInner {
                     })
                 {
                     inner.faulted.store(true, Ordering::SeqCst);
-                }
-            }
-            if admitted
-                && outcome.is_ok()
-                && !inner.faulted.load(Ordering::SeqCst)
-                && !inner.closed.load(Ordering::SeqCst)
-            {
-                let turn_snapshot = inner.state();
-                let turn_id = turn_snapshot.turn_id.unwrap_or(turn_snapshot.last_turn_id);
-                if let Err(error) = inner
-                    .dispatch_lifecycle_event(
-                        crate::inner::lifecycle::LifecycleEvent::OnTurnEnded(
-                            crate::inner::lifecycle::TurnEndedEvent {
-                                epoch_id: turn_snapshot.epoch_id,
-                                turn_id,
-                            },
-                        ),
-                        &turn_end_token,
-                        None,
-                    )
-                    .await
-                {
-                    outcome = Err(error);
                 }
             }
             if admitted
@@ -590,6 +808,7 @@ impl SessionInner {
                         None
                     };
                     if let Err(error) = inner.persist(&context, continuation).await {
+                        inner.faulted.store(true, Ordering::Release);
                         outcome = Err(error);
                     }
                 }
@@ -597,14 +816,30 @@ impl SessionInner {
             if admitted
                 && !inner.faulted.load(Ordering::SeqCst)
                 && !inner.closed.load(Ordering::SeqCst)
-                && !inner.has_continuation()
+                && let Some(settlement) = crate::runtime::lifecycle::TurnSettlement::settled(
+                    outcome.as_ref().map(|result| result.stop_reason),
+                    inner.has_continuation(),
+                )
             {
+                if inner.has_lifecycle_subscriber(LifecycleEventKind::OnTurnEnded) {
+                    // A cancelled request cannot own the bounded notification of its own settlement.
+                    let turn_snapshot = inner.state();
+                    inner.notify_lifecycle_event(
+                        crate::inner::lifecycle::LifecycleEvent::OnTurnEnded(TurnEndedEvent {
+                            epoch_id: turn_snapshot.epoch_id,
+                            turn_id: turn_snapshot.turn_id.unwrap_or(turn_snapshot.last_turn_id),
+                            outcome: settlement,
+                        }),
+                        &CancellationToken::new(),
+                    ).await;
+                }
                 let context = inner
                     .context
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
                     .clone();
                 if let Err(error) = inner.persist_inter_turn(&context, true).await {
+                    inner.faulted.store(true, Ordering::Release);
                     outcome = Err(error);
                 }
             }
@@ -631,7 +866,10 @@ impl SessionInner {
             {
                 outcome = Err(error);
             }
-            if autonomous && let Err(error) = &outcome {
+            if autonomous
+                && let Err(error) = &outcome
+                && (admitted || selected_agent_wake.is_none())
+            {
                 let reason = *inbox_turn
                     .operation
                     .interrupt_reason
@@ -639,14 +877,110 @@ impl SessionInner {
                     .unwrap_or_else(|e| e.into_inner());
                 inner.publish_inbox_failure(error, reason);
             }
+            drop(wake_claim);
+            let wake_ready = outcome.as_ref().is_ok_and(|result| {
+                result.stop_reason == crate::runtime::TurnStopReason::ModelCompleted
+            }) && !inner.faulted.load(Ordering::Acquire)
+                && !inner.closed.load(Ordering::Acquire)
+                && !inner.has_continuation()
+                && !turn_end_token.is_cancelled();
+            if let Some(intent) = staged_wake.filter(|_| wake_ready) {
+                inner.stage_post_settlement_agent_wake(intent);
+            }
             // Publish quiescence while still holding the admission reservation.
-            inbox_turn.finish(outcome.is_err() || inner.has_continuation());
+            inbox_turn.finish(
+                (outcome.is_err() && (admitted || selected_agent_wake.is_none()))
+                    || inner.has_continuation(),
+            );
+            turn_guard.finish_result(&outcome);
             outcome
         }.instrument(turn_span));
         let _cancel = CancelOnDrop(token);
         worker
             .await
             .map_err(|_| Error::tool("session worker stopped unexpectedly"))?
+    }
+    #[cfg(not(feature = "wasm"))]
+    fn stage_post_settlement_agent_wake(
+        &self,
+        _intent: crate::runtime::lifecycle::StagedWakeIntent,
+    ) {
+    }
+    #[cfg(feature = "wasm")]
+    fn stage_post_settlement_agent_wake(
+        self: &Arc<Self>,
+        intent: crate::runtime::lifecycle::StagedWakeIntent,
+    ) {
+        let Some(binding) = self.runtime.agent_binding() else {
+            return;
+        };
+        let Ok(policy) = self.runtime.permission_controller().snapshot() else {
+            return;
+        };
+        if binding.component() != intent.binding_identity || policy.config.agent != intent.agent_id
+        {
+            return;
+        }
+        let snap = self.state();
+        let Some(comm) = snap.communication.as_ref().filter(|comm| {
+            comm.identity.interaction == crate::state::communication::SessionInteraction::Persistent
+        }) else {
+            return;
+        };
+        let current_turn = snap.turn_id.unwrap_or(snap.last_turn_id);
+        if snap.epoch_id != intent.epoch_id || current_turn != intent.turn_id {
+            return;
+        }
+        let operation_id = format!("agent-wake:{}:{}", intent.epoch_id, intent.turn_id);
+        if snap
+            .last_agent_wake
+            .as_ref()
+            .is_some_and(|r| r.operation_id == operation_id)
+        {
+            return;
+        }
+        if snap.limits.max_consecutive_agent_wakes == 0
+            || snap.consecutive_agent_wakes >= snap.limits.max_consecutive_agent_wakes
+        {
+            return;
+        }
+        let span_anchor = self.auditor.observes_lifecycle().then(|| {
+            crate::observation::lifecycle::WakeSpanAnchor {
+                span_id: microcrab_auditor::next_span_id(),
+                epoch: intent.epoch_id,
+                origin_turn_id: intent.turn_id,
+            }
+        });
+        let enqueued = {
+            let mut inbox = self.inbox.state.lock().unwrap_or_else(|e| e.into_inner());
+            inbox
+                .enqueue_agent_wake(crate::admission::inbox::AgentWakeEntry {
+                    id: 0,
+                    operation_id: operation_id.clone(),
+                    agent_id: intent.agent_id,
+                    source_agent_id: comm.identity.agent_id.to_string(),
+                    binding_identity: intent.binding_identity,
+                    origin_epoch_id: intent.epoch_id,
+                    origin_turn_id: intent.turn_id,
+                    prompt: intent.prompt,
+                    claimed: false,
+                    span_anchor,
+                })
+                .unwrap_or(false)
+        };
+        if enqueued {
+            if let Some(anchor) = span_anchor {
+                crate::observation::lifecycle::emit_wake_started(
+                    self.auditor.as_ref(),
+                    anchor,
+                    self.state.processes().session_id(),
+                    self.lifecycle_subagent_id().as_deref(),
+                    &operation_id,
+                );
+            }
+            self.inbox.changed.notify_one();
+            self.start_inbox_dispatcher();
+        }
     }
     #[expect(
         clippy::too_many_arguments,
@@ -657,20 +991,58 @@ impl SessionInner {
         input: Option<SessionInput>,
         cancellation: CancellationToken,
         admitted: &mut bool,
+        start_rejected: &mut bool,
         events: Option<tokio::sync::mpsc::Sender<crate::ModelEvent>>,
         queued: Option<u64>,
         framework: bool,
         submission_operation_id: Option<String>,
         admission_resolver: Option<&dyn crate::InputAdmissionResolver>,
-        user_source: Option<microcrab_transport::UserSource>,
+        user_source: Option<microcrab_generate_transport::UserSource>,
         user_target: Option<bool>,
         carrier_run: Vec<crate::admission::inbox::IdleCarrier>,
+        agent_wake: Option<&crate::admission::inbox::AgentWakeEntry>,
         model_admission: Option<&crate::PreparedModelAdmission>,
     ) -> Result<TurnOutcome, Error> {
+        if let Some(wake) = agent_wake {
+            #[cfg(feature = "wasm")]
+            if self
+                .runtime
+                .agent_binding()
+                .is_none_or(|binding| binding.component() != wake.binding_identity)
+            {
+                return Err(Error::config("agent wake binding is no longer active"));
+            }
+            let snap = self.state();
+            if snap
+                .communication
+                .as_ref()
+                .is_none_or(|c| c.identity.agent_id.as_str() != wake.source_agent_id)
+            {
+                return Err(Error::config(
+                    "agent wake communication identity is no longer active",
+                ));
+            }
+            if snap
+                .last_agent_wake
+                .as_ref()
+                .is_some_and(|r| r.operation_id == wake.operation_id)
+                || snap.limits.max_consecutive_agent_wakes == 0
+                || snap.consecutive_agent_wakes >= snap.limits.max_consecutive_agent_wakes
+            {
+                return Err(Error::config(
+                    "agent wake budget exhausted or already delivered",
+                ));
+            }
+        }
         if input.is_some()
             && let Some(targeted) = user_target
         {
             self.require_user_input(targeted)?;
+        }
+        // Only a prepared retry can be superseded by a new input. A pending
+        // registration or route change cannot settle an unfinished round.
+        if input.is_some() && self.has_continuation() && !self.retry_ready() {
+            return Err(Error::config("resume or recover before submitting a new turn"));
         }
         self.model_retry_ready.store(false, Ordering::Release);
         if input.is_none() && cancellation.is_cancelled() {
@@ -688,16 +1060,29 @@ impl SessionInner {
                 .next_model_epoch()?;
         }
         let input = match input {
-            Some(input) => Some(
-                crate::admission::input::prepare(
+            Some(input) => {
+                let mut resolve_guard = crate::observation::lifecycle::LifecycleSpanGuard::start(
+                    self.auditor.as_ref(),
+                    microcrab_auditor::LifecycleSpanKind::Resolve,
+                    || crate::observation::lifecycle::SpanMeta {
+                        session_id: Some(self.state.processes().session_id().to_owned()),
+                        subagent_id: self.lifecycle_subagent_id(),
+                        epoch: Some(self.state().epoch_id),
+                        hook_name: Some("input_prepare".into()),
+                        ..Default::default()
+                    },
+                );
+                let prepared_input = crate::admission::input::prepare(
                     input,
                     self.host.as_deref(),
                     self.attachment_resolver.as_deref(),
                     self.state.processes().session_id(),
                     cancellation.clone(),
                 )
-                .await?,
-            ),
+                .await;
+                resolve_guard.finish_result(&prepared_input);
+                Some(prepared_input?)
+            }
             None => None,
         };
         self.compact_boundary_aborted
@@ -708,6 +1093,8 @@ impl SessionInner {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = None;
             self.self_compacted_this_turn
+                .store(false, Ordering::Release);
+            self.rename_requested_this_turn
                 .store(false, Ordering::Release);
             match &self.route {
                 Some(route) => match route.prepare().await? {
@@ -733,7 +1120,8 @@ impl SessionInner {
         } else {
             None
         };
-        let catalog = if let Some(prepared) = model_admission {
+        #[allow(unused_mut)]
+        let mut catalog = if let Some(prepared) = model_admission {
             let mut candidate = self
                 .context
                 .lock()
@@ -763,16 +1151,16 @@ impl SessionInner {
         } else {
             None
         };
+        #[cfg(feature = "wasm")]
+        let refresh_guard = if let (Some(_), Some(candidate)) = (&external_catalog, catalog.as_mut()) {
+            self.prepare_agent_refresh(candidate).await?
+        } else {
+            None
+        };
         if input.is_none() && catalog.is_some() {
             return Err(Error::config("no suspended round continuation"));
         }
         if let Some(input) = &input {
-            if self.has_continuation() && !self.retry_ready() && !route_changed && catalog.is_none()
-            {
-                return Err(Error::config(
-                    "resume or recover before submitting a new turn",
-                ));
-            }
             let mut preview_context = match &catalog {
                 Some((_, candidate)) => candidate.clone(),
                 None => self
@@ -837,6 +1225,19 @@ impl SessionInner {
             preview_context.content(preview.snapshot().limits.max_output_tokens)?;
         }
         self.initialize(&cancellation).await?;
+        // Capture the retry's identity before a route or Epoch change can reset it.
+        // No notification is due until the replacement admission is acknowledged.
+        let superseded = (input.is_some()
+            && self.has_lifecycle_subscriber(LifecycleEventKind::OnTurnEnded)
+            && self.retry_ready())
+            .then(|| {
+                let previous = self.state();
+                TurnEndedEvent {
+                    epoch_id: previous.epoch_id,
+                    turn_id: previous.turn_id.unwrap_or(previous.last_turn_id),
+                    outcome: TurnSettlement::Cancelled,
+                }
+            });
         let continuation = self
             .navigation.continuation
             .lock()
@@ -844,10 +1245,7 @@ impl SessionInner {
             .clone()
             .filter(|value| {
                 input.is_none()
-                    || (!value.request_prepared
-                        && !value.state_observation_pending
-                        && !route_changed
-                        && catalog.is_none())
+                    || (!value.request_prepared && !value.state_observation_pending)
             });
         let mut context = self
             .context
@@ -858,6 +1256,7 @@ impl SessionInner {
             faulted: &self.faulted,
             armed: false,
         };
+        let mut new_turn = None;
         let mut communication_admission = None;
         let reply_store =
             !carrier_run.is_empty() && self.communication.dialogue_reply_store.lock().await.is_some();
@@ -870,81 +1269,119 @@ impl SessionInner {
             if cancellation.is_cancelled() {
                 return Err(Error::Cancelled);
             }
-            // Epoch/catalog updates can discard the live Turn coordinates.
-            // Secure an old dialogue before changing that baseline.
-            if (catalog.is_some() || route_changed || context.pending_epoch())
-                && let Err(error) = self
-                    .settle_live_external_dialogues(DialogueTerminalReason::Interrupted)
-                    .await
-            {
-                self.faulted.store(true, Ordering::Release);
-                return Err(error);
-            }
-            if catalog.is_some() || route_changed {
-                admission_transition.armed = true;
-                *admitted = true;
-            }
-            if let Some((registry, candidate)) = catalog {
-                self.apply_catalog(registry.clone(), candidate.clone())
-                    .await?;
-                context = candidate;
+            // Validate the proposed Epoch before publishing a catalog, switching
+            // the route or settling dialogues owned by the current Epoch.
+            if let Some((_, candidate)) = &catalog {
+                context = candidate.clone();
             }
             if route_changed {
                 context.prepare_protocol_epoch()?;
-                self.route
-                    .as_ref()
-                    .expect("changed route has an admission owner")
-                    .apply(context.next_model_epoch()?)?;
             }
-            if context.pending_epoch() {
-                // Validate before arming: rejection must leave the selected history intact.
-                let next_epoch = context.next_model_epoch()?;
-                let reason = context
-                    .pending_epoch_reason()
-                    .unwrap_or(microcrab_agent_types::EpochReason::Compact);
-                self.state
-                    .refresh_references_async(cancellation.clone())
-                    .await?;
-                self.dispatch_lifecycle_event(
-                    crate::inner::lifecycle::LifecycleEvent::BeforeEnterEpoch(
-                        crate::inner::lifecycle::EnterEpochEvent {
-                            epoch_id: next_epoch,
-                            reason,
+            let epoch_guard = (catalog.is_some() || route_changed || context.pending_epoch())
+                .then(|| {
+                    crate::observation::lifecycle::LifecycleSpanGuard::start(
+                        self.auditor.as_ref(),
+                        microcrab_auditor::LifecycleSpanKind::EpochPreparation,
+                        || crate::observation::lifecycle::SpanMeta {
+                            session_id: Some(self.state.processes().session_id().to_owned()),
+                            subagent_id: self.lifecycle_subagent_id(),
+                            epoch: Some(context.epoch()),
+                            hook_name: Some("admission_epoch".into()),
+                            ..Default::default()
                         },
-                    ),
-                    &cancellation,
-                    None,
-                )
-                .await?;
-                admission_transition.armed = true;
-                *admitted = true;
-                let mut transition = FaultOnDrop {
-                    faulted: &self.faulted,
-                    armed: true,
-                };
-                self.boundary(Boundary::EpochEnded, &cancellation)
-                    .await?;
-                context.materialize_epoch()?;
-                self.journal
-                    .retire_file_versions(self.state.processes().session_id())
-                    .await?;
-                self.state.update(|state| {
-                    state.epoch_id = context.epoch();
-                    state.turn_id = None;
-                    state.round_id = None;
-                    state.last_turn_id = 0;
-                    // The old certificate belongs to the settled historical
-                    // epoch and cannot validate under the new coordinates.
-                    state.dialogue_turn = None;
-                    state.dialogue_turn_live = false;
+                    )
                 });
-                // Keep the owned Context consistent even if an acknowledged callback faults.
-                *self.context.lock().unwrap_or_else(|e| e.into_inner()) = context.clone();
-                self.sync_context_usage(&context)?;
-                self.boundary(Boundary::EpochStarted, &cancellation)
+            let epoch_prep: Result<(), Error> = async {
+                #[cfg(feature = "wasm")]
+                let refresh_guard = refresh_guard;
+                #[cfg(feature = "wasm")]
+                let refresh = refresh_guard.as_ref().map(|(_, refresh)| refresh);
+                #[cfg(not(feature = "wasm"))]
+                let refresh = None;
+                let mut epoch_hook = None;
+                if context.pending_epoch() {
+                    let next_epoch = context.next_model_epoch()?;
+                    let reason = context
+                        .pending_epoch_reason()
+                        .unwrap_or(microcrab_agent_types::EpochReason::Compact);
+                    self.state
+                        .refresh_references_async(cancellation.clone())
+                        .await?;
+                    epoch_hook = self
+                        .prepare_epoch_hook(
+                            crate::inner::lifecycle::EnterEpochEvent {
+                                epoch_id: next_epoch,
+                                reason,
+                            },
+                            &cancellation,
+                            None,
+                        )
+                        .await?;
+                }
+                // Epoch/catalog updates can discard the live Turn coordinates.
+                // Secure an old dialogue before changing that baseline.
+                if (catalog.is_some() || route_changed || context.pending_epoch())
+                    && let Err(error) = self
+                        .settle_live_external_dialogues(DialogueTerminalReason::Interrupted)
+                        .await
+                {
+                    self.faulted.store(true, Ordering::Release);
+                    return Err(error);
+                }
+                if catalog.is_some() || route_changed {
+                    admission_transition.armed = true;
+                    *admitted = true;
+                }
+                if route_changed {
+                    self.route
+                        .as_ref()
+                        .expect("changed route has an admission owner")
+                        .apply(context.next_model_epoch()?)?;
+                }
+                let entering_epoch = context.pending_epoch();
+                if entering_epoch {
+                    admission_transition.armed = true;
+                    *admitted = true;
+                    self.boundary(Boundary::EpochEnded, &cancellation).await?;
+                    context.materialize_epoch()?;
+                }
+                if let Some((registry, _)) = catalog {
+                    self.apply_catalog(registry, context.clone(), epoch_hook, refresh)
+                        .await?;
+                    if let Some((generation, _)) = &external_catalog {
+                        self.mode_config
+                            .applied_tools
+                            .store(*generation, Ordering::Release);
+                    }
+                } else if entering_epoch {
+                    let _fence = self.endpoint.fence().await?;
+                    self.commit_epoch_entry_fenced(
+                        &context,
+                        self.state.recovery_snapshot(),
+                        epoch_hook,
+                        self.state.agent_metadata(),
+                    )
                     .await?;
-                transition.armed = false;
+                }
+                #[cfg(feature = "wasm")]
+                drop(refresh_guard);
+                if entering_epoch {
+                    self.state.update(|state| state.enter_epoch(context.epoch()));
+                    *self.context.lock().unwrap_or_else(|e| e.into_inner()) = context.clone();
+                    self.journal
+                        .retire_file_versions(self.state.processes().session_id())
+                        .await?;
+                    self.sync_context_usage(&context)?;
+                    self.boundary(Boundary::EpochStarted, &cancellation).await?;
+                }
+                Ok(())
             }
+            .await;
+            if let Some(mut guard) = epoch_guard {
+                guard.set_epoch(Some(context.epoch()));
+                guard.finish_result(&epoch_prep);
+            }
+            epoch_prep?;
             // A route/environment epoch or recovery refresh needs its own entry
             // baseline. Resume never takes this path: existing semantic work and
             // invocation identity remain intact until the next new admission.
@@ -978,24 +1415,60 @@ impl SessionInner {
             if cancellation.is_cancelled() {
                 return Err(Error::Cancelled);
             }
-            let prepared = crate::admission::embedding::resolve(
+            let mut resolve_guard = crate::observation::lifecycle::LifecycleSpanGuard::start(
+                self.auditor.as_ref(),
+                microcrab_auditor::LifecycleSpanKind::Resolve,
+                || crate::observation::lifecycle::SpanMeta {
+                    session_id: Some(self.state.processes().session_id().to_owned()),
+                    subagent_id: self.lifecycle_subagent_id(),
+                    epoch: Some(context.epoch()),
+                    hook_name: Some("turn_admission".into()),
+                    ..Default::default()
+                },
+            );
+            let resolved = crate::admission::embedding::resolve(
                 admission_resolver,
                 crate::InputAdmissionBoundary::Turn,
                 &input,
                 &cancellation,
             )
-            .await?;
+            .await;
+            resolve_guard.finish_result(&resolved);
+            let prepared = resolved?;
             changes.overlay(&prepared.variables);
             let mut staged = None;
             for _ in 0..3 {
                 let original = self.state.preview();
+                let original_snap = original.snapshot();
+                if let Some(wake) = agent_wake {
+                    if original_snap
+                        .communication
+                        .as_ref()
+                        .is_none_or(|c| c.identity.agent_id.as_str() != wake.source_agent_id)
+                    {
+                        return Err(Error::config(
+                            "agent wake communication identity is no longer active",
+                        ));
+                    }
+                    if original_snap
+                        .last_agent_wake
+                        .as_ref()
+                        .is_some_and(|r| r.operation_id == wake.operation_id)
+                        || original_snap.limits.max_consecutive_agent_wakes == 0
+                        || original_snap.consecutive_agent_wakes
+                            >= original_snap.limits.max_consecutive_agent_wakes
+                    {
+                        return Err(Error::config(
+                            "agent wake budget exhausted or already delivered",
+                        ));
+                    }
+                }
                 if let Some(targeted) = user_target {
-                    self.require_user_input_snapshot(&original.snapshot(), targeted)?;
+                    self.require_user_input_snapshot(&original_snap, targeted)?;
                 }
                 let preview = original.preview();
                 preview.apply_change(changes.clone())?;
-                let turn_id = original
-                    .snapshot()
+                let turn_id = original_snap
                     .last_turn_id
                     .checked_add(1)
                     .ok_or_else(|| {
@@ -1007,11 +1480,36 @@ impl SessionInner {
                     state.last_turn_id = turn_id;
                     state.dialogue_turn = None;
                     state.dialogue_turn_live = false;
+                    if let Some(wake) = agent_wake {
+                        state.consecutive_agent_wakes =
+                            state.consecutive_agent_wakes.saturating_add(1);
+                        state.last_agent_wake = Some(crate::AgentWakeReceipt {
+                            epoch_id: wake.origin_epoch_id,
+                            turn_id: wake.origin_turn_id,
+                            operation_id: wake.operation_id.clone(),
+                        });
+                    } else if carrier_run.is_empty() && !framework && user_source.is_none() {
+                        state.consecutive_agent_wakes = 0;
+                    }
                 });
                 // TurnStarted owns reference refresh, but has no intervening hook.
                 // Run its pure projection on the candidate; no State lock is held
                 // across reference callbacks and failed admission commits nothing.
-                preview.refresh(Boundary::TurnStarted)?;
+                let mut proj_guard = crate::observation::lifecycle::LifecycleSpanGuard::start(
+                    self.auditor.as_ref(),
+                    microcrab_auditor::LifecycleSpanKind::ToolProjection,
+                    || crate::observation::lifecycle::SpanMeta {
+                        session_id: Some(self.state.processes().session_id().to_owned()),
+                        subagent_id: self.lifecycle_subagent_id(),
+                        epoch: Some(context.epoch()),
+                        turn: Some(turn_id),
+                        hook_name: Some("turn_started".into()),
+                        ..Default::default()
+                    },
+                );
+                let refresh_res = preview.refresh(Boundary::TurnStarted);
+                proj_guard.finish_result(&refresh_res);
+                refresh_res?;
                 let values = match preview.model_projection_attempt() {
                     Ok(values) => values,
                     Err(crate::policy::PermissionError::StalePolicy) => continue,
@@ -1040,7 +1538,7 @@ impl SessionInner {
                     round_preview.update(|state| state.round_id = Some(1));
                     round_preview.refresh_preview(Boundary::RoundStarted)?;
                     request_preview.synchronize_state(&round_preview.model_variables()?)?;
-                    microcrab_transport::render_ast(
+                    microcrab_generate_transport::render_ast(
                         &request_preview
                             .content(round_preview.snapshot().limits.max_output_tokens)?,
                     )?;
@@ -1062,6 +1560,7 @@ impl SessionInner {
                 }
                 if self.state.commit_input(&original, &preview) {
                     staged = Some(candidate);
+                    new_turn = Some(turn_id);
                     break;
                 }
             }
@@ -1078,7 +1577,25 @@ impl SessionInner {
             prepared.commit();
             drop(fence);
             crate::runtime::handler::RoundRecorder::observe_context(self, &context)?;
-            if let Some(id) = queued {
+            if let Some(wake) = agent_wake {
+                let acked = self
+                    .inbox
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .acknowledge_agent_wake(&wake.operation_id);
+                if let Some(anchor) = acked.and_then(|entry| entry.span_anchor) {
+                    crate::observation::lifecycle::complete_wake_delivery(
+                        self.auditor.as_ref(),
+                        anchor,
+                        self.state.processes().session_id(),
+                        self.lifecycle_subagent_id().as_deref(),
+                        new_turn,
+                        microcrab_auditor::LifecycleSpanOutcome::Ok,
+                        None,
+                    );
+                }
+            } else if let Some(id) = queued {
                 let mut inbox = self.inbox.state.lock().unwrap_or_else(|e| e.into_inner());
                 if !carrier_run.is_empty() {
                     let notices = carrier_run
@@ -1114,11 +1631,12 @@ impl SessionInner {
             // Pin route and admitted input durably before any provider effect.
             // No model request exists yet. Runtime owns the first prepared
             // continuation; a crash here must permit a fresh new Turn.
-            if self.route.is_some() || !carrier_run.is_empty() {
+            if self.route.is_some()
+                || !carrier_run.is_empty()
+                || superseded.is_some()
+                || agent_wake.is_some()
+            {
                 self.persist(&context, None).await?;
-            }
-            if let Some((generation, _)) = &external_catalog {
-                self.mode_config.applied_tools.store(*generation, Ordering::Release);
             }
         }
         if !carrier_run.is_empty() {
@@ -1150,6 +1668,50 @@ impl SessionInner {
             return Err(error);
         }
         admission_transition.armed = false;
+        if let Some(previous) = superseded
+            && !self.closed.load(Ordering::Acquire)
+            && !self.faulted.load(Ordering::Acquire)
+        {
+            self.notify_lifecycle_event(
+                crate::inner::lifecycle::LifecycleEvent::OnTurnEnded(previous),
+                &CancellationToken::new(),
+            ).await;
+        }
+        if let Some(turn_id) = new_turn
+            && self.has_lifecycle_subscriber(LifecycleEventKind::OnTurnStarted)
+        {
+            use crate::admission::inbox::IdleCarrier;
+            use crate::runtime::lifecycle::{LifecycleEvent, TurnOrigin, TurnStartedEvent};
+            use microcrab_generate_transport::UserSource;
+
+            // A carrier batch uses the leading input, not the queue's framework flag.
+            let source = match carrier_run.first() {
+                Some(IdleCarrier::Accepted(entry)) => Some(&entry.source),
+                Some(IdleCarrier::Framework(_)) => Some(&UserSource::Framework),
+                None => user_source.as_ref(),
+            };
+            let origin = match source {
+                Some(UserSource::Agent { .. }) => TurnOrigin::Agent,
+                Some(UserSource::External { .. }) => TurnOrigin::External,
+                Some(UserSource::Framework) => TurnOrigin::Framework,
+                None if framework => TurnOrigin::Framework,
+                None => TurnOrigin::User,
+            };
+            if let Err(error) = self.dispatch_lifecycle_event(
+                LifecycleEvent::OnTurnStarted(TurnStartedEvent {
+                    epoch_id: context.epoch(),
+                    turn_id,
+                    origin,
+                }),
+                &cancellation,
+                None,
+            ).await {
+                // Only the Guest's validated negative response settles this admitted
+                // Turn cleanly. A trap or failed staged commit has no such receipt.
+                *start_rejected = matches!(&error, Error::ToolFailure(_));
+                return Err(error);
+            }
+        }
         if continuation
             .as_ref()
             .is_some_and(|value| value.request_prepared)

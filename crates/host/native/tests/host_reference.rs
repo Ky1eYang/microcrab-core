@@ -7,22 +7,23 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
-fn modern_web_guidance_root() -> PathBuf {
+fn modern_web_guidance_root() -> Option<PathBuf> {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    manifest_dir
-        .ancestors()
-        .nth(3)
-        .expect("workspace root")
-        .join("thirdparty/skills/modern-web-guidance")
+    Some(
+        manifest_dir
+            .ancestors()
+            .nth(3)?
+            .join("thirdparty/skills/modern-web-guidance"),
+    )
 }
 
 #[tokio::test]
 async fn local_host_loads_thirdparty_modern_web_guidance_skills_and_filters_clutter() {
-    let skill_root = modern_web_guidance_root();
-    if !skill_root.is_dir() {
+    let Some(skill_root) = modern_web_guidance_root().filter(|path| path.is_dir()) else {
         return;
-    }
-    let host = Arc::new(NativeHost::new_filesystem(&skill_root, ResourceLimits::default()).unwrap());
+    };
+    let host =
+        Arc::new(NativeHost::new_filesystem(&skill_root, ResourceLimits::default()).unwrap());
     let skills = host
         .skills_reference("skills", vec![PathBuf::from(".")])
         .unwrap();
@@ -113,7 +114,11 @@ async fn host_markdown_and_skills_support_memory_fallback_when_fs_unavailable() 
         .iter()
         .find(|e| e.node_kind == ReferenceNodeKind::Section && e.title == "Style")
         .unwrap();
-    let content = md_ref.expand(&sec.id, cancel.clone()).await.unwrap().unwrap();
+    let content = md_ref
+        .expand(&sec.id, cancel.clone())
+        .await
+        .unwrap()
+        .unwrap();
     assert!(content.as_text().unwrap().contains("Keep functions small."));
 
     let mut skill_files = BTreeMap::new();

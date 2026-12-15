@@ -25,7 +25,7 @@ impl Client for DummyClient {
         _: &dyn Auditor,
         _: &dyn microcrab_auditor::VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         Ok(Response {
             provider_metadata: None,
             content: "done".into(),
@@ -75,6 +75,8 @@ fn test_catalog() -> Vec<AgentInfo> {
             variables: Variable::default(),
             prompt_overrides: None,
             lifecycle_events: vec![],
+            round_hooks: vec![],
+            collaboration_events: vec![],
         },
         AgentInfo {
             name: "reviewer".into(),
@@ -89,6 +91,8 @@ fn test_catalog() -> Vec<AgentInfo> {
             variables: rev_vars,
             prompt_overrides: None,
             lifecycle_events: vec![],
+            round_hooks: vec![],
+            collaboration_events: vec![],
         },
         AgentInfo {
             name: "execute".into(),
@@ -103,6 +107,8 @@ fn test_catalog() -> Vec<AgentInfo> {
             variables: exec_vars,
             prompt_overrides: None,
             lifecycle_events: vec![],
+            round_hooks: vec![],
+            collaboration_events: vec![],
         },
     ]
 }

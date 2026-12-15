@@ -6,7 +6,7 @@ use crate::state::communication::inbox::{AcceptedCarrier, QueuedReceipt};
 use crate::state::communication::{
     AgentId, Correspondent, CorrespondentRelation, SessionInteraction,
 };
-use microcrab_transport::{AgentExchange, ExchangeIntent, UserSource};
+use microcrab_generate_transport::{AgentExchange, ExchangeIntent, UserSource};
 use sha2::{Digest, Sha256};
 
 impl SessionInner {

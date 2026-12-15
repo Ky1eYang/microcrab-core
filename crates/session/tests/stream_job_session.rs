@@ -185,7 +185,7 @@ impl Client for QueueClient {
         _: &dyn Auditor,
         _: &dyn VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         Ok(Response {
             provider_metadata: None,
             content: "done".into(),
@@ -225,6 +225,8 @@ async fn zig_stream_job_runs_through_session_job_and_concurrent_reentry() {
         registrations,
         Arc::new(AllowTools::new(["probe_connect", "probe_send", "probe_stats", "job"])),
     )
+    .unwrap()
+    .with_agent_binding(agent.lifecycle())
     .unwrap();
     let queue = Arc::new(QueueClient(Mutex::new(VecDeque::new())));
     let session = Session::builder_arc(queue.clone(), runtime)
@@ -232,7 +234,6 @@ async fn zig_stream_job_runs_through_session_job_and_concurrent_reentry() {
         .host(host)
         .agent(agent.agents()[0].clone())
         .permissions(PermissionConfig {
-            initialization: Action::Allow,
             overrides: vec![
                 Permission {
                     agent: None,

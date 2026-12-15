@@ -518,6 +518,16 @@ impl Auditor for UsageAuditor {
                 .and(aggregate.map_err(|error| AuditorError(error.to_string())))
         })
     }
+
+    fn observes_lifecycle(&self) -> bool {
+        self.inner.observes_lifecycle()
+    }
+
+    fn publish_lifecycle(&self, span: microcrab_auditor::LifecycleSpan) {
+        if self.inner.observes_lifecycle() {
+            self.inner.publish_lifecycle(span);
+        }
+    }
 }
 
 impl microcrab_session::DelegateUsage for UsageLedger {
@@ -791,5 +801,29 @@ mod tests {
         assert_eq!(reopened.snapshot(), live);
         assert!(!directory.path().join("usage.jsonl").exists());
         assert!(!directory.path().join("aggregate_usage.jsonl").exists());
+    }
+
+    #[test]
+    fn usage_auditor_forwards_lifecycle_observation_when_enabled() {
+        let aggregate = UsageLedger::open(None).unwrap();
+        let child = UsageLedger::open(None).unwrap();
+
+        let disabled = UsageAuditor::new(
+            child.clone(),
+            aggregate.clone(),
+            Arc::new(microcrab_auditor::NoopAuditor),
+        );
+        assert!(!disabled.observes_lifecycle());
+
+        let (collector, mut rx) = microcrab_auditor::LifecycleCollector::new(4);
+        let enabled = UsageAuditor::new(child, aggregate, Arc::new(collector));
+        assert!(enabled.observes_lifecycle());
+        let span = microcrab_auditor::LifecycleSpan::new(
+            microcrab_auditor::next_span_id(),
+            microcrab_auditor::LifecycleSpanKind::Turn,
+            microcrab_auditor::LifecycleEventPhase::Started,
+        );
+        enabled.publish_lifecycle(span.clone());
+        assert_eq!(rx.drain(), vec![span]);
     }
 }

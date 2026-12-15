@@ -140,7 +140,7 @@ impl Client for DuringRound {
         _: &dyn Auditor,
         _: &dyn microcrab_auditor::VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         let round = {
             let mut seen = self.seen.lock().unwrap();
             seen.push(content.clone());

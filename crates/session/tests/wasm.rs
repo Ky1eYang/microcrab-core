@@ -44,18 +44,20 @@ fn context(cancel: CancellationToken) -> ToolContext {
 }
 
 fn component(invoke: &str, pages: u32) -> Vec<u8> {
-    typed_agent_fixture::component(&component_source(invoke, pages, false))
+    typed_agent_fixture::resolved_component(
+        &component_source(invoke, pages), typed_agent_fixture::READY_INIT_BODY, &fixture_catalog(),
+    )
 }
 
-fn component_source(invoke: &str, pages: u32, legacy: bool) -> String {
-    let mut catalog = json!([{
+fn fixture_catalog() -> String {
+    json!([{
         "name": "fixture", "modes": [{"name": "execute", "role": "both"}],
         "variables": {}, "tools": [{"name": "echo", "description": "fixture", "parameters": {"type": "object"}}],
-    }]);
-    if legacy {
-        catalog[0]["tool_media_output_bytes"] = json!({"echo": 1});
-    }
-    let catalog = catalog.to_string();
+    }]).to_string()
+}
+
+fn component_source(invoke: &str, pages: u32) -> String {
+    let catalog = fixture_catalog();
     let escaped: String = catalog.bytes().map(|b| format!("\\{b:02x}")).collect();
     format!(
         r#"(component
@@ -130,15 +132,16 @@ async fn discovers_and_executes_import_free_component() {
 }
 
 #[tokio::test]
-async fn pinned_legacy_component_can_discover_initialize_and_invoke() {
-    let bytes = typed_agent_fixture::component_legacy(&component_source("", 1, true));
-    let tools = load_component(&bytes, WasmLimits::default()).unwrap();
-    assert!(tools[0].definition().attachment_types.is_empty());
-    let outcome = tools[0]
-        .execute_initialized(json!({}), context(CancellationToken::new()))
-        .await
-        .unwrap();
-    assert_eq!(final_text(outcome), "ok");
+async fn retired_legacy_session_types_component_is_rejected() {
+    let bytes = typed_agent_fixture::component_legacy(&component_source("", 1), &fixture_catalog());
+    let err = match load_component(&bytes, WasmLimits::default()) {
+        Ok(_) => panic!("retired legacy microcrab:session/types@0.5.0 component must be rejected"),
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string().contains("unsupported component import"),
+        "unexpected error: {err}"
+    );
 }
 
 #[tokio::test]
@@ -348,13 +351,13 @@ fn process_component_metadata_calls(
     catalog: &str,
     repeat: usize,
 ) -> Vec<u8> {
-    typed_agent_fixture::component(&process_component_source(
+    typed_agent_fixture::resolved_component(&process_component_source(
         discovery_calls_host,
         catalog,
         repeat,
         "typed-fixture",
         &[],
-    ))
+    ), typed_agent_fixture::READY_INIT_BODY, catalog)
 }
 
 #[path = "support/host_process_fixture.rs"]
@@ -381,7 +384,7 @@ async fn initial_session_init_releases_its_real_process_before_ready() {
             _: &dyn microcrab_session::Auditor,
             _: &dyn microcrab_auditor::VariableView,
             _: CancellationToken,
-        ) -> Result<microcrab_protocol::Response, microcrab_transport::Error> {
+        ) -> Result<microcrab_protocol::Response, microcrab_generate_transport::Error> {
             self.0.fetch_add(1, Ordering::SeqCst);
             Ok(microcrab_protocol::Response {
                 provider_metadata: None,
@@ -403,7 +406,7 @@ async fn initial_session_init_releases_its_real_process_before_ready() {
         "(local $result i32)\n i32.const 0 i32.const 1 i32.const 0 i32.const 0 i32.const 0 i32.const 0 call $invoke drop",
         1,
     );
-    let bytes = typed_agent_fixture::component_with_init(&source, &init);
+    let bytes = typed_agent_fixture::resolved_component(&source, &init, catalog);
     let root = tempfile::tempdir().unwrap();
     let host =
         Arc::new(microcrab_host_native::NativeHost::new(root.path(), Default::default()).unwrap());
@@ -416,11 +419,12 @@ async fn initial_session_init_releases_its_real_process_before_ready() {
             .collect(),
         Arc::new(microcrab_session::runtime::tool::DenyAll),
     )
+    .unwrap()
+    .with_agent_binding(agent.lifecycle())
     .unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
     let session = microcrab_session::Session::builder(InitModel(calls.clone()), runtime)
         .host(host.clone())
-        .permissions(serde_json::from_value(json!({"initialization":"allow"})).unwrap())
         .build()
         .unwrap();
     assert!(
@@ -753,11 +757,137 @@ async fn process_import_requires_runtime_admission_on_each_host() {
     assert_eq!(host.0.0.load(Ordering::SeqCst), 2);
 }
 
+#[test]
+fn resolve_without_session_authority_never_launches_a_host_process() {
+    use std::sync::{Arc, atomic::Ordering};
+    let host = Arc::new(RecordingHost::default());
+    let bytes = process_component(true);
+    let prepared = WasmAgent::prepare_selected(
+        &bytes, WasmLimits::default(), host.clone(), "universal", "execute",
+    ).expect("compilation must not execute the failing Resolve export");
+    assert_eq!(host.0.load(Ordering::SeqCst), 0);
+    assert!(prepared.discover().is_err());
+    assert_eq!(host.0.load(Ordering::SeqCst), 0);
+    let report = WasmAgent::probe(&bytes, WasmLimits::default(), host.clone());
+    assert!(!report.healthy);
+    assert_eq!(report.failure_phase.as_deref(), Some("resolve"), "{report:?}");
+    assert!(report.agents.is_empty());
+    assert_eq!(host.0.load(Ordering::SeqCst), 0);
+    for loaded in [
+        WasmAgent::load_selected(&bytes, WasmLimits::default(), host.clone(), "universal", "execute"),
+        WasmAgent::load(&bytes, WasmLimits::default(), host.clone()),
+    ] {
+        assert!(loaded.is_err(), "discovery cannot authorize a process import");
+        assert_eq!(host.0.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
+async fn admitted_resolve_requires_an_exact_unspent_execution() {
+    use microcrab_session::runtime::{Runtime, tool::DenyAll};
+    use std::sync::{Arc, atomic::Ordering};
+    let bytes = process_component(true);
+    let host = Arc::new(RecordingHost::default());
+    let prepare = || WasmAgent::prepare_selected(
+        &bytes, WasmLimits::default(), host.clone(), "universal", "execute",
+    ).unwrap();
+    let runtime = Runtime::new(vec![], Arc::new(DenyAll)).unwrap();
+    let mut ctx = context_with_host(host.clone(), CancellationToken::new());
+    ctx.session_id = "fixture".into();
+    ctx.call_id = "resolve:1".into();
+    ctx.agent = "universal".into();
+    ctx.mode = Some("execute".into());
+    ctx.subject = prepare().resolution_subject();
+    assert!(prepare().resolve(&runtime, ctx.clone()).await.is_err());
+    ctx.ensure_detached_execution().unwrap();
+    for change in ["host", "session", "agent", "mode", "call", "subject", "cancel"] {
+        let mut other = ctx.clone();
+        match change {
+            "host" => other.processes = context_with_host(
+                Arc::new(RecordingHost::default()), CancellationToken::new(),
+            ).processes,
+            "session" => other.session_id = "other".into(),
+            "agent" => other.agent = "other".into(),
+            "mode" => other.mode = Some("other".into()),
+            "call" => other.call_id = "resolve:2".into(),
+            "subject" => other.subject = microcrab_session::policy::InvocationSubject::Tool,
+            _ => {
+                other.cancellation = ctx.cancellation.child_token();
+                other.cancellation.cancel();
+            }
+        }
+        assert!(prepare().resolve(&runtime, other).await.is_err(), "{change}");
+    }
+    assert_eq!(host.0.load(Ordering::SeqCst), 0);
+    let agent = prepare().resolve(&runtime, ctx.clone()).await.unwrap();
+    assert_eq!(agent.tools()[0].definition().name, "bash");
+    assert!(!ctx.cancellation.is_cancelled());
+    assert!(!ctx.processes.has_unclosed());
+    assert!(prepare().resolve(&runtime, ctx.clone()).await.is_err());
+    assert_eq!(host.0.load(Ordering::SeqCst), 1);
+    ctx.complete_detached_output(&microcrab_session::runtime::execution::ToolOutput::text("resolved"))
+        .await.unwrap();
+}
+
+fn resolve_process_fixture(program: &str, args: &[&str], trap: bool) -> Vec<u8> {
+    let catalog = fixture_catalog();
+    let mut source = process_component_source(true, &catalog, 0, program, args);
+    if trap {
+        let spawn = "call $execute drop i32.const 64 i32.load8_u if unreachable end";
+        assert_eq!(source.matches(spawn).count(), 1);
+        source = source.replacen(spawn, &format!("{spawn} unreachable"), 1);
+    }
+    typed_agent_fixture::resolved_component(&source, typed_agent_fixture::READY_INIT_BODY, &catalog)
+}
+
+#[tokio::test]
+async fn admitted_resolve_releases_real_process_on_success_and_trap() {
+    use microcrab_host_api::ProcessApi;
+    use microcrab_session::runtime::{Runtime, execution::ToolOutput, tool::DenyAll};
+    use std::sync::Arc;
+    let root = tempfile::tempdir().unwrap();
+    let host = Arc::new(microcrab_host_native::NativeHost::new(root.path(), Default::default()).unwrap());
+    let runtime = Runtime::new(vec![], Arc::new(DenyAll)).unwrap();
+    let (program, args): (&str, &[&str]) = if cfg!(windows) {
+        ("cmd.exe", &["/d", "/c", "exit", "0"])
+    } else {
+        ("/bin/true", &[])
+    };
+    let counted = Arc::new(RecordingHost::default());
+    for (trap, backend) in [
+        (false, host.clone() as Arc<dyn microcrab_host_api::Host>),
+        (true, host.clone()),
+        (true, counted.clone()),
+    ] {
+        let bytes = resolve_process_fixture(program, args, trap);
+        let prepared = WasmAgent::prepare_selected(
+            &bytes, WasmLimits::default(), backend.clone(), "fixture", "execute",
+        ).unwrap();
+        let mut ctx = context_with_host(backend, CancellationToken::new());
+        ctx.session_id = "fixture".into();
+        ctx.agent = "fixture".into();
+        ctx.mode = Some("execute".into());
+        ctx.call_id = format!("resolve:{trap}");
+        ctx.subject = prepared.resolution_subject();
+        ctx.ensure_detached_execution().unwrap();
+        let result = prepared.resolve(&runtime, ctx.clone()).await;
+        assert!(!host.has_running_processes());
+        assert!(!ctx.processes.has_unclosed());
+        if trap {
+            let err = result.err().expect("Guest must trap after spawn");
+            ctx.fail_detached_execution(&err).await.unwrap();
+        } else {
+            assert_eq!(result.unwrap().agents()[0].name, "fixture");
+            ctx.complete_detached_output(&ToolOutput::text("resolved")).await.unwrap();
+        }
+    }
+    assert_eq!(counted.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
 #[tokio::test]
 async fn narrow_process_import_uses_injected_host_and_is_disabled_for_discovery() {
     use std::sync::{Arc, atomic::Ordering};
     let host = Arc::new(RecordingHost::default());
-    assert!(WasmAgent::load(&process_component(true), WasmLimits::default(), host.clone()).is_err());
     assert_eq!(host.0.load(Ordering::SeqCst), 0);
     let agent =
         WasmAgent::load(&process_component(false), WasmLimits::default(), host.clone()).unwrap();
@@ -930,7 +1060,7 @@ async fn session_permission_denial_never_reaches_wasm_host() {
             _: &dyn Auditor,
             _: &dyn microcrab_auditor::VariableView,
             _: CancellationToken,
-        ) -> Result<Response, microcrab_transport::Error> {
+        ) -> Result<Response, microcrab_generate_transport::Error> {
             if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
                 return Ok(Response {
                     provider_metadata: None,
@@ -981,9 +1111,10 @@ async fn session_permission_denial_never_reaches_wasm_host() {
             .collect(),
         Arc::new(DenyAll),
     )
+    .unwrap()
+    .with_agent_binding(agent.lifecycle())
     .unwrap();
     let session = Session::builder_arc(Arc::new(Calls(AtomicUsize::new(0))), runtime)
-        .permissions(serde_json::from_value(json!({"initialization":"allow"})).unwrap())
         .build()
         .unwrap();
     assert_eq!(session.submit("Denied").await.unwrap().content, "done");

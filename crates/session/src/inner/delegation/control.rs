@@ -8,6 +8,35 @@ pub(crate) struct ChildRecord {
     pub child: crate::Session,
 }
 
+impl SessionInner {
+    /// The same pinned component can legitimately project different tools
+    /// for a child mode or bootstrap. Unbound embeddings retain exact metadata.
+    pub(crate) fn admits_child_agent(
+        &self,
+        child: &crate::Session,
+        expected: &microcrab_agent_types::AgentInfo,
+        actual: &microcrab_agent_types::AgentInfo,
+    ) -> bool {
+        #[cfg(not(feature = "wasm"))]
+        let _ = child;
+        #[cfg(feature = "wasm")]
+        if let Some(parent) = self.runtime.agent_binding() {
+            use microcrab_agent_types::catalog::AgentIdentity;
+            // Embeddings may register their own delegates alongside a bound
+            // parent, but cannot substitute one for a component declaration.
+            if !parent.declares_agent(&expected.name) {
+                return child.inner.runtime.agent_binding().is_none() && expected == actual;
+            }
+            return child.inner.runtime.agent_binding().is_some_and(|binding| {
+                binding.component() == parent.component()
+                    && AgentIdentity::from(expected) == AgentIdentity::from(actual)
+                    && child.selected_mode().as_deref() == Some(binding.resolved_mode())
+            });
+        }
+        expected == actual
+    }
+}
+
 #[async_trait::async_trait]
 impl DelegateParent for SessionInner {
     async fn capture_focus(
@@ -16,6 +45,13 @@ impl DelegateParent for SessionInner {
         invocation: &ToolContext,
     ) -> Result<crate::state::reference::focus::CapturedFocus, Error> {
         self.capture_delegation_focus(selections, invocation).await
+    }
+    fn capture_context_seed(
+        &self,
+        mode: crate::runtime::tool::delegate::DelegateContextMode,
+        invocation: &ToolContext,
+    ) -> Result<crate::runtime::tool::delegate::CapturedContextSeed, Error> {
+        self.capture_delegation_context_seed(mode, invocation)
     }
     fn adopt_child(
         &self,
@@ -58,7 +94,7 @@ impl DelegateParent for SessionInner {
             .ok_or_else(|| {
                 Error::denied("admitted delegate Agent is no longer in the issuing catalog")
             })?;
-        if child_agent != expected {
+        if !self.admits_child_agent(child, expected, child_agent) {
             return Err(Error::config(
                 "prepared child metadata differs from the admitted catalog definition",
             ));
@@ -93,6 +129,10 @@ impl DelegateParent for SessionInner {
             ));
         }
         if child.state().selected_mode.as_deref() != Some(selected_mode.as_str()) {
+            #[cfg(feature = "wasm")]
+            if child.inner.runtime.agent_binding().is_some() {
+                return Err(Error::config("prepared child resolved a different mode"));
+            }
             child.inner.select_mode_now(selected_mode.clone(), None)?;
         }
         child
@@ -138,7 +178,7 @@ impl DelegateParent for SessionInner {
             return Err(Error::tool("prepared child execution binding mismatch"));
         }
         let id = child.process_control().session_id().to_owned();
-        {
+        let created = {
             let mut children = self
                 .delegation.children
                 .lock()
@@ -198,6 +238,17 @@ impl DelegateParent for SessionInner {
                     .install_delegated_grant(grant)
                     .map_err(|e| Error::config_with_private(e.public_reason(), e.to_string()))?;
             }
+            let created_target = agent.clone();
+            let created_mode = selected_mode.clone();
+            let created_comm = child.communication_identity();
+            let created_agent_id = created_comm.as_ref().map(|c| c.agent_id.to_string());
+            let created_interaction = created_comm
+                .as_ref()
+                .map_or("return", |c| match c.interaction {
+                    crate::state::communication::SessionInteraction::Persistent => "persistent",
+                    crate::state::communication::SessionInteraction::Return => "return",
+                })
+                .to_owned();
             *child
                 .inner
                 .delegation.parent_relationship
@@ -220,6 +271,21 @@ impl DelegateParent for SessionInner {
                     target: agent,
                     child: child.clone(),
                 },
+            );
+            (created_target, created_mode, created_agent_id, created_interaction)
+        };
+        if let Some(parent) = self.self_weak.upgrade() {
+            parent.enqueue_collaboration_event(
+                crate::runtime::collaboration::CollaborationEvent::ChildCreated(
+                    crate::runtime::collaboration::ChildCreatedEvent {
+                        operation_id: format!("child-created:{id}"),
+                        child_session_id: id.clone(),
+                        child_agent_id: created.2,
+                        target_agent: created.0,
+                        mode: Some(created.1),
+                        interaction: created.3,
+                    },
+                ),
             );
         }
         for spec in &options.peers {
@@ -299,18 +365,87 @@ impl DelegateParent for SessionInner {
         target: &str,
         result: Result<(), crate::observation::diagnostics::ToolDiagnostic>,
     ) {
+        let child_agent_id = self
+            .delegation
+            .children
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(child_id)
+            .and_then(|entry| entry.child.communication_identity())
+            .map(|id| id.agent_id.to_string());
         self.remove_child_communication(child_id);
-        self.delegation.children
+        let removed = self
+            .delegation
+            .children
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(child_id);
-        let mut receipts = self
-            .delegation.closed_children
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        receipts.push_back((child_id.to_owned(), target.to_owned(), result));
-        while receipts.len() > self.state().limits.max_retained_executions {
-            receipts.pop_front();
+        {
+            let mut receipts = self
+                .delegation.closed_children
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            receipts.push_back((child_id.to_owned(), target.to_owned(), result.clone()));
+            while receipts.len() > self.state().limits.max_retained_executions {
+                receipts.pop_front();
+            }
+        }
+        if removed.is_some()
+            && let Some(parent) = self.self_weak.upgrade()
+        {
+            parent.enqueue_collaboration_event(
+                crate::runtime::collaboration::CollaborationEvent::ChildClosed(
+                    crate::runtime::collaboration::ChildClosedEvent {
+                        operation_id: format!("child-closed:{child_id}"),
+                        child_session_id: child_id.to_owned(),
+                        child_agent_id,
+                        target_agent: target.to_owned(),
+                        cleanup_ok: result.is_ok(),
+                    },
+                ),
+            );
+        }
+    }
+    fn child_turn_settled(
+        &self,
+        child_id: &str,
+        child_agent_id: Option<&str>,
+        target: &str,
+        execution_id: u64,
+        turn_id: Option<u64>,
+        succeeded: bool,
+        cancelled: bool,
+    ) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TURN_ERR_SEQ: AtomicU64 = AtomicU64::new(1);
+
+        let outcome = if succeeded {
+            crate::runtime::collaboration::ChildTurnOutcome::Completed
+        } else if cancelled {
+            crate::runtime::collaboration::ChildTurnOutcome::Cancelled
+        } else {
+            crate::runtime::collaboration::ChildTurnOutcome::Failed
+        };
+        let operation_id = if let Some(tid) = turn_id.filter(|_| succeeded) {
+            format!("child-turn:{child_id}:{execution_id}:{tid}")
+        } else {
+            let seq = TURN_ERR_SEQ.fetch_add(1, Ordering::Relaxed);
+            format!("child-turn-end:{child_id}:{execution_id}:{seq}")
+        };
+        if let Some(parent) = self.self_weak.upgrade() {
+            parent.enqueue_collaboration_event(
+                crate::runtime::collaboration::CollaborationEvent::ChildTurnSettled(
+                    crate::runtime::collaboration::ChildTurnSettledEvent {
+                        operation_id,
+                        child_session_id: child_id.to_owned(),
+                        child_agent_id: child_agent_id.map(str::to_owned),
+                        target_agent: target.to_owned(),
+                        execution_id,
+                        turn_id,
+                        outcome,
+                    },
+                ),
+            );
         }
     }
     async fn submit_child(
@@ -346,10 +481,30 @@ impl DelegateParent for SessionInner {
             .inner
             .state
             .merge_focused_references(focus.snapshots, focus.shared_refs)?;
-        child
+        let outcome = child
             .inner
             .submit(crate::SessionInput::text(input), None)
-            .await
+            .await;
+        if let Err(error) = &outcome {
+            let cancelled = matches!(error, Error::Cancelled);
+            let child_agent_id = child
+                .communication_identity()
+                .map(|id| id.agent_id.to_string());
+            let exec_id = child
+                .parent_relationship()
+                .map_or(0, |rel| rel.parent_execution_id.0);
+            let turn_id = child.state().turn_id;
+            self.child_turn_settled(
+                child_id,
+                child_agent_id.as_deref(),
+                target,
+                exec_id,
+                turn_id,
+                false,
+                cancelled,
+            );
+        }
+        outcome
     }
     async fn resume_child(&self, child_id: &str, target: &str) -> Result<TurnOutcome, Error> {
         self.ensure_open()?;
@@ -360,7 +515,27 @@ impl DelegateParent for SessionInner {
         }) {
             return Err(Error::denied("return child cannot be resumed"));
         }
-        child.inner.resume(None).await
+        let outcome = child.inner.resume(None).await;
+        if let Err(error) = &outcome {
+            let cancelled = matches!(error, Error::Cancelled);
+            let child_agent_id = child
+                .communication_identity()
+                .map(|id| id.agent_id.to_string());
+            let exec_id = child
+                .parent_relationship()
+                .map_or(0, |rel| rel.parent_execution_id.0);
+            let turn_id = child.state().turn_id;
+            self.child_turn_settled(
+                child_id,
+                child_agent_id.as_deref(),
+                target,
+                exec_id,
+                turn_id,
+                false,
+                cancelled,
+            );
+        }
+        outcome
     }
     async fn close_child(&self, child_id: &str, target: &str) -> Result<(), Error> {
         let receipt = self
@@ -424,20 +599,55 @@ impl SessionInner {
     }
     pub(crate) async fn close_owned_children(&self) -> Result<(), Error> {
         let children = self
-            .delegation.children
+            .delegation
+            .children
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .map(|entry| entry.child.clone())
+            .iter()
+            .map(|(id, entry)| (id.clone(), entry.target.clone(), entry.child.clone()))
             .collect::<Vec<_>>();
+        let timeout_ms = self.state().limits.lifecycle_timeout_ms;
         let mut failure = None;
-        for child in children {
+        for (id, target, child) in children {
             child.interrupt();
-            match child.close().await {
+            let close_res = child.close().await;
+            let diag = close_res
+                .as_ref()
+                .map(|_| ())
+                .map_err(Error::tool_diagnostic);
+            match close_res {
                 Ok(()) => child.inner.publish_retired(),
                 Err(error) => {
                     failure.get_or_insert(error);
                 }
+            }
+            let completion = child
+                .inner
+                .delegation
+                .completion
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(mut completion) = completion {
+                let wait = tokio::time::timeout(
+                    std::time::Duration::from_millis(timeout_ms),
+                    async {
+                        loop {
+                            if completion.borrow_and_update().is_some() {
+                                break;
+                            }
+                            if completion.changed().await.is_err() {
+                                break;
+                            }
+                        }
+                    },
+                )
+                .await;
+                if wait.is_err() {
+                    self.child_settled(&id, &target, diag);
+                }
+            } else {
+                self.child_settled(&id, &target, diag);
             }
         }
         if let Some(error) = failure {

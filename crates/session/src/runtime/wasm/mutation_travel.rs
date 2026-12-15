@@ -98,12 +98,17 @@ pub(super) fn call_travel_mutation(
     Ok(result)
 }
 
-pub(super) fn discover(component: &Component, engine: &Engine, expected: &str) -> Result<bool, Error> {
-    let Some((_, export)) = component
-        .exports(engine)
-        .find(|(name, _)| *name == expected)
+pub(super) fn discover(component: &Component, engine: &Engine) -> Result<Option<String>, Error> {
+    let Some(matched) = super::find_unique_agent_interface(
+        component.exports(engine).map(|(name, _)| name),
+        microcrab_agent_wit::MUTATION_INTERFACE_NAME,
+        "export",
+    )?
     else {
-        return Ok(false);
+        return Ok(None);
+    };
+    let Some(export) = component.get_export(engine, &matched) else {
+        return Ok(None);
     };
     let ComponentItem::ComponentInstance(interface) = export.ty else {
         return Err(invalid());
@@ -112,7 +117,9 @@ pub(super) fn discover(component: &Component, engine: &Engine, expected: &str) -
         .get_export(engine, "travel-mutation")
         .map(|item| item.ty)
     {
-        Some(ComponentItem::ComponentFunc(function)) if matches_signature(&function) => Ok(true),
+        Some(ComponentItem::ComponentFunc(function)) if matches_signature(&function) => {
+            Ok(Some(matched))
+        }
         _ => Err(invalid()),
     }
 }
@@ -202,11 +209,12 @@ fn fields(record: &Record, expected: &[(&str, Type)]) -> bool {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn discovery_checks_only_the_exact_export_version() {
+    fn discovery_validates_dynamically_compatible_mutation_versions_only() {
         let engine = wasmtime::Engine::default();
         for (interface, invalid) in [
             ("microcrab:agent/mutation@0.9.0", false),
             ("microcrab:agent/mutation@0.10.1", false),
+            ("microcrab:agent/mutation@0.11.0", false),
             (microcrab_agent_wit::MUTATION_INTERFACE, true),
         ] {
             let wat = format!(
@@ -214,11 +222,11 @@ mod tests {
             );
             let bytes = wat::parse_str(wat).unwrap();
             let component = wasmtime::component::Component::new(&engine, bytes).unwrap();
-            let result = super::discover(&component.component_type(), &engine, microcrab_agent_wit::MUTATION_INTERFACE);
+            let result = super::discover(&component.component_type(), &engine);
             if invalid {
                 assert!(result.is_err());
             } else {
-                assert!(!result.unwrap());
+                assert!(result.unwrap().is_none());
             }
         }
     }

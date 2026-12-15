@@ -268,6 +268,7 @@ impl State {
         self.add_reference(
             None,
             ReferenceWrite {
+                id: None,
                 title: Some(destination.title),
                 media_type,
                 payload,

@@ -69,7 +69,7 @@ impl Client for Calls {
         _: &dyn Auditor,
         variables: &dyn VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         assert_eq!(variables.get("admitted"), Some(json!(true)));
         let mut seen = self.seen.lock().unwrap();
         seen.push(content.clone());

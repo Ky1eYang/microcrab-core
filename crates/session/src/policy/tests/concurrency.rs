@@ -471,7 +471,7 @@ impl crate::Client for GrantReviewer {
         _: &dyn crate::Auditor,
         _: &dyn microcrab_auditor::VariableView,
         _: CancellationToken,
-    ) -> Result<microcrab_protocol::Response, microcrab_transport::Error> {
+    ) -> Result<microcrab_protocol::Response, microcrab_generate_transport::Error> {
         Ok(microcrab_protocol::Response {
             content: serde_json::to_string(&ReviewResult {
                 action: Action::Allow,

@@ -1,7 +1,7 @@
 //! Bounded HTTP/1.1 GET client over `SharedIo` for Chrome `/json/version` discovery.
 use std::fmt::Write as _;
 use url::Url;
-use crate::exports::microcrab::net_transport::transport::{HttpResponse, TransportError};
+use crate::exports::microcrab::auxiliary::net_transport::{HttpResponse, TransportError};
 use crate::tls_stream::SharedIo;
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;

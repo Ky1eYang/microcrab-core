@@ -72,27 +72,26 @@ impl NativeChildFactory {
                 "child factory permission owner differs from this live parent",
             ));
         }
-        let agent = recover
+        let historical = recover
             .agent
             .as_ref()
             .ok_or_else(|| Error::config("selected child Recover has no Agent metadata"))?
             .current()?;
-        if self
-            .config
-            .catalog
-            .iter()
-            .find(|entry| entry.name == agent.name)
-            != Some(&agent)
-        {
-            return Err(Error::denied(
-                "selected child Agent differs from current admitted factory metadata",
-            ));
-        }
         let mode = recover
             .state
             .selected_mode
             .clone()
             .ok_or_else(|| Error::config("selected child has no current Agent mode"))?;
+        let (agent, mode) = select_child(&self.config.catalog, None, &historical.name, Some(&mode))?;
+        // Only an exact component pin permits Session to reconcile dynamic
+        // metadata. Application-owned children still require exact metadata.
+        match (&self.config.agent_binding, recover.state.agent_component()) {
+            (Some(binding), Some(pin)) if binding.component() == pin && agent.name == historical.name => {}
+            (None, None) if agent == historical => {}
+            _ => return Err(Error::denied(
+                "selected child Agent differs from current admitted factory identity",
+            )),
+        }
         let limits = recover.state.limits.clone();
         limits.ensure_within_parent(&parent.state().limits)?;
         let root = self.config.directory.clone();
@@ -142,25 +141,7 @@ impl NativeChildFactory {
         })
         .await
         .map_err(|_| Error::tool("recovered child directory verification worker failed"))??;
-        let mut registrations = self
-            .config
-            .wasm
-            .iter()
-            .cloned()
-            .map(ToolRegistration::Wasm)
-            .collect::<Vec<_>>();
-        let external = match &self.external_source {
-            Some(source) => source.tools().await?,
-            None => self.config.external.clone(),
-        };
-        registrations.extend(external.into_iter().map(ToolRegistration::External));
-        registrations.extend([
-            ToolRegistration::Builtin(BuiltinTool::Reference),
-            ToolRegistration::Builtin(BuiltinTool::Job),
-            ToolRegistration::Builtin(BuiltinTool::Sleep),
-            ToolRegistration::Builtin(BuiltinTool::SwitchMode),
-        ]);
-        let runtime = Runtime::new(registrations, self.permission_adapter.clone())?;
+        let (agent, runtime) = self.child_runtime(agent, &mode, Some(&recover)).await?;
         let selected_ledger = match &self.config.journals {
             Some(factory) => factory.usage(&directory, &id).await?,
             None => None,

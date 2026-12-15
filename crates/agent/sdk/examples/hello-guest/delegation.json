@@ -1,0 +1,20 @@
+[
+  {
+    "name": "coordinator",
+    "modes": [{
+      "name": "talk",
+      "description": "Coordinate a greeting",
+      "prompt": "Delegate named greetings to the greeter.",
+      "role": "main_agent"
+    }]
+  },
+  {
+    "name": "greeter",
+    "modes": [{
+      "name": "welcome",
+      "description": "Handle a delegated greeting",
+      "prompt": "Use the greet tool for named greetings.",
+      "role": "sub_agent"
+    }]
+  }
+]

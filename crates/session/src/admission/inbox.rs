@@ -111,7 +111,7 @@ pub(crate) struct UserEntry {
     pub claimed: bool,
     pub lane: Lane,
     pub input: SessionInput,
-    pub source: Option<microcrab_transport::UserSource>,
+    pub source: Option<microcrab_generate_transport::UserSource>,
     pub submission_operation_id: Option<String>,
     pub admission_resolver: Option<Arc<dyn InputAdmissionResolver>>,
     bytes: usize,
@@ -134,8 +134,8 @@ fn is_tag_safe_token(value: &str) -> bool {
         })
 }
 
-fn validate_submission_source(source: Option<&microcrab_transport::UserSource>) -> Result<(), Error> {
-    if let Some(microcrab_transport::UserSource::External { identity }) = source
+fn validate_submission_source(source: Option<&microcrab_generate_transport::UserSource>) -> Result<(), Error> {
+    if let Some(microcrab_generate_transport::UserSource::External { identity }) = source
         && !is_tag_safe_token(identity)
     {
         return Err(Error::config(
@@ -254,6 +254,20 @@ mod timing_tests {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AgentWakeEntry {
+    pub id: u64,
+    pub operation_id: String,
+    pub agent_id: String,
+    pub source_agent_id: String,
+    pub binding_identity: String,
+    pub origin_epoch_id: u64,
+    pub origin_turn_id: u64,
+    pub prompt: String,
+    pub claimed: bool,
+    pub span_anchor: Option<crate::observation::lifecycle::WakeSpanAnchor>,
+}
+
 #[derive(Default)]
 pub(crate) struct InboxState {
     inbox_id: String,
@@ -269,6 +283,7 @@ pub(crate) struct InboxState {
     communication_enabled: bool,
     users: VecDeque<UserEntry>,
     notices: Vec<NoticeEntry>,
+    agent_wake: Option<AgentWakeEntry>,
     user_bytes: usize,
     notice_bytes: usize,
 }
@@ -324,6 +339,7 @@ pub(crate) enum TurnEntry {
     User(UserEntry),
     Framework(NoticeEntry),
     Carriers(Vec<IdleCarrier>),
+    AgentWake(AgentWakeEntry),
 }
 #[derive(Clone)]
 pub(crate) enum IdleCarrier {
@@ -337,11 +353,11 @@ impl IdleCarrier {
             Self::Accepted(entry) => entry.ordinal,
         }
     }
-    pub fn input(&self) -> Result<(SessionInput, microcrab_transport::UserSource), Error> {
+    pub fn input(&self) -> Result<(SessionInput, microcrab_generate_transport::UserSource), Error> {
         match self {
             Self::Framework(entry) => Ok((
                 TurnEntry::Framework(entry.clone()).input()?,
-                microcrab_transport::UserSource::Framework,
+                microcrab_generate_transport::UserSource::Framework,
             )),
             Self::Accepted(entry) => {
                 Ok((SessionInput::text(entry.body.clone()), entry.source.clone()))
@@ -353,6 +369,7 @@ impl TurnEntry {
     pub fn input(&self) -> Result<SessionInput, Error> {
         match self {
             Self::User(entry) => Ok(entry.input.clone()),
+            Self::AgentWake(entry) => Ok(SessionInput::text(entry.prompt.clone())),
             Self::Carriers(entries) => entries
                 .first()
                 .ok_or_else(|| Error::config("empty carrier run"))
@@ -368,6 +385,7 @@ impl TurnEntry {
             Self::User(entry) => entry.id,
             Self::Carriers(entries) => entries[0].id(),
             Self::Framework(entry) => entry.id,
+            Self::AgentWake(entry) => entry.id,
         }
     }
     pub fn framework(&self) -> bool {
@@ -429,22 +447,23 @@ impl InboxState {
         submission_operation_id: Option<String>,
         admission_resolver: Option<Arc<dyn InputAdmissionResolver>>,
     ) -> Result<(), Error> {
-        self.enqueue_submission_with_source(
+        self.enqueue_submission_with_source_preempting(
             input,
             steer,
             submission_operation_id,
             admission_resolver,
             None,
-        )
+        )?;
+        Ok(())
     }
-    pub fn enqueue_submission_with_source(
+    pub(crate) fn enqueue_submission_with_source_preempting(
         &mut self,
         input: SessionInput,
         steer: bool,
         submission_operation_id: Option<String>,
         admission_resolver: Option<Arc<dyn InputAdmissionResolver>>,
-        source: Option<microcrab_transport::UserSource>,
-    ) -> Result<(), Error> {
+        source: Option<microcrab_generate_transport::UserSource>,
+    ) -> Result<Option<AgentWakeEntry>, Error> {
         if self.retired || self.retiring {
             return Err(Error::config("Session conversation is retired or retiring"));
         }
@@ -453,6 +472,7 @@ impl InboxState {
         let bytes = super::measurement::serialized_size(&input, None)?;
         let used_bytes = retained_user_bytes(self.user_bytes, bytes)?;
         let id = self.id()?;
+        let clear_wake = source.is_none();
         self.users.push_back(UserEntry {
             id,
             revision: 0,
@@ -468,8 +488,67 @@ impl InboxState {
             admission_resolver,
             bytes,
         });
+        let cleared_wake = if clear_wake {
+            self.clear_unclaimed_agent_wake()
+        } else {
+            None
+        };
         self.user_bytes = used_bytes;
-        Ok(())
+        Ok(cleared_wake)
+    }
+    pub(crate) fn enqueue_agent_wake(&mut self, mut entry: AgentWakeEntry) -> Result<bool, Error> {
+        if self.retired
+            || self.retiring
+            || self.is_paused()
+            || !self.users.is_empty()
+            || !self.carriers.is_empty()
+        {
+            return Ok(false);
+        }
+        if self
+            .agent_wake
+            .as_ref()
+            .is_some_and(|existing| existing.operation_id == entry.operation_id)
+        {
+            return Ok(false);
+        }
+        entry.id = self.id()?;
+        entry.claimed = false;
+        self.agent_wake = Some(entry);
+        Ok(true)
+    }
+    pub(crate) fn acknowledge_agent_wake(&mut self, operation_id: &str) -> Option<AgentWakeEntry> {
+        if self
+            .agent_wake
+            .as_ref()
+            .is_some_and(|entry| entry.operation_id == operation_id)
+        {
+            self.agent_wake.take()
+        } else {
+            None
+        }
+    }
+    pub(crate) fn clear_agent_wake_if(&mut self, operation_id: &str) -> Option<AgentWakeEntry> {
+        if self
+            .agent_wake
+            .as_ref()
+            .is_some_and(|entry| entry.operation_id == operation_id)
+        {
+            self.agent_wake.take()
+        } else {
+            None
+        }
+    }
+    pub(crate) fn clear_unclaimed_agent_wake(&mut self) -> Option<AgentWakeEntry> {
+        if self
+            .agent_wake
+            .as_ref()
+            .is_some_and(|entry| !entry.claimed)
+        {
+            self.agent_wake.take()
+        } else {
+            None
+        }
     }
     fn pending_index(&self, inbox_id: &str, id: u64, revision: u64) -> Result<usize, Error> {
         if self.inbox_id != inbox_id {
@@ -735,6 +814,7 @@ impl InboxState {
     pub fn ready(&self) -> bool {
         !self.users.is_empty()
             || !self.carriers.is_empty()
+            || self.agent_wake.is_some()
             || self.notices.iter().any(|entry| entry.lane != Lane::Observe)
     }
     pub fn is_paused(&self) -> bool {
@@ -747,6 +827,7 @@ impl InboxState {
             && !self.retiring
             && (!self.users.is_empty()
                 || !self.carriers.is_empty()
+                || self.agent_wake.as_ref().is_some_and(|wake| !wake.claimed)
                 || self
                     .notices
                     .iter()
@@ -798,8 +879,16 @@ impl InboxState {
                 .find(|entry| entry.id == selected.id)
                 .expect("selected pending entry")
                 .claimed = true;
+            return Some(TurnEntry::User(selected.clone()));
         }
-        selected
+        if selected.is_some() {
+            return selected;
+        }
+        if let Some(wake) = self.agent_wake.as_mut().filter(|wake| !wake.claimed) {
+            wake.claimed = true;
+            return Some(TurnEntry::AgentWake(wake.clone()));
+        }
+        None
     }
     pub(crate) fn install_carriers(
         &mut self,
@@ -840,12 +929,13 @@ impl InboxState {
         }
         self.active = true;
     }
-    pub fn end_turn(&mut self, pause: bool) {
+    pub fn end_turn(&mut self, pause: bool) -> Option<AgentWakeEntry> {
         if self.active {
             self.execution_ended_at_ms = execution_now_ms();
         }
         self.active = false;
         self.paused |= pause;
+        let cleared_wake = if pause { self.agent_wake.take() } else { None };
         for entry in &mut self.users {
             if entry.lane != Lane::NextTurn {
                 entry.lane = Lane::NextTurn;
@@ -862,6 +952,7 @@ impl InboxState {
                 };
             }
         }
+        cleared_wake
     }
     pub fn downgrade_framework(&mut self) {
         for entry in &mut self.notices {
@@ -878,7 +969,7 @@ mod carrier_order_tests {
             operation_id: format!("operation{id}"),
             ordinal: id,
             body: format!("body{id}"),
-            source: microcrab_transport::UserSource::External {
+            source: microcrab_generate_transport::UserSource::External {
                 identity: "speaker".into(),
             },
             correspondent: None,
@@ -949,6 +1040,44 @@ mod carrier_order_tests {
         assert_eq!(run.len(), 1);
         assert!(matches!(&run[0], IdleCarrier::Accepted(_)));
         inbox.paused = true;
+        assert!(inbox.next_turn().is_none());
+    }
+
+    #[test]
+    fn agent_wake_yields_to_user_preempts_on_enqueue_and_keeps_external_wake_intact() {
+        let mut inbox = InboxState::default();
+        let entry = AgentWakeEntry {
+            id: 0,
+            operation_id: "agent-wake:0:1".into(),
+            agent_id: "agent".into(),
+            source_agent_id: "agent-uuid-1".into(),
+            binding_identity: "comp".into(),
+            origin_epoch_id: 0,
+            origin_turn_id: 1,
+            prompt: "continue".into(),
+            claimed: false,
+            span_anchor: None,
+        };
+        assert!(inbox.enqueue_agent_wake(entry.clone()).unwrap());
+        assert!(!inbox.enqueue_agent_wake(entry.clone()).unwrap());
+        // Agent Wake stays invisible from InboxSnapshot.items (no synthetic user item).
+        assert!(inbox.snapshot().items.is_empty());
+
+        // External StateDelivery::Wake keeps its existing NextTurn/NextStep behavior and beats AgentWake.
+        inbox.post(notice()).unwrap();
+        assert!(matches!(inbox.next_turn(), Some(TurnEntry::Framework(_))));
+        inbox.acknowledge(&[], &[2]);
+
+        // Submitting user input preempts any unclaimed Agent Wake.
+        inbox.enqueue("user first".into(), false).unwrap();
+        assert!(matches!(inbox.next_turn(), Some(TurnEntry::User(_))));
+        inbox.acknowledge(&[3], &[]);
+        assert!(inbox.next_turn().is_none());
+
+        // Re-enqueue Agent Wake -> selected when idle & empty -> cleared cleanly by acknowledge.
+        assert!(inbox.enqueue_agent_wake(entry).unwrap());
+        assert!(matches!(inbox.next_turn(), Some(TurnEntry::AgentWake(_))));
+        inbox.acknowledge_agent_wake("agent-wake:0:1");
         assert!(inbox.next_turn().is_none());
     }
 }

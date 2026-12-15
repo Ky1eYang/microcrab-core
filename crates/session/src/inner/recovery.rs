@@ -14,6 +14,14 @@ struct RecoveryInputs {
     model_changed: bool,
 }
 
+#[cfg(feature = "wasm")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ProjectionChange {
+    Unchanged,
+    Permissions,
+    Prefix,
+}
+
 impl SessionInner {
     /// Route evidence is written before the Journal effect and acknowledged only
     /// after its durable cursor. Interrupted publication is quarantined by callers.
@@ -138,7 +146,7 @@ impl SessionInner {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
                 .clone(),
-            agent: self.agent.clone().map(Into::into),
+            agent: self.state.agent_metadata().map(Into::into),
             prompt_config: Some(self.prompt_config.clone()),
         };
         recover.validate()?;
@@ -167,7 +175,28 @@ impl SessionInner {
 
     pub(super) async fn persist_initial(&self, context: &Context) -> Result<Recover, Error> {
         let _fence = self.endpoint.fence().await?;
-        let mut state = self.state.recovery_snapshot();
+        self.commit_epoch_entry_fenced(context, self.state.recovery_snapshot(), None, self.state.agent_metadata()).await
+    }
+
+    /// The caller holds the live writer fence. Commit the complete entry once,
+    /// without an intermediate checkpoint containing the next catalog.
+    pub(super) async fn commit_epoch_entry_fenced(
+        &self,
+        context: &Context,
+        mut state: crate::SessionState,
+        hook: Option<super::lifecycle::PreparedEpochHook>,
+        agent: Option<AgentInfo>,
+    ) -> Result<Recover, Error> {
+        if let Some(hook) = &hook {
+            self.state.validate_preparation(&hook.original)?;
+            let staged = hook.candidate.recovery_snapshot();
+            state.variables = staged.variables;
+            state.dynamic_reference_mounts = staged.dynamic_reference_mounts;
+            state.references = staged.references;
+        }
+        if state.epoch_id != context.epoch() {
+            state.enter_epoch(context.epoch());
+        }
         state.turn_id = None;
         state.round_id = None;
         #[cfg(feature = "wasm")]
@@ -175,8 +204,7 @@ impl SessionInner {
             && owner.supports_mutations()
             && let Some(seed) = owner.read_seed().await?
         {
-            state.agent_seed = Some(seed.clone());
-            self.state.update(|snapshot| snapshot.agent_seed = Some(seed));
+            state.agent_seed = Some(seed);
         }
         let recover = Recover {
             state,
@@ -184,7 +212,7 @@ impl SessionInner {
             continuation: None,
             workspace: None,
             cache_report: None,
-            agent: self.agent.clone().map(Into::into),
+            agent: agent.map(Into::into),
             prompt_config: Some(self.prompt_config.clone()),
         };
         recover.validate()?;
@@ -194,6 +222,11 @@ impl SessionInner {
         };
         self.commit_recover_with_boundary(recover.clone(), Some(NavigationBoundary::EpochInitial))
             .await?;
+        if let Some(hook) = hook {
+            self.state.commit_epoch_hook(&hook.original, &hook.candidate)?;
+        }
+        #[cfg(feature = "wasm")]
+        self.state.update(|snapshot| snapshot.agent_seed = recover.state.agent_seed.clone());
         self.acknowledge_recovered_checkpoint(&recover);
         *self
             .navigation.epoch
@@ -208,7 +241,7 @@ impl SessionInner {
         context: &Context,
         continuation: Option<RoundContinuation>,
     ) -> Result<Recover, Error> {
-        self.persist_checkpoint(context, continuation, false, false, false, None)
+        self.persist_checkpoint(context, continuation, false, None, false, None)
             .await
     }
 
@@ -221,7 +254,7 @@ impl SessionInner {
             context,
             None,
             true,
-            false,
+            None,
             successor_turn,
             Some(NavigationBoundary::InterTurn),
         )
@@ -232,9 +265,19 @@ impl SessionInner {
         &self,
         context: &Context,
         continuation: Option<RoundContinuation>,
+        creation: super::CreationCommit<'_>,
     ) -> Result<(), Error> {
-        self.persist_checkpoint(context, continuation, false, true, false, None)
+        // Ready and the initial navigation baseline share one acknowledgement,
+        // including explicit retries. A pending replacement Epoch freezes later.
+        let boundary = (self.kind != crate::SessionKind::OneShot && !context.pending_epoch()
+            && self.navigation.epoch.lock().unwrap_or_else(|e| e.into_inner()).is_none())
+            .then_some(NavigationBoundary::EpochInitial);
+        self.persist_checkpoint(context, continuation, false, Some(creation), false, boundary)
             .await?;
+        if boundary.is_some() {
+            *self.navigation.epoch.lock().unwrap_or_else(|error| error.into_inner()) =
+                Some(context.epoch());
+        }
         Ok(())
     }
 
@@ -243,7 +286,7 @@ impl SessionInner {
         context: &Context,
         continuation: Option<RoundContinuation>,
         preserve_selection: bool,
-        complete_agent_initialization: bool,
+        creation: Option<super::CreationCommit<'_>>,
         #[cfg_attr(not(feature = "wasm"), allow(unused_variables))] successor_turn: bool,
         boundary: Option<NavigationBoundary>,
     ) -> Result<Recover, Error> {
@@ -274,8 +317,30 @@ impl SessionInner {
         });
         let task_generation = self.state.executions().generation();
         let mut state = self.state.recovery_snapshot();
-        if complete_agent_initialization {
+        let mut reserved_mode = None;
+        if let Some(creation) = &creation {
+            self.state.validate_preparation(creation.original)?;
+            let staged = creation.candidate.recovery_snapshot();
+            if let Some(mode) = creation.mode {
+                self.validate_creation_mode(mode)?;
+                let agent = self.state.agent_metadata().ok_or_else(|| Error::config("Session has no Agent modes"))?;
+                let selected = agent.modes.iter().find(|entry| entry.name == mode.target)
+                    .ok_or_else(|| Error::config("unknown Agent mode"))?;
+                let generation = mode.generation.checked_add(1)
+                    .ok_or_else(|| Error::config("mode admission generation overflow"))?;
+                creation.candidate.refresh_preview(crate::boundary::Boundary::SessionRestored)?;
+                let policy = self.permission_controller().reserve_creation_mode(
+                    mode.revision, &agent.name, &selected.name, &selected.permissions,
+                ).map_err(|e| Error::config_with_private(e.public_reason(), e.to_string()))?;
+                let from = state.selected_mode.replace(mode.target.clone());
+                reserved_mode = Some((policy, generation, from, mode.target.clone()));
+            }
+            state.agent_init = staged.agent_init;
+            state.variables = staged.variables;
+            state.dynamic_reference_mounts = staged.dynamic_reference_mounts;
+            state.references = staged.references;
             state.agent_initialization_pending = false;
+            state.agent_fork_pending = false;
         }
         if continuation.is_none() {
             state.turn_id = None;
@@ -317,7 +382,7 @@ impl SessionInner {
             }),
             workspace: None,
             cache_report,
-            agent: self.agent.clone().map(Into::into),
+            agent: self.state.agent_metadata().map(Into::into),
             prompt_config: Some(self.prompt_config.clone()),
         };
         recover.validate()?;
@@ -402,10 +467,22 @@ impl SessionInner {
             .navigation.continuation
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = continuation;
-        self.state.update(|snapshot| {
-            if complete_agent_initialization {
-                snapshot.agent_initialization_pending = false;
+        if let Some(creation) = creation {
+            if let Some((policy, generation, from, target)) = reserved_mode {
+                let mut configured = self.mode_config.configured_mode.lock().unwrap_or_else(|e| e.into_inner());
+                policy.publish(|| {
+                    self.state.publish_creation(creation.candidate, true);
+                    *configured = (generation, Some(target.clone()));
+                    if from.as_deref() != Some(target.as_str()) {
+                        *self.mode_config.pending_mode_event.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some((from, target));
+                    }
+                });
+            } else {
+                self.state.publish_creation(creation.candidate, false);
             }
+        }
+        self.state.update(|snapshot| {
             snapshot.agent_seed = state.agent_seed.clone();
             snapshot.travel_failure_barrier = state.travel_failure_barrier.clone();
         });
@@ -439,10 +516,16 @@ impl SessionInner {
                 .clone();
             if !navigation {
                 return inner
-                    .persist_checkpoint(&context, continuation, true, false, false, None)
+                    .persist_checkpoint(&context, continuation, true, None, false, None)
                     .await;
             }
-            if continuation.is_some() || inner.state().turn_id.is_some() || context.pending_epoch()
+            let state = inner.state();
+            if state.agent_startup() != crate::state::AgentStartup::Published {
+                return Err(Error::config(
+                    "conversation checkpoint requires completed Agent initialization",
+                ));
+            }
+            if continuation.is_some() || state.turn_id.is_some() || context.pending_epoch()
             {
                 return Err(Error::config(
                     "conversation checkpoint requires a settled Turn and materialized epoch",
@@ -462,7 +545,7 @@ impl SessionInner {
                         &context,
                         None,
                         true,
-                        false,
+                        None,
                         false,
                         Some(NavigationBoundary::EpochInitial),
                     )
@@ -483,6 +566,13 @@ impl SessionInner {
         definitions: &[microcrab_protocol::ToolDefinition],
     ) -> Result<Context, Error> {
         recover.validate()?;
+        #[cfg(feature = "wasm")]
+        let installed = self.runtime.agent_binding().map(|binding| binding.component());
+        #[cfg(not(feature = "wasm"))]
+        let installed: Option<&str> = None;
+        if installed != recover.state.agent_component() {
+            return Err(Error::config("recovery requires the exact frozen Agent component"));
+        }
         if recover.prompt_config.clone().unwrap_or_default().resolved() != self.prompt_config {
             return Err(Error::config(
                 "recovery prompt configuration differs from the frozen Session",
@@ -569,12 +659,15 @@ impl SessionInner {
                 "restored epoch requires different tool implementations",
             ));
         }
-        let same_agent = match (&self.agent, &recover.agent) {
+        let same_agent = match (&self.state.agent_metadata(), &recover.agent) {
             (None, None) => true,
             (Some(expected), Some(actual)) => {
                 let actual = actual.current()?;
                 expected.name == actual.name
                     && expected.modes == actual.modes
+                    && expected.lifecycle_events == actual.lifecycle_events
+                    && expected.round_hooks == actual.round_hooks
+                    && expected.prompt_overrides == actual.prompt_overrides
                     && expected.tools == actual.tools
                     && expected.variables == actual.variables
             }
@@ -615,18 +708,112 @@ impl SessionInner {
         Context::from_snapshot(recover.context.clone())
     }
 
-    pub(crate) async fn install_initial_with_init_exclusions(
+    #[cfg(feature = "wasm")]
+    pub(super) fn compare_agent_projection(
         &self,
-        recover: Recover,
-        init_exclusions: Option<&[crate::runtime::journal::AgentInitRecord]>,
-    ) -> Result<(), Error> {
+        recover: &mut Recover,
+        registry: &crate::runtime::tool::ToolRegistry,
+        expected: Option<&AgentInfo>,
+    ) -> Result<ProjectionChange, Error> {
+        let Some(binding) = self.runtime.agent_binding() else {
+            return Ok(ProjectionChange::Unchanged);
+        };
+        if recover.state.agent_component.as_deref() != Some(binding.component()) {
+            return Err(Error::config("recovery requires the exact frozen Agent component"));
+        }
+        let old = recover.state.agent_tools.as_ref().ok_or_else(|| {
+            Error::config("recovery requires frozen Agent tool ownership")
+        })?;
+        let current = registry.agent_tool_names(binding.identity());
+        let owned = |name: &String| old.binary_search(name).is_ok();
+        let admitted = |name: &String| current.binary_search(name).is_ok();
+        if old.iter().any(|name| !admitted(name) && registry.origin(name).is_some())
+            || recover.context.tools.iter().any(|tool| !owned(&tool.name) && admitted(&tool.name))
+        {
+            return Err(Error::config("restored Agent tools require the original Guest owner"));
+        }
+        let mut system = None;
+        let mut permissions_changed = false;
+        if let (Some(expected), Some(historical)) = (expected, &recover.agent) {
+            let previous = historical.current()?;
+            if previous.name != expected.name || previous.modes.len() != expected.modes.len()
+                || previous.lifecycle_events != expected.lifecycle_events
+                || previous.round_hooks != expected.round_hooks
+                || previous.prompt_overrides != expected.prompt_overrides
+            {
+                return Err(Error::config("recovery requires compatible agent metadata"));
+            }
+            for (before, after) in previous.modes.iter().zip(&expected.modes) {
+                if before.name != after.name || before.role != after.role
+                    || before.prompt != after.prompt || before.description != after.description
+                {
+                    return Err(Error::config("recovery requires the frozen Agent mode identity"));
+                }
+                permissions_changed |= before.permissions != after.permissions;
+            }
+            if old.iter().any(|name| !previous.tools.iter().any(|tool| {
+                &tool.name == name && recover.context.tools.contains(tool)
+            })) {
+                return Err(Error::config("frozen Agent tool differs from its recorded definition"));
+            }
+            if previous.variables != expected.variables {
+                let rendered = self.prompt_config.render_system(Some(expected))?;
+                if rendered != recover.context.system {
+                    system = Some(rendered);
+                }
+            }
+            recover.agent = Some(expected.clone().into());
+        }
+        let definitions = registry.definitions();
+        let prefix_changed = system.is_some() || *old != current || recover.context.tools.iter().any(|tool| {
+            owned(&tool.name) && !definitions.contains(tool)
+        });
+        if !prefix_changed && !permissions_changed {
+            return Ok(ProjectionChange::Unchanged);
+        }
+        if recover.continuation.is_some() {
+            return Err(Error::config("cannot replace the Agent projection during a suspended turn"));
+        }
+        // Permissions are enforced by the controller and projected through
+        // SessionState. Publish them without touching the frozen model prefix.
+        if !prefix_changed {
+            return Ok(ProjectionChange::Permissions);
+        }
+        // Retain every non-Guest definition verbatim. Never adopt a newly
+        // available builtin, Client tool or managed effect as part of Resolve.
+        let mut tools = recover.context.tools.iter().filter(|tool| !owned(&tool.name))
+            .cloned().collect::<Vec<_>>();
+        tools.extend(definitions.into_iter().filter(|tool| admitted(&tool.name)).map(|mut tool| {
+            tool.parameters.sort_all_objects();
+            tool
+        }));
+        let mut context = Context::from_snapshot(recover.context.clone())?;
+        context.replace_agent_projection(tools, system)?;
+        recover.context = context.snapshot()?;
+        recover.state.agent_tools = Some(current);
+        Ok(ProjectionChange::Prefix)
+    }
+
+    pub(crate) async fn install_initial(&self, recover: Recover) -> Result<(), Error> {
+        recover.validate()?;
+        let historical = recover.clone();
+        #[cfg(feature = "wasm")]
+        let (recover, projection_changed, prefix_changed) = {
+            if let Some(binding) = self.runtime.agent_binding()
+                && recover.state.selected_mode.as_deref() != Some(binding.resolved_mode())
+            {
+                return Err(Error::config("Resolved Agent mode differs from the selected checkpoint"));
+            }
+            let mut candidate = recover;
+            let change = self.compare_agent_projection(
+                &mut candidate, &self.runtime.registry(), self.agent.as_ref(),
+            )?;
+            (candidate, change != ProjectionChange::Unchanged, change == ProjectionChange::Prefix)
+        };
+        #[cfg(not(feature = "wasm"))]
+        let (projection_changed, prefix_changed) = (false, false);
         let prepared = self.prepare_restore_model(&recover).await?;
-        let registry = self.prepare_recovery_registry_with_exclusions(
-            &recover,
-            prepared.as_ref(),
-            None,
-            init_exclusions,
-        )?;
+        let registry = self.prepare_recovery_registry(&recover, prepared.as_ref(), None)?;
         let context = match &registry {
             Some(registry) => self.validate_recover_catalog(&recover, &registry.definitions())?,
             None => self.validate_recover(&recover)?,
@@ -639,7 +826,6 @@ impl SessionInner {
         }
         let route_refresh = self.refresh_required(&recover);
         let selected_history = self.journal.has_selected_history().await;
-        let historical = recover.clone();
         let (recover, context) = self.live_recovery(
             recover,
             context,
@@ -676,12 +862,15 @@ impl SessionInner {
         }
         // Attachment has not selected a new Journal head. Publish the live
         // pending-epoch delta over the already-selected original below.
-        let refresh = route_refresh || model_changed;
+        let refresh = route_refresh || model_changed || prefix_changed;
+        // A cold fork has a selected checkpoint before it has a destination
+        // navigation baseline. Only the successful creation commit certifies it.
+        let certified = selected_history && !refresh && !recover.state.agent_startup().pending_fork();
         *self
             .navigation.epoch
             .lock()
             .unwrap_or_else(|error| error.into_inner()) =
-            (selected_history && !refresh).then_some(context.epoch());
+            certified.then_some(context.epoch());
         self.install_policy_mode(recover.state.selected_mode.as_deref())?;
         self.bind_frozen_tools(&recover.context.tools);
         self.state.executions().release_for_restore().await?;
@@ -724,7 +913,11 @@ impl SessionInner {
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = recover.cache_report;
         self.navigation.restored.store(true, Ordering::SeqCst);
-        if model_changed && selected_history {
+        // Child assembly must verify the selected cursor and reattach to the
+        // parent before writing. Its first ordinary checkpoint carries the delta.
+        if (model_changed || projection_changed) && selected_history
+            && self.kind != crate::SessionKind::Delegated
+        {
             self.commit_model_environment().await?;
         }
         Ok(())
@@ -878,49 +1071,19 @@ impl SessionInner {
         prepared: Option<&crate::PreparedModelAdmission>,
         tools: Option<Vec<Arc<dyn crate::runtime::tool::Tool>>>,
     ) -> Result<Option<Arc<crate::runtime::tool::ToolRegistry>>, Error> {
-        self.prepare_recovery_registry_with_exclusions(recover, prepared, tools, None)
-    }
-
-    fn prepare_recovery_registry_with_exclusions(
-        &self,
-        recover: &Recover,
-        prepared: Option<&crate::PreparedModelAdmission>,
-        tools: Option<Vec<Arc<dyn crate::runtime::tool::Tool>>>,
-        init_exclusions: Option<&[crate::runtime::journal::AgentInitRecord]>,
-    ) -> Result<Option<Arc<crate::runtime::tool::ToolRegistry>>, Error> {
-        let mut registry = match prepared {
+        let registry = match prepared {
             Some(prepared) => Some(self.model_registry(prepared, tools)?),
             None => tools
                 .map(|tools| self.runtime.prepare_external_tools(tools))
                 .transpose()?,
         };
-        #[cfg(feature = "wasm")]
-        if !self.runtime.provisioned_wasm().is_empty() {
-            let base = registry.clone().unwrap_or_else(|| self.runtime.registry());
-            let mut candidate = base.with_wasm_tools(self.runtime.provisioned_wasm())?;
-            let records = init_exclusions.unwrap_or(&recover.state.agent_init);
-            for record in records {
-                if !matches!(record.status, crate::runtime::journal::AgentInitStatus::Ready)
-                    || record.excluded_tools.is_empty()
-                {
-                    continue;
-                }
-                let excluded: std::collections::BTreeSet<String> =
-                    record.excluded_tools.iter().cloned().collect();
-                for lifecycle in candidate.wasm_lifecycles() {
-                    if lifecycle.component() == record.component {
-                        candidate = candidate
-                            .excluding_wasm_tools(lifecycle.admission_identity(), &excluded)?;
-                    }
-                }
-            }
-            if registry.is_some()
-                || candidate.definitions() != self.runtime.registry().definitions()
-            {
-                registry = Some(Arc::new(candidate));
-            }
-        }
         let source = registry.clone().unwrap_or_else(|| self.runtime.registry());
+        #[cfg(feature = "wasm")]
+        if let Some(binding) = self.runtime.agent_binding()
+            && recover.state.agent_tools.as_ref() != Some(&source.agent_tool_names(binding.identity()))
+        {
+            return Err(Error::config("restored Agent tools require the original Guest owner"));
+        }
         Ok(source
             .for_frozen_report(&recover.context.tools)?
             .map(Arc::new)
@@ -932,6 +1095,16 @@ impl SessionInner {
         recover: &Recover,
         tools: Option<Vec<Arc<dyn crate::runtime::tool::Tool>>>,
     ) -> Result<RecoveryInputs, Error> {
+        // Only initial attachment may adopt a fork's pre-start checkpoint.
+        // Live recovery and travel must not restore first-attempt eligibility.
+        let startup = recover.state.agent_startup();
+        if startup != crate::state::AgentStartup::Published {
+            return Err(Error::config(if startup.pending_fork() {
+                "cannot navigate to pending fork initialization"
+            } else {
+                "cannot navigate to incomplete Agent initialization"
+            }));
+        }
         let prepared = self.prepare_restore_model(recover).await?;
         let registry = self.prepare_recovery_registry(recover, prepared.as_ref(), tools)?;
         let context = match &registry {
@@ -982,19 +1155,20 @@ impl SessionInner {
             None => self.validate_recover(&recover)?,
         };
         let selected_mode = recover.state.selected_mode.as_deref();
-        let guest = self
-            .agent
+        let agent = self.state.agent_metadata();
+        // A mode choice can change during Journal I/O. Both choices must use
+        // the admitted Guest metadata, not the original builder's permissions.
+        let permissions_for = |selected: Option<&str>| agent
             .as_ref()
             .and_then(|agent| {
                 agent
                     .modes
                     .iter()
-                    .find(|mode| Some(mode.name.as_str()) == selected_mode)
+                    .find(|mode| Some(mode.name.as_str()) == selected)
             })
             .map(|mode| mode.permissions.as_slice())
             .unwrap_or(&[]);
-        let agent_name = self
-            .agent
+        let agent_name = agent
             .as_ref()
             .map(|agent| agent.name.as_str())
             .unwrap_or("");
@@ -1008,7 +1182,7 @@ impl SessionInner {
                 .tool_config_for_mode(
                     &registry.origins(),
                     provider,
-                    guest,
+                    permissions_for(selected_mode),
                     agent_name,
                     selected_mode.unwrap_or(""),
                 )
@@ -1060,17 +1234,7 @@ impl SessionInner {
             let effective_mode = live_mode
                 .as_deref()
                 .or(recover.state.selected_mode.as_deref());
-            let effective_guest = self
-                .agent
-                .as_ref()
-                .and_then(|agent| {
-                    agent
-                        .modes
-                        .iter()
-                        .find(|mode| Some(mode.name.as_str()) == effective_mode)
-                })
-                .map(|mode| mode.permissions.as_slice())
-                .unwrap_or(&[]);
+            let effective_guest = permissions_for(effective_mode);
             if let (Some(registry), Some(provider)) = (registry, provider) {
                 let controller = self.runtime.permission_controller();
                 let mut published = false;
@@ -1151,11 +1315,32 @@ impl SessionInner {
             }
         }
         self.restore_communication_inbox_locked().await?;
+        let cleared_wake = self
+            .inbox
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear_unclaimed_agent_wake();
+        if let Some(anchor) = cleared_wake.and_then(|wake| wake.span_anchor) {
+            crate::observation::lifecycle::complete_wake_delivery(
+                self.auditor.as_ref(),
+                anchor,
+                self.state.processes().session_id(),
+                self.lifecycle_subagent_id().as_deref(),
+                None,
+                microcrab_auditor::LifecycleSpanOutcome::Cancelled,
+                Some("restored"),
+            );
+        }
         self.mode_config.applied_tools.store(0, Ordering::Release);
         *lock_unpoisoned(&self.pending_self_compact) = None;
         self.self_compacted_this_turn
             .store(false, Ordering::Release);
         self.compact_boundary_aborted
+            .store(false, Ordering::Release);
+        self.pending_rename_requested
+            .store(false, Ordering::Release);
+        self.rename_requested_this_turn
             .store(false, Ordering::Release);
         self.sync_context_usage(&context)?;
         *self
@@ -1193,17 +1378,7 @@ impl SessionInner {
         self.boundary(Boundary::SessionRestored, token).await?;
         self.started.store(true, Ordering::SeqCst);
         transition.armed = false;
-        self.dispatch_lifecycle_event(
-            crate::inner::lifecycle::LifecycleEvent::OnSessionRestored(
-                crate::inner::lifecycle::SessionRestoredEvent {
-                    epoch_id: self.state().epoch_id,
-                },
-            ),
-            token,
-            None,
-        )
-        .await?;
-        Ok(())
+        self.prepare_restored_session(token).await
     }
 
     async fn recover_impl(
@@ -1414,7 +1589,7 @@ impl RoundRecorder for SessionInner {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
                 .clone(),
-            agent: self.agent.clone().map(Into::into),
+            agent: self.state.agent_metadata().map(Into::into),
             prompt_config: Some(self.prompt_config.clone()),
         };
         recover.validate()?;

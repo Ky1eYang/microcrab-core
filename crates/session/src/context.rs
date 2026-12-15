@@ -14,11 +14,11 @@ pub mod system;
 use crate::error::Error;
 
 use microcrab_protocol::{InputPart, Response, SessionInput, ToolDefinition};
-use microcrab_transport::{CarrierEnvelopeVersion, ImportantInput, StateFrame, UserSource};
+use microcrab_generate_transport::{CarrierEnvelopeVersion, ImportantInput, StateFrame, UserSource};
 use serde_json::{Map, Value};
 use std::collections::{BTreeSet, HashSet};
 
-pub use microcrab_transport::{Content, ContentItem};
+pub use microcrab_generate_transport::{Content, ContentItem};
 
 pub(crate) fn latest_direct_user(items: &[ContentItem]) -> Option<&ContentItem> {
     items
@@ -64,7 +64,7 @@ impl Context {
     /// inherited historical schemas. One-shot Context never becomes a recoverable
     /// conversation or dispatches a copied tool invocation.
     pub(crate) fn from_functional_content(request: &Content) -> Result<Self, Error> {
-        microcrab_transport::render_ast(request)?;
+        microcrab_generate_transport::render_ast(request)?;
         let mut context = Self::with_frozen_tools(
             request.system.clone(),
             request.tools.clone(),
@@ -81,7 +81,7 @@ impl Context {
                     let state = context.committed_state.as_mut().ok_or_else(|| {
                         Error::protocol("functional state patch precedes snapshot")
                     })?;
-                    microcrab_transport::apply_state_patch(state, frame)
+                    microcrab_generate_transport::apply_state_patch(state, frame)
                         .map_err(Error::protocol)?;
                 }
                 ContentItem::Assistant { tool_calls, .. } => {
@@ -131,14 +131,6 @@ impl Context {
             turn_id: None,
             round: None,
         }
-    }
-
-    pub(crate) fn initialization_review_issuer(
-        &self,
-        max_output_tokens: u32,
-    ) -> Result<Content, Error> {
-        self.validate_content(max_output_tokens)?;
-        Ok(self.review_issuer(max_output_tokens))
     }
 
     pub fn new(
@@ -235,7 +227,7 @@ impl Context {
                         let state = projected.as_mut().ok_or_else(|| {
                             Error::protocol("state patch precedes recovery snapshot")
                         })?;
-                        microcrab_transport::apply_state_patch(state, &frame)
+                        microcrab_generate_transport::apply_state_patch(state, &frame)
                             .map_err(Error::protocol)?;
                     }
                 }
@@ -285,25 +277,27 @@ impl Context {
         Ok(())
     }
 
+    #[cfg(feature = "wasm")]
+    pub(crate) fn replace_agent_projection(
+        &mut self,
+        tools: Vec<ToolDefinition>,
+        system: Option<String>,
+    ) -> Result<(), Error> {
+        self.require_settled()?;
+        let candidate = Self::with_frozen_tools(
+            system.unwrap_or_else(|| self.system.clone()), tools, self.max_bytes,
+        )?;
+        self.replace_frozen_catalog(candidate.tools)?;
+        // A SYSTEM change invalidates the prefix even with identical tools.
+        self.system = candidate.system;
+        self.pending_epoch = true;
+        self.pending_epoch_reason.get_or_insert(microcrab_agent_types::EpochReason::EnvironmentRefresh);
+        self.prepare_protocol_epoch()
+    }
+
     /// An explicit user environment update freezes a new catalog for the next
     /// model epoch. Prior definitions remain available to validate old calls on
     /// restart; the existing conversation and its State positions stay intact.
-    pub(crate) fn replace_tools_for_init(
-        &mut self,
-        tools: Vec<ToolDefinition>,
-    ) -> Result<(), Error> {
-        if self.epoch == 0 && self.items.is_empty() && self.historical_tools.is_empty() {
-            let mut next = Self::new(self.system.clone(), tools, self.max_bytes)?;
-            next.pending_epoch = self.pending_epoch;
-            next.pending_epoch_reason = self.pending_epoch_reason;
-            next.compaction = self.compaction.clone();
-            next.committed_state = self.committed_state.clone();
-            *self = next;
-            return Ok(());
-        }
-        self.replace_tools_for_environment(tools)
-    }
-
     pub(crate) fn replace_tools_for_environment(
         &mut self,
         tools: Vec<ToolDefinition>,
@@ -453,7 +447,7 @@ impl Context {
         candidate.items = items;
         candidate.committed_state = Some(state.clone());
         // Validate carrier structure before publication.
-        microcrab_transport::render_ast(&candidate.content(1)?)?;
+        microcrab_generate_transport::render_ast(&candidate.content(1)?)?;
         *self = candidate;
         Ok(())
     }
@@ -799,7 +793,7 @@ impl Context {
                 return Ok(None);
             };
             let delta =
-                microcrab_transport::keyed_state_delta(previous.get(field), value, id_field)
+                microcrab_generate_transport::keyed_state_delta(previous.get(field), value, id_field)
                     .map_err(Error::protocol)?;
             if delta.is_some() {
                 set.remove(field);

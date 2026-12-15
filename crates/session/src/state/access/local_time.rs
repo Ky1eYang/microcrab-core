@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Howard Hinnant's civil-from-epoch algorithm (days since 1970-01-01).
+#[cfg(unix)]
 fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     let y = year - i64::from(month <= 2);
     let era = y.div_euclid(400);

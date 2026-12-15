@@ -5,7 +5,7 @@ use microcrab_session::{
     Client, Error, Session,
     runtime::{Runtime, tool::DenyAll},
 };
-use microcrab_transport::{
+use microcrab_generate_transport::{
     Content, ContentItem, ModelAttempt, ModelEvent, ResponseCompletedAt, ResponseOutcome,
 };
 use std::{
@@ -42,7 +42,7 @@ impl Client for Script {
         _: &dyn Auditor,
         _: &dyn VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         panic!("primary runtime must use the outcome port")
     }
 
@@ -53,7 +53,7 @@ impl Client for Script {
         _: &dyn VariableView,
         cancellation: CancellationToken,
         _: Option<tokio::sync::mpsc::Sender<ModelEvent>>,
-    ) -> Result<ResponseOutcome, microcrab_transport::Error> {
+    ) -> Result<ResponseOutcome, microcrab_generate_transport::Error> {
         self.requests
             .lock()
             .unwrap()

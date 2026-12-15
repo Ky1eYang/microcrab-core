@@ -6,10 +6,10 @@ use microcrab_protocol::{Response, ToolCall, Usage};
 use microcrab_session::{
     Auditor, Client, Session, SessionState,
     context::{Content, ContentItem},
-    policy::{Action, PermissionConfig},
+    policy::PermissionConfig,
     runtime::{
         Runtime, ToolRegistration,
-        tool::{AllowTools, Tool, ToolContext},
+        tool::{AllowTools, ToolContext},
         wasm::{WasmAgent, WasmLimits},
     },
 };
@@ -29,13 +29,17 @@ fn fixture_host() -> Arc<dyn microcrab_host_api::Host> {
     )
 }
 
-fn component_text() -> String {
-    let catalog = serde_json::to_string(&json!([{
+fn epoch_catalog() -> String {
+    serde_json::to_string(&json!([{
         "name":"epoch", "modes":[{"name":"execute","role":"both"}], "variables":{},
         "tools":(["count_a", "count_b", "error", "trap", "heavy"].map(
             |name| json!({"name":name,"description":"Epoch counter","parameters":{"type":"object"}})))
     }]))
-    .unwrap();
+    .unwrap()
+}
+
+fn component_text() -> String {
+    let catalog = epoch_catalog();
     let escaped: String = catalog
         .bytes()
         .map(|byte| format!("\\{byte:02x}"))
@@ -107,10 +111,10 @@ fn component_text() -> String {
 }
 
 fn component() -> Vec<u8> {
-    typed_agent_fixture::component(&component_text())
+    typed_agent_fixture::resolved_component(&component_text(), typed_agent_fixture::READY_INIT_BODY, &epoch_catalog())
 }
 
-fn tools() -> Vec<Arc<dyn Tool>> {
+fn fixture_agent() -> WasmAgent {
     WasmAgent::load(
         &component(),
         WasmLimits {
@@ -120,7 +124,6 @@ fn tools() -> Vec<Arc<dyn Tool>> {
         fixture_host(),
     )
     .unwrap()
-    .tools()
 }
 
 struct Script {
@@ -178,7 +181,7 @@ impl Client for Script {
         _: &dyn Auditor,
         _: &dyn microcrab_auditor::VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         for item in &content.items {
             if let ContentItem::Tool { call_id, content, .. } = item
                 && self.captured.lock().unwrap().insert(call_id.clone())
@@ -198,19 +201,21 @@ impl Client for Script {
     }
 }
 
-fn session(tools: &[Arc<dyn Tool>], script: Arc<Script>) -> Session {
+fn session(agent: &WasmAgent, script: Arc<Script>) -> Session {
+    let tools = agent.tools();
     let permission: Arc<dyn microcrab_session::policy::SessionPermission> = Arc::new(
         AllowTools::new(tools.iter().map(|tool| tool.definition().name)),
     );
     let permissions = PermissionConfig {
-        initialization: Action::Allow,
         overrides: permission.initial_overrides(),
         ..Default::default()
     };
     let runtime = Runtime::new(
-        tools.iter().cloned().map(ToolRegistration::Wasm).collect(),
+        tools.into_iter().map(ToolRegistration::Wasm).collect(),
         permission,
     )
+    .unwrap()
+    .with_agent_binding(agent.lifecycle())
     .unwrap();
     Session::builder_arc(script, runtime)
         .permissions(permissions)
@@ -220,7 +225,7 @@ fn session(tools: &[Arc<dyn Tool>], script: Arc<Script>) -> Session {
 
 #[tokio::test]
 async fn finite_cpu_work_keeps_retained_instance_usable() {
-    let tools = tools();
+    let agent = fixture_agent();
     let script = Script::new(&[
         &["heavy", "heavy"],
         &["heavy", "heavy"],
@@ -228,7 +233,7 @@ async fn finite_cpu_work_keeps_retained_instance_usable() {
         &["heavy", "heavy"],
         &[],
     ]);
-    let session = session(&tools, script.clone());
+    let session = session(&agent, script.clone());
     session
         .submit("run finite CPU work in the retained instance")
         .await
@@ -242,7 +247,7 @@ async fn finite_cpu_work_keeps_retained_instance_usable() {
 
 #[tokio::test]
 async fn same_compiled_component_shares_memory_across_tool_names_calls_and_turns() {
-    let tools = tools();
+    let agent = fixture_agent();
     let script = Script::new(&[
         &["count_a", "count_b"],
         &["count_a"],
@@ -250,7 +255,7 @@ async fn same_compiled_component_shares_memory_across_tool_names_calls_and_turns
         &["count_b"],
         &[],
     ]);
-    let session = session(&tools, script.clone());
+    let session = session(&agent, script.clone());
     session.submit("first turn").await.unwrap();
     session.submit("second turn").await.unwrap();
     assert_eq!(
@@ -267,11 +272,11 @@ async fn same_compiled_component_shares_memory_across_tool_names_calls_and_turns
 
 #[tokio::test]
 async fn identical_arc_tool_handles_do_not_share_guest_memory_between_sessions() {
-    let tools = tools();
+    let agent = fixture_agent();
     let first_script = Script::new(&[&["count_a"], &[], &["count_b"], &[]]);
     let second_script = Script::new(&[&["count_b"], &[], &["count_a"], &[]]);
-    let first = session(&tools, first_script.clone());
-    let second = session(&tools, second_script.clone());
+    let first = session(&agent, first_script.clone());
+    let second = session(&agent, second_script.clone());
     first.submit("first owner").await.unwrap();
     second.submit("second owner").await.unwrap();
     first.submit("first owner again").await.unwrap();
@@ -284,9 +289,9 @@ async fn identical_arc_tool_handles_do_not_share_guest_memory_between_sessions()
 
 #[tokio::test]
 async fn compaction_defers_epoch_transition_until_valid_submit_then_resets_guest() {
-    let tools = tools();
+    let agent = fixture_agent();
     let script = Script::new(&[&["count_a"], &[], &["count_b"], &[], &["count_a"], &[]]);
-    let session = session(&tools, script.clone());
+    let session = session(&agent, script.clone());
     session.submit("first").await.unwrap();
     session.submit("same epoch").await.unwrap();
     assert_eq!(script.results(), vec![json!(1), json!(2)]);
@@ -310,9 +315,9 @@ async fn compaction_defers_epoch_transition_until_valid_submit_then_resets_guest
 
 #[tokio::test]
 async fn live_recovery_of_same_epoch_preserves_history_but_discards_guest_memory() {
-    let tools = tools();
+    let agent = fixture_agent();
     let script = Script::new(&[&["count_a"], &[], &["count_b"], &[], &["count_a"], &[]]);
-    let session = session(&tools, script.clone());
+    let session = session(&agent, script.clone());
     session.submit("saved conversation").await.unwrap();
     let saved = session.checkpoint().await.unwrap();
     let history = session.messages();
@@ -333,9 +338,9 @@ async fn live_recovery_of_same_epoch_preserves_history_but_discards_guest_memory
 
 #[tokio::test]
 async fn ordinary_guest_error_keeps_mutated_memory_and_completes_post_return() {
-    let tools = tools();
+    let agent = fixture_agent();
     let script = Script::new(&[&["count_a"], &["error"], &["count_b"], &[]]);
-    let session = session(&tools, script.clone());
+    let session = session(&agent, script.clone());
     session.submit("ordinary guest error").await.unwrap();
     assert_eq!(
         script.results(),
@@ -352,7 +357,7 @@ async fn ordinary_guest_error_keeps_mutated_memory_and_completes_post_return() {
 
 #[tokio::test]
 async fn actual_traps_replace_only_the_store_and_leave_context_epoch_unchanged() {
-    let tools = tools();
+    let agent = fixture_agent();
     let script = Script::new(&[
         &["count_a"],
         &["trap"],
@@ -365,7 +370,7 @@ async fn actual_traps_replace_only_the_store_and_leave_context_epoch_unchanged()
         &["count_a"],
         &[],
     ]);
-    let session = session(&tools, script.clone());
+    let session = session(&agent, script.clone());
     session.submit("trap then try same epoch").await.unwrap();
     session.submit("use the same replacement next turn").await.unwrap();
     let outputs = script.results();
@@ -396,7 +401,7 @@ async fn actual_traps_replace_only_the_store_and_leave_context_epoch_unchanged()
     cancellation.cancel();
     let mut invocation = ToolContext::detached(session.state(), cancellation);
     invocation.state = session.state_handle();
-    let cancelled = tools[0].execute(json!({}), invocation).await;
+    let cancelled = agent.tools()[0].execute(json!({}), invocation).await;
     assert!(matches!(
         cancelled,
         Err(microcrab_session::Error::Cancelled)
@@ -420,7 +425,7 @@ async fn actual_traps_replace_only_the_store_and_leave_context_epoch_unchanged()
 
 #[tokio::test]
 async fn persistent_instance_reclaims_argument_allocations_after_every_return() {
-    let tools = tools();
+    let agent = fixture_agent();
     // Eight allocations exceed the fixed 128 KiB memory without post-return reuse.
     let script = Script::with_arguments(
         &[
@@ -436,7 +441,7 @@ async fn persistent_instance_reclaims_argument_allocations_after_every_return() 
         ],
         json!({"payload":"x".repeat(24 * 1024)}),
     );
-    let session = session(&tools, script.clone());
+    let session = session(&agent, script.clone());
     session
         .submit("reuse bounded guest allocation")
         .await
@@ -450,9 +455,9 @@ async fn persistent_instance_reclaims_argument_allocations_after_every_return() 
 
 #[tokio::test]
 async fn direct_execute_remains_fresh_without_an_attached_session() {
-    let tools = tools();
+    let agent = fixture_agent();
     for index in [0, 1, 0] {
-        let output = tools[index]
+        let output = agent.tools()[index]
             .execute_initialized(
                 json!({}),
                 ToolContext::detached(
@@ -468,16 +473,16 @@ async fn direct_execute_remains_fresh_without_an_attached_session() {
 
 #[tokio::test]
 async fn retained_state_handle_cannot_recreate_guest_after_session_close() {
-    let tools = tools();
+    let agent = fixture_agent();
     let script = Script::new(&[&["count_a"], &[]]);
-    let session = session(&tools, script.clone());
+    let session = session(&agent, script.clone());
     session.submit("instantiate before closing").await.unwrap();
     let state = session.state_handle();
     let snapshot = session.state();
     session.close().await.unwrap();
     let mut invocation = ToolContext::detached(snapshot, CancellationToken::new());
     invocation.state = state;
-    let result = tools[0].execute(json!({}), invocation).await;
+    let result = agent.tools()[0].execute(json!({}), invocation).await;
     assert!(
         result.is_err(),
         "closed Session must reject attached execution"
@@ -522,7 +527,8 @@ impl tracing::Subscriber for EvidenceCapture {
 #[tokio::test]
 async fn direct_trap_logs_error_with_typed_secret_free_evidence_and_rejects_replay() {
     use tracing::instrument::WithSubscriber;
-    let tools = tools();
+    let agent = fixture_agent();
+    let tools = agent.tools();
     let trap = tools
         .iter()
         .find(|tool| tool.definition().name == "trap")
@@ -590,10 +596,10 @@ async fn direct_trap_logs_error_with_typed_secret_free_evidence_and_rejects_repl
 }
 
 #[test]
-fn compile_describe_and_instantiation_failures_log_safe_boundary_phases() {
+fn compile_resolve_projection_and_instantiation_failures_log_safe_boundary_phases() {
     let capture = EvidenceCapture::default();
     let dispatch = tracing::Dispatch::new(capture.clone());
-    let describe = component_text().replace(
+    let resolve = component_text().replace(
         "global.get $counter i32.const 5 i32.add global.set $counter",
         "unreachable",
     );
@@ -601,10 +607,18 @@ fn compile_describe_and_instantiation_failures_log_safe_boundary_phases() {
         "i32.const 4096 global.set $heap))",
         "i32.const 4096 global.set $heap) (func $private_start_secret unreachable) (start $private_start_secret))",
     );
+    let project = typed_agent_fixture::resolved_text(
+        &component_text(), typed_agent_fixture::READY_INIT_BODY, &epoch_catalog(), 0, true,
+    ).replacen(
+        r#"(func (export "project") (result i32)"#,
+        r#"(func (export "project") (result i32) unreachable"#,
+        1,
+    );
     let bad_components = [
         b"invalid private-native-secret /private/component".to_vec(),
-        typed_agent_fixture::component(&describe),
-        typed_agent_fixture::component(&instantiate),
+        typed_agent_fixture::resolved_component(&resolve, typed_agent_fixture::READY_INIT_BODY, &epoch_catalog()),
+        wat::parse_str(project).unwrap(),
+        typed_agent_fixture::resolved_component(&instantiate, typed_agent_fixture::READY_INIT_BODY, &epoch_catalog()),
     ];
     let mut ids = BTreeSet::new();
     for bytes in bad_components {
@@ -622,8 +636,8 @@ fn compile_describe_and_instantiation_failures_log_safe_boundary_phases() {
         assert!(!diagnostic.result_json().contains("private"));
     }
     let events = capture.0.lock().unwrap();
-    assert_eq!(events.len(), 3);
-    for (event, phase) in events.iter().zip(["compile", "describe", "instantiate"]) {
+    assert_eq!(events.len(), 4);
+    for (event, phase) in events.iter().zip(["compile", "resolve", "project-tools", "instantiate"]) {
         assert_eq!(event.level, tracing::Level::ERROR);
         assert_eq!(event.fields["phase"], format!("{phase:?}"));
         assert!(!format!("{:?}", event.fields).contains("private"));
@@ -631,4 +645,5 @@ fn compile_describe_and_instantiation_failures_log_safe_boundary_phases() {
     assert_eq!(events[0].fields["cause"], "\"wasmtime_error\"");
     assert_eq!(events[1].fields["cause"], "\"unreachable\"");
     assert_eq!(events[2].fields["cause"], "\"unreachable\"");
+    assert_eq!(events[3].fields["cause"], "\"unreachable\"");
 }

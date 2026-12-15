@@ -58,7 +58,7 @@ impl Client for ScriptClient {
         auditor: &dyn Auditor,
         variables: &dyn VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
         self.requests.lock().unwrap().push(content.clone());
         if self.request_prepared {
@@ -479,7 +479,7 @@ async fn invalid_hook_variable_change_blocks_rewritten_job_release() {
             _: &dyn Auditor,
             _: &dyn VariableView,
             _: CancellationToken,
-        ) -> Result<Response, microcrab_transport::Error> {
+        ) -> Result<Response, microcrab_generate_transport::Error> {
             Ok(Response {
                 provider_metadata: None,
                 content: "done".into(),

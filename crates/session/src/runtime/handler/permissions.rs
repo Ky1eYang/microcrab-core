@@ -70,7 +70,45 @@ impl AppliedCatalog {
     }
 }
 
+/// The policy reservation excludes competing registry writers while the
+/// Session awaits its Journal. Readers continue to see the old applied pair.
+pub(crate) struct ReservedCatalog<'a> {
+    applied: &'a RwLock<AppliedCatalog>,
+    next: AppliedCatalog,
+    policy: crate::policy::ReservedPolicy,
+    provider: Vec<Permission>,
+}
+
+impl ReservedCatalog<'_> {
+    pub(crate) fn publish(self) {
+        let mut applied = self.applied.write().unwrap_or_else(|e| e.into_inner());
+        self.policy.publish_tools(self.next.registry.origins(), self.provider, || {
+            *applied = self.next;
+        });
+    }
+}
+
 impl Runtime {
+    pub(crate) fn reserve_catalog(
+        &self,
+        registry: Arc<ToolRegistry>,
+        provider: Vec<Permission>,
+        guest: &[Permission],
+        mode: Option<&str>,
+    ) -> Result<ReservedCatalog<'_>, PermissionError> {
+        let applied = self.tools.read().map_err(|_| PermissionError::Unavailable)?;
+        let revision = applied.revision.checked_add(1).ok_or_else(|| {
+            PermissionError::InvalidConfiguration("applied catalog revision exhausted".into())
+        })?;
+        let policy = self.permission.reserve_tools(&registry.origins(), &provider, guest, mode)?;
+        Ok(ReservedCatalog {
+            applied: &self.tools,
+            next: AppliedCatalog { registry, revision },
+            policy,
+            provider,
+        })
+    }
+
     pub(crate) fn observe_applied_policy(
         &self,
     ) -> Result<(AppliedCatalog, PolicySnapshot), PermissionListError> {

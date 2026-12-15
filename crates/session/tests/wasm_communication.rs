@@ -11,10 +11,10 @@ use microcrab_protocol::{
 use microcrab_session::{
     Auditor, Client, Error, Session, SessionState,
     context::{Content, ContentItem},
-    policy::{Action, PermissionConfig},
+    policy::PermissionConfig,
     runtime::{
         Runtime, ToolRegistration,
-        tool::{AllowTools, DenyAll, Tool, ToolContext},
+        tool::{AllowTools, DenyAll, ToolContext},
         wasm::{WasmAgent, WasmLimits},
     },
 };
@@ -319,7 +319,7 @@ fn component_with_extra_import(
         "(local $result i32)",
         "(local $result i32) i32.const 0 i32.const 0 i32.const 0 i32.const 0 i32.const 0 i32.const 0 call $invoke drop",
     );
-    typed_agent_fixture::component_with_init(&text, &init)
+    typed_agent_fixture::resolved_component(&text, &init, &catalog)
 }
 
 #[derive(Default)]
@@ -356,14 +356,13 @@ impl Host for RecordingHost {
     }
 }
 
-fn load(operations: &[(String, Operation)], host: Arc<RecordingHost>) -> Vec<Arc<dyn Tool>> {
+fn load(operations: &[(String, Operation)], host: Arc<RecordingHost>) -> WasmAgent {
     WasmAgent::load(
         &component(operations, false, false),
         WasmLimits::default(),
         host,
     )
     .unwrap()
-    .tools()
 }
 
 fn invocation() -> ToolContext {
@@ -413,7 +412,7 @@ impl Client for Script {
         _: &dyn Auditor,
         _: &dyn microcrab_auditor::VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         let step = self.step.fetch_add(1, Ordering::SeqCst);
         if step > 0 {
             let expected = format!("communication-{step}");
@@ -458,7 +457,8 @@ impl Client for Script {
         })
     }
 }
-fn session(tools: &[Arc<dyn Tool>], script: Arc<Script>, denied: bool) -> Session {
+fn session(agent: &WasmAgent, script: Arc<Script>, denied: bool) -> Session {
+    let tools = agent.tools();
     let permission: Arc<dyn microcrab_session::policy::SessionPermission> = if denied {
         Arc::new(DenyAll)
     } else {
@@ -467,14 +467,15 @@ fn session(tools: &[Arc<dyn Tool>], script: Arc<Script>, denied: bool) -> Sessio
         ))
     };
     let permissions = PermissionConfig {
-        initialization: Action::Allow,
         overrides: permission.initial_overrides(),
         ..Default::default()
     };
     let runtime = Runtime::new(
-        tools.iter().cloned().map(ToolRegistration::Wasm).collect(),
+        tools.into_iter().map(ToolRegistration::Wasm).collect(),
         permission,
     )
+    .unwrap()
+    .with_agent_binding(agent.lifecycle())
     .unwrap();
     Session::builder_arc(script, runtime)
         .permissions(permissions)
@@ -569,7 +570,7 @@ async fn host_info_is_available_during_start_discovery_and_invoke_with_actual_im
 
 #[tokio::test]
 async fn tool_call_facts_return_admitted_identity_to_invoke() {
-    let tools = load(&[call_facts("call_facts_probe")], Arc::new(RecordingHost::default()));
+    let agent = load(&[call_facts("call_facts_probe")], Arc::new(RecordingHost::default()));
     let unix_ms = || {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -584,7 +585,7 @@ async fn tool_call_facts_return_admitted_identity_to_invoke() {
         context.session_id = session_id.into();
         context.mode = mode.map(str::to_owned);
         let before = unix_ms();
-        let raw = tools[0].execute_initialized(json!({}), context).await.unwrap();
+        let raw = agent.tools()[0].execute_initialized(json!({}), context).await.unwrap();
         let after = unix_ms();
         let output: Value = serde_json::from_str(&final_text(raw)).unwrap();
         let facts = value(&output);
@@ -622,14 +623,14 @@ fn indeterminate_host_info_reaches_guest_as_typed_rejected() {
 #[tokio::test]
 async fn discovery_and_direct_execution_have_no_session_variable_binder() {
     let host = Arc::new(RecordingHost::default());
-    let tools = load(
+    let agent = load(
         &[
             get("read", "secret"),
             change("write", json!({"set":{"secret":"must-not-exist"},"remove":[]})),
         ],
         host.clone(),
     );
-    for tool in tools {
+    for tool in agent.tools() {
         let output: Value = serde_json::from_str(&final_text(
             tool.execute_initialized(json!({}), invocation())
                 .await
@@ -644,7 +645,7 @@ async fn discovery_and_direct_execution_have_no_session_variable_binder() {
 #[tokio::test]
 async fn session_tool_path_reads_refreshed_builtins_and_keeps_public_extract_custom_only() {
     let host = Arc::new(RecordingHost::default());
-    let tools = load(
+    let agent = load(
         &[
             get("session_value", "session"),
             get("time_value", "time"),
@@ -667,7 +668,7 @@ async fn session_tool_path_reads_refreshed_builtins_and_keeps_public_extract_cus
         "session_value",
         "time_value",
     ]);
-    let session = session(&tools, script.clone(), false);
+    let session = session(&agent, script.clone(), false);
     let state = session.state_handle();
     state.inject("present_null", Value::Null).await.unwrap();
     assert_eq!(
@@ -696,9 +697,9 @@ async fn session_tool_path_reads_refreshed_builtins_and_keeps_public_extract_cus
     let first_time = value(&outputs[1])["unix_millis"].as_u64().unwrap();
     let last_time = value(&outputs[8])["unix_millis"].as_u64().unwrap();
     assert!(first_time > 0 && last_time >= first_time);
-    for output in &outputs[2..5] {
-        code(output, "absent");
-    }
+    code(&outputs[2], "absent");
+    code(&outputs[3], "absent");
+    assert_eq!(value(&outputs[4]), &json!("execute"));
     assert_eq!(value(&outputs[5]), &Value::Null);
     code(&outputs[6], "absent");
     for key in ["session", "time", "host", "agent", "mode"] {
@@ -791,9 +792,9 @@ async fn typed_guest_changes_json_values_with_agent_ownership() {
         ),
     ];
     let _ = (check_meta, Agent, Visible, Invisible, Persisted, Ephemeral);
-    let tools = load(&operations, Arc::new(RecordingHost::default()));
+    let agent = load(&operations, Arc::new(RecordingHost::default()));
     let script = Script::new(operations.iter().map(|(name, _)| name.clone()));
-    let session = session(&tools, script.clone(), false);
+    let session = session(&agent, script.clone(), false);
     let state = session.state_handle();
     state.inject("client_owned", json!(1)).await.unwrap();
     agent_state(&session).inject("old", json!(0)).await.unwrap();
@@ -851,7 +852,7 @@ async fn acknowledged_set_remove_and_invalid_changes_are_atomic() {
     for (index, payload) in invalid.iter().enumerate() {
         operations.push(change(&format!("invalid_{index}"), payload.clone()));
     }
-    let tools = load(&operations, host);
+    let agent = load(&operations, host);
     let mut calls: Vec<String> = ["replace", "created", "old", "kept"]
         .into_iter()
         .map(Into::into)
@@ -860,7 +861,7 @@ async fn acknowledged_set_remove_and_invalid_changes_are_atomic() {
         calls.extend([format!("invalid_{index}"), "kept".into(), "created".into()]);
     }
     let script = Script::new(calls);
-    let session = session(&tools, script.clone(), false);
+    let session = session(&agent, script.clone(), false);
     let state = session.state_handle();
     agent_state(&session).inject("old", json!(1)).await.unwrap();
     agent_state(&session).inject("kept", json!(1)).await.unwrap();
@@ -886,7 +887,7 @@ async fn acknowledged_set_remove_and_invalid_changes_are_atomic() {
 #[tokio::test]
 async fn typed_guest_is_agent_bound_and_cannot_partially_commit() {
     let host = Arc::new(RecordingHost::default());
-    let tools = load(
+    let agent = load(
         &[
             change(
                 "unauthorized",
@@ -897,7 +898,7 @@ async fn typed_guest_is_agent_bound_and_cannot_partially_commit() {
         host,
     );
     let script = Script::new(["unauthorized", "create"]);
-    let session = session(&tools, script.clone(), false);
+    let session = session(&agent, script.clone(), false);
     session
         .state_handle()
         .inject("client_owned", json!(1))
@@ -924,7 +925,7 @@ async fn typed_guest_is_agent_bound_and_cannot_partially_commit() {
 #[tokio::test]
 async fn shared_compiled_tools_and_host_bind_only_the_admitting_session() {
     let host = Arc::new(RecordingHost::default());
-    let tools = load(
+    let agent = load(
         &[
             get("read", "owner"),
             change(
@@ -938,8 +939,8 @@ async fn shared_compiled_tools_and_host_bind_only_the_admitting_session() {
     );
     let first_script = Script::new(["read", "increment", "written", "removed"]);
     let second_script = Script::new(["read", "increment", "written", "removed"]);
-    let first = session(&tools, first_script.clone(), false);
-    let second = session(&tools, second_script.clone(), false);
+    let first = session(&agent, first_script.clone(), false);
+    let second = session(&agent, second_script.clone(), false);
     first
         .state_handle()
         .inject("owner", json!("first"))
@@ -1002,10 +1003,10 @@ async fn assert_epoch_host_released(host: &Arc<RecordingHost>, baseline: usize, 
 #[tokio::test]
 async fn epoch_store_is_released_on_recovery_close_and_owner_drop() {
     let host = Arc::new(RecordingHost::default());
-    let tools = load(&[get("read", "missing")], host.clone());
+    let agent = load(&[get("read", "missing")], host.clone());
     let baseline = Arc::strong_count(&host);
     let script = Script::new(["read"]);
-    let first = session(&tools, script, false);
+    let first = session(&agent, script, false);
     first.submit("create epoch instance").await.unwrap();
     assert_eq!(Arc::strong_count(&host), baseline + 1);
     let saved = first.checkpoint().await.unwrap();
@@ -1013,7 +1014,7 @@ async fn epoch_store_is_released_on_recovery_close_and_owner_drop() {
     assert_epoch_host_released(&host, baseline, "recovery").await;
     first.close().await.unwrap();
 
-    let second = session(&tools, Script::new(["read"]), false);
+    let second = session(&agent, Script::new(["read"]), false);
     second.submit("retain until close").await.unwrap();
     assert_eq!(Arc::strong_count(&host), baseline + 1);
     let retained_state = second.state_handle();
@@ -1021,7 +1022,7 @@ async fn epoch_store_is_released_on_recovery_close_and_owner_drop() {
     assert_epoch_host_released(&host, baseline, "close").await;
     drop(retained_state);
 
-    let third = session(&tools, Script::new(["read"]), false);
+    let third = session(&agent, Script::new(["read"]), false);
     third.submit("retain until owner drop").await.unwrap();
     assert_eq!(Arc::strong_count(&host), baseline + 1);
     let retained_state = third.state_handle();
@@ -1033,7 +1034,7 @@ async fn epoch_store_is_released_on_recovery_close_and_owner_drop() {
 #[tokio::test]
 async fn permission_denial_prevents_communication_mutation() {
     let host = Arc::new(RecordingHost::default());
-    let tools = load(
+    let agent = load(
         &[change(
             "mutate",
             json!({"set":{"forbidden":true},"remove":["original"]}),
@@ -1041,7 +1042,7 @@ async fn permission_denial_prevents_communication_mutation() {
         host.clone(),
     );
     let script = Script::new(["mutate"]);
-    let session = session(&tools, script.clone(), true);
+    let session = session(&agent, script.clone(), true);
     let state = session.state_handle();
     state.inject("original", json!("retained")).await.unwrap();
     session.submit("Deny the mutation tool").await.unwrap();

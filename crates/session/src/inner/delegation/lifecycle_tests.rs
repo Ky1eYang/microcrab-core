@@ -16,7 +16,7 @@ impl Client for Answer {
         _: &dyn Auditor,
         _: &dyn VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         Ok(Response {
             provider_metadata: None,
             content: "child reply".into(),
@@ -39,6 +39,8 @@ fn agent() -> AgentInfo {
         variables: Default::default(),
         prompt_overrides: None,
         lifecycle_events: vec![],
+        round_hooks: vec![],
+        collaboration_events: vec![],
     }
 }
 struct FlushGate {
@@ -113,7 +115,7 @@ impl Client for ParentScript {
         _: &dyn Auditor,
         _: &dyn VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         let first = std::mem::take(&mut *self.0.lock().unwrap());
         Ok(Response {
             provider_metadata: None,
@@ -249,7 +251,7 @@ struct ModeScript {
 
 fn projected_switchable_modes(items: &[crate::context::ContentItem]) -> Option<&serde_json::Value> {
     use crate::context::ContentItem;
-    use microcrab_transport::StateFrame;
+    use microcrab_generate_transport::StateFrame;
     for item in items.iter().rev() {
         match item {
             ContentItem::State(StateFrame::StateSnapshot { state }) => {
@@ -276,7 +278,7 @@ impl Client for ModeScript {
         _: &dyn Auditor,
         variables: &dyn VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         self.prompts
             .lock()
             .unwrap()
@@ -352,6 +354,8 @@ async fn requested_mode_applies_after_the_original_batch_and_before_the_next_req
         variables: Default::default(),
         prompt_overrides: None,
         lifecycle_events: vec![],
+        round_hooks: vec![],
+        collaboration_events: vec![],
     })
     .build()
     .unwrap();
@@ -534,6 +538,8 @@ async fn later_user_mode_selection_rejects_an_older_agent_transition() {
             variables: Default::default(),
             prompt_overrides: None,
             lifecycle_events: vec![],
+        round_hooks: vec![],
+        collaboration_events: vec![],
         })
         .build()
         .unwrap();
@@ -695,7 +701,7 @@ impl Client for ControlScript {
         _: &dyn Auditor,
         _: &dyn VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         let arguments = self.0.lock().unwrap().take();
         Ok(Response {
             provider_metadata: None,
@@ -762,7 +768,7 @@ async fn return_child_publishes_one_reply_and_settles_only_after_cleanup_ack() {
         #[async_trait]
         impl Client for ReturnScript {
             async fn complete(&self,_:&crate::context::Content,_:&dyn Auditor,_:&dyn VariableView,_:CancellationToken)
-                ->Result<Response,microcrab_transport::Error>{
+                ->Result<Response,microcrab_generate_transport::Error>{
                 let first=std::mem::take(&mut*self.0.lock().unwrap());
                 Ok(Response{content:"parent".into(),provider_metadata:None,usage:Usage::default(),tool_calls:if first{
                     vec![ToolCall{id:"return-work".into(),name:"delegate".into(),arguments:json!({"target":"worker","input":"focused task","interaction":"return"}),provider_metadata:None}]

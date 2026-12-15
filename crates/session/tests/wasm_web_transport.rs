@@ -21,56 +21,76 @@ fn delivered_components_link_through_the_canonical_loader() {
         )
         .unwrap()
     };
-    for variable in ["MICROCRAB_CODING_WASM", "MICROCRAB_UNIVERSAL_WASM"] {
-        let agent = load(variable);
-        assert!(!agent.agents().is_empty());
-        assert!(!agent.tools().is_empty());
-    }
-    let agent = load("MICROCRAB_BROWSER_WASM");
+    let coding_bytes = std::fs::read(
+        std::env::var_os("MICROCRAB_CODING_WASM").expect("set MICROCRAB_CODING_WASM"),
+    )
+    .unwrap();
+    let coding = WasmAgent::load_selected(&coding_bytes, WasmLimits::default(), host.clone(), "coding", "build").unwrap();
+    assert!(!coding.agents().is_empty());
+    assert!(!coding.tools().is_empty());
+    let universal = load("MICROCRAB_UNIVERSAL_WASM");
+    assert!(!universal.agents().is_empty());
+    assert!(!universal.tools().is_empty());
+    let browser_bytes = std::fs::read(
+        std::env::var_os("MICROCRAB_BROWSER_WASM").expect("set MICROCRAB_BROWSER_WASM"),
+    )
+    .unwrap();
+    let load_browser = |mode: &str| {
+        WasmAgent::load_selected(
+            &browser_bytes,
+            WasmLimits::default(),
+            host.clone(),
+            "browser-use",
+            mode,
+        )
+        .unwrap()
+    };
+    let agent = load_browser("observe");
     let names = agent
         .tools()
         .into_iter()
         .map(|tool| tool.definition().name)
         .collect::<std::collections::BTreeSet<_>>();
-    let basic = ["connect", "list_pages", "snapshot", "status"];
-    let expected = if std::env::var_os("MICROCRAB_BROWSER_INTERACTION").is_some() {
-        assert!(agent.agents()[0].modes.iter().any(|mode| mode.name == "interaction"));
-        let current = ["press_key", "screenshot"].into_iter().filter(|_| std::env::var_os("MICROCRAB_BROWSER_PRIVATE_BYTES").is_some());
-        let tabs = ["new_tab", "select_tab", "history_navigation"].into_iter().filter(|_| std::env::var_os("MICROCRAB_BROWSER_TABS").is_some());
-        let scoped = ["close_tab", "scroll", "find", "set_checked", "select_option", "wait_for", "webmcp_list", "webmcp_invoke"].into_iter().filter(|_| std::env::var_os("MICROCRAB_BROWSER_SCOPED").is_some());
-        let jobs = ["configure_connection", "read_network_detail"].into_iter().filter(|_| std::env::var_os("MICROCRAB_BROWSER_CONNECTION_JOBS").is_some());
-        let scripts = ["execute_js"].into_iter().filter(|_| std::env::var_os("MICROCRAB_BROWSER_EXECUTE_JS").is_some());
-        basic.into_iter().chain(["click", "type_text", "navigate"]).chain(current).chain(tabs).chain(scoped).chain(jobs).chain(scripts).map(str::to_owned).collect()
-    } else {
-        basic.into_iter().map(str::to_owned).collect()
-    };
+    // Both modes publish one exact catalog. Only the policy varies by mode.
+    let interaction = load_browser("interaction");
+    assert_eq!(agent.agents()[0].tools, interaction.agents()[0].tools);
+    assert_eq!(agent.agents()[0].modes, interaction.agents()[0].modes);
+    assert_eq!(agent.agents()[0].name, "browser-use");
+    assert_eq!(
+        agent.agents()[0].modes.iter().map(|mode| mode.name.as_str()).collect::<Vec<_>>(),
+        ["observe", "interaction"],
+    );
+    let expected = [
+        "connect", "status", "list_pages", "snapshot", "click", "type_text", "navigate",
+        "screenshot", "press_key", "new_tab", "select_tab", "history_navigation", "close_tab",
+        "scroll", "find", "set_checked", "select_option", "wait_for", "webmcp_list",
+        "webmcp_invoke", "configure_connection", "read_network_detail", "execute_js",
+    ].into_iter().map(str::to_owned).collect::<std::collections::BTreeSet<_>>();
     assert_eq!(names, expected);
-    if std::env::var_os("MICROCRAB_BROWSER_EXECUTE_JS").is_some() {
-        use microcrab_permission::{Action, PermissionConfig, PolicySnapshot, compile, evaluate_compiled};
-        use serde_json::json;
-        for mode in &agent.agents()[0].modes {
-            let snapshot = PolicySnapshot {
-                revision: 0,
-                config: PermissionConfig {
-                    agent: agent.agents()[0].name.clone(),
-                    mode: mode.name.clone(),
-                    defaults: mode.permissions.clone(),
-                    ..Default::default()
-                },
-            };
-            let script = compile(&snapshot, "execute_js").unwrap();
-            for (args, interaction_action) in [
-                (json!({}), Action::Allow),
-                (json!({"world":"isolated"}), Action::Allow),
-                (json!({"world":"main"}), Action::Ask),
-            ] {
-                assert_eq!(evaluate_compiled(&script, &args).unwrap(),
-                    if mode.name == "observe" { Action::Deny } else { interaction_action });
-            }
-            if mode.name == "observe" {
-                for name in ["connect", "screenshot", "configure_connection", "read_network_detail"] {
-                    assert_eq!(evaluate_compiled(&compile(&snapshot, name).unwrap(), &json!({})).unwrap(), Action::Allow);
-                }
+    use microcrab_permission::{Action, PermissionConfig, PolicySnapshot, compile, evaluate_compiled};
+    use serde_json::json;
+    for mode in &agent.agents()[0].modes {
+        let snapshot = PolicySnapshot {
+            revision: 0,
+            config: PermissionConfig {
+                agent: agent.agents()[0].name.clone(),
+                mode: mode.name.clone(),
+                defaults: mode.permissions.clone(),
+                ..Default::default()
+            },
+        };
+        let script = compile(&snapshot, "execute_js").unwrap();
+        for (args, interaction_action) in [
+            (json!({}), Action::Allow),
+            (json!({"world":"isolated"}), Action::Allow),
+            (json!({"world":"main"}), Action::Ask),
+        ] {
+            assert_eq!(evaluate_compiled(&script, &args).unwrap(),
+                if mode.name == "observe" { Action::Deny } else { interaction_action });
+        }
+        if mode.name == "observe" {
+            for name in ["connect", "screenshot", "configure_connection", "read_network_detail"] {
+                assert_eq!(evaluate_compiled(&compile(&snapshot, name).unwrap(), &json!({})).unwrap(), Action::Allow);
             }
         }
     }
@@ -108,7 +128,7 @@ mod browser_net02 {
             _: &dyn Auditor,
             _: &dyn VariableView,
             _: CancellationToken,
-        ) -> Result<microcrab_protocol::Response, microcrab_transport::Error> {
+        ) -> Result<microcrab_protocol::Response, microcrab_generate_transport::Error> {
             Ok(microcrab_protocol::Response {
                 provider_metadata: None,
                 content: "done".into(),
@@ -174,13 +194,14 @@ mod browser_net02 {
         })
         .unwrap();
 
-        let agent = WasmAgent::load(&bytes, WasmLimits::default(), host.clone())
+        let agent = WasmAgent::load_selected(&bytes, WasmLimits::default(), host.clone(), "browser-use", "observe")
             .unwrap_or_else(|error| panic!("Browser Component did not link: {error:?}"));
 
         let permission = Arc::new(AllowTools::new([
             "connect",
             "status",
             "list_pages",
+            "screenshot",
             "configure_connection",
             "job",
         ]));
@@ -193,6 +214,8 @@ mod browser_net02 {
                 .collect(),
             permission.clone(),
         )
+        .unwrap()
+        .with_agent_binding(agent.lifecycle())
         .unwrap();
         let model = Arc::new(Model::default());
         let session = Session::builder_arc(model.clone(), runtime)
@@ -367,6 +390,126 @@ mod browser_net02 {
             json!({"action": "release", "id": &first_job}),
         )
         .await;
+
+        let second = invoke(
+            &session,
+            &model,
+            "second-connect",
+            "connect",
+            json!({"endpoint": format!("http://127.0.0.1:{port}")}),
+        )
+        .await;
+        assert_eq!(second["status"], "running", "{second}");
+        let second_init = second["initial"]["chunks"][0]["content"].as_str().unwrap();
+        let second_ready: Ready<'_> = serde_json::from_str(second_init).unwrap();
+        assert_ne!(second_ready.connect_id, first_conn);
+
+        tokio::time::timeout(TEST_TIMEOUT, session.close())
+            .await
+            .expect("Session close did not settle")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "set MICROCRAB_BROWSER_WASM to the composed Browser Component"]
+    async fn browser_screenshot_wire_limit_preserves_guest_error_and_allows_reconnect() {
+        let path = std::env::var_os("MICROCRAB_BROWSER_WASM").expect("set MICROCRAB_BROWSER_WASM");
+        let bytes =
+            std::fs::read(&path).unwrap_or_else(|error| panic!("cannot read {path:?}: {error}"));
+
+        let server = MockCdpServer::start().await;
+        let port = server.port;
+
+        let temp = tempfile::tempdir().unwrap();
+        let host = Arc::new(NativeHost::new(temp.path(), ResourceLimits::default()).unwrap());
+        host.set_net_policy(NetPolicy {
+            disabled: false,
+            allow_listen: false,
+            allow_udp: false,
+            allow_outbound: vec![NetRule::parse(&format!("127.0.0.1:{port}")).unwrap()],
+            allow_bind: Vec::new(),
+        })
+        .unwrap();
+
+        let agent = WasmAgent::load_selected(&bytes, WasmLimits::default(), host.clone(), "browser-use", "observe")
+            .unwrap_or_else(|error| panic!("Browser Component did not link: {error:?}"));
+
+        let permission = Arc::new(AllowTools::new([
+            "connect",
+            "status",
+            "list_pages",
+            "screenshot",
+            "job",
+        ]));
+        let runtime = Runtime::new(
+            agent
+                .tools()
+                .into_iter()
+                .map(ToolRegistration::Wasm)
+                .chain([ToolRegistration::Builtin(BuiltinTool::Job)])
+                .collect(),
+            permission.clone(),
+        )
+        .unwrap()
+        .with_agent_binding(agent.lifecycle())
+        .unwrap();
+        let model = Arc::new(Model::default());
+        let session = Session::builder_arc(model.clone(), runtime)
+            .session_id("browser-wire-limit-session")
+            .host(host.clone())
+            .agent(agent.agents()[0].clone())
+            .permissions(PermissionConfig {
+                overrides: SessionPermission::initial_overrides(permission.as_ref()),
+                ..Default::default()
+            })
+            .build()
+            .unwrap();
+        session.select_mode("observe").await.unwrap();
+
+        let first = invoke(
+            &session,
+            &model,
+            "first-connect",
+            "connect",
+            json!({"endpoint": format!("http://127.0.0.1:{port}")}),
+        )
+        .await;
+        let initial = first["initial"]["chunks"][0]["content"].as_str().unwrap();
+        let ready: Ready<'_> = serde_json::from_str(initial).unwrap();
+        let first_conn = ready.connect_id.to_owned();
+
+        let pages = invoke(
+            &session,
+            &model,
+            "list-pages",
+            "list_pages",
+            json!({"connect_id": &first_conn}),
+        )
+        .await;
+        let page_ref = pages["pages"][0]["ref"].as_str().unwrap().to_owned();
+
+        let oversized = invoke(
+            &session,
+            &model,
+            "oversized-shot",
+            "screenshot",
+            json!({"connect_id": &first_conn, "page_ref": &page_ref}),
+        )
+        .await;
+        assert_eq!(
+            oversized["failure"]["code"], "screenshot_wire_limit",
+            "expected screenshot_wire_limit rather than host diagnostic: {oversized}"
+        );
+
+        let status = invoke(
+            &session,
+            &model,
+            "status-after-wire-limit",
+            "status",
+            json!({"connect_id": &first_conn}),
+        )
+        .await;
+        assert_eq!(status["failure"]["code"], "stale_connection", "{status}");
 
         let second = invoke(
             &session,
@@ -593,6 +736,11 @@ mod net_test_server {
                         }
                     }),
                     "Target.attachToTarget" => json!({"id": id, "result": {"sessionId": "fixture-session"}}),
+                    "Page.captureScreenshot" => json!({
+                        "id": id,
+                        "sessionId": val["sessionId"],
+                        "result": {"data": "A".repeat(300 * 1024)}
+                    }),
                     _ => json!({"id": id, "sessionId": val["sessionId"], "result": {}}),
                 };
                 if write_server_frame(&mut stream, 0x1, reply.to_string().as_bytes())

@@ -7,7 +7,7 @@ use microcrab_host_native::{NativeHost, ResourceLimits};
 use microcrab_protocol::{Response, Usage};
 use microcrab_session::runtime::{Runtime, tool::ToolContext};
 use microcrab_session::{Client, Error, Limits, Session, SessionState};
-use microcrab_transport::Content;
+use microcrab_generate_transport::Content;
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -23,7 +23,7 @@ impl Client for Answer {
         _: &dyn Auditor,
         _: &dyn VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         Ok(Response {
             provider_metadata: None,
             content: "native child answer".into(),
@@ -45,6 +45,7 @@ fn child_config(
         aggregate: UsageLedger::open(None).unwrap(),
         client,
         host,
+        agent_binding: None,
         wasm: vec![],
         external: vec![],
         catalog: vec![AgentInfo {
@@ -60,6 +61,8 @@ fn child_config(
             variables: Variable::default(),
             prompt_overrides: None,
             lifecycle_events: vec![],
+            round_hooks: vec![],
+        collaboration_events: vec![],
         }],
         permissions: parent.permission_controller(),
         limits: Limits::default(),
@@ -167,10 +170,10 @@ impl Client for Wait {
         _: &dyn Auditor,
         _: &dyn VariableView,
         cancellation: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         self.0.notify_one();
         cancellation.cancelled().await;
-        Err(microcrab_transport::Error::Cancelled)
+        Err(microcrab_generate_transport::Error::Cancelled)
     }
 }
 
@@ -265,6 +268,8 @@ fn select_child_uses_declared_roles_without_magic_caller_or_target_names() {
         variables: Variable::default(),
         prompt_overrides: None,
         lifecycle_events: vec![],
+        round_hooks: vec![],
+        collaboration_events: vec![],
     }];
     for caller in [None, Some("plan"), Some("general"), Some("opaque-caller")] {
         assert_eq!(
@@ -669,7 +674,7 @@ impl Client for ChildAsking {
         _: &dyn Auditor,
         _: &dyn VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         let first = self.0.fetch_add(1, Ordering::SeqCst) == 0;
         Ok(Response {
             provider_metadata: None,
@@ -1137,7 +1142,7 @@ impl Client for ParentClientMustNotBeUsed {
         _: &dyn Auditor,
         _: &dyn VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         panic!("child used parent-configured provider client");
     }
 }
@@ -1207,8 +1212,8 @@ impl Client for FailedChildRecordedClient {
         _: &dyn Auditor,
         _: &dyn VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
-        use microcrab_transport::{ModelObservation, ModelRecording, ObservationState};
+    ) -> Result<Response, microcrab_generate_transport::Error> {
+        use microcrab_generate_transport::{ModelObservation, ModelRecording, ObservationState};
         assert!(
             content.subagent.is_none(),
             "actual child is not an internal helper"
@@ -1234,7 +1239,7 @@ impl Client for FailedChildRecordedClient {
                 .await
                 .unwrap();
         }
-        Err(microcrab_transport::Error::Transport)
+        Err(microcrab_generate_transport::Error::Transport)
     }
 }
 #[cfg(feature = "storage-file")]
@@ -1359,7 +1364,7 @@ impl Client for DelegateCommand {
         _: &dyn Auditor,
         _: &dyn VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         let call = self.0.lock().unwrap().take();
         Ok(Response {
             provider_metadata: None,
@@ -1395,6 +1400,8 @@ fn test_agent() -> AgentInfo {
         variables: Variable::default(),
         prompt_overrides: None,
         lifecycle_events: vec![],
+        round_hooks: vec![],
+        collaboration_events: vec![],
     }
 }
 fn test_parent_runtime(external: Vec<Arc<dyn microcrab_session::runtime::tool::Tool>>) -> Runtime {

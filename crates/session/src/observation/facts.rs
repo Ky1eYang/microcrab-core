@@ -115,7 +115,7 @@ impl<'a> FailureFacts<'a> {
         Self {
             class,
             provider_status: match error {
-                Error::ProviderStatus { status } => Some(*status),
+                Error::ProviderStatus { status, .. } => Some(*status),
                 _ => None,
             },
             idle_timeout: match error {

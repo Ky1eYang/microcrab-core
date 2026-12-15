@@ -1,11 +1,18 @@
 //! Object-safe intervention and nonblocking observation, independent of Session.
 #![forbid(unsafe_code)]
 mod diff;
+mod lifecycle;
 mod producer;
 mod records;
 #[cfg(test)]
 mod tests;
 
+pub use lifecycle::{
+    CollectorMetrics, EndpointStatus, KindSummary, LifecycleCollector, LifecycleEventPhase,
+    LifecycleReceiver, LifecycleSpan, LifecycleSpanKind, LifecycleSpanOutcome, ObservingAuditor,
+    ReconstructedSpan, SpanCause, SpanCauseKind, TimelineSummary, next_span_id,
+    process_monotonic_ns, wall_unix_ms,
+};
 pub use microcrab_protocol::{HookPayload, Moment, VariablesChange};
 pub use producer::ChannelAuditor;
 pub use records::{AuditBody, AuditOutcome, AuditRecord, ToolPresentation};
@@ -110,6 +117,12 @@ pub trait Auditor: Send + Sync {
     fn settle_terminal(&self) -> BoxFuture<'_, Result<(), AuditorError>> {
         self.flush()
     }
+    /// Returns true when the auditor observes payload-free lifecycle spans.
+    fn observes_lifecycle(&self) -> bool {
+        false
+    }
+    /// Publishes a non-blocking, payload-free lifecycle boundary span.
+    fn publish_lifecycle(&self, _span: LifecycleSpan) {}
 }
 
 impl<A: Auditor + ?Sized> Auditor for std::sync::Arc<A> {
@@ -131,6 +144,12 @@ impl<A: Auditor + ?Sized> Auditor for std::sync::Arc<A> {
     }
     fn settle_terminal(&self) -> BoxFuture<'_, Result<(), AuditorError>> {
         self.as_ref().settle_terminal()
+    }
+    fn observes_lifecycle(&self) -> bool {
+        self.as_ref().observes_lifecycle()
+    }
+    fn publish_lifecycle(&self, span: LifecycleSpan) {
+        self.as_ref().publish_lifecycle(span);
     }
 }
 

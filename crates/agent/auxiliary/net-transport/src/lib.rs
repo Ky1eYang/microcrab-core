@@ -1,18 +1,14 @@
 //! Rust HTTP/TLS/WebSocket auxiliary component for MicroCrab Agents.
 //! Targets `wasm32-unknown-unknown` with ZERO WASI imports.
 
-wit_bindgen::generate!({
-    path: "wit",
-    world: "net-transport",
-    generate_all,
-});
+include!(concat!(env!("OUT_DIR"), "/aux-bindings.rs"));
 
 mod entropy;
 mod http_client;
 mod tls_stream;
 mod ws_client;
 
-use exports::microcrab::net_transport::transport::{
+use exports::microcrab::auxiliary::net_transport::{
     BudgetSnapshot, Guest, HttpResponse, StreamHandles, TransportError, WsPullResult,
 };
 

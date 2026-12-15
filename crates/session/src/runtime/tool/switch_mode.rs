@@ -23,6 +23,9 @@ pub(crate) trait SessionControl: Send + Sync {
     ) -> Result<Value, Error> {
         Err(Error::denied("self-compaction requires an owning Session"))
     }
+    fn request_session_rename(&self, _invocation: &ToolContext) -> Result<Value, Error> {
+        Err(Error::denied("session rename requires an owning Session"))
+    }
 }
 
 pub struct SwitchMode;

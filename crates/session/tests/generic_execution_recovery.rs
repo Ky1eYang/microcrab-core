@@ -30,7 +30,7 @@ impl Client for Once {
         _: &dyn Auditor,
         _: &dyn VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         let first = self.0.fetch_add(1, Ordering::SeqCst) == 0;
         Ok(Response {
             provider_metadata: None,

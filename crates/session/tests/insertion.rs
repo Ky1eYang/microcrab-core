@@ -50,7 +50,7 @@ impl Client for Gate {
         _: &dyn Auditor,
         _: &dyn microcrab_auditor::VariableView,
         cancellation: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         let index = {
             let mut seen = self.seen.lock().unwrap();
             seen.push(content.clone());
@@ -58,11 +58,11 @@ impl Client for Gate {
         };
         self.entered.add_permits(1);
         tokio::select! { biased;
-            _ = cancellation.cancelled() => return Err(microcrab_transport::Error::Cancelled),
+            _ = cancellation.cancelled() => return Err(microcrab_generate_transport::Error::Cancelled),
             permit = self.release.acquire() => permit.unwrap().forget(),
         }
         if self.fail_first && index == 1 {
-            return Err(microcrab_transport::Error::Transport);
+            return Err(microcrab_generate_transport::Error::Transport);
         }
         Ok(Response {
             provider_metadata: None,
@@ -173,7 +173,7 @@ async fn steer_batches_once_at_cap_then_queue_uses_a_new_turn() {
         for (state, user, expected) in [(2, 3, "steer-a"), (4, 5, "steer-b")] {
             assert!(matches!(&suffix[state], ContentItem::State(_)));
             assert!(matches!(&suffix[user], ContentItem::User {
-                source: None, envelope: Some(microcrab_transport::CarrierEnvelopeVersion::V1), parts
+                source: None, envelope: Some(microcrab_generate_transport::CarrierEnvelopeVersion::V1), parts
             } if parts == &vec![InputPart::Text { text: expected.into() }]));
         }
     }
@@ -342,6 +342,21 @@ async fn continuation_preserves_total_ordinal_and_unattended_count() {
     )
     .await
     .unwrap();
+    // Changing a registration is not permission to discard the pending round,
+    // even when its new implementation advertises an identical definition.
+    assert!(session.has_continuation());
+    assert!(!session.retry_ready());
+    let original = session.context_snapshot().unwrap();
+    session.replace_external_tools(vec![Arc::new(Echo)]).await.unwrap();
+    let rejected = tokio::time::timeout(
+        std::time::Duration::from_secs(3), session.submit("cannot replace round eight"),
+    ).await.expect("admission must reject before entering the gated model");
+    let error = rejected.unwrap_err();
+    assert!(error.to_string().contains("resume or recover"), "{error}");
+    assert!(session.has_continuation());
+    assert!(client.seen.lock().unwrap().is_empty());
+    assert_eq!(serde_json::to_value(session.context_snapshot().unwrap()).unwrap(),
+        serde_json::to_value(original).unwrap());
     let running = session.clone();
     let resumed = tokio::spawn(async move { running.resume().await });
     client.entered().await;
@@ -522,7 +537,10 @@ async fn explicit_send_activates_paused_idle_fifo_only_after_successful_admissio
     session.queue("older queued").unwrap();
     session.steer("older steer").unwrap();
     let before = serde_json::to_value(session.inbox_snapshot()).unwrap();
-    assert!(session.queue_and_activate("x".repeat(1024 * 1024)).is_err());
+    let mut invalid = microcrab_session::SessionInput::text("invalid change");
+    invalid.variables.set.insert("references".into(), serde_json::json!(true));
+    let error = session.queue_and_activate(invalid).unwrap_err();
+    assert!(error.to_string().contains("reserved variable name"), "{error}");
     assert_eq!(
         serde_json::to_value(session.inbox_snapshot()).unwrap(),
         before

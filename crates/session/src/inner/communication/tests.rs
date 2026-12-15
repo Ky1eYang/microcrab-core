@@ -11,8 +11,8 @@ impl crate::Client for NoCalls {
         _: &dyn microcrab_auditor::Auditor,
         _: &dyn microcrab_auditor::VariableView,
         _: CancellationToken,
-    ) -> Result<microcrab_protocol::Response, microcrab_transport::Error> {
-        Err(microcrab_transport::Error::protocol(
+    ) -> Result<microcrab_protocol::Response, microcrab_generate_transport::Error> {
+        Err(microcrab_generate_transport::Error::protocol(
             "unexpected model call in identity authority test",
         ))
     }

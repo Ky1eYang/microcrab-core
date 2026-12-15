@@ -40,7 +40,7 @@ impl Client for Notices {
         _: &dyn Auditor,
         _: &dyn microcrab_auditor::VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         let first = {
             let mut seen = self.seen.lock().unwrap();
             seen.push(content.clone());
@@ -218,7 +218,7 @@ async fn idle_wake_is_a_typed_framework_turn_and_retired_notices_only_forward() 
         assert!(seen[1].items.iter().any(|item| matches!(
             item,
             ContentItem::User {
-                source: Some(microcrab_transport::UserSource::Framework),
+                source: Some(microcrab_generate_transport::UserSource::Framework),
                 ..
             }
         )));
@@ -286,7 +286,7 @@ impl Client for BackgroundModel {
         _: &dyn Auditor,
         _: &dyn microcrab_auditor::VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         let mut seen = self.0.lock().unwrap();
         seen.push(content.clone());
         Ok(Response {
@@ -348,7 +348,7 @@ async fn delivered_buffer_terminal_wakes_after_idle_metadata_downgrade() {
             .any(|item| matches!(
                 item,
                 ContentItem::User {
-                    source: Some(microcrab_transport::UserSource::Framework),
+                    source: Some(microcrab_generate_transport::UserSource::Framework),
                     ..
                 }
             ))
@@ -404,7 +404,7 @@ async fn queue_sourced_submission_preserves_external_source_without_opening_dial
             _: &dyn Auditor,
             _: &dyn microcrab_auditor::VariableView,
             _: CancellationToken,
-        ) -> Result<Response, microcrab_transport::Error> {
+        ) -> Result<Response, microcrab_generate_transport::Error> {
             self.0.lock().unwrap().push(content.clone());
             Ok(Response {
                 provider_metadata: None,
@@ -426,7 +426,7 @@ async fn queue_sourced_submission_preserves_external_source_without_opening_dial
         .queue_sourced_submission(
             "reply from core-comux".into(),
             "op-tw-1".into(),
-            microcrab_transport::UserSource::External {
+            microcrab_generate_transport::UserSource::External {
                 identity: "teamwork_core-comux".into(),
             },
             true,
@@ -445,12 +445,89 @@ async fn queue_sourced_submission_preserves_external_source_without_opening_dial
         assert!(first.items.iter().any(|item| matches!(
             item,
             ContentItem::User {
-                source: Some(microcrab_transport::UserSource::External { identity }),
+                source: Some(microcrab_generate_transport::UserSource::External { identity }),
                 ..
             } if identity == "teamwork_core-comux"
         )));
     }
     let state_view = session.state_handle().view().unwrap();
     assert!(state_view.get("active_external_dialogues").is_none());
+    session.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wake_pre_cancelled_stream_preserves_unclaimed_and_early_execute_error_clears_claim() {
+    use crate::admission::inbox::{AgentWakeEntry, TurnEntry};
+    use crate::inner::execution::OperationReservation;
+
+    let runtime = Runtime::new(vec![], Arc::new(DenyAll)).unwrap();
+    let session = Session::builder_arc(
+        Arc::new(Notices {
+            state: Mutex::new(None),
+            seen: Mutex::new(Vec::new()),
+        }),
+        runtime,
+    )
+    .build()
+    .unwrap();
+
+    // Case 1 (Blocking #1): pre-cancelled stream_with_cancellation leaves unclaimed AgentWake intact
+    // and does not overwrite inbox.paused.
+    {
+        let mut inbox = session.inner.inbox.state.lock().unwrap();
+        inbox
+            .enqueue_agent_wake(AgentWakeEntry {
+                id: 0,
+                operation_id: "agent-wake:0:1".into(),
+                agent_id: "agent".into(),
+                source_agent_id: "agent-id".into(),
+                binding_identity: "comp".into(),
+                origin_epoch_id: 0,
+                origin_turn_id: 1,
+                prompt: "continue".into(),
+                claimed: false,
+                span_anchor: None,
+            })
+            .unwrap();
+        inbox.paused = true;
+    }
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    let res = session
+        .stream_with_cancellation("cancelled input", cancelled)
+        .await;
+    match res {
+        Ok(mut stream) => {
+            assert!(matches!(stream.recv().await, Some(Err(crate::Error::Cancelled))));
+        }
+        Err(err) => assert!(matches!(err, crate::Error::Cancelled), "{err:?}"),
+    }
+    {
+        let inbox = session.inner.inbox.state.lock().unwrap();
+        assert!(inbox.ready(), "pre-cancelled stream must not drop unclaimed wake");
+        assert!(inbox.paused, "pre-cancelled stream must not alter inbox pause state");
+    }
+
+    // Case 2 (Blocking #3): claiming AgentWake and failing ensure_model_open() inside execute_queued
+    // cleanly clears the claimed wake so inbox.ready() does not remain stranded.
+    let entry = {
+        let mut inbox = session.inner.inbox.state.lock().unwrap();
+        inbox.paused = false;
+        let next = inbox.next_turn();
+        assert!(matches!(next, Some(TurnEntry::AgentWake(_))));
+        assert!(inbox.ready());
+        inbox.retiring = true;
+        next.unwrap()
+    };
+    let fg = session.inner.foreground.clone().lock_owned().await;
+    let op = session.inner.operation.clone().lock_owned().await;
+    let reservation = OperationReservation::from_guards(op, fg);
+    let err = session.inner.execute_queued(entry, reservation).await;
+    assert!(err.is_err());
+    {
+        let mut inbox = session.inner.inbox.state.lock().unwrap();
+        assert!(!inbox.ready(), "early pre-worker error must clear claimed AgentWake");
+        inbox.retiring = false;
+    }
     session.close().await.unwrap();
 }

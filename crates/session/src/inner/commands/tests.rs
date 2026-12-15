@@ -45,7 +45,7 @@ impl Client for PendingModel {
         _: &dyn Auditor,
         _: &dyn VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let _call = ModelCall(&self.dropped);
         self.entered.notify_one();
@@ -324,7 +324,7 @@ impl Client for CoherentInputModel {
         _: &dyn Auditor,
         _: &dyn VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         self.0.lock().unwrap().push(content.clone());
         Ok(Response {
             content: "done".into(),
@@ -496,7 +496,7 @@ async fn stale_post_hook_input_candidate_neither_faults_nor_allocates_a_turn_and
     let mut admitted = json!({});
     for item in &requests[0].items {
         if let crate::context::ContentItem::State(frame) = item {
-            microcrab_transport::apply_state_patch(&mut admitted, frame).unwrap();
+            microcrab_generate_transport::apply_state_patch(&mut admitted, frame).unwrap();
         }
     }
     assert_eq!(admitted["mode"], "build");
@@ -515,7 +515,7 @@ impl Client for SettledToolModel {
         _: &dyn Auditor,
         _: &dyn VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         let first = {
             let mut requests = self.requests.lock().unwrap();
             let first = requests.is_empty();

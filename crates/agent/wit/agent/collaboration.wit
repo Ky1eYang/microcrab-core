@@ -1,0 +1,84 @@
+package microcrab:agent@0.13.2;
+
+/// Optional committed collaboration fact notifications for opted-in Guests.
+///
+/// Only the active parent/recipient/peer Guest subscribes; auxiliary helpers stay internal.
+/// Excluded candidates:
+/// - raw `delegate-request` (before owner commit)
+/// - `transient-disconnect` (watch/stream lag is not settlement)
+/// - `transitive-peer-discovery` (edges stay explicit and owner-authorized)
+/// - inline message/turn payload bodies (pull permitted details on demand)
+@since(version = 0.13.2)
+interface collaboration {
+  @since(version = 0.13.2)
+  enum child-turn-outcome {
+    completed,
+    cancelled,
+    failed,
+  }
+
+  @since(version = 0.13.2)
+  record child-created-event {
+    operation-id: string,
+    child-session-id: string,
+    child-agent-id: option<string>,
+    target-agent: string,
+    mode: option<string>,
+    interaction: string,
+  }
+
+  @since(version = 0.13.2)
+  record child-turn-settled-event {
+    operation-id: string,
+    child-session-id: string,
+    child-agent-id: option<string>,
+    target-agent: string,
+    execution-id: u64,
+    turn-id: option<u64>,
+    outcome: child-turn-outcome,
+  }
+
+  @since(version = 0.13.2)
+  record child-closed-event {
+    operation-id: string,
+    child-session-id: string,
+    child-agent-id: option<string>,
+    target-agent: string,
+    cleanup-ok: bool,
+  }
+
+  @since(version = 0.13.2)
+  record peer-edge-changed-event {
+    operation-id: string,
+    source-agent-id: string,
+    peer-agent-id: string,
+    connected: bool,
+    bidirectional: bool,
+  }
+
+  @since(version = 0.13.2)
+  record message-received-event {
+    operation-id: string,
+    sender-agent-id: option<string>,
+    relation: option<string>,
+    ordinal: u64,
+  }
+
+  @since(version = 0.13.2)
+  variant collaboration-event {
+    child-created(child-created-event),
+    child-turn-settled(child-turn-settled-event),
+    child-closed(child-closed-event),
+    peer-edge-changed(peer-edge-changed-event),
+    message-received(message-received-event),
+  }
+
+  @since(version = 0.13.2)
+  record failure {
+    code: string,
+    message: string,
+  }
+
+  @since(version = 0.13.2)
+  on-collaboration: async func(event: collaboration-event) -> result<_, failure>;
+}

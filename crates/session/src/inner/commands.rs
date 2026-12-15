@@ -2,6 +2,7 @@
 #[cfg(test)]
 pub(super) mod tests;
 use super::*;
+use crate::state::AgentStartup;
 
 /// One operation owns its token and its first explicit interrupt cause. A caller
 /// token cancelled without an explicit Session interrupt has no attributed cause.
@@ -98,7 +99,9 @@ impl SessionInner {
                 }
             }
         } else {
-            self.initialize(&token).await
+            // Reference refresh is not consent to start a deferred Guest.
+            self.load_references(&token).await?;
+            self.state.refresh_reference_projection()
         }
     }
 
@@ -139,8 +142,23 @@ impl SessionInner {
         }
         self.start_task_persistence();
         if self.started.load(Ordering::SeqCst) {
-            return if retry {
-                self.ensure_agent_ready_impl(token, true).await
+            // Cancellation can land after startup boundaries but before Intent.
+            // A restored snapshot without proof of a fresh owner is never enough.
+            if !retry && !self.agent_initialization_complete() {
+                let state = self.state();
+                let restored = self.navigation.restored.load(Ordering::SeqCst);
+                let startup = state.agent_startup();
+                if (!restored && startup == AgentStartup::PendingCreate) || startup == AgentStartup::PendingFork {
+                    return self.finish_startup(token, false, restored).await;
+                }
+            }
+            return if retry && self.navigation.restored.load(Ordering::SeqCst)
+                && !self.agent_initialization_complete()
+            {
+                self.finish_startup(token, true, true).await
+            } else if retry {
+                self.ensure_agent_ready_impl(token, true).await?;
+                self.dispatch_pending_mode_changed(token).await
             } else {
                 self.agent_initialization_status()
             };
@@ -176,47 +194,38 @@ impl SessionInner {
         }
         self.started.store(true, Ordering::SeqCst);
         transition.armed = false;
-        #[cfg(feature = "wasm")]
-        let fresh_initialization_required =
-            self.state.wasm_instances().fresh_initialization_required();
-        #[cfg(not(feature = "wasm"))]
-        let fresh_initialization_required = false;
-        if restored && !fresh_initialization_required {
+        self.finish_startup(token, retry, restored).await
+    }
+
+    async fn finish_startup(
+        &self,
+        token: &CancellationToken,
+        retry: bool,
+        restored: bool,
+    ) -> Result<(), Error> {
+        // Fork destinations reuse a frozen prefix, but are new invocation owners.
+        // Once an intent exists the ordinary uncertain-outcome fence always applies.
+        let startup = self.state().agent_startup();
+        if restored && startup != AgentStartup::PendingFork {
             let status = self.saved_initialization_status();
             if status.is_ok() {
                 #[cfg(feature = "wasm")]
                 self.state.wasm_instances().permit_initialized_session();
-                self.dispatch_lifecycle_event(
-                    crate::inner::lifecycle::LifecycleEvent::OnSessionRestored(
-                        crate::inner::lifecycle::SessionRestoredEvent {
-                            epoch_id: self.state().epoch_id,
-                        },
-                    ),
-                    token,
-                    None,
-                )
-                .await?;
-                return Ok(());
+                return self.prepare_restored_session(token).await;
             }
             if !retry {
                 return status;
             }
         }
         self.ensure_agent_ready_impl(token, retry).await?;
-        self.dispatch_pending_mode_changed(token).await?;
-        if restored {
-            self.dispatch_lifecycle_event(
-                crate::inner::lifecycle::LifecycleEvent::OnSessionRestored(
-                    crate::inner::lifecycle::SessionRestoredEvent {
-                        epoch_id: self.state().epoch_id,
-                    },
-                ),
-                token,
-                None,
-            )
-            .await?;
+        if restored && !startup.pending_fork() {
+            self.prepare_restored_session(token).await?;
+        } else {
+            self.dispatch_pending_mode_changed(token).await?;
         }
-        if !restored && self.kind != crate::SessionKind::OneShot {
+        if !restored && self.kind != crate::SessionKind::OneShot
+            && self.navigation.epoch.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+        {
             let context = self
                 .context
                 .lock()
@@ -226,37 +235,65 @@ impl SessionInner {
         }
         Ok(())
     }
+    pub(super) async fn prepare_restored_session(&self, token: &CancellationToken) -> Result<(), Error> {
+        // The retained instance may run the hook, but a failed or abandoned
+        // preparation cannot leave this Session usable for another command.
+        let mut transition = FaultOnDrop { faulted: &self.faulted, armed: true };
+        self.dispatch_pending_mode_changed(token).await?;
+        self.dispatch_lifecycle_event(
+            crate::inner::lifecycle::LifecycleEvent::OnSessionRestored(
+                crate::inner::lifecycle::SessionRestoredEvent { epoch_id: self.state().epoch_id },
+            ), token, None,
+        ).await?;
+        transition.armed = false;
+        Ok(())
+    }
+
     fn saved_initialization_status(&self) -> Result<(), Error> {
         use crate::runtime::journal::AgentInitStatus;
+        use crate::state::AgentStartup;
         let snapshot = self.state();
-        for record in snapshot.agent_init {
-            match record.status {
-                AgentInitStatus::Intent => {
-                    return Err(Error::ToolFailure(
-                        crate::runtime::execution::ToolFailure::failed(
-                            "init_outcome_unknown",
-                            "Initialization was interrupted; inspect effects and explicitly retry initialization.",
-                        ),
-                    ));
-                }
-                AgentInitStatus::Failed { failure } => return Err(Error::ToolFailure(failure)),
-                AgentInitStatus::Ready => {}
-            }
-        }
-        if snapshot.agent_initialization_pending {
-            return Err(Error::ToolFailure(
+        match snapshot.agent_startup() {
+            AgentStartup::Published => Ok(()),
+            AgentStartup::PendingCreate | AgentStartup::PendingFork => Err(Error::ToolFailure(
                 crate::runtime::execution::ToolFailure::failed(
                     "init_outcome_unknown",
                     "Initial Session setup did not finish; inspect effects and explicitly retry initialization.",
                 ),
-            ));
+            )),
+            AgentStartup::Interrupted { .. } => {
+                for record in snapshot.agent_init {
+                    match record.status {
+                        AgentInitStatus::Intent => {
+                            return Err(Error::ToolFailure(
+                                crate::runtime::execution::ToolFailure::failed(
+                                    "init_outcome_unknown",
+                                    "Initialization was interrupted; inspect effects and explicitly retry initialization.",
+                                ),
+                            ));
+                        }
+                        AgentInitStatus::Failed { failure } => {
+                            return Err(Error::ToolFailure(failure));
+                        }
+                        AgentInitStatus::Ready => {}
+                    }
+                }
+                Err(Error::ToolFailure(
+                    crate::runtime::execution::ToolFailure::failed(
+                        "init_outcome_unknown",
+                        "Initial Session setup did not finish; inspect effects and explicitly retry initialization.",
+                    ),
+                ))
+            }
         }
-        Ok(())
     }
     pub(crate) fn agent_initialization_complete(&self) -> bool {
+        if self.is_faulted() {
+            return false;
+        }
         #[cfg(feature = "wasm")]
         {
-            self.runtime.wasm_lifecycles().is_empty()
+            self.runtime.agent_binding().is_none()
                 || self.state.wasm_instances().initialization_complete()
         }
         #[cfg(not(feature = "wasm"))]
@@ -282,9 +319,10 @@ impl SessionInner {
     ) -> Result<(), Error> {
         #[cfg(feature = "wasm")]
         {
-            use crate::policy::{InvocationSubject, PermissionRequest};
+            use crate::policy::InvocationSubject;
             use crate::runtime::execution::{ExecutionSnapshot, FinalOutput, ToolFailure};
             use crate::runtime::journal::{AgentInitRecord, AgentInitStatus};
+            let mut creation_mode = None;
             if self.state.wasm_instances().initialization_complete() {
                 return Ok(());
             }
@@ -293,7 +331,15 @@ impl SessionInner {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
                 .clone();
-            for lifecycle in self.runtime.wasm_lifecycles() {
+            let (original, candidate, candidate_endpoint) = self.state.lifecycle_candidate(
+                self.closed.clone(), self.faulted.clone(),
+            );
+            // A recovered Intent can predate the pending flag on the live snapshot.
+            candidate.update(|state| state.agent_initialization_pending = true);
+            'initialize: {
+                let Some(lifecycle) = self.runtime.agent_binding() else {
+                    break 'initialize;
+                };
                 if token.is_cancelled() {
                     return Err(Error::Cancelled);
                 }
@@ -318,14 +364,10 @@ impl SessionInner {
                         lifecycle.reset(&self.state);
                     }
                 }
-                if previous
-                    .as_ref()
-                    .is_some_and(|record| matches!(record.status, AgentInitStatus::Ready))
+                if previous.as_ref().is_some_and(|record| matches!(record.status, AgentInitStatus::Ready))
+                    || lifecycle.ready(&self.state, token).await?
                 {
-                    continue;
-                }
-                if lifecycle.ready(&self.state, token).await? {
-                    continue;
+                    break 'initialize;
                 }
                 if previous.is_none() {
                     crate::budget::check(
@@ -354,7 +396,7 @@ impl SessionInner {
                 );
                 let cancellation = token.child_token();
                 let mut invocation = crate::runtime::tool::ToolContext::new(
-                    self.state.clone(),
+                    candidate.clone(),
                     self.state.processes(),
                     cancellation.clone(),
                     call_id.clone(),
@@ -367,23 +409,6 @@ impl SessionInner {
                 invocation.begin_initialization_cache()?;
                 invocation.turn_id = None;
                 invocation.round_id = None;
-                invocation.tool_description = Some(
-                    "Initialize the registered WASM agent component within its declared host import scope."
-                        .into(),
-                );
-                let request = PermissionRequest {
-                    subject: subject.clone(),
-                    session_id: invocation.session_id.clone(),
-                    call_id: call_id.clone(),
-                    agent: snapshot.config.agent.clone(),
-                    mode: snapshot.config.mode.clone(),
-                    tool: String::new(),
-                    arguments: serde_json::json!({"component":lifecycle.component(),"imports":lifecycle.import_scope(),"trust":"Approval trusts this component to use its linked Host imports during this initialization attempt."}),
-                    revision: snapshot.revision,
-                    confirmation: None,
-                };
-                let issuer =
-                    context.initialization_review_issuer(self.state().limits.max_output_tokens)?;
                 let mut row = ExecutionSnapshot::new(
                     invocation.session_id.clone(),
                     call_id,
@@ -397,7 +422,7 @@ impl SessionInner {
                 // model ToolCall. It shares the existing admission/output owner.
                 let execution_id = executions.admit_detached(row, cancellation)?;
                 invocation.execution_id = Some(execution_id);
-                let record = AgentInitRecord {
+                let mut record = AgentInitRecord {
                     version: 1,
                     component: lifecycle.component().into(),
                     generation,
@@ -407,88 +432,55 @@ impl SessionInner {
                     excluded_tools: Vec::new(),
                 };
                 self.state.update(|state| {
+                    // A recovered Intent may predate the pending marker. Every
+                    // new attempt must pass through the same durable publication.
+                    state.agent_initialization_pending = true;
                     state
                         .agent_init
                         .retain(|old| old.component != record.component);
-                    state.agent_init.push(record);
+                    state.agent_init.push(record.clone());
                 });
                 // Acknowledged durable intent precedes every guest/Host effect.
-                self.persist_init_evidence(false).await?;
+                self.persist_init_evidence(None).await?;
                 let cache_context = invocation.clone();
-                let (result, mut excluded_tools) = match policy
-                    .admit(
-                        &request,
-                        &invocation,
-                        &issuer,
-                        Some(lifecycle.admission_identity().into()),
-                    )
-                    .await
-                {
-                    Ok(proof) => {
-                        invocation.admission = Some(proof);
-                        use crate::runtime::tool::switch_mode::SessionControl as _;
-                        match lifecycle.initialize(invocation).await {
-                            Ok(excluded) => match self.apply_pending_mode() {
-                                Ok(()) => (Ok(()), excluded),
-                                Err(error) => (Err(error), Vec::new()),
-                            },
-                            Err(error) => {
-                                self.discard_pending_mode();
-                                (Err(error), Vec::new())
+                let result = match self.runtime.admit_initialization(lifecycle, &mut invocation) {
+                    Ok(()) => {
+                        let guard = super::CreationModeGuard(&self.mode_config.pending_mode);
+                        lifecycle.initialize(invocation).await.and_then(|()| {
+                            creation_mode = crate::utils::lock::lock_unpoisoned(guard.0).take();
+                            if let Some(pending) = &creation_mode {
+                                self.validate_creation_mode(pending)?;
+                                candidate.update(|state| state.selected_mode = Some(pending.target.clone()));
                             }
-                        }
+                            Ok(())
+                        })
                     }
-                    Err(error) => (Err(error.into_runtime_error()), Vec::new()),
+                    Err(error) => Err(error.into_runtime_error()),
                 };
-                excluded_tools.sort();
-                excluded_tools.dedup();
-                let result = if result.is_ok()
-                    && (!excluded_tools.is_empty()
-                        || self
-                            .runtime
-                            .has_excluded_wasm_tools(lifecycle.admission_identity()))
+                // Forks inherit an admitted prefix. Any changed projection already
+                // has a pending environment Epoch, validated at materialization.
+                let result = if result.is_ok() && !self.state().agent_startup().pending_fork()
+                    && self.has_lifecycle_subscriber(microcrab_agent_types::LifecycleEventKind::BeforeEnterEpoch)
                 {
-                    let excluded_set: std::collections::BTreeSet<String> =
-                        excluded_tools.iter().cloned().collect();
-                    let mode = self.state.snapshot().selected_mode;
-                    match self.runtime.apply_init_excluded_tools(
-                        lifecycle.admission_identity(),
-                        &excluded_set,
-                        self.agent.as_ref(),
-                        mode.as_deref(),
-                    ) {
-                        Ok(registry) => {
-                            let updated = {
-                                let mut context = self
-                                    .context
-                                    .lock()
-                                    .unwrap_or_else(|error| error.into_inner());
-                                context
-                                    .replace_tools_for_init(registry.definitions())
-                                    .map(|()| context.frozen_tools().to_vec())
-                            };
-                            match updated {
-                                Ok(tools) => {
-                                    self.state.set_model_permission_names(&tools);
-                                    self.state.set_short_model_refs(
-                                        crate::runtime::tool::short_model_refs(&tools),
-                                    );
-                                    self.state.install_switch_mode_availability(
-                                        switch_mode_available(self.kind, &tools),
-                                    );
-                                    Ok(())
-                                }
-                                Err(error) => Err(error),
-                            }
-                        }
-                        Err(error) => Err(error),
-                    }
+                    use crate::inner::lifecycle::{EnterEpochEvent, LifecycleEvent};
+                    self.dispatch_lifecycle_on(
+                        &candidate,
+                        LifecycleEvent::BeforeEnterEpoch(EnterEpochEvent {
+                            epoch_id: context.epoch(),
+                            reason: microcrab_agent_types::EpochReason::Initial,
+                        }),
+                        token,
+                        None,
+                    ).await.map(|_| ())
                 } else {
                     result
                 };
-                if result.is_err() {
-                    excluded_tools.clear();
-                }
+                let result = result.and_then(|()| {
+                    if token.is_cancelled() {
+                        return Err(Error::Cancelled);
+                    }
+                    self.state.validate_preparation(&original)
+                });
                 let cache_points = cache_context.finish_initialization_cache();
                 let status = match &result {
                     Ok(()) => AgentInitStatus::Ready,
@@ -521,20 +513,26 @@ impl SessionInner {
                     }
                     Err(error) => executions.finish_error(execution_id, error).await,
                 }
-                self.state.update(|state| {
-                    if let Some(record) = state.agent_init.iter_mut().find(|record| {
-                        record.component == lifecycle.component() && record.attempt == attempt
-                    }) {
-                        record.status = status;
-                        record.cache_points = cache_points;
-                        record.excluded_tools = excluded_tools;
-                    }
+                // Intent remains authoritative until the Journal accepts the entire candidate.
+                record.status = status;
+                record.cache_points = cache_points;
+                let destination = if result.is_ok() { &candidate } else { &self.state };
+                destination.update(|state| {
+                    state.agent_init.retain(|old| old.component != record.component);
+                    state.agent_init.push(record);
                 });
-                self.persist_init_evidence(false).await?;
-                result?;
+                if let Err(error) = result {
+                    self.persist_init_evidence(None).await?;
+                    return Err(error);
+                }
             }
-            if self.state().agent_initialization_pending {
-                self.persist_init_evidence(true).await?;
+            if self.state().agent_startup() != crate::state::AgentStartup::Published {
+                let _candidate_fence = candidate_endpoint.fence().await?;
+                self.persist_init_evidence(Some(super::CreationCommit {
+                    original: &original,
+                    candidate: &candidate,
+                    mode: creation_mode.as_ref(),
+                })).await?;
             }
             self.state.wasm_instances().permit_initialized_session();
         }
@@ -543,7 +541,7 @@ impl SessionInner {
         Ok(())
     }
 
-    async fn persist_init_evidence(&self, complete: bool) -> Result<(), Error> {
+    async fn persist_init_evidence(&self, creation: Option<super::CreationCommit<'_>>) -> Result<(), Error> {
         let context = self
             .context
             .lock()
@@ -554,8 +552,8 @@ impl SessionInner {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone();
-        if complete {
-            self.persist_agent_initialization_complete(&context, continuation)
+        if let Some(creation) = creation {
+            self.persist_agent_initialization_complete(&context, continuation, creation)
                 .await?;
         } else {
             self.persist(&context, continuation).await?;
@@ -584,11 +582,22 @@ impl SessionInner {
         self.interrupt_with_reason(crate::InterruptReason::UserRequested);
     }
     pub(crate) fn interrupt_with_reason(&self, reason: crate::InterruptReason) {
-        self.inbox
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .paused = true;
+        let cleared_wake = {
+            let mut inbox = self.inbox.state.lock().unwrap_or_else(|e| e.into_inner());
+            inbox.paused = true;
+            inbox.clear_unclaimed_agent_wake()
+        };
+        if let Some(anchor) = cleared_wake.and_then(|wake| wake.span_anchor) {
+            crate::observation::lifecycle::complete_wake_delivery(
+                self.auditor.as_ref(),
+                anchor,
+                self.state.processes().session_id(),
+                self.lifecycle_subagent_id().as_deref(),
+                None,
+                microcrab_auditor::LifecycleSpanOutcome::Cancelled,
+                Some("interrupted"),
+            );
+        }
         if let Some(operation) = &*self.active.lock().unwrap_or_else(|e| e.into_inner()) {
             operation.interrupt(reason);
         }
@@ -617,6 +626,26 @@ impl SessionInner {
     /// Caller owns the operation reservation; functional generation never recurses
     /// through command admission or changes this baseline transition protocol.
     pub(super) async fn compact_locked(
+        &self,
+        summary: String,
+        variables: Value,
+    ) -> Result<(), Error> {
+        let mut epoch_guard = crate::observation::lifecycle::LifecycleSpanGuard::start(
+            self.auditor.as_ref(),
+            microcrab_auditor::LifecycleSpanKind::EpochPreparation,
+            || crate::observation::lifecycle::SpanMeta {
+                session_id: Some(self.state.processes().session_id().to_owned()),
+                subagent_id: self.lifecycle_subagent_id(),
+                epoch: Some(self.state().epoch_id),
+                hook_name: Some("compact".into()),
+                ..Default::default()
+            },
+        );
+        let result = self.compact_locked_inner(summary, variables).await;
+        epoch_guard.finish_result(&result);
+        result
+    }
+    async fn compact_locked_inner(
         &self,
         summary: String,
         variables: Value,
@@ -747,7 +776,18 @@ impl SessionInner {
                                     .seal_session(inner.state.processes().session_id());
                             }
                             inner.closed.store(true, Ordering::SeqCst);
+                            let join_guard = crate::observation::lifecycle::LifecycleSpanGuard::start(
+                                inner.auditor.as_ref(),
+                                microcrab_auditor::LifecycleSpanKind::JoinWait,
+                                || crate::observation::lifecycle::SpanMeta {
+                                    session_id: Some(inner.state.processes().session_id().to_owned()),
+                                    subagent_id: inner.lifecycle_subagent_id(),
+                                    hook_name: Some("session_close".into()),
+                                    ..Default::default()
+                                },
+                            );
                             let children = inner.close_owned_children().await;
+                            inner.drain_collaboration_events().await;
                             let tasks = inner.state.executions().close().await;
                             let processes = if inner.is_main {
                                 if retry {
@@ -765,6 +805,14 @@ impl SessionInner {
                                 || processes.is_err()
                                 || helpers.is_err()
                                 || children.is_err();
+                            join_guard.complete(
+                                if cleanup_pending {
+                                    microcrab_auditor::LifecycleSpanOutcome::Error
+                                } else {
+                                    microcrab_auditor::LifecycleSpanOutcome::Ok
+                                },
+                                cleanup_pending.then_some("cleanup_pending"),
+                            );
                             if let Some(previous) = previous {
                                 return super::SessionCloseOutcome {
                                     cleanup_pending,

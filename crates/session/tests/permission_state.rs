@@ -9,7 +9,7 @@ use microcrab_session::runtime::Runtime;
 use microcrab_session::runtime::execution::ToolOutput;
 use microcrab_session::runtime::tool::{BuiltinTool, Tool, ToolContext, ToolRegistration};
 use microcrab_session::{Auditor, Client, Session, VariableView};
-use microcrab_transport::StateFrame;
+use microcrab_generate_transport::StateFrame;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
@@ -69,7 +69,7 @@ impl Client for Model {
         _: &dyn Auditor,
         _: &dyn VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         self.0.lock().unwrap().push(content.clone());
         Ok(Response {
             provider_metadata: None,
@@ -133,6 +133,8 @@ fn setup_with_parent(
         variables: Variable::default(),
         prompt_overrides: None,
         lifecycle_events: vec![],
+        round_hooks: vec![],
+        collaboration_events: vec![],
     };
     let mut builder = Session::builder_arc(model.clone(), runtime).agent(agent);
     if let Some(parent) = parent {

@@ -57,7 +57,7 @@ impl Client for ScriptedClient {
         _: &dyn Auditor,
         _: &dyn VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         let tool_calls = self
             .turns
             .lock()
@@ -88,6 +88,8 @@ fn subagent_catalog() -> Vec<AgentInfo> {
             variables: Default::default(),
             prompt_overrides: None,
             lifecycle_events: vec![],
+            round_hooks: vec![],
+            collaboration_events: vec![],
         },
         AgentInfo {
             name: "universal".into(),
@@ -102,6 +104,8 @@ fn subagent_catalog() -> Vec<AgentInfo> {
             variables: Default::default(),
             prompt_overrides: None,
             lifecycle_events: vec![],
+            round_hooks: vec![],
+            collaboration_events: vec![],
         },
     ]
 }
@@ -164,17 +168,20 @@ impl ChildFactory for StubChildFactory {
     }
 }
 
-fn eval_rhai_wat_component(script: &str) -> Vec<u8> {
-    let catalog = json!([{
+fn eval_rhai_wat_component(script: &str, declare_child: bool) -> Vec<u8> {
+    let mut catalog = json!([{
         "name": "rhai-orch-fixture",
         "modes": [{"name": "orchestrate", "role": "main_agent"}],
         "variables": {"rules": [], "hints": []},
         "tools": [{"name": "deploy_pair", "description": "Deploy pair via Rhai", "parameters": {"type": "object"}}]
-    }])
-    .to_string();
+    }]);
+    if declare_child {
+        catalog.as_array_mut().unwrap().push(json!(subagent_catalog()[0]));
+    }
+    let catalog = catalog.to_string();
     let esc_cat: String = catalog.bytes().map(|b| format!("\\{b:02x}")).collect();
     let esc_script: String = script.bytes().map(|b| format!("\\{b:02x}")).collect();
-    crate::typed_agent_fixture::component(&format!(
+    crate::typed_agent_fixture::resolved_component(&format!(
         r#"(component
       (import "microcrab:session/session@0.6.0" (instance $session
         (type $code (enum "absent" "unavailable" "denied" "invalid-argument" "limit" "cancelled" "script-error"))
@@ -228,11 +235,20 @@ fn eval_rhai_wat_component(script: &str) -> Vec<u8> {
         (canon lift (core func $instance "invoke") (memory (core memory $memory "memory")) (realloc (core func $memory "realloc")))))"#,
         cat_len = catalog.len(),
         script_len = script.len(),
-    ))
+    ), crate::typed_agent_fixture::READY_INIT_BODY, &catalog)
 }
 
 #[tokio::test]
 async fn rhai_delegate_start_and_peer_link_subordinate_execution() {
+    exercise_rhai_delegation(false).await;
+}
+
+#[tokio::test]
+async fn rhai_delegate_rejects_application_substitution_for_a_declared_child() {
+    exercise_rhai_delegation(true).await;
+}
+
+async fn exercise_rhai_delegation(declare_child: bool) {
     let dir = tempfile::tempdir().unwrap();
     let host = Arc::new(NativeHost::new(dir.path(), ResourceLimits::default()).unwrap());
     let dyn_host: Arc<dyn microcrab_host_api::Host> = host.clone();
@@ -262,8 +278,10 @@ let linked = session::delegate(#{
 });
 #{ c1: c1, c2: c2, linked: linked }
 "#;
-    let wasm = eval_rhai_wat_component(script);
-    let wasm_agent = WasmAgent::load(&wasm, WasmLimits::default(), host.clone()).unwrap();
+    let wasm = eval_rhai_wat_component(script, declare_child);
+    let wasm_agent = WasmAgent::load_selected(
+        &wasm, WasmLimits::default(), host.clone(), "rhai-orch-fixture", "orchestrate",
+    ).unwrap();
     let fixture_info = wasm_agent.agents()[0].clone();
 
     let mut catalog = subagent_catalog();
@@ -291,12 +309,13 @@ let linked = session::delegate(#{
         Arc::new(AllowTools::new(["deploy_pair", "delegate", "job"])),
     )
     .unwrap()
+    .with_agent_binding(wasm_agent.lifecycle())
+    .unwrap()
     .with_delegate_executor(executor);
 
     let permissions: PermissionConfig = serde_json::from_value(json!({
         "agent": "rhai-orch-fixture",
         "mode": "orchestrate",
-        "initialization": "allow",
         "overrides": [
             {"tool": {"kind": "exact", "value": "deploy_pair"}, "action": "allow"},
             {"tool": {"kind": "exact", "value": "delegate"}, "action": "allow"},
@@ -341,6 +360,22 @@ let linked = session::delegate(#{
             _ => None,
         })
         .expect("deploy_pair tool result recorded");
+
+    if declare_child {
+        assert_eq!(factory.seq.load(Ordering::SeqCst), 1);
+        assert!(session.inspect_child("orch-child-1", "coding").is_err());
+        assert!(tool_out.get("c1").is_none(), "{tool_out}");
+        // The attempt is recorded before adoption, even when no endpoint is published.
+        let attempted = session.execution_snapshots().into_iter().find(|row| {
+            row.delegate_child.as_ref().is_some_and(|binding| {
+                binding.session_id == "orch-child-1" && binding.target == "coding"
+            })
+        }).expect("rejected child attempt remains auditable");
+        assert!(!attempted.status.is_pending());
+        assert!(attempted.failure.is_some(), "{:?}", attempted.status);
+        session.close().await.unwrap();
+        return;
+    }
 
     assert!(tool_out["c1"]["handle_id"].as_str().is_some());
     assert!(tool_out["c1"]["child_id"].as_str().is_some());
@@ -578,12 +613,12 @@ async fn orchestrator_component_topology_and_loopback_mcp_e2e() {
         .collect();
     assert_eq!(tool_names.len(), 10);
     for expected in [
-        "team_deploy_topology",
-        "team_link",
-        "team_dispatch",
-        "team_status",
-        "team_wait",
-        "team_close",
+        "subagent_deploy_topology",
+        "subagent_link",
+        "subagent_dispatch",
+        "subagent_status",
+        "subagent_wait",
+        "subagent_close",
         "mcp_connect",
         "mcp_list",
         "mcp_call",
@@ -619,12 +654,12 @@ async fn orchestrator_component_topology_and_loopback_mcp_e2e() {
     let runtime = Runtime::new(
         tools,
         Arc::new(AllowTools::new([
-            "team_deploy_topology",
-            "team_link",
-            "team_dispatch",
-            "team_status",
-            "team_wait",
-            "team_close",
+            "subagent_deploy_topology",
+            "subagent_link",
+            "subagent_dispatch",
+            "subagent_status",
+            "subagent_wait",
+            "subagent_close",
             "mcp_connect",
             "mcp_list",
             "mcp_call",
@@ -635,19 +670,20 @@ async fn orchestrator_component_topology_and_loopback_mcp_e2e() {
         ])),
     )
     .unwrap()
+    .with_agent_binding(orchestrator.lifecycle())
+    .unwrap()
     .with_delegate_executor(executor);
 
     let permissions: PermissionConfig = serde_json::from_value(json!({
         "agent": "orchestrator",
         "mode": "orchestrate",
-        "initialization": "allow",
         "overrides": [
-            {"tool": {"kind": "exact", "value": "team_deploy_topology"}, "action": "allow"},
-            {"tool": {"kind": "exact", "value": "team_link"}, "action": "allow"},
-            {"tool": {"kind": "exact", "value": "team_dispatch"}, "action": "allow"},
-            {"tool": {"kind": "exact", "value": "team_status"}, "action": "allow"},
-            {"tool": {"kind": "exact", "value": "team_wait"}, "action": "allow"},
-            {"tool": {"kind": "exact", "value": "team_close"}, "action": "allow"},
+            {"tool": {"kind": "exact", "value": "subagent_deploy_topology"}, "action": "allow"},
+            {"tool": {"kind": "exact", "value": "subagent_link"}, "action": "allow"},
+            {"tool": {"kind": "exact", "value": "subagent_dispatch"}, "action": "allow"},
+            {"tool": {"kind": "exact", "value": "subagent_status"}, "action": "allow"},
+            {"tool": {"kind": "exact", "value": "subagent_wait"}, "action": "allow"},
+            {"tool": {"kind": "exact", "value": "subagent_close"}, "action": "allow"},
             {"tool": {"kind": "exact", "value": "mcp_connect"}, "action": "allow"},
             {"tool": {"kind": "exact", "value": "mcp_list"}, "action": "allow"},
             {"tool": {"kind": "exact", "value": "mcp_call"}, "action": "allow"},
@@ -705,7 +741,7 @@ async fn orchestrator_component_topology_and_loopback_mcp_e2e() {
         vec![ToolCall {
             provider_metadata: None,
             id: "c-deploy".into(),
-            name: "team_deploy_topology".into(),
+            name: "subagent_deploy_topology".into(),
             arguments: json!({
                 "preset": "coder_reviewer",
                 "nodes": [
@@ -717,13 +753,13 @@ async fn orchestrator_component_topology_and_loopback_mcp_e2e() {
         vec![ToolCall {
             provider_metadata: None,
             id: "c-status".into(),
-            name: "team_status".into(),
+            name: "subagent_status".into(),
             arguments: json!({}),
         }],
         vec![ToolCall {
             provider_metadata: None,
             id: "c-dispatch".into(),
-            name: "team_dispatch".into(),
+            name: "subagent_dispatch".into(),
             arguments: json!({
                 "role": "coder",
                 "channel": "follow_up",
@@ -733,7 +769,7 @@ async fn orchestrator_component_topology_and_loopback_mcp_e2e() {
         vec![ToolCall {
             provider_metadata: None,
             id: "c-close".into(),
-            name: "team_close".into(),
+            name: "subagent_close".into(),
             arguments: json!({ "all": true }),
         }],
         vec![],

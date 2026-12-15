@@ -36,6 +36,24 @@ impl SessionBinding {
             result = self.state.change(change) => result,
         }
     }
+    pub(crate) async fn change_batch(
+        &self,
+        changes: Vec<VariablesChange>,
+        cancellation: CancellationToken,
+    ) -> Result<(), Error> {
+        tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => Err(Error::Cancelled),
+            result = self.state.change_batch(changes) => result,
+        }
+    }
+    pub(crate) fn is_reserved_or_reference(&self, key: &str) -> bool {
+        crate::admission::variables::is_reserved_key(key)
+            || crate::utils::lock::lock_unpoisoned(&self.state.inner)
+                .snapshot
+                .references
+                .owns(key)
+    }
 }
 
 #[cfg(test)]

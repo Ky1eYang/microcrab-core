@@ -352,7 +352,10 @@ impl SessionInner {
         let directory = self.communication_directory();
         let source_id = source_comm.identity.agent_id.clone();
         let target_id = target_comm.identity.agent_id.clone();
+        let mut emit_edge_change: Option<bool> = None;
         if link {
+            let already_linked = directory.has_peer_edge(&source_id, &target_id)
+                && (!bidirectional || directory.has_peer_edge(&target_id, &source_id));
             directory.link_peers(source_id.clone(), target_id.clone(), bidirectional)?;
             upsert_peer_correspondent(
                 &mut source_comm,
@@ -390,7 +393,12 @@ impl SessionInner {
                 .inner
                 .state
                 .update(|snapshot| snapshot.communication = Some(target_comm));
+            if !already_linked {
+                emit_edge_change = Some(true);
+            }
         } else {
+            let had_edge = directory.has_peer_edge(&source_id, &target_id)
+                || (bidirectional && directory.has_peer_edge(&target_id, &source_id));
             directory.unlink_peers(&source_id, &target_id, bidirectional);
             let still_linked =
                 directory.has_peer_edge(&source_id, &target_id) || directory.has_peer_edge(&target_id, &source_id);
@@ -418,6 +426,28 @@ impl SessionInner {
                     .state
                     .update(|snapshot| snapshot.communication = Some(target_comm));
             }
+            if had_edge {
+                emit_edge_change = Some(false);
+            }
+        }
+        if let Some(connected) = emit_edge_change {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static PEER_EDGE_SEQ: AtomicU64 = AtomicU64::new(1);
+            let seq = PEER_EDGE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let event = crate::runtime::collaboration::CollaborationEvent::PeerEdgeChanged(
+                crate::runtime::collaboration::PeerEdgeChangedEvent {
+                    operation_id: format!("peer-edge:{}:{seq}", if connected { "link" } else { "unlink" }),
+                    source_agent_id: source_id.to_string(),
+                    peer_agent_id: target_id.to_string(),
+                    connected,
+                    bidirectional,
+                },
+            );
+            if let Some(parent) = self.self_weak.upgrade() {
+                parent.enqueue_collaboration_event(event.clone());
+            }
+            source.inner.enqueue_collaboration_event(event.clone());
+            target.inner.enqueue_collaboration_event(event);
         }
         Ok(serde_json::json!({
             "action": if link { "link" } else { "unlink" },

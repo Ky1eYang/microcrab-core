@@ -69,6 +69,20 @@ pub trait ChildDisplayFactory: Send + Sync {
     fn for_epoch(&self, _epoch: u64) -> Option<Arc<dyn ChildDisplayFactory>> {
         None
     }
+    /// Pre-resolve optional user-specified child model selection before any child
+    /// directory, Journal, or runtime is created. Omission falls back to `for_epoch`.
+    async fn for_request(
+        &self,
+        epoch: u64,
+        model_id: Option<&str>,
+    ) -> Result<Option<Arc<dyn ChildDisplayFactory>>, Error> {
+        if model_id.is_some() {
+            return Err(Error::tool(
+                "child display factory does not support model_id selection",
+            ));
+        }
+        Ok(self.for_epoch(epoch))
+    }
     /// Observe the actual child's acknowledged close. Factory-owned exact Journal,
     /// auditor and recorder references captured during create supply provenance.
     /// A failed close must never be promoted to a successful checkpoint witness.
@@ -93,10 +107,12 @@ pub trait ChildDisplayFactory: Send + Sync {
 /// Depth remains one: child registrations deliberately exclude Delegate.
 #[derive(Clone)]
 pub struct NativeDelegateConfig {
+    pub agent_binding: Option<microcrab_session::runtime::wasm::AgentLifecycle>,
     pub children: Children,
     pub aggregate: UsageLedger,
     pub client: Arc<dyn Client>,
     pub host: Arc<dyn Host>,
+    /// Application-provided tools for children without a component binding.
     pub wasm: Vec<Arc<dyn Tool>>,
     pub external: Vec<Arc<dyn Tool>>,
     pub catalog: Vec<AgentInfo>,
@@ -120,6 +136,11 @@ pub trait ExternalToolSource: Send + Sync {
 /// child lifecycle or model effects. Implementations must be cancellation safe.
 #[async_trait]
 pub trait ChildConfiguration: Send + Sync {
+    /// Check embedding-owned namespaces before creating or restoring a Session.
+    fn validate_guest(&self, _guest: &microcrab_session::runtime::wasm::WasmAgent) -> Result<(), Error> {
+        Ok(())
+    }
+
     async fn apply(&self, child: &Session) -> Result<(), Error>;
 }
 
@@ -136,6 +157,59 @@ pub struct NativeChildFactory {
 }
 
 impl NativeChildFactory {
+    async fn child_runtime(
+        &self,
+        selected: AgentInfo,
+        mode: &str,
+        recover: Option<&microcrab_session::Recover>,
+    ) -> Result<(AgentInfo, Runtime), Error> {
+        let (agent, wasm, binding) = if let Some(binding) = &self.config.agent_binding {
+            if !self.config.wasm.is_empty() {
+                return Err(Error::config("bound children must resolve their own Guest tools"));
+            }
+            let bootstrap = recover
+                .map(microcrab_session::runtime::wasm::ResolveBootstrap::from_recover)
+                .transpose()?;
+            let binding = binding.clone();
+            let host = self.config.host.clone();
+            let name = selected.name.clone();
+            let selected_mode = mode.to_owned();
+            let guest = tokio::task::spawn_blocking(move || {
+                binding.resolve_selected(host, &name, &selected_mode, bootstrap.as_ref())
+            }).await.map_err(|_| Error::tool("child Agent resolution worker stopped unexpectedly"))??;
+            let (resolved, _) = select_child(guest.agents(), None, &selected.name, Some(mode))?;
+            if microcrab_agent_types::catalog::AgentIdentity::from(&resolved)
+                != microcrab_agent_types::catalog::AgentIdentity::from(&selected)
+            {
+                return Err(Error::denied("child Agent differs from the selected static identity"));
+            }
+            if let Some(configuration) = &self.child_configuration {
+                configuration.validate_guest(&guest)?;
+            }
+            (resolved, guest.tools(), Some(guest.lifecycle()))
+        } else {
+            (selected, self.config.wasm.clone(), None)
+        };
+        let mut registrations = wasm.into_iter().map(ToolRegistration::Wasm).collect::<Vec<_>>();
+        let external = match &self.external_source {
+            Some(source) => source.tools().await?,
+            None => self.config.external.clone(),
+        };
+        registrations.extend(external.into_iter().map(ToolRegistration::External));
+        registrations.extend([
+            ToolRegistration::Builtin(BuiltinTool::Reference),
+            ToolRegistration::Builtin(BuiltinTool::Job),
+            ToolRegistration::Builtin(BuiltinTool::Sleep),
+            ToolRegistration::Builtin(BuiltinTool::SwitchMode),
+        ]);
+        let runtime = Runtime::new(registrations, self.permission_adapter.clone())?;
+        let runtime = match binding {
+            Some(binding) => runtime.with_agent_binding(binding)?,
+            None => runtime,
+        };
+        Ok((agent, runtime))
+    }
+
     pub fn prompt_config(
         mut self,
         config: microcrab_session::context::system::PromptConfig,
@@ -227,6 +301,40 @@ impl ChildFactory for NativeChildFactory {
         }
         Ok(())
     }
+    async fn create_for_request(
+        &self,
+        caller_mode: Option<&str>,
+        target: &str,
+        requested_mode: Option<&str>,
+        context_mode: &str,
+        model_id: Option<&str>,
+        parent_processes: Arc<dyn ProcessControl>,
+        issuer_epoch: u64,
+    ) -> Result<ChildSession, Error> {
+        let mut captured = self.clone();
+        match &self.display_factory {
+            Some(factory) => {
+                if let Some(scoped) = factory.for_request(issuer_epoch, model_id).await? {
+                    captured.display_factory = Some(scoped);
+                }
+            }
+            None if model_id.is_some() => {
+                return Err(Error::tool(
+                    "delegate child factory does not support model_id selection without a display/routing factory",
+                ));
+            }
+            None => {}
+        }
+        captured
+            .create(
+                caller_mode,
+                target,
+                requested_mode,
+                context_mode,
+                parent_processes,
+            )
+            .await
+    }
     async fn create_for_epoch(
         &self,
         caller_mode: Option<&str>,
@@ -271,6 +379,7 @@ impl ChildFactory for NativeChildFactory {
     ) -> Result<ChildSession, Error> {
         let config = &self.config;
         let (agent, mode) = select_child(&config.catalog, caller_mode, target, requested_mode)?;
+        let (agent, runtime) = self.child_runtime(agent, &mode, None).await?;
         let mut prompts = self.prompt_config.clone().unwrap_or_default();
         if let Some(system) = &config.system {
             prompts.system_template = system.clone();
@@ -281,24 +390,6 @@ impl ChildFactory for NativeChildFactory {
             tokio::task::spawn_blocking(move || crate::paths::reserve_child(&parent))
                 .await
                 .map_err(|_| Error::config("child directory worker failed"))??;
-        let mut registrations = config
-            .wasm
-            .iter()
-            .cloned()
-            .map(ToolRegistration::Wasm)
-            .collect::<Vec<_>>();
-        let external = match &self.external_source {
-            Some(source) => source.tools().await?,
-            None => config.external.clone(),
-        };
-        registrations.extend(external.into_iter().map(ToolRegistration::External));
-        registrations.extend([
-            ToolRegistration::Builtin(BuiltinTool::Reference),
-            ToolRegistration::Builtin(BuiltinTool::Job),
-            ToolRegistration::Builtin(BuiltinTool::Sleep),
-            ToolRegistration::Builtin(BuiltinTool::SwitchMode),
-        ]);
-        let runtime = Runtime::new(registrations, self.permission_adapter.clone())?;
         let journal = match &config.journals {
             Some(factory) => factory.open(&directory, &id).await?,
             None => {

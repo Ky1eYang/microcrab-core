@@ -1185,6 +1185,7 @@ version = "0.30.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2e99fb7a497b1e3339bc746195567ed8d3e24945ecd636e3619d20b9de9e9149"
 dependencies = [
+ "cc",
  "pkg-config",
  "vcpkg",
 ]
@@ -1240,6 +1241,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "matchers"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d1525a2a28c7f4fa0fc98bb91ae755d1e2d1505079e05539e35bc876b5d65ae9"
+dependencies = [
+ "regex-automata",
+]
+
+[[package]]
 name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1255,20 +1265,62 @@ dependencies = [
 ]
 
 [[package]]
+name = "microcrab"
+version = "0.6.19"
+dependencies = [
+ "async-trait",
+ "microcrab-agent-types",
+ "microcrab-auditor",
+ "microcrab-creator",
+ "microcrab-decision-transport",
+ "microcrab-embed",
+ "microcrab-generate-transport",
+ "microcrab-host-api",
+ "microcrab-host-native",
+ "microcrab-permission",
+ "microcrab-protocol",
+ "microcrab-session",
+ "microcrab-storage",
+ "microcrab-transport-common",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
+name = "microcrab-agent-sdk"
+version = "0.6.19"
+dependencies = [
+ "microcrab-agent-types",
+ "microcrab-agent-wit",
+ "microcrab-permission",
+ "microcrab-protocol",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "wit-bindgen",
+]
+
+[[package]]
 name = "microcrab-agent-types"
-version = "0.5.19"
+version = "0.6.19"
 dependencies = [
  "microcrab-permission",
  "microcrab-protocol",
  "serde",
  "serde_json",
+ "wasm-encoder 0.252.0",
+ "wasmparser 0.252.0",
 ]
 
 [[package]]
 name = "microcrab-agent-universal"
-version = "0.5.19"
+version = "0.6.19"
 dependencies = [
  "microcrab-agent-types",
+ "microcrab-agent-wit",
  "microcrab-protocol",
  "serde_json",
  "wit-bindgen",
@@ -1276,11 +1328,11 @@ dependencies = [
 
 [[package]]
 name = "microcrab-agent-wit"
-version = "0.5.19"
+version = "0.6.19"
 
 [[package]]
 name = "microcrab-auditor"
-version = "0.5.19"
+version = "0.6.19"
 dependencies = [
  "microcrab-protocol",
  "serde",
@@ -1291,19 +1343,19 @@ dependencies = [
 
 [[package]]
 name = "microcrab-creator"
-version = "0.5.19"
+version = "0.6.19"
 dependencies = [
  "async-trait",
  "futures-util",
  "microcrab-agent-types",
  "microcrab-auditor",
+ "microcrab-generate-transport",
  "microcrab-host-api",
  "microcrab-host-native",
  "microcrab-permission",
  "microcrab-protocol",
  "microcrab-session",
  "microcrab-storage",
- "microcrab-transport",
  "serde",
  "serde_json",
  "sha2",
@@ -1315,8 +1367,76 @@ dependencies = [
 ]
 
 [[package]]
+name = "microcrab-decision-transport"
+version = "0.6.19"
+dependencies = [
+ "async-trait",
+ "microcrab-protocol",
+ "microcrab-transport-common",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
+name = "microcrab-embed"
+version = "0.6.19"
+dependencies = [
+ "async-trait",
+ "futures-util",
+ "microcrab-agent-types",
+ "microcrab-auditor",
+ "microcrab-decision-transport",
+ "microcrab-generate-transport",
+ "microcrab-host-api",
+ "microcrab-host-native",
+ "microcrab-permission",
+ "microcrab-protocol",
+ "microcrab-session",
+ "microcrab-storage",
+ "microcrab-transport-common",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "microcrab-generate-transport"
+version = "0.6.19"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "futures-util",
+ "microcrab-auditor",
+ "microcrab-protocol",
+ "microcrab-transport-common",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "microcrab-host-api"
-version = "0.5.19"
+version = "0.6.19"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1335,7 +1455,7 @@ dependencies = [
 
 [[package]]
 name = "microcrab-host-native"
-version = "0.5.19"
+version = "0.6.19"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1354,7 +1474,7 @@ dependencies = [
 
 [[package]]
 name = "microcrab-permission"
-version = "0.5.19"
+version = "0.6.19"
 dependencies = [
  "regex",
  "serde",
@@ -1364,7 +1484,7 @@ dependencies = [
 
 [[package]]
 name = "microcrab-protocol"
-version = "0.5.19"
+version = "0.6.19"
 dependencies = [
  "serde",
  "serde_json",
@@ -1372,7 +1492,7 @@ dependencies = [
 
 [[package]]
 name = "microcrab-session"
-version = "0.5.19"
+version = "0.6.19"
 dependencies = [
  "aho-corasick",
  "async-trait",
@@ -1383,11 +1503,13 @@ dependencies = [
  "microcrab-agent-types",
  "microcrab-agent-wit",
  "microcrab-auditor",
+ "microcrab-generate-transport",
  "microcrab-host-api",
  "microcrab-host-native",
  "microcrab-permission",
  "microcrab-protocol",
- "microcrab-transport",
+ "regex",
+ "regex-syntax",
  "rhai",
  "serde",
  "serde_json",
@@ -1407,7 +1529,7 @@ dependencies = [
 
 [[package]]
 name = "microcrab-storage"
-version = "0.5.19"
+version = "0.6.19"
 dependencies = [
  "async-trait",
  "microcrab-permission",
@@ -1422,34 +1544,29 @@ dependencies = [
 ]
 
 [[package]]
-name = "microcrab-transport"
-version = "0.5.19"
+name = "microcrab-transport-common"
+version = "0.6.19"
 dependencies = [
- "async-trait",
  "base64 0.22.1",
- "futures-util",
- "microcrab-auditor",
  "microcrab-protocol",
  "native-tls",
  "reqwest",
  "rustls",
  "serde",
- "serde_json",
- "sha2",
  "thiserror",
  "tokio",
  "tokio-native-tls",
  "tokio-rustls",
- "tokio-util",
- "tracing",
- "uuid",
+ "url",
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "microcrab-xtask"
-version = "0.5.19"
+version = "0.6.19"
 dependencies = [
+ "microcrab-agent-types",
+ "microcrab-agent-wit",
  "serde_json",
  "wasm-encoder 0.247.0",
  "wasmparser 0.247.0",
@@ -2271,6 +2388,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "sharded-slab"
+version = "0.1.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f40ca3c46823713e0d4209592e8d6e826aa57e928f09752619fc696c499637f6"
+dependencies = [
+ "lazy_static",
+]
+
+[[package]]
 name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2459,6 +2585,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "thread_local"
+version = "1.1.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1ad99c4c6d32803332c548b1af0540b357b3f5fc0be8f6c6bfe8b2e6ae784070"
+dependencies = [
+ "cfg-if",
+]
+
+[[package]]
 name = "tiny-keccak"
 version = "2.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2617,6 +2752,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "db97caf9d906fbde555dd62fa95ddba9eecfd14cb388e4f491a66d74cd5fb79a"
 dependencies = [
  "once_cell",
+]
+
+[[package]]
+name = "tracing-subscriber"
+version = "0.3.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cb7f578e5945fb242538965c2d0b04418d38ec25c79d160cd279bf0731c8d319"
+dependencies = [
+ "matchers",
+ "once_cell",
+ "regex-automata",
+ "sharded-slab",
+ "thread_local",
+ "tracing",
+ "tracing-core",
 ]
 
 [[package]]

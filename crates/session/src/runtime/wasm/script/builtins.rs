@@ -29,6 +29,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub(super) fn register_vars(module: &mut Module) {
     module.set_native_fn("has", |name: &str| {
         with_ctx(CapabilityGroup::VarsReadWrite, |ctx| {
+            if let Some(staged) = &ctx.staged_round_vars {
+                let guard = staged.lock().unwrap_or_else(|e| e.into_inner());
+                let present = guard.has(name).map_err(ScriptFault::from_session_error)?;
+                return Ok(Dynamic::from(present));
+            }
             let binding = ctx
                 .binding
                 .as_ref()
@@ -43,6 +48,16 @@ pub(super) fn register_vars(module: &mut Module) {
 
     module.set_native_fn("get", |name: &str| {
         with_ctx(CapabilityGroup::VarsReadWrite, |ctx| {
+            if let Some(staged) = &ctx.staged_round_vars {
+                let guard = staged.lock().unwrap_or_else(|e| e.into_inner());
+                return match guard.get(name) {
+                    Ok(Some(val)) => {
+                        to_dynamic(val).map_err(|e| ScriptFault::invalid(e.to_string()))
+                    }
+                    Ok(None) => Ok(Dynamic::UNIT),
+                    Err(err) => Err(ScriptFault::from_session_error(err)),
+                };
+            }
             let binding = ctx
                 .binding
                 .as_ref()
@@ -57,6 +72,11 @@ pub(super) fn register_vars(module: &mut Module) {
 
     module.set_native_fn("get_all", || {
         with_ctx(CapabilityGroup::VarsReadWrite, |ctx| {
+            if let Some(staged) = &ctx.staged_round_vars {
+                let guard = staged.lock().unwrap_or_else(|e| e.into_inner());
+                let val = guard.get_all().map_err(ScriptFault::from_session_error)?;
+                return to_dynamic(val).map_err(|e| ScriptFault::invalid(e.to_string()));
+            }
             let binding = ctx
                 .binding
                 .as_ref()
@@ -70,6 +90,11 @@ pub(super) fn register_vars(module: &mut Module) {
 
     module.set_native_fn("metadata", || {
         with_ctx(CapabilityGroup::VarsReadWrite, |ctx| {
+            if let Some(staged) = &ctx.staged_round_vars {
+                let guard = staged.lock().unwrap_or_else(|e| e.into_inner());
+                let val = guard.metadata().map_err(ScriptFault::from_session_error)?;
+                return to_dynamic(val).map_err(|e| ScriptFault::invalid(e.to_string()));
+            }
             let binding = ctx
                 .binding
                 .as_ref()
@@ -83,10 +108,6 @@ pub(super) fn register_vars(module: &mut Module) {
 
     module.set_native_fn("set", |name: &str, value: Dynamic| {
         with_ctx(CapabilityGroup::VarsReadWrite, |ctx| {
-            let binding = ctx
-                .binding
-                .clone()
-                .ok_or_else(|| ScriptFault::unavailable("no active Session binding"))?;
             let json_val: Value =
                 from_dynamic(&value).map_err(|e| ScriptFault::invalid(e.to_string()))?;
             let mut set = JsonMap::new();
@@ -96,6 +117,17 @@ pub(super) fn register_vars(module: &mut Module) {
                 remove: Vec::new(),
                 scoped_set: Vec::new(),
             };
+            if let Some(staged) = &ctx.staged_round_vars {
+                let mut guard = staged.lock().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .stage_change(change)
+                    .map_err(ScriptFault::from_session_error)?;
+                return Ok(Dynamic::UNIT);
+            }
+            let binding = ctx
+                .binding
+                .clone()
+                .ok_or_else(|| ScriptFault::unavailable("no active Session binding"))?;
             block_on_session(ctx, "vars::set", |cancel| async move {
                 binding.change(change, cancel).await
             })?;
@@ -119,15 +151,22 @@ pub(super) fn register_vars(module: &mut Module) {
 
     module.set_native_fn("remove", |name: &str| {
         with_ctx(CapabilityGroup::VarsReadWrite, |ctx| {
-            let binding = ctx
-                .binding
-                .clone()
-                .ok_or_else(|| ScriptFault::unavailable("no active Session binding"))?;
             let change = VariablesChange {
                 set: JsonMap::new(),
                 remove: vec![name.to_owned()],
                 scoped_set: Vec::new(),
             };
+            if let Some(staged) = &ctx.staged_round_vars {
+                let mut guard = staged.lock().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .stage_change(change)
+                    .map_err(ScriptFault::from_session_error)?;
+                return Ok(Dynamic::UNIT);
+            }
+            let binding = ctx
+                .binding
+                .clone()
+                .ok_or_else(|| ScriptFault::unavailable("no active Session binding"))?;
             block_on_session(ctx, "vars::remove", |cancel| async move {
                 binding.change(change, cancel).await
             })?;
@@ -137,13 +176,20 @@ pub(super) fn register_vars(module: &mut Module) {
 
     module.set_native_fn("change", |raw: Map| {
         with_ctx(CapabilityGroup::VarsReadWrite, |ctx| {
+            let dyn_map = Dynamic::from_map(raw);
+            let change: VariablesChange =
+                from_dynamic(&dyn_map).map_err(|e| ScriptFault::invalid(e.to_string()))?;
+            if let Some(staged) = &ctx.staged_round_vars {
+                let mut guard = staged.lock().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .stage_change(change)
+                    .map_err(ScriptFault::from_session_error)?;
+                return Ok(Dynamic::UNIT);
+            }
             let binding = ctx
                 .binding
                 .clone()
                 .ok_or_else(|| ScriptFault::unavailable("no active Session binding"))?;
-            let dyn_map = Dynamic::from_map(raw);
-            let change: VariablesChange =
-                from_dynamic(&dyn_map).map_err(|e| ScriptFault::invalid(e.to_string()))?;
             block_on_session(ctx, "vars::change", |cancel| async move {
                 binding.change(change, cancel).await
             })?;
@@ -181,10 +227,6 @@ fn commit_scoped_var(
     editors: Option<Array>,
 ) -> Result<Dynamic, Box<rhai::EvalAltResult>> {
     with_ctx(CapabilityGroup::VarsReadWrite, |ctx| {
-        let binding = ctx
-            .binding
-            .clone()
-            .ok_or_else(|| ScriptFault::unavailable("no active Session binding"))?;
         let json_val: Value =
             from_dynamic(&value).map_err(|e| ScriptFault::invalid(e.to_string()))?;
         let vis = match visibility {
@@ -239,6 +281,17 @@ fn commit_scoped_var(
                 editors: parsed_editors,
             }],
         };
+        if let Some(staged) = &ctx.staged_round_vars {
+            let mut guard = staged.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .stage_change(change)
+                .map_err(ScriptFault::from_session_error)?;
+            return Ok(Dynamic::UNIT);
+        }
+        let binding = ctx
+            .binding
+            .clone()
+            .ok_or_else(|| ScriptFault::unavailable("no active Session binding"))?;
         block_on_session(ctx, "vars::set_scoped", |cancel| async move {
             binding.change(change, cancel).await
         })?;
@@ -251,7 +304,7 @@ pub(super) fn register_refs(module: &mut Module) {
     module.set_native_fn("list", |kind: &str| list_refs_filtered(Some(kind)));
 
     module.set_native_fn("expand", |id: &str| {
-        with_ctx(CapabilityGroup::RefsReadCreate, |ctx| {
+        with_ctx(CapabilityGroup::RefsRead, |ctx| {
             let state = ctx
                 .tool_context
                 .as_ref()
@@ -285,7 +338,7 @@ pub(super) fn register_refs(module: &mut Module) {
     });
 
     module.set_native_fn("refresh", || {
-        with_ctx(CapabilityGroup::RefsManageAndMount, |ctx| {
+        with_ctx(CapabilityGroup::RefsReadAndMount, |ctx| {
             let state = ctx
                 .tool_context
                 .as_ref()
@@ -306,7 +359,7 @@ pub(super) fn register_refs(module: &mut Module) {
     module.set_native_fn(
         "create_base64",
         |title: &str, media_type: &str, b64: &str| {
-            with_ctx(CapabilityGroup::RefsReadCreate, |ctx| {
+            with_ctx(CapabilityGroup::RefsSharedWrite, |ctx| {
                 let ingress = ctx
                     .references
                     .as_ref()
@@ -341,7 +394,7 @@ pub(super) fn register_refs(module: &mut Module) {
     );
 
     module.set_native_fn("remove", |id: &str| {
-        with_ctx(CapabilityGroup::RefsManageAndMount, |ctx| {
+        with_ctx(CapabilityGroup::RefsSharedWrite, |ctx| {
             let state = ctx
                 .tool_context
                 .as_ref()
@@ -357,7 +410,7 @@ pub(super) fn register_refs(module: &mut Module) {
 }
 
 fn list_refs_filtered(kind: Option<&str>) -> Result<Dynamic, Box<rhai::EvalAltResult>> {
-    with_ctx(CapabilityGroup::RefsReadCreate, |ctx| {
+    with_ctx(CapabilityGroup::RefsRead, |ctx| {
         let state = ctx
             .tool_context
             .as_ref()
@@ -394,7 +447,7 @@ fn stage_create_impl(
     media_type: &str,
     data: Dynamic,
 ) -> Result<Dynamic, Box<rhai::EvalAltResult>> {
-    with_ctx(CapabilityGroup::RefsReadCreate, |ctx| {
+    with_ctx(CapabilityGroup::RefsSharedWrite, |ctx| {
         let ingress = ctx.references.as_ref().ok_or_else(|| {
             ScriptFault::unavailable("references staging is not active for this invocation")
         })?;
@@ -451,7 +504,7 @@ fn parse_plain_text_flag(format: &str, path_hint: Option<&str>) -> Result<bool, 
 }
 
 fn mount_host_impl(specs: Dynamic) -> Result<Dynamic, Box<rhai::EvalAltResult>> {
-    with_ctx(CapabilityGroup::RefsManageAndMount, |ctx| {
+    with_ctx(CapabilityGroup::RefsReadAndMount, |ctx| {
         let host = ctx
             .host
             .clone()
@@ -585,7 +638,7 @@ fn mount_inline_impl(
     content: &str,
     format: &str,
 ) -> Result<Dynamic, Box<rhai::EvalAltResult>> {
-    with_ctx(CapabilityGroup::RefsManageAndMount, |ctx| {
+    with_ctx(CapabilityGroup::RefsReadAndMount, |ctx| {
         let ingress = ctx.references.as_ref().ok_or_else(|| {
             ScriptFault::unavailable("references staging is not active for this invocation")
         })?;
@@ -692,6 +745,19 @@ pub(super) fn register_session(module: &mut Module) {
 
     module.set_native_fn("request_compact", |arg: Dynamic| {
         request_compact_impl(Some(arg))
+    });
+
+    module.set_native_fn("rename", || {
+        with_ctx(CapabilityGroup::SessionRename, |ctx| {
+            let tc = invocation_context(ctx)?;
+            let control = tc.state.builtin_control().ok_or_else(|| {
+                ScriptFault::unavailable("session rename control unavailable")
+            })?;
+            let receipt = control
+                .request_session_rename(&tc)
+                .map_err(ScriptFault::from_session_error)?;
+            to_dynamic(receipt).map_err(|e| ScriptFault::invalid(e.to_string()))
+        })
     });
 
     module.set_native_fn("sleep", |args: Map| {
@@ -883,40 +949,6 @@ pub(super) fn register_session(module: &mut Module) {
         })
     });
 
-    module.set_native_fn("exclude_tools", |names: Array| {
-        with_ctx(CapabilityGroup::InitToolCatalog, |ctx| {
-            let mut staged = Vec::new();
-            for item in names {
-                let name = item.into_string().map_err(|_| {
-                    ScriptFault::invalid("exclude_tools requires string tool names")
-                })?;
-                if name.is_empty()
-                    || name.len() > 64
-                    || !name
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-                {
-                    return Err(ScriptFault::invalid(
-                        "exclude_tools tool name must match [a-zA-Z0-9_-]{1,64}",
-                    ));
-                }
-                if !ctx.owned_tool_names.contains(&name) {
-                    return Err(ScriptFault::denied(format!(
-                        "exclude_tools may exclude only tools owned by this component (rejected `{name}`)"
-                    )));
-                }
-                if !ctx.init_excluded_tools.contains(&name) && !staged.contains(&name) {
-                    staged.push(name);
-                }
-            }
-            if ctx.init_excluded_tools.len().saturating_add(staged.len()) > 64 {
-                return Err(ScriptFault::limit("exclude_tools exceeded 64 tool cap"));
-            }
-            ctx.init_excluded_tools.extend(staged);
-            Ok(Dynamic::UNIT)
-        })
-    });
-
     module.set_native_fn("confirm_conditional", |claim: &str, reason: &str| {
         with_ctx(CapabilityGroup::ConditionalConfirmation, |ctx| {
             let claim = claim.to_owned();
@@ -971,6 +1003,95 @@ pub(super) fn register_session(module: &mut Module) {
             }
         })
     });
+
+    module.set_native_fn("request_wake", |prompt: &str| {
+        with_ctx(CapabilityGroup::AgentWake, |ctx| {
+            stage_wake_request(
+                ctx,
+                WakeRequestInput {
+                    prompt: prompt.to_owned(),
+                    reason: None,
+                },
+            )
+        })
+    });
+
+    module.set_native_fn("request_wake", |options: Map| {
+        with_ctx(CapabilityGroup::AgentWake, |ctx| {
+            let req: WakeRequestInput = from_dynamic(&Dynamic::from_map(options))
+                .map_err(|e| ScriptFault::invalid(format!("invalid request_wake options: {e}")))?;
+            stage_wake_request(ctx, req)
+        })
+    });
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WakeRequestInput {
+    prompt: String,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+fn stage_wake_request(
+    ctx: &mut ScriptRuntimeContext,
+    req: WakeRequestInput,
+) -> Result<Dynamic, ScriptFault> {
+    if req.prompt.trim().is_empty() || req.prompt.len() > 4096 || req.prompt.contains('\0') {
+        return Err(ScriptFault::invalid(
+            "session::request_wake prompt must be 1..=4096 non-empty UTF-8 bytes without NUL",
+        ));
+    }
+    if let Some(reason) = &req.reason
+        && (reason.trim().is_empty()
+            || reason.len() > 256
+            || reason.chars().any(char::is_control))
+    {
+        return Err(ScriptFault::invalid(
+            "session::request_wake reason must be 1..=256 non-control UTF-8 bytes",
+        ));
+    }
+    let tc = invocation_context(ctx)?;
+    let crate::policy::InvocationSubject::AgentLifecycle { component, event } = &tc.subject else {
+        return Err(ScriptFault::denied(
+            "session::request_wake is only allowed during before-turn-complete",
+        ));
+    };
+    if event != microcrab_agent_types::LifecycleEventKind::BeforeTurnComplete.as_str() {
+        return Err(ScriptFault::denied(
+            "session::request_wake is only allowed during before-turn-complete",
+        ));
+    }
+    let snap = tc.state.snapshot();
+    let intent = crate::runtime::lifecycle::StagedWakeIntent {
+        session_id: tc.session_id.clone(),
+        binding_identity: component.clone(),
+        agent_id: tc.agent.clone(),
+        epoch_id: snap.epoch_id,
+        turn_id: snap.turn_id.unwrap_or(snap.last_turn_id),
+        prompt: req.prompt,
+        reason: req.reason,
+    };
+    let slot = ctx
+        .staged_wake
+        .as_ref()
+        .ok_or_else(|| ScriptFault::unavailable("agent wake staging is unavailable"))?;
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    let out = match guard.as_ref() {
+        None => {
+            *guard = Some(intent);
+            json!({ "staged": true, "coalesced": false })
+        }
+        Some(existing) if existing == &intent => {
+            json!({ "staged": true, "coalesced": true })
+        }
+        Some(_) => {
+            return Err(ScriptFault::invalid(
+                "conflicting session::request_wake already staged for this turn",
+            ));
+        }
+    };
+    to_dynamic(out).map_err(|e| ScriptFault::invalid(e.to_string()))
 }
 
 fn invocation_context(ctx: &ScriptRuntimeContext) -> Result<ToolContext, ScriptFault> {
@@ -1476,4 +1597,105 @@ async fn observe_via_fs_api(
     close_res?;
     let version = format!("{:x}", hasher.finalize());
     Ok((normalized, Some(version), offset, retained))
+}
+
+pub(super) fn register_round(module: &mut Module) {
+    use crate::runtime::round_snapshot::{RoundPatch, RoundScope, SnapshotOpError};
+
+    fn map_op_err(err: SnapshotOpError) -> ScriptFault {
+        match err {
+            SnapshotOpError::Unavailable(msg) => ScriptFault::unavailable(msg),
+            SnapshotOpError::InvalidArgument(msg) => ScriptFault::invalid(msg),
+            SnapshotOpError::Limit(msg) => ScriptFault::limit(msg),
+        }
+    }
+
+    fn parse_scope(raw: Map) -> Result<RoundScope, ScriptFault> {
+        from_dynamic(&Dynamic::from_map(raw))
+            .map_err(|e| ScriptFault::invalid(format!("invalid round scope: {e}")))
+    }
+
+    module.set_native_fn("fields", |scope: Map| {
+        with_ctx(CapabilityGroup::RoundSnapshot, |ctx| {
+            let handle = ctx.round_snapshot.as_ref().ok_or_else(|| {
+                ScriptFault::unavailable("no active Round snapshot handle")
+            })?;
+            let scope = parse_scope(scope)?;
+            let fields = handle.fields(&scope).map_err(map_op_err)?;
+            to_dynamic(fields).map_err(|e| ScriptFault::invalid(e.to_string()))
+        })
+    });
+
+    fn round_grep_impl(
+        scope: Map,
+        field: Dynamic,
+        pattern: &str,
+        max_matches: Option<i64>,
+    ) -> Result<Dynamic, Box<rhai::EvalAltResult>> {
+        with_ctx(CapabilityGroup::RoundSnapshot, |ctx| {
+            let handle = ctx.round_snapshot.as_ref().ok_or_else(|| {
+                ScriptFault::unavailable("no active Round snapshot handle")
+            })?;
+            let scope = parse_scope(scope)?;
+            let field_name = if field.is_unit() {
+                None
+            } else if field.is_string() {
+                Some(field.into_string().expect("checked string"))
+            } else {
+                return Err(ScriptFault::invalid(
+                    "round::grep field must be a string or ()",
+                ));
+            };
+            let max_matches = match max_matches {
+                Some(raw) => Some(
+                    usize::try_from(raw)
+                        .map_err(|_| ScriptFault::invalid("max_matches must be non-negative"))?,
+                ),
+                None => None,
+            };
+            let matches = handle
+                .grep(&scope, field_name.as_deref(), pattern, max_matches)
+                .map_err(map_op_err)?;
+            to_dynamic(matches).map_err(|e| ScriptFault::invalid(e.to_string()))
+        })
+    }
+
+    module.set_native_fn("grep", |scope: Map, field: Dynamic, pattern: &str| {
+        round_grep_impl(scope, field, pattern, None)
+    });
+
+    module.set_native_fn(
+        "grep",
+        |scope: Map, field: Dynamic, pattern: &str, max_matches: i64| {
+            round_grep_impl(scope, field, pattern, Some(max_matches))
+        },
+    );
+
+    module.set_native_fn("text", |scope: Map, field: &str, start: i64, len: i64| {
+        with_ctx(CapabilityGroup::RoundSnapshot, |ctx| {
+            let handle = ctx.round_snapshot.as_ref().ok_or_else(|| {
+                ScriptFault::unavailable("no active Round snapshot handle")
+            })?;
+            let scope = parse_scope(scope)?;
+            let start = usize::try_from(start)
+                .map_err(|_| ScriptFault::invalid("round::text start must be non-negative"))?;
+            let len = usize::try_from(len)
+                .map_err(|_| ScriptFault::invalid("round::text len must be non-negative"))?;
+            let slice = handle.text(&scope, field, start, len).map_err(map_op_err)?;
+            Ok(Dynamic::from(slice))
+        })
+    });
+
+    module.set_native_fn("patch", |scope: Map, edits: Array| {
+        with_ctx(CapabilityGroup::RoundSnapshot, |ctx| {
+            let handle = ctx.round_snapshot.as_ref().ok_or_else(|| {
+                ScriptFault::unavailable("no active Round snapshot handle")
+            })?;
+            let scope = parse_scope(scope)?;
+            let parsed_edits: Vec<RoundPatch> = from_dynamic(&Dynamic::from_array(edits))
+                .map_err(|e| ScriptFault::invalid(format!("invalid round::patch edits: {e}")))?;
+            let outcome = handle.patch(&scope, parsed_edits).map_err(map_op_err)?;
+            to_dynamic(outcome).map_err(|e| ScriptFault::invalid(e.to_string()))
+        })
+    });
 }

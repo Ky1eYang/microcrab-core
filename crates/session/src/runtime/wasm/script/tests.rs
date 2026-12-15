@@ -48,11 +48,14 @@ async fn make_ctx(
         };
     } else if phase == Phase::Lifecycle {
         tc.tool.clear();
+        let event = if profile == ScriptProfile::TurnCompletion {
+            microcrab_agent_types::LifecycleEventKind::BeforeTurnComplete
+        } else {
+            microcrab_agent_types::LifecycleEventKind::AfterCompactSummary
+        };
         tc.subject = crate::policy::InvocationSubject::AgentLifecycle {
             component: "comp".into(),
-            event: microcrab_agent_types::LifecycleEventKind::AfterCompactSummary
-                .as_str()
-                .into(),
+            event: event.as_str().into(),
         };
         crate::runtime::wasm::test_admission::admit(&mut tc, None);
     } else {
@@ -69,12 +72,13 @@ async fn make_ctx(
         references: Some(ingress),
         mutation_owner: state.mutation_owner(),
         mutation_scope: None,
+        round_snapshot: None,
+        staged_round_vars: None,
+        staged_wake: None,
         host,
         runtime: Some(tokio::runtime::Handle::current()),
         cancellation: CancellationToken::new(),
         epoch_cancellation: CancellationToken::new(),
-        owned_tool_names: Default::default(),
-        init_excluded_tools: Vec::new(),
         waited_ns: 0,
     };
     let _ = ExecutionRegistry::new(limits);
@@ -104,6 +108,46 @@ async fn run_eval(
     tokio::task::spawn_blocking(move || evaluate_script(ctx, script, args_json.as_deref()))
         .await
         .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_reference_writes_wait_for_creation_commit() {
+    for (phase, pending) in [
+        (Phase::Init, false),
+        (Phase::Lifecycle, true),
+        (Phase::Lifecycle, false),
+        (Phase::Invoke, false),
+    ] {
+        let (state, _endpoint, mut ctx) = make_ctx(phase, ScriptProfile::Standard, None).await;
+        state.update(|snapshot| snapshot.agent_initialization_pending = pending);
+        if phase == Phase::Lifecycle {
+            let crate::policy::InvocationSubject::AgentLifecycle { event, .. } =
+                &mut ctx.tool_context.as_mut().unwrap().subject
+            else {
+                unreachable!()
+            };
+            *event = microcrab_agent_types::LifecycleEventKind::BeforeEnterEpoch.as_str().into();
+        }
+        run_eval(ctx.clone(), "refs::list()", None).await.unwrap();
+        for script in [
+            r#"refs::create("note", "text/plain", "ok")"#,
+            r#"refs::create_base64("note", "text/plain", "b2s=")"#,
+            r#"refs::remove("missing")"#,
+        ] {
+            let result = run_eval(ctx.clone(), script, None).await;
+            if phase == Phase::Init || pending {
+                let error = result.unwrap_err().0;
+                assert!(matches!(error.code, ErrorCode::Denied), "{script}: {error:?}");
+                assert!(error.message.contains("shared reference"), "{error:?}");
+                assert!(ctx.references.as_mut().unwrap().take().is_none());
+            } else if script.contains("remove") {
+                assert!(!matches!(result, Err((SessionError { code: ErrorCode::Denied, .. }, _))));
+            } else {
+                result.unwrap();
+                assert!(ctx.references.as_mut().unwrap().take().is_some());
+            }
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -390,39 +434,15 @@ async fn random_bytes_and_now_unix_ms_builtins_enforce_bounds_and_return_values(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn exclude_tools_is_init_only_and_restricted_to_owned_wasm_tools() {
-    let (_state, _ep, mut init_ctx) = make_ctx(Phase::Init, ScriptProfile::Standard, None).await;
-    init_ctx.owned_tool_names = ["git", "rg", "grep"]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-
-    let denied_builtin = run_eval(
-        init_ctx.clone(),
-        r#"session::exclude_tools(["job"])"#,
-        None,
-    )
-    .await
-    .unwrap_err()
-    .0;
-    assert!(matches!(denied_builtin.code, ErrorCode::Denied));
-
-    let (_out, _waited, excluded) = tokio::task::spawn_blocking(move || {
-        evaluate_script_with_exclusions(init_ctx, r#"session::exclude_tools(["git", "grep", "git"])"#, None)
-    })
-    .await
-    .unwrap()
-    .unwrap();
-    assert_eq!(excluded, vec!["git".to_owned(), "grep".to_owned()]);
-
-    for phase in [Phase::Invoke, Phase::Travel] {
-        let (_s, _e, mut other_ctx) = make_ctx(phase, ScriptProfile::Standard, None).await;
-        other_ctx.owned_tool_names = ["git"].into_iter().map(str::to_owned).collect();
+async fn scripts_cannot_reshape_the_resolved_catalog() {
+    for phase in [Phase::Init, Phase::Invoke, Phase::Travel, Phase::Lifecycle] {
+        let (_s, _e, other_ctx) = make_ctx(phase, ScriptProfile::Standard, None).await;
         let err = run_eval(other_ctx, r#"session::exclude_tools(["git"])"#, None)
             .await
             .unwrap_err()
             .0;
-        assert!(matches!(err.code, ErrorCode::Denied));
+        assert!(matches!(err.code, ErrorCode::ScriptError), "{err:?}");
+        assert!(err.message.contains("Function not found: session::exclude_tools"), "{err:?}");
     }
 }
 
@@ -708,7 +728,6 @@ async fn lifecycle_phase_enforces_capability_matrix() {
 
     // Disallowed in Phase::Lifecycle.
     for expr in [
-        r#"session::exclude_tools(["read"])"#,
         r#"session::confirm_conditional("claim", "reason")"#,
         r#"session::request_compact()"#,
         r#"session::switch_mode("act")"#,
@@ -819,4 +838,233 @@ async fn request_compact_validates_phase_options_and_size_bounds() {
         matches!(err.code, ErrorCode::Denied | ErrorCode::Unavailable),
         "got {err:?}"
     );
+}
+
+#[tokio::test]
+async fn round_phase_gates_snapshot_vars_and_denies_session_control_and_outside_access() {
+    use crate::runtime::round_snapshot::{
+        RoundSnapshotHandle, RoundSnapshotIdentity, RoundSnapshotLimits, StagedRoundVars,
+    };
+    use microcrab_agent_types::RoundEdge;
+    use microcrab_generate_transport::{Content, ContentItem};
+    use microcrab_protocol::InputPart;
+
+    let (_state, _ep, invoke_ctx) = make_ctx(Phase::Invoke, ScriptProfile::Standard, None).await;
+    // Non-Round phases reject round::* at AST validation.
+    let err = run_eval(
+        invoke_ctx,
+        r#"round::fields(#{ session_id: "s", epoch_id: 1, turn_id: 1, round_id: 1, edge: "before-round", revision: 1 })"#,
+        None,
+    )
+    .await
+    .unwrap_err()
+    .0;
+    assert!(matches!(err.code, ErrorCode::Denied), "got {err:?}");
+
+    let (state, _ep, mut round_ctx) = make_ctx(Phase::Lifecycle, ScriptProfile::Standard, None).await;
+    round_ctx.phase = Phase::Round;
+    let id = RoundSnapshotIdentity {
+        session_id: "sess_script".into(),
+        epoch_id: 1,
+        turn_id: 2,
+        round_id: 3,
+        edge: RoundEdge::BeforeRound,
+    };
+    let content = Content {
+        epoch: 1,
+        subagent: None,
+        system: "SYS".into(),
+        items: vec![ContentItem::User {
+            parts: vec![InputPart::Text {
+                text: "hello token_42".into(),
+            }],
+            source: None,
+            envelope: None,
+        }],
+        tools: vec![],
+        max_output_tokens: 128,
+        max_bytes: 64 * 1024,
+        turn_id: Some(2),
+        round: Some(3),
+    };
+    let handle = RoundSnapshotHandle::from_content(
+        id,
+        &content,
+        RoundSnapshotLimits::for_context_budget(64 * 1024),
+    )
+    .unwrap();
+    let staged = Arc::new(Mutex::new(StagedRoundVars::new(&state)));
+    round_ctx.round_snapshot = Some(handle.clone());
+    round_ctx.staged_round_vars = Some(Arc::clone(&staged));
+
+    // Disallowed in Phase::Round: session control, compact, mode switch, shared reference writes.
+    for forbidden in [
+        r#"session::switch_mode("other")"#,
+        r#"session::request_compact("focus")"#,
+        r#"session::delegate(#{ target: "agent", message: "msg" })"#,
+        r#"refs::create("t", "text/plain", "body")"#,
+    ] {
+        let err = run_eval(round_ctx.clone(), forbidden, None)
+            .await
+            .unwrap_err()
+            .0;
+        assert!(matches!(err.code, ErrorCode::Denied), "{forbidden}: {err:?}");
+    }
+
+    // Allowed in Phase::Round: round::fields, round::grep, round::patch, staged vars::set, refs::list.
+    let (out, _) = run_eval(
+        round_ctx,
+        r#"
+        let scope = #{ session_id: "sess_script", epoch_id: 1, turn_id: 2, round_id: 3, edge: "before-round", revision: 1 };
+        let _r = refs::list();
+        let m = round::grep(scope, (), "token_[0-9]+");
+        let p = round::patch(scope, [#{ field: m[0].field, start: m[0].start, end: m[0].start + m[0].len, replacement: "[OK]" }]);
+        vars::set("staged_key", "v1");
+        #{ revision: p.revision, staged: vars::get("staged_key") }
+        "#,
+        None,
+    )
+    .await
+    .unwrap();
+    let parsed: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(parsed["revision"], 2);
+    assert_eq!(parsed["staged"], "v1");
+    // Live State remains untouched until Session explicitly commits staged_vars!
+    assert!(state.extract("staged_key").is_none());
+    assert_eq!(handle.metrics().copied_bytes, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn request_wake_is_scoped_to_before_turn_complete_and_coalesces_or_rejects_conflicts() {
+    let staged_wake = Arc::new(Mutex::new(None));
+
+    // Disallowed in Init, Invoke, Travel, Round, and non-BeforeTurnComplete Lifecycle events.
+    for phase in [Phase::Init, Phase::Invoke, Phase::Travel, Phase::Lifecycle] {
+        let (_s, _e, mut ctx) = make_ctx(phase, ScriptProfile::Standard, None).await;
+        ctx.staged_wake = Some(Arc::clone(&staged_wake));
+        let err = run_eval(ctx, r#"session::request_wake("continue")"#, None)
+            .await
+            .unwrap_err()
+            .0;
+        assert!(matches!(err.code, ErrorCode::Denied), "{phase:?}: {err:?}");
+    }
+
+    // Disallowed inside Phase::Round even if round_snapshot is present.
+    {
+        let (state, _e, mut round_ctx) = make_ctx(Phase::Round, ScriptProfile::Standard, None).await;
+        round_ctx.staged_wake = Some(Arc::clone(&staged_wake));
+        round_ctx.round_snapshot = Some(
+            crate::runtime::round_snapshot::RoundSnapshotHandle::from_content(
+                crate::runtime::round_snapshot::RoundSnapshotIdentity {
+                    session_id: "sess_script".into(),
+                    epoch_id: 1,
+                    turn_id: 1,
+                    round_id: 1,
+                    edge: microcrab_agent_types::RoundEdge::BeforeRound,
+                },
+                &microcrab_generate_transport::Content {
+                    epoch: 1,
+                    subagent: None,
+                    system: "sys".into(),
+                    items: vec![],
+                    tools: vec![],
+                    max_output_tokens: 128,
+                    max_bytes: 0,
+                    turn_id: Some(1),
+                    round: Some(1),
+                },
+                crate::runtime::round_snapshot::RoundSnapshotLimits::for_context_budget(4096),
+            )
+            .unwrap(),
+        );
+        let _ = state;
+        let err = run_eval(round_ctx, r#"session::request_wake("continue")"#, None)
+            .await
+            .unwrap_err()
+            .0;
+        assert!(matches!(err.code, ErrorCode::Denied), "Round: {err:?}");
+    }
+
+    // Allowed during BeforeTurnComplete; coalesces identical calls and rejects conflicts.
+    let (_s, _e, mut btc_ctx) =
+        make_ctx(Phase::Lifecycle, ScriptProfile::TurnCompletion, None).await;
+    btc_ctx.staged_wake = Some(Arc::clone(&staged_wake));
+
+    let (first_out, _) = run_eval(
+        btc_ctx.clone(),
+        r#"session::request_wake(#{ prompt: "follow up step", reason: "need verify" })"#,
+        None,
+    )
+    .await
+    .unwrap();
+    let first: Value = serde_json::from_str(&first_out).unwrap();
+    assert_eq!(first, json!({ "staged": true, "coalesced": false }));
+
+    let (dup_out, _) = run_eval(
+        btc_ctx.clone(),
+        r#"session::request_wake(#{ prompt: "follow up step", reason: "need verify" })"#,
+        None,
+    )
+    .await
+    .unwrap();
+    let dup: Value = serde_json::from_str(&dup_out).unwrap();
+    assert_eq!(dup, json!({ "staged": true, "coalesced": true }));
+
+    let conflict_err = run_eval(
+        btc_ctx,
+        r#"session::request_wake("conflicting prompt")"#,
+        None,
+    )
+    .await
+    .unwrap_err()
+    .0;
+    assert!(matches!(conflict_err.code, ErrorCode::InvalidArgument), "{conflict_err:?}");
+    let kept = staged_wake.lock().unwrap().clone().unwrap();
+    assert_eq!(kept.prompt, "follow up step");
+    assert_eq!(kept.reason.as_deref(), Some("need verify"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn staged_create_preserves_returned_id_through_commit_and_expand() {
+    let (state, _endpoint, mut ctx) = make_ctx(Phase::Invoke, ScriptProfile::Standard, None).await;
+    let mem = crate::state::reference::DynReference::new(
+        crate::state::reference::test_memory::InMemoryTestReference::new(
+            "references",
+            1024 * 1024,
+            16,
+        ),
+    )
+    .unwrap();
+    state
+        .install_references_with_default(
+            crate::state::reference::References::new(vec![mem]).unwrap(),
+            Some("references".into()),
+        )
+        .unwrap();
+    let mut ingress = references::Ingress::new(&ctx.tool_context.as_ref().unwrap(), &CancellationToken::new())
+        .await
+        .unwrap();
+    ctx.references = Some(ingress.clone());
+    let (out, _) = run_eval(
+        ctx.clone(),
+        r#"refs::create_base64("capture", "text/plain", "aGVsbG8=")"#,
+        None,
+    )
+    .await
+    .unwrap();
+    let returned_id: String = serde_json::from_str(&out).unwrap();
+    assert!(returned_id.starts_with("ref_"), "{returned_id}");
+
+    let staged = ingress.take().unwrap();
+    let tc = ctx.tool_context.clone().unwrap();
+    let committed = staged.commit(&tc, &CancellationToken::new()).await.unwrap();
+    assert_eq!(committed.len(), 1);
+    assert_eq!(committed[0].id, returned_id);
+
+    let expanded = state
+        .read_reference_async(&returned_id, CancellationToken::new())
+        .await
+        .expect("committed reference should expand by returned id");
+    assert_eq!(expanded.id, returned_id);
+    assert_eq!(expanded.as_bytes(), b"hello");
 }

@@ -120,18 +120,29 @@ impl SessionInner {
         steer: bool,
         submission_operation_id: Option<String>,
         admission_resolver: Option<Arc<dyn crate::InputAdmissionResolver>>,
-        source: Option<microcrab_transport::UserSource>,
+        source: Option<microcrab_generate_transport::UserSource>,
     ) -> Result<(), Error> {
         self.ensure_model_open()?;
-        {
+        let cleared_wake = {
             let mut inbox = self.inbox.state.lock().unwrap_or_else(|e| e.into_inner());
-            inbox.enqueue_submission_with_source(
+            inbox.enqueue_submission_with_source_preempting(
                 input,
                 steer,
                 submission_operation_id,
                 admission_resolver,
                 source,
-            )?;
+            )?
+        };
+        if let Some(anchor) = cleared_wake.and_then(|wake| wake.span_anchor) {
+            crate::observation::lifecycle::complete_wake_delivery(
+                self.auditor.as_ref(),
+                anchor,
+                self.state.processes().session_id(),
+                self.lifecycle_subagent_id().as_deref(),
+                None,
+                microcrab_auditor::LifecycleSpanOutcome::Cancelled,
+                Some("preempted"),
+            );
         }
         self.start_inbox_dispatcher();
         self.inbox.steering_changed.notify_waiters();
@@ -159,7 +170,7 @@ impl SessionInner {
         input: crate::SessionInput,
         submission_operation_id: Option<String>,
         admission_resolver: Option<Arc<dyn crate::InputAdmissionResolver>>,
-        source: Option<microcrab_transport::UserSource>,
+        source: Option<microcrab_generate_transport::UserSource>,
     ) -> Result<(), Error> {
         self.ensure_model_open()?;
         // Foreground is the execution/recovery owner, including pre-worker
@@ -168,14 +179,14 @@ impl SessionInner {
             return Err(Error::Busy);
         }
         let idle = self.foreground.clone().try_lock_owned().ok();
-        {
+        let cleared_wake = {
             let mut inbox = self.inbox.state.lock().unwrap_or_else(|e| e.into_inner());
             if idle.is_none() && !inbox.active {
                 return Err(Error::Busy);
             }
             // Admission must succeed before clearing pause, under the same lock.
             // Existing older entries retain FIFO precedence over this new input.
-            inbox.enqueue_submission_with_source(
+            let cleared = inbox.enqueue_submission_with_source_preempting(
                 input,
                 false,
                 submission_operation_id,
@@ -187,8 +198,20 @@ impl SessionInner {
                 inbox.paused = false;
                 inbox.model_admission_paused = false;
             }
-        }
+            cleared
+        };
         drop(idle);
+        if let Some(anchor) = cleared_wake.and_then(|wake| wake.span_anchor) {
+            crate::observation::lifecycle::complete_wake_delivery(
+                self.auditor.as_ref(),
+                anchor,
+                self.state.processes().session_id(),
+                self.lifecycle_subagent_id().as_deref(),
+                None,
+                microcrab_auditor::LifecycleSpanOutcome::Cancelled,
+                Some("preempted"),
+            );
+        }
         self.start_inbox_dispatcher();
         self.publish_activity();
         self.inbox.changed.notify_one();
@@ -409,34 +432,54 @@ impl SessionInner {
             let Some(resolver) = user.admission_resolver.as_deref() else {
                 continue;
             };
-            let mut decision = crate::admission::embedding::resolve(
+            let mut resolve_guard = crate::observation::lifecycle::LifecycleSpanGuard::start(
+                self.auditor.as_ref(),
+                microcrab_auditor::LifecycleSpanKind::Resolve,
+                || crate::observation::lifecycle::SpanMeta {
+                    session_id: Some(self.state.processes().session_id().to_owned()),
+                    subagent_id: self.lifecycle_subagent_id(),
+                    epoch: Some(self.state().epoch_id),
+                    turn: self.state().turn_id,
+                    round: Some(round as u64),
+                    hook_name: Some("steer".into()),
+                    ..Default::default()
+                },
+            );
+            let resolve_result = crate::admission::embedding::resolve(
                 Some(resolver),
                 crate::InputAdmissionBoundary::Steer,
                 input,
                 cancellation,
             )
             .await
-            .map_err(|error| self.inbox_rejection(error))?;
+            .map_err(|error| self.inbox_rejection(error));
+            resolve_guard.finish_result(&resolve_result);
+            let mut decision = resolve_result?;
             input.variables.overlay(&decision.variables);
             *important = decision.important.take();
             embedding_admissions.push(decision);
         }
-        let original = self.state.preview();
-        let preview = original.preview();
-        let (candidate, _merged) = crate::admission::input::stage_step(
-            context,
-            &preview,
-            &prepared,
-            (!snapshot.notices.is_empty()).then_some(facts),
-            self.state().limits.max_output_tokens,
-        )
-        .map_err(|error| self.inbox_rejection(error))?;
-        if cancellation.is_cancelled() {
-            return Err(Error::Cancelled);
+        let mut committed = None;
+        for _ in 0..3 {
+            let original = self.state.preview();
+            let preview = original.preview();
+            let (candidate, _merged) = crate::admission::input::stage_step(
+                context,
+                &preview,
+                &prepared,
+                (!snapshot.notices.is_empty()).then_some(facts.clone()),
+                self.state().limits.max_output_tokens,
+            )
+            .map_err(|error| self.inbox_rejection(error))?;
+            if cancellation.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            if self.state.commit_input(&original, &preview) {
+                committed = Some(candidate);
+                break;
+            }
         }
-        if !self.state.commit_input(&original, &preview) {
-            return Err(Error::StateObservationConflict);
-        }
+        let candidate = committed.ok_or(Error::StateObservationConflict)?;
         let (epoch, items) = candidate.admitted_items();
         // stage_step appends one user item per claimed entry after its State suffix.
         let first = items.len() - snapshot.users.len();

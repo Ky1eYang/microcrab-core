@@ -7,7 +7,7 @@ use crate::state::communication::inbox::{
 };
 use crate::state::communication::{ExternalSpeaker, SessionInteraction, turn::DialogueTurnWitness};
 use microcrab_protocol::SessionInput;
-use microcrab_transport::{CarrierEnvelopeVersion, UserSource};
+use microcrab_generate_transport::{CarrierEnvelopeVersion, UserSource};
 
 impl SessionInner {
     /// Stage exact carrier evidence under the communication fence in the same
@@ -363,6 +363,23 @@ impl SessionInner {
                 .revision
                 .checked_add(1)
                 .ok_or_else(|| Error::config("communication revision overflow"))?;
+            let sender_agent_id = carrier
+                .correspondent
+                .as_ref()
+                .map(|row| row.agent_id.to_string())
+                .or_else(|| match &carrier.source {
+                    UserSource::Agent { agent_id, .. } => Some(agent_id.clone()),
+                    UserSource::External { .. } | UserSource::Framework => None,
+                });
+            let relation = carrier.correspondent.as_ref().map(|row| {
+                match row.relation {
+                    crate::state::communication::CorrespondentRelation::Parent => "parent",
+                    crate::state::communication::CorrespondentRelation::Child => "child",
+                    crate::state::communication::CorrespondentRelation::Peer => "peer",
+                }
+                .to_owned()
+            });
+            let ordinal = carrier.ordinal;
             communication.inbox.pending.push(carrier);
             communication.inbox.receipts.push(receipt.clone());
             communication.validate()?;
@@ -389,6 +406,16 @@ impl SessionInner {
             inner.start_inbox_dispatcher();
             inner.inbox.changed.notify_one();
             inner.publish_activity();
+            inner.enqueue_collaboration_event(
+                crate::runtime::collaboration::CollaborationEvent::MessageReceived(
+                    crate::runtime::collaboration::MessageReceivedEvent {
+                        operation_id: receipt.receipt.operation_id.clone(),
+                        sender_agent_id,
+                        relation,
+                        ordinal,
+                    },
+                ),
+            );
             Ok(receipt)
         })
         .await

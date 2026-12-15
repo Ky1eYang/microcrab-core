@@ -1,7 +1,7 @@
 //! Real HTTP fixtures for semantic empty completions and exact explicit retry.
 use super::*;
 use microcrab_auditor::{AuditOutcome, ChannelAuditor};
-use microcrab_transport::{EmptyCompletionFacts, EmptyCompletionFinish, ModelEvent};
+use microcrab_generate_transport::{EmptyCompletionFacts, EmptyCompletionFinish, ModelEvent};
 use serde_json::json;
 
 fn json_completion(protocol: Protocol, reasoning: bool) -> serde_json::Value {

@@ -100,7 +100,7 @@ fn registration(adapter: Arc<Adapter>) -> ToolRegistration {
 
 #[derive(Default)]
 struct Script {
-    calls: Mutex<VecDeque<Result<Response, microcrab_transport::Error>>>,
+    calls: Mutex<VecDeque<Result<Response, microcrab_generate_transport::Error>>>,
 }
 impl Script {
     fn batch(&self, calls: Vec<ToolCall>) {
@@ -115,7 +115,7 @@ impl Script {
         self.calls
             .lock()
             .unwrap()
-            .push_back(Err(microcrab_transport::Error::ProviderTimeout));
+            .push_back(Err(microcrab_generate_transport::Error::ProviderTimeout));
     }
 }
 #[async_trait::async_trait]
@@ -126,7 +126,7 @@ impl crate::Client for Script {
         _: &dyn microcrab_auditor::Auditor,
         _: &dyn microcrab_auditor::VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         self.calls
             .lock()
             .unwrap()

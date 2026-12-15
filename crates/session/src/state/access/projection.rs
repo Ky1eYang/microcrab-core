@@ -26,7 +26,7 @@ impl State {
         let live = lock_unpoisoned(&self.inner).clone();
         let values = current_projection(&live.clone().with_all_variables(), false)
             .map_err(projection_error)?;
-        let metadata = inspection_metadata(&live)?;
+        let metadata = live.snapshot.inspection_metadata()?;
         let custom = live.snapshot.variables.metadata();
         let mut descriptors = BTreeMap::new();
         if let Some(values) = values.as_object() {
@@ -84,7 +84,7 @@ impl State {
     /// Attributes are a separate pure map and never wrap returned values.
     pub fn variable_metadata(&self) -> Result<Value, Error> {
         let live = lock_unpoisoned(&self.inner).clone();
-        inspection_metadata(&live)
+        live.snapshot.inspection_metadata()
     }
 
     /// Capture current facts at the legal model boundary. This does not mutate
@@ -99,25 +99,28 @@ impl State {
     }
 }
 
-pub(super) fn inspection_metadata(live: &LiveState) -> Result<Value, Error> {
-    let mut metadata = live.snapshot.variables.metadata();
-    // Historical custom metadata must not describe the live framework object.
-    metadata.remove(crate::admission::variables::EXECUTION_CAPACITY_KEY);
-    metadata.remove("permission");
-    metadata.remove("context_usage");
-    metadata.remove("references");
-    for name in ["agent_init", "agent_initialization_pending"] {
-        metadata.insert(
-            name.into(),
-            VariableMetadata {
-                visibility: microcrab_protocol::VariableVisibility::Invisible,
-                persistence: microcrab_protocol::VariablePersistence::Persisted,
-                owner: VariableRole::Runtime,
-                editors: vec![VariableRole::Runtime],
-            },
-        );
+impl crate::SessionState {
+    /// Metadata for an owner inspection, without installing a runtime or invoking references.
+    pub fn inspection_metadata(&self) -> Result<Value, Error> {
+        let mut metadata = self.variables.metadata();
+        // Historical custom metadata must not describe the live framework object.
+        metadata.remove(crate::admission::variables::EXECUTION_CAPACITY_KEY);
+        metadata.remove("permission");
+        metadata.remove("context_usage");
+        metadata.remove("references");
+        for name in ["agent_init", "agent_initialization_pending"] {
+            metadata.insert(
+                name.into(),
+                VariableMetadata {
+                    visibility: microcrab_protocol::VariableVisibility::Invisible,
+                    persistence: microcrab_protocol::VariablePersistence::Persisted,
+                    owner: VariableRole::Runtime,
+                    editors: vec![VariableRole::Runtime],
+                },
+            );
+        }
+        serde_json::to_value(metadata).map_err(Error::from)
     }
-    serde_json::to_value(metadata).map_err(Error::from)
 }
 
 /// One current projection serves both public readers and model admission.

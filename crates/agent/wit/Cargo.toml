@@ -2,12 +2,15 @@
 name = "microcrab-agent-wit"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
+description = "Canonical self-contained WebAssembly Component Model WIT contracts and staging helpers for MicroCrab"
+keywords = ["wasm", "wit", "component-model", "agent", "microcrab"]
+categories = ["wasm", "development-tools"]
 
-# Resource-only contract crate; real Component Model tests live in Session/agents.
 [lib]
-test = false
 doctest = false
 
 [lints]

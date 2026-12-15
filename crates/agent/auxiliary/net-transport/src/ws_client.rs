@@ -14,7 +14,7 @@ use wit_bindgen::rt::async_support::{FutureWriter, StreamWriter};
 use crate::wit_future;
 use crate::wit_stream;
 use crate::entropy;
-use crate::exports::microcrab::net_transport::transport::{
+use crate::exports::microcrab::auxiliary::net_transport::{
     BudgetSnapshot, StreamHandles, TransportError, WsPullResult,
 };
 use crate::microcrab::session::types::{FailureKind, OutputChunk, ToolFailure};
@@ -633,15 +633,16 @@ pub fn ws_settle(id: &str) -> Result<(), TransportError> {
 
 pub async fn ws_close(id: &str) -> Result<(), TransportError> {
     let conn = get_conn(id)?;
-    let was_closed = {
-        let st = conn.inner.borrow();
-        st.closed
-    };
-    if !was_closed {
+    if !conn.inner.borrow().closed {
+        // A started stream owns the pending read and the final socket close.
+        // Wake it first so foreground cleanup cannot retire its live handle.
+        conn.mark_closed();
+        if conn.inner.borrow().stream_started {
+            return Ok(());
+        }
         if let Ok(frame) = encode_frame(0x8, &[]) {
             let _ = conn.io.write_all(&frame).await;
         }
-        conn.mark_closed();
         let _ = conn.io.close().await;
     }
     Ok(())

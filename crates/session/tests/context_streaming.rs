@@ -1,9 +1,9 @@
 use microcrab_auditor::{AuditOutcome, ChannelAuditor};
 use microcrab_protocol::ToolDefinition;
 use microcrab_session::context::Context;
-use microcrab_transport::Error;
-use microcrab_transport::{Client, ModelEvent};
-use microcrab_transport::{OpenAiCompatible, OpenAiCompatibleConfig};
+use microcrab_generate_transport::Error;
+use microcrab_generate_transport::{Client, ModelEvent};
+use microcrab_generate_transport::{OpenAiCompatible, OpenAiCompatibleConfig};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
@@ -400,7 +400,10 @@ async fn cancellation_and_dropping_backpressured_stream_emit_one_terminal_audit(
 
 #[tokio::test]
 async fn streamed_response_audit_is_complete_past_the_outbound_request_budget() {
-    let mut body = chunk(json!({"content":"x".repeat(5000)}), Value::Null);
+    // Exceed the request budget without triggering the streaming loop detector.
+    let text = (0..1000).map(|n| format!("{n:04} ")).collect::<String>();
+    assert_eq!(text.len(), 5000);
+    let mut body = chunk(json!({"content":text}), Value::Null);
     body.push_str(&chunk(json!({}), json!("stop")));
     body.push_str("data: [DONE]\r\n\r\n");
     let (endpoint, task) = server(body.clone(), "text/event-stream").await;

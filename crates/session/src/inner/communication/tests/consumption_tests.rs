@@ -11,7 +11,7 @@ impl crate::Client for Capture {
         _: &dyn microcrab_auditor::Auditor,
         _: &dyn microcrab_auditor::VariableView,
         _: CancellationToken,
-    ) -> Result<microcrab_protocol::Response, microcrab_transport::Error> {
+    ) -> Result<microcrab_protocol::Response, microcrab_generate_transport::Error> {
         self.0.lock().unwrap().push(content.clone());
         Ok(microcrab_protocol::Response {
             content: "accepted".into(),
@@ -91,14 +91,14 @@ async fn revoked_accepted_run_consumes_once_behind_one_frame_and_stays_consumed_
                 .filter(|item| matches!(
                     item,
                     crate::context::ContentItem::User {
-                        source: Some(microcrab_transport::UserSource::External { .. }),
+                        source: Some(microcrab_generate_transport::UserSource::External { .. }),
                         ..
                     }
                 ))
                 .count(),
             2
         );
-        let request = microcrab_transport::render_ast(&calls[0]).unwrap();
+        let request = microcrab_generate_transport::render_ast(&calls[0]).unwrap();
         let microcrab_protocol::Message::User { parts } = &request.messages[1] else {
             panic!("userrole carrier run")
         };
@@ -341,10 +341,10 @@ async fn dialogue_mixed_admission_renders_exact_alias_and_live_retry_keeps_same_
             auditor: &dyn microcrab_auditor::Auditor,
             variables: &dyn microcrab_auditor::VariableView,
             cancel: CancellationToken,
-        ) -> Result<microcrab_protocol::Response, microcrab_transport::Error> {
+        ) -> Result<microcrab_protocol::Response, microcrab_generate_transport::Error> {
             let result = self.0.complete(content, auditor, variables, cancel).await;
             if self.1.swap(false, std::sync::atomic::Ordering::SeqCst) {
-                Err(microcrab_transport::Error::ProviderTimeout)
+                Err(microcrab_generate_transport::Error::ProviderTimeout)
             } else {
                 result
             }
@@ -407,8 +407,8 @@ async fn dialogue_mixed_admission_renders_exact_alias_and_live_retry_keeps_same_
     {
         let calls = model.0.0.lock().unwrap();
         assert_eq!(calls.len(), 2);
-        let request = microcrab_transport::render_ast(&calls[0]).unwrap();
-        assert_eq!(request, microcrab_transport::render_ast(&calls[1]).unwrap());
+        let request = microcrab_generate_transport::render_ast(&calls[0]).unwrap();
+        assert_eq!(request, microcrab_generate_transport::render_ast(&calls[1]).unwrap());
         let microcrab_protocol::Message::User { parts } = &request.messages[1] else {
             panic!("expected carrier run")
         };

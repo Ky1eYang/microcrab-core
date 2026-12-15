@@ -1,0 +1,45 @@
+package microcrab:agent@0.13.2;
+
+/// Optional Agent-owned recovery for reversible recorded effects.
+@since(version = 0.12.0)
+interface mutation {
+  @since(version = 0.12.0)
+  enum direction { undo, redo }
+
+  @since(version = 0.12.0)
+  record invocation {
+    epoch-id: u64,
+    turn-id: u64,
+    round-id: u64,
+    call-id: string,
+    tool-name: string,
+  }
+
+  /// References address bounded content in the selected Session's evidence store.
+  @since(version = 0.12.0)
+  record evidence-reference {
+    sha256: string,
+    length: u64,
+  }
+
+  @since(version = 0.12.0)
+  record request {
+    direction: direction,
+    invocation: invocation,
+    arguments-json: string,
+    result-json: string,
+    before-sha256: string,
+    after-sha256: string,
+    evidence: list<evidence-reference>,
+  }
+
+  @since(version = 0.12.0)
+  record failure {
+    code: string,
+    message: string,
+  }
+
+  /// Success requires separate observed hash and Host settlement evidence.
+  @since(version = 0.12.0)
+  travel-mutation: async func(request: request) -> result<_, failure>;
+}

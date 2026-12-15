@@ -19,8 +19,8 @@ fn session() -> SessionRecord {
         model_selection: None,
         auto_compaction: None,
         prompt_config: None,
+        pending_resolution: None,
         permissions: vec![],
-        initialization: microcrab_permission::Action::Ask,
         review: true,
         review_model: None,
         revision: 0,
@@ -41,10 +41,6 @@ async fn incompatible_file_record_is_explicit_and_survives_healthy_writes() {
     }]);
     let raw_legacy = serde_json::to_string_pretty(&legacy).unwrap();
     let mut old_healthy = serde_json::to_value(session()).unwrap();
-    old_healthy
-        .as_object_mut()
-        .unwrap()
-        .remove("initialization");
     old_healthy
         .as_object_mut()
         .unwrap()
@@ -271,11 +267,9 @@ fn legacy_permission_diagnostic_preserves_known_field_and_index_without_values()
 }
 
 #[test]
-fn legacy_initialization_defaults_to_ask() {
-    let mut value = serde_json::to_value(session()).unwrap();
-    value.as_object_mut().unwrap().remove("initialization");
-    let decoded: SessionRecord = serde_json::from_value(value).unwrap();
-    assert_eq!(decoded.initialization, microcrab_permission::Action::Ask);
+fn records_do_not_publish_an_initialization_policy() {
+    let value = serde_json::to_value(session()).unwrap();
+    assert!(value.get("initialization").is_none());
 }
 
 #[test]
@@ -314,6 +308,78 @@ fn receipt() -> OperationRecord {
 }
 async fn contract(directory: Arc<dyn Directory>) {
     let first = directory.create(session()).await.unwrap();
+    let mut legacy = first.clone();
+    legacy.revision += 1;
+    legacy.pending_resolution = Some("create".into());
+    assert!(
+        directory
+            .replace(&first.owner, 0, legacy.clone())
+            .await
+            .is_err()
+    );
+    legacy.pending_resolution = None;
+    legacy.prompt_config = Some(Default::default());
+    assert!(directory.replace(&first.owner, 0, legacy).await.is_err());
+    let mut pending = SessionRecord {
+        id: "pending".into(),
+        pending_resolution: Some("create".into()),
+        ..session()
+    };
+    directory.create(pending.clone()).await.unwrap();
+    pending.revision += 1;
+    for illegal in [
+        SessionRecord {
+            pending_resolution: None,
+            ..pending.clone()
+        },
+        SessionRecord {
+            pending_resolution: Some("other".into()),
+            ..pending.clone()
+        },
+        SessionRecord {
+            mode: Some("other".into()),
+            ..pending.clone()
+        },
+        SessionRecord {
+            agent: None,
+            ..pending.clone()
+        },
+        SessionRecord {
+            prompt_config: Some(Default::default()),
+            ..pending.clone()
+        },
+    ] {
+        assert!(directory.replace(&first.owner, 0, illegal).await.is_err());
+    }
+    pending.title = "renamed".into();
+    directory
+        .replace(&first.owner, 0, pending.clone())
+        .await
+        .unwrap();
+    pending.revision += 1;
+    pending.pending_resolution = None;
+    pending.prompt_config = Some(Default::default());
+    directory
+        .replace(&first.owner, 1, pending.clone())
+        .await
+        .unwrap();
+    assert!(
+        directory
+            .replace(&first.owner, 1, pending.clone())
+            .await
+            .is_err()
+    );
+    pending.revision += 1;
+    pending.prompt_config = None;
+    assert!(
+        directory
+            .replace(&first.owner, 2, pending.clone())
+            .await
+            .is_err()
+    );
+    pending.pending_resolution = Some("create".into());
+    assert!(directory.replace(&first.owner, 2, pending).await.is_err());
+    directory.remove(&first.owner, "pending", 2).await.unwrap();
     assert!(directory.create(session()).await.is_err());
     assert!(directory.get("owner-2", &first.id).await.unwrap().is_none());
     assert!(directory.list("owner-2").await.unwrap().is_empty());

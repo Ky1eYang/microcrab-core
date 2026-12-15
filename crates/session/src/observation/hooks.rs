@@ -142,7 +142,7 @@ impl Auditor for BoundAuditor {
             .map_err(|_| AuditorError("hook completion deadline".into()))??;
             if moment == Moment::RequestPrepared {
                 if let Some(replacement) = &injection.request_body {
-                    microcrab_transport::validate_request_rewrite(
+                    microcrab_generate_transport::validate_request_rewrite(
                         authored.ok_or_else(|| AuditorError("missing authored request".into()))?,
                         replacement,
                     )
@@ -191,6 +191,20 @@ impl Auditor for BoundAuditor {
             .await
             .map_err(|_| AuditorError("audit close deadline".into()))?
         })
+    }
+    fn observes_lifecycle(&self) -> bool {
+        self.inner.observes_lifecycle()
+    }
+    fn publish_lifecycle(&self, span: microcrab_auditor::LifecycleSpan) {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if self.inner.observes_lifecycle() {
+                self.inner.publish_lifecycle(span);
+            }
+        }))
+        .is_err()
+        {
+            tracing::warn!("lifecycle observer panicked; span dropped");
+        }
     }
 }
 
@@ -269,6 +283,27 @@ pub(crate) async fn intervene_input(
         HookPayload::InputAdmitted {
             parts: input.parts.clone(),
         },
+        cancellation,
+        AuditBody::default(),
+    )
+    .await
+}
+
+#[cfg(feature = "wasm")]
+pub(crate) async fn intervene_with_view(
+    auditor: &dyn Auditor,
+    state: &State,
+    variables: &dyn microcrab_auditor::VariableView,
+    moment: Moment,
+    payload: HookPayload,
+    cancellation: &CancellationToken,
+) -> Result<Injection, Error> {
+    intervene_view(
+        auditor,
+        state,
+        variables,
+        moment,
+        payload,
         cancellation,
         AuditBody::default(),
     )

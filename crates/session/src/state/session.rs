@@ -51,8 +51,14 @@ pub struct SessionState {
     pub executions: Vec<crate::runtime::execution::ExecutionSnapshot>,
     /// Durable init attempt evidence; absent for unchanged historical snapshots.
     pub agent_init: Vec<crate::runtime::journal::AgentInitRecord>,
+    /// Exact component owning the frozen Guest projection, independent of init attempts.
+    pub(crate) agent_component: Option<String>,
+    /// Sorted Guest-owned names in the frozen catalog. None means no ownership witness.
+    pub(crate) agent_tools: Option<Vec<String>>,
     /// True only while a fresh Session's initial setup batch is unfinished.
     pub agent_initialization_pending: bool,
+    /// A new fork owner may be checkpointed before its first setup attempt.
+    pub(crate) agent_fork_pending: bool,
     /// Historical observations are inert bytes, never executable handles. Keeping
     /// this field separate preserves old checkpoints without inventing an ID map.
     pub(crate) tool_tasks: Option<serde_json::Value>,
@@ -62,9 +68,24 @@ pub struct SessionState {
     pub(crate) dynamic_reference_mounts: Vec<DynamicReferenceMount>,
     pub(crate) agent_seed: Option<String>,
     pub(crate) travel_failure_barrier: Option<crate::runtime::journal::TravelFailureRecord>,
+    pub consecutive_agent_wakes: usize,
+    pub last_agent_wake: Option<AgentWakeReceipt>,
     // Immutable decoded history keeps its original limit keys for content hashes.
     // Live activation clears this marker; changing effective limits also retires it.
     historical_limits: Option<(serde_json::Value, Limits)>,
+}
+
+/// Durable witness recording the originating coordinates of the last admitted Agent Wake turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentWakeReceipt {
+    pub epoch_id: u64,
+    pub turn_id: u64,
+    pub operation_id: String,
+}
+
+fn is_zero_usize(value: &usize) -> bool {
+    *value == 0
 }
 
 #[derive(Serialize)]
@@ -106,8 +127,14 @@ impl Serialize for SessionState {
             executions: &'a Vec<crate::runtime::execution::ExecutionSnapshot>,
             #[serde(skip_serializing_if = "Vec::is_empty")]
             agent_init: &'a Vec<crate::runtime::journal::AgentInitRecord>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            agent_component: &'a Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            agent_tools: &'a Option<Vec<String>>,
             #[serde(skip_serializing_if = "is_false")]
             agent_initialization_pending: bool,
+            #[serde(skip_serializing_if = "is_false")]
+            agent_fork_pending: bool,
             #[serde(skip_serializing_if = "Option::is_none")]
             tool_tasks: &'a Option<serde_json::Value>,
             last_turn_id: u64,
@@ -117,6 +144,10 @@ impl Serialize for SessionState {
             agent_seed: &'a Option<String>,
             #[serde(skip_serializing_if = "Option::is_none")]
             travel_failure_barrier: &'a Option<crate::runtime::journal::TravelFailureRecord>,
+            #[serde(skip_serializing_if = "is_zero_usize")]
+            consecutive_agent_wakes: usize,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            last_agent_wake: &'a Option<AgentWakeReceipt>,
         }
         let limits = match &self.historical_limits {
             Some((raw, decoded)) if decoded == &self.limits => LimitsEncoding::Historical(raw),
@@ -138,12 +169,17 @@ impl Serialize for SessionState {
             variable_metadata: self.variables.persisted_metadata(),
             executions: &self.executions,
             agent_init: &self.agent_init,
+            agent_component: &self.agent_component,
+            agent_tools: &self.agent_tools,
             agent_initialization_pending: self.agent_initialization_pending,
+            agent_fork_pending: self.agent_fork_pending,
             tool_tasks: &self.tool_tasks,
             last_turn_id: self.last_turn_id,
             dynamic_reference_mounts: &self.dynamic_reference_mounts,
             agent_seed: &self.agent_seed,
             travel_failure_barrier: &self.travel_failure_barrier,
+            consecutive_agent_wakes: self.consecutive_agent_wakes,
+            last_agent_wake: &self.last_agent_wake,
         }
         .serialize(serializer)
     }
@@ -179,7 +215,13 @@ impl<'de> Deserialize<'de> for SessionState {
             #[serde(default)]
             agent_init: Vec<crate::runtime::journal::AgentInitRecord>,
             #[serde(default)]
+            agent_component: Option<String>,
+            #[serde(default)]
+            agent_tools: Option<Vec<String>>,
+            #[serde(default)]
             agent_initialization_pending: bool,
+            #[serde(default)]
+            agent_fork_pending: bool,
             #[serde(default)]
             tool_tasks: Option<serde_json::Value>,
             last_turn_id: u64,
@@ -189,6 +231,10 @@ impl<'de> Deserialize<'de> for SessionState {
             agent_seed: Option<String>,
             #[serde(default)]
             travel_failure_barrier: Option<crate::runtime::journal::TravelFailureRecord>,
+            #[serde(default)]
+            consecutive_agent_wakes: usize,
+            #[serde(default)]
+            last_agent_wake: Option<AgentWakeReceipt>,
         }
         let mut wire = Wire::deserialize(deserializer)?;
         wire.variables
@@ -221,19 +267,54 @@ impl<'de> Deserialize<'de> for SessionState {
             variables: wire.variables,
             executions: wire.executions,
             agent_init: wire.agent_init,
+            agent_component: wire.agent_component,
+            agent_tools: wire.agent_tools,
             agent_initialization_pending: wire.agent_initialization_pending,
+            agent_fork_pending: wire.agent_fork_pending,
             tool_tasks: wire.tool_tasks,
             last_turn_id: wire.last_turn_id,
             references: References::default(),
             dynamic_reference_mounts: wire.dynamic_reference_mounts,
             agent_seed: wire.agent_seed,
             travel_failure_barrier: wire.travel_failure_barrier,
+            consecutive_agent_wakes: wire.consecutive_agent_wakes,
+            last_agent_wake: wire.last_agent_wake,
             historical_limits,
         })
     }
 }
 
+/// Derived from the checkpoint, never stored as a second startup authority.
+/// A pending create without Intent still needs proof of a fresh owner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgentStartup {
+    Published,
+    PendingCreate,
+    PendingFork,
+    Interrupted { fork: bool },
+}
+
+impl AgentStartup {
+    pub fn unstarted(self) -> bool {
+        matches!(self, Self::PendingCreate | Self::PendingFork)
+    }
+
+    pub(crate) fn pending_fork(self) -> bool {
+        matches!(self, Self::PendingFork | Self::Interrupted { fork: true })
+    }
+}
+
 impl SessionState {
+    pub(crate) fn enter_epoch(&mut self, epoch: u64) {
+        self.epoch_id = epoch;
+        self.turn_id = None;
+        self.round_id = None;
+        self.last_turn_id = 0;
+        // A dialogue certificate is valid only at its original coordinates.
+        self.dialogue_turn = None;
+        self.dialogue_turn_live = false;
+    }
+
     /// Last allocated Turn within this selected epoch, restored with its history.
     /// This counter is not a globally unique request or invocation identity.
     pub fn last_turn_id(&self) -> u64 {
@@ -242,6 +323,28 @@ impl SessionState {
 
     pub fn agent_seed(&self) -> Option<&str> {
         self.agent_seed.as_deref()
+    }
+
+    /// Exact component identity recorded by the Session, not an activation grant.
+    pub fn agent_component(&self) -> Option<&str> {
+        self.agent_component.as_deref()
+    }
+
+    pub fn agent_startup(&self) -> AgentStartup {
+        use crate::runtime::journal::AgentInitStatus;
+        if self.agent_initialization_pending && self.agent_init.is_empty() {
+            if self.agent_fork_pending { AgentStartup::PendingFork } else { AgentStartup::PendingCreate }
+        } else if self.agent_initialization_pending || self.agent_init.iter().any(|record| {
+            !matches!(record.status, AgentInitStatus::Ready)
+        }) {
+            AgentStartup::Interrupted { fork: self.agent_fork_pending }
+        } else {
+            AgentStartup::Published
+        }
+    }
+
+    pub fn unstarted_agent_fork(&self) -> bool {
+        self.agent_startup() == AgentStartup::PendingFork
     }
 
     pub fn travel_failure_barrier(&self) -> Option<&crate::runtime::journal::TravelFailureRecord> {
@@ -268,13 +371,18 @@ impl SessionState {
             variables: Variables::default(),
             executions: Vec::new(),
             agent_init: Vec::new(),
+            agent_component: None,
+            agent_tools: None,
             agent_initialization_pending: false,
+            agent_fork_pending: false,
             tool_tasks: None,
             last_turn_id: 0,
             references: References::default(),
             dynamic_reference_mounts: Vec::new(),
             agent_seed: None,
             travel_failure_barrier: None,
+            consecutive_agent_wakes: 0,
+            last_agent_wake: None,
             historical_limits: None,
         }
     }

@@ -491,6 +491,7 @@ impl DisplayGraph {
         Ok(())
     }
 
+    #[cfg(feature = "storage-sqlite")]
     pub(super) fn from_parts(
         meta: GraphMeta,
         blocks: Vec<(String, DisplayBlock, u64, Option<DisplayScope>)>,

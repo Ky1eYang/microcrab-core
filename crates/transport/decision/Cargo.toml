@@ -1,0 +1,34 @@
+[package]
+name = "microcrab-decision-transport"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+description = "System 1 probability-calibrated decision model transport (OpenAI Decisions, Google Decisions, SystemOne) for MicroCrab"
+keywords = ["ai", "decision", "llm", "transport", "microcrab"]
+categories = ["web-programming::http-client", "asynchronous"]
+
+[features]
+default = []
+tls-rustls = ["microcrab-transport-common/tls-rustls"]
+tls-native = ["microcrab-transport-common/tls-native"]
+
+[dependencies]
+async-trait.workspace = true
+microcrab-protocol.workspace = true
+microcrab-transport-common.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

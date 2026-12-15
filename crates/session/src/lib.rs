@@ -31,21 +31,21 @@ pub use microcrab_auditor::{
 };
 pub use microcrab_protocol as protocol;
 pub use microcrab_protocol::{ImageSource, InputPart, SessionInput, VariablesChange};
-pub use microcrab_transport::{Client, ImportantInput, ModelEvent, UserSource};
+pub use microcrab_generate_transport::{Client, ImportantInput, ModelEvent, UserSource};
 pub use observation::activity::{
     CompletedTurn, InboxFailure, InboxFailureKind, RoundLimitStop, SessionActivity,
 };
 pub use session::{
     DelegateRequest, DelegationRelationship, HostDetachCode, InterruptReason,
-    RecoveredChildReservation, Session, SessionBuilder, SessionEvent, SessionKind, SessionStream,
+    PreparedFork, RecoveredChildReservation, Session, SessionBuilder, SessionEvent, SessionKind, SessionStream,
     SettlementGuard, TurnRouting,
 };
 pub use state::{
-    CompositeReference, DynReference, ListedReference, Reference, ReferenceCapabilities,
-    ReferenceContent, ReferenceEntry, ReferenceError, ReferenceErrorKind, ReferenceInfo,
-    ReferenceNodeKind, ReferencePatch, ReferencePayload, ReferenceProjection, ReferenceQuota,
-    ReferenceWrite, SessionState, State, VariableCommit, VariableDescriptor, VariableInspection,
-    VariableWitness,
+    AgentWakeReceipt, CompositeReference, DynReference, ListedReference, Reference,
+    ReferenceCapabilities, ReferenceContent, ReferenceEntry, ReferenceError, ReferenceErrorKind,
+    ReferenceInfo, ReferenceNodeKind, ReferencePatch, ReferencePayload, ReferenceProjection,
+    ReferenceQuota, ReferenceWrite, SessionState, State, VariableCommit, VariableDescriptor,
+    VariableInspection, VariableWitness,
 };
 
 pub use context::system::{PromptProvenance, PromptTemplateSource};

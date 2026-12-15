@@ -12,7 +12,7 @@ mod profiles;
 mod projection;
 pub(crate) use list::ListBudget;
 pub use list::{
-    CurrentPermissionList, CurrentToolPermission, InitializationPolicy, PermissionInitialization,
+    CurrentPermissionList, CurrentToolPermission,
     PermissionInventory, PermissionInventoryMode, PermissionInventoryRule, PermissionInventoryTool,
     PermissionList, PermissionListError, PermissionListView, PermissionOwner,
 };
@@ -167,6 +167,41 @@ struct ReviewServices {
     review_client: Option<Arc<dyn crate::Client>>,
     one_shot_auditor: Arc<dyn crate::Auditor>,
     one_shot_executor: Option<Arc<dyn crate::runtime::subagents::OneShotExecutor>>,
+}
+
+/// Shares the policy writer reservation with durable grants. No lock spans Journal I/O.
+pub(crate) struct ReservedPolicy {
+    controller: Arc<PermissionController>,
+    next: PolicySnapshot,
+}
+
+impl Drop for ReservedPolicy {
+    fn drop(&mut self) {
+        self.controller.grant_reserved.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+impl ReservedPolicy {
+    pub(crate) fn publish_tools(
+        self,
+        tools: Vec<(String, crate::runtime::tool::ToolOrigin)>,
+        provider: Vec<Permission>,
+        publish_registry: impl FnOnce(),
+    ) {
+        let controller = self.controller.clone();
+        self.publish(|| {
+            *controller.tools.write().unwrap_or_else(|e| e.into_inner()) = tools;
+            *controller.provider_defaults.write().unwrap_or_else(|e| e.into_inner()) = provider;
+            publish_registry();
+        });
+    }
+
+    pub(crate) fn publish(self, publish_state: impl FnOnce()) {
+        let mut policy = self.controller.policy.write().unwrap_or_else(|e| e.into_inner());
+        *policy = self.next.clone();
+        publish_state();
+        self.controller.changed.send_replace(());
+    }
 }
 
 /// One controller belongs to one Runtime/Session. Children retain a live parent ceiling.
@@ -327,6 +362,53 @@ impl PermissionController {
     ) -> Result<(), PermissionError> {
         self.configure_mode_at(self.snapshot()?.revision, agent, mode, guest)
     }
+    pub(crate) fn reserve_creation_mode(
+        self: &Arc<Self>,
+        expected_revision: u64,
+        agent: &str,
+        mode: &str,
+        guest: &[Permission],
+    ) -> Result<ReservedPolicy, PermissionError> {
+        let tools = self.tools.read().map_err(|_| PermissionError::Denied)?.clone();
+        let next = self.inventory_mode(&tools, guest, agent, mode)?;
+        self.reserve_policy(expected_revision, next)
+    }
+
+    pub(crate) fn reserve_tools(
+        self: &Arc<Self>,
+        tools: &[(String, crate::runtime::tool::ToolOrigin)],
+        provider: &[Permission],
+        guest: &[Permission],
+        selected_mode: Option<&str>,
+    ) -> Result<ReservedPolicy, PermissionError> {
+        let current = self.snapshot()?;
+        if selected_mode.is_some_and(|mode| mode != current.config.mode) {
+            return Err(PermissionError::StalePolicy);
+        }
+        let next = self.tool_config_for_mode(
+            tools, provider, guest, &current.config.agent, &current.config.mode,
+        )?;
+        self.reserve_policy(current.revision, next)
+    }
+
+    fn reserve_policy(
+        self: &Arc<Self>,
+        expected_revision: u64,
+        mut next: PolicySnapshot,
+    ) -> Result<ReservedPolicy, PermissionError> {
+        let policy = self.policy.write().map_err(|_| PermissionError::Denied)?;
+        if next.revision != expected_revision || policy.revision != expected_revision {
+            return Err(PermissionError::StalePolicy);
+        }
+        next.revision = expected_revision.checked_add(1).ok_or_else(|| {
+            PermissionError::InvalidConfiguration("revision exhausted".into())
+        })?;
+        if self.grant_reserved.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return Err(PermissionError::StalePolicy);
+        }
+        Ok(ReservedPolicy { controller: self.clone(), next })
+    }
+
     pub(crate) fn configure_mode_at(
         &self,
         expected_revision: u64,
@@ -386,7 +468,6 @@ impl PermissionController {
         validate(&config)
             .map_err(|error| PermissionError::InvalidConfiguration(error.to_string()))?;
         let mut policy = self.policy.write().map_err(|_| PermissionError::Denied)?;
-        self.ensure_not_reserved()?;
         self.ensure_not_reserved()?;
         if policy.revision != expected_revision {
             return Err(PermissionError::StalePolicy);

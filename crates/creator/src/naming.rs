@@ -46,7 +46,7 @@ mod tests {
     use microcrab_auditor::{Auditor, VariableView};
     use microcrab_protocol::{Response, Usage};
     use microcrab_session::{Client, runtime::Runtime};
-    use microcrab_transport::Content;
+    use microcrab_generate_transport::Content;
     use std::sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -62,7 +62,7 @@ mod tests {
             _: &dyn Auditor,
             _: &dyn VariableView,
             _: CancellationToken,
-        ) -> Result<Response, microcrab_transport::Error> {
+        ) -> Result<Response, microcrab_generate_transport::Error> {
             self.0.fetch_add(1, Ordering::SeqCst);
             Ok(Response {
                 provider_metadata: None,

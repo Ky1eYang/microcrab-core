@@ -157,6 +157,7 @@ impl ReferenceContent {
 /// Generic write payload accepted by writable `Reference` implementations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReferenceWrite {
+    pub id: Option<String>,
     pub title: Option<String>,
     pub media_type: String,
     pub payload: ReferencePayload,

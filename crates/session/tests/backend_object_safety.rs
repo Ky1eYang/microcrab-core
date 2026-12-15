@@ -20,7 +20,7 @@ impl Client for Answer {
         _: &dyn Auditor,
         _: &dyn VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         Ok(Response {
             provider_metadata: None,
             content: "answer".into(),
@@ -89,7 +89,7 @@ impl Client for Probe {
         auditor: &dyn Auditor,
         variables: &dyn VariableView,
         cancellation: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         assert_eq!(content.system, "unchanged system");
         assert_eq!(variables.get("live"), Some(serde_json::json!(42)));
         auditor.publish(
@@ -98,7 +98,7 @@ impl Client for Probe {
         );
         self.entered.notify_one();
         cancellation.cancelled().await;
-        Err(microcrab_transport::Error::Cancelled)
+        Err(microcrab_generate_transport::Error::Cancelled)
     }
 }
 #[tokio::test]
@@ -124,7 +124,7 @@ async fn dyn_default_stream_passes_auditor_live_variables_and_cancellation_to_co
         .stream(&content, &auditor, &View, token, Some(events))
         .await;
     signal.await.unwrap();
-    assert!(matches!(result, Err(microcrab_transport::Error::Cancelled)));
+    assert!(matches!(result, Err(microcrab_generate_transport::Error::Cancelled)));
     assert!(audits.try_recv().is_ok());
     assert!(received.try_recv().is_err());
 }

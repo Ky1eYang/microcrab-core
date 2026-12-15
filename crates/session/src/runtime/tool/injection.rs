@@ -1019,6 +1019,7 @@ mod tests {
             .add_reference(
                 None,
                 ReferenceWrite {
+                    id: None,
                     title: Some("cfg".into()),
                     media_type: "application/json".into(),
                     payload: ReferencePayload::Text(
@@ -1034,6 +1035,7 @@ mod tests {
             .add_reference(
                 None,
                 ReferenceWrite {
+                    id: None,
                     title: Some("blob".into()),
                     media_type: "application/octet-stream".into(),
                     payload: ReferencePayload::Binary {
@@ -1068,6 +1070,7 @@ mod tests {
             .add_reference(
                 None,
                 ReferenceWrite {
+                    id: None,
                     title: Some("huge".into()),
                     media_type: "application/octet-stream".into(),
                     payload: ReferencePayload::Binary {

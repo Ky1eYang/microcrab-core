@@ -36,7 +36,7 @@ impl Client for Script {
         _: &dyn Auditor,
         _: &dyn microcrab_auditor::VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         let first = self.calls.fetch_add(1, Ordering::SeqCst) == 0;
         Ok(Response {
             provider_metadata: None,
@@ -551,7 +551,7 @@ async fn caller_cancellation_releases_model_wait_after_a_settled_tool_without_a_
             auditor: &dyn Auditor,
             variables: &dyn microcrab_auditor::VariableView,
             cancellation: CancellationToken,
-        ) -> Result<Response, microcrab_transport::Error> {
+        ) -> Result<Response, microcrab_generate_transport::Error> {
             if self.script.calls.load(Ordering::SeqCst) == 0 {
                 return self
                     .script
@@ -692,6 +692,8 @@ async fn sequential_public_operations_await_internal_checkpoint_but_competing_pu
                 variables: Default::default(),
                 prompt_overrides: None,
                 lifecycle_events: vec![],
+                round_hooks: vec![],
+                collaboration_events: vec![],
             };
             let session = Session::builder(
                 Script {
@@ -848,7 +850,7 @@ async fn mode_admitted_during_recovery_io_survives_historical_state_publication(
     let agent = microcrab_agent_types::AgentInfo {
         name:"mode-fixture".into(), modes:["general", "alternate"].into_iter().map(|name| microcrab_agent_types::AgentMode {
             description: String::new(), prompt: String::new(), name:name.into(), role:microcrab_agent_types::AgentRole::MainAgent, permissions:vec![serde_json::from_value(json!({"tool":{"kind":"exact","value":"held"},"action":if name == "general" {"deny"} else {"ask"}})).unwrap()],
-        }).collect(), tools:vec![], variables:Default::default(), prompt_overrides:None, lifecycle_events:vec![],
+        }).collect(), tools:vec![], variables:Default::default(), prompt_overrides:None, lifecycle_events:vec![], round_hooks:vec![], collaboration_events:vec![],
     };
     let (tool, _unused_release) = held(HeldMode::Normal);
     let session = Session::builder(

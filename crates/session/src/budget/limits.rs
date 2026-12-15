@@ -12,6 +12,10 @@ pub struct Limits {
     /// Consecutive model requests per unattended segment; another segment needs
     /// user input or explicit round-limit confirmation from the embedding owner.
     pub max_rounds: usize,
+    /// Consecutive autonomous Agent Wake turns permitted without intervening user
+    /// input (`0` disables Agent Wake).
+    #[serde(skip_serializing_if = "is_default_max_consecutive_agent_wakes")]
+    pub max_consecutive_agent_wakes: usize,
     /// Per-round tool-call count. Crossing it asks the embedding owner instead of
     /// rejecting the already produced response.
     pub max_tool_calls_per_round: usize,
@@ -44,6 +48,8 @@ impl<'de> Deserialize<'de> for Limits {
         #[derive(Deserialize)]
         struct Wire {
             max_rounds: usize,
+            #[serde(default = "default_max_consecutive_agent_wakes")]
+            max_consecutive_agent_wakes: usize,
             max_tool_calls_per_round: usize,
             max_context_bytes: usize,
             max_tool_output_bytes: usize,
@@ -74,6 +80,7 @@ impl<'de> Deserialize<'de> for Limits {
         let legacy_capacity = wire.max_jobs.unwrap_or(8);
         Ok(Self {
             max_rounds: wire.max_rounds,
+            max_consecutive_agent_wakes: wire.max_consecutive_agent_wakes,
             max_tool_calls_per_round: wire.max_tool_calls_per_round,
             max_context_bytes: wire.max_context_bytes,
             max_tool_output_bytes: wire.max_tool_output_bytes,
@@ -96,6 +103,7 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             max_rounds: 64,
+            max_consecutive_agent_wakes: default_max_consecutive_agent_wakes(),
             max_tool_calls_per_round: 16,
             max_context_bytes: 64 * 1024 * 1024,
             max_tool_output_bytes: 16 * 1024,
@@ -132,6 +140,12 @@ fn default_output_buffer_bytes() -> usize {
 }
 fn default_sleep_max_ms() -> u64 {
     3_600_000
+}
+fn default_max_consecutive_agent_wakes() -> usize {
+    3
+}
+fn is_default_max_consecutive_agent_wakes(value: &usize) -> bool {
+    *value == default_max_consecutive_agent_wakes()
 }
 
 #[cfg(test)]
@@ -173,6 +187,7 @@ impl Limits {
         macro_rules! ceiling {($($field:ident),+) => {$({ if self.$field>parent.$field {return Err(Error::config(concat!("child exceeds parent ",stringify!($field)," ceiling")));} })+};}
         ceiling!(
             max_rounds,
+            max_consecutive_agent_wakes,
             max_tool_calls_per_round,
             max_context_bytes,
             max_tool_output_bytes,
@@ -238,5 +253,27 @@ mod ceiling_tests {
             ..Default::default()
         };
         child.ensure_within_parent(&parent).unwrap();
+    }
+
+    #[test]
+    fn default_wake_budget_omits_legacy_json_and_supports_zero_and_parent_ceiling() {
+        let defaults = Limits::default();
+        assert_eq!(defaults.max_consecutive_agent_wakes, 3);
+        let wire = serde_json::to_value(&defaults).unwrap();
+        assert!(wire.get("max_consecutive_agent_wakes").is_none());
+        let restored: Limits = serde_json::from_value(wire).unwrap();
+        assert_eq!(restored.max_consecutive_agent_wakes, 3);
+
+        let disabled = Limits {
+            max_consecutive_agent_wakes: 0,
+            ..Default::default()
+        };
+        disabled.validate().unwrap();
+        let parent = Limits {
+            max_consecutive_agent_wakes: 1,
+            ..Default::default()
+        };
+        assert!(Limits::default().ensure_within_parent(&parent).is_err());
+        disabled.ensure_within_parent(&parent).unwrap();
     }
 }

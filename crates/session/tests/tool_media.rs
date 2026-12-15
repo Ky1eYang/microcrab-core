@@ -71,7 +71,7 @@ impl Client for Model {
         _: &dyn Auditor,
         _: &dyn microcrab_auditor::VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         let mut seen = self.seen.lock().unwrap();
         seen.push(content.clone());
         let (content, tool_calls) = match seen.len() {

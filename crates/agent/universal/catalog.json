@@ -1,0 +1,13 @@
+[
+  {
+    "name": "universal",
+    "modes": [
+      {
+        "name": "execute",
+        "description": "Assist with tasks using the capabilities available on this Host.",
+        "prompt": "Use the available conversation context and only the capabilities provided by the Host. Respect workspace boundaries and verify results before claiming completion.",
+        "role": "both"
+      }
+    ]
+  }
+]

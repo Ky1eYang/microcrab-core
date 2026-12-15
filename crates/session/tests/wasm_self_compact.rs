@@ -11,7 +11,7 @@ use microcrab_session::{
     OwnedDelegateExecutor, Reference, ReferenceCapabilities, ReferenceContent, ReferenceEntry,
     ReferenceError, ReferenceProjection, Session, SessionKind,
     context::{AutoCompactionPolicy, Content, TokenEstimate, TokenEstimator},
-    policy::{Action, PermissionConfig, SessionPermission},
+    policy::{PermissionConfig, SessionPermission},
     runtime::{
         BuiltinTool, Runtime, ToolRegistration,
         execution::process::ProcessControl,
@@ -134,7 +134,7 @@ impl Client for ScriptedClient {
         _auditor: &dyn Auditor,
         _vars: &dyn VariableView,
         _cancel: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         self.requests.lock().unwrap().push(content.clone());
         let idx = self.calls.fetch_add(1, Ordering::SeqCst);
         let next = self
@@ -273,7 +273,14 @@ fn self_compact_component_wat(events: &[LifecycleEventKind], hook_mode: SelfComp
             ;; case 1: before-enter-epoch
             (if (i32.eq (local.get $tag) (i32.const 1))
               (then
-                ;; Verify epoch_id == 1 ($p1)
+                ;; Initial preparation precedes creation of the compact summary file.
+                (if (i64.eqz (local.get $p1))
+                  (then
+                    (if (i64.ne (local.get $p2) (i64.const 4)) (then unreachable))
+                    (call $return (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))
+                    (return)))
+                ;; Compact is the only subsequent transition in this fixture.
+                (if (i64.ne (local.get $p2) (i64.const 0)) (then unreachable))
                 (if (i64.ne (local.get $p1) (i64.const 1)) (then unreachable))
                 (call $eval (i32.const 3072) (i32.const {mount_len}) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 256))
                 (if (i32.load8_u (i32.const 256)) (then unreachable))
@@ -396,11 +403,11 @@ fn self_compact_component_wat(events: &[LifecycleEventKind], hook_mode: SelfComp
         ok_len = ok_str.len(),
     );
 
-    let mut wrapped = crate::typed_agent_fixture::component_text_with_init(&base, READY_INIT);
+    let mut wrapped = crate::typed_agent_fixture::resolved_text(&base, READY_INIT, &catalog, 0, true);
     let export = format!(
         r#"
       (type $lc_trigger (enum "user" "auto" "self-triggered"))
-      (type $lc_reason (enum "compact" "rollback" "environment-refresh" "protocol-change"))
+      (type $lc_reason (enum "compact" "rollback" "environment-refresh" "protocol-change" "initial"))
       (type $lc_opt_str (option string))
       (type $lc_compact_ev (record
         (field "trigger" $lc_trigger)
@@ -413,14 +420,20 @@ fn self_compact_component_wat(events: &[LifecycleEventKind], hook_mode: SelfComp
       (type $lc_restored_ev (record (field "epoch-id" u64)))
       (type $lc_close_ev (record (field "epoch-id" u64)))
       (type $lc_turn_ev (record (field "epoch-id" u64) (field "turn-id" u64)))
+      (type $lc_origin (enum "user" "framework" "agent" "external"))
+      (type $lc_started_ev (record (field "epoch-id" u64) (field "turn-id" u64) (field "origin" $lc_origin)))
+      (type $lc_settlement (enum "completed" "cancelled" "failed" "budget-ended"))
+      (type $lc_ended_ev (record (field "epoch-id" u64) (field "turn-id" u64) (field "outcome" $lc_settlement)))
       (type $lc_mode_ev (record (field "from-mode" $lc_opt_str) (field "to-mode" string)))
       (type $lc_event (variant
         (case "after-compact-summary" $lc_compact_ev)
         (case "before-enter-epoch" $lc_epoch_ev)
         (case "on-session-restored" $lc_restored_ev)
         (case "before-session-close" $lc_close_ev)
-        (case "on-turn-ended" $lc_turn_ev)
-        (case "on-mode-changed" $lc_mode_ev)))
+        (case "on-turn-ended" $lc_ended_ev)
+        (case "on-mode-changed" $lc_mode_ev)
+        (case "before-turn-complete" $lc_turn_ev)
+        (case "on-turn-started" $lc_started_ev)))
       (type $lc_decision (record (field "summary" $lc_opt_str)))
       (type $lc_outcome (variant (case "ack") (case "compact" $lc_decision)))
       (type $lc_failure (record (field "code" string) (field "message" string)))
@@ -463,14 +476,18 @@ fn self_compact_component_wat(events: &[LifecycleEventKind], hook_mode: SelfComp
         (export "enter-epoch-event" (type $lc_epoch_ev))
         (export "session-restored-event" (type $lc_restored_ev))
         (export "session-close-event" (type $lc_close_ev))
-        (export "turn-ended-event" (type $lc_turn_ev))
+        (export "turn-settlement" (type $lc_settlement))
+        (export "turn-ended-event" (type $lc_ended_ev))
+        (export "turn-completion-event" (type $lc_turn_ev))
+        (export "turn-origin" (type $lc_origin))
+        (export "turn-started-event" (type $lc_started_ev))
         (export "mode-changed-event" (type $lc_mode_ev))
         (export "lifecycle-event" (type $lc_event))
         (export "compact-decision" (type $lc_decision))
         (export "lifecycle-outcome" (type $lc_outcome))
         (export "failure" (type $lc_failure))
         (export "on-event" (func $lc_on_event)))
-      (export "microcrab:agent/lifecycle@0.11.2" (instance $lc_inst))
+      (export "microcrab:agent/lifecycle@0.13.0" (instance $lc_inst))
     )"#
     );
     wrapped.pop();
@@ -498,11 +515,12 @@ async fn build_self_compact_session(
         agent.tools().into_iter().map(ToolRegistration::Wasm).collect(),
         Arc::new(AllowTools::new(allowed)),
     )
+    .unwrap()
+    .with_agent_binding(agent.lifecycle())
     .unwrap();
     let perms = PermissionConfig {
         agent: "self-compact-agent".into(),
         mode: "build".into(),
-        initialization: Action::Allow,
         overrides: AllowTools::new(allowed).initial_overrides(),
         ..Default::default()
     };
@@ -591,10 +609,20 @@ async fn parallel_tool_and_self_compact_runs_unified_pipeline_and_refreshes_epoc
             next_req_json.contains("v2"),
             "expected refreshed read-only REF.md=v2 in Round 2 request: {next_req_json}"
         );
+        let next = serde_json::to_value(&requests[2]).unwrap();
+        let expected_path = if cfg!(windows) { "self_mem.md" } else { "SELF_MEM.md" };
         assert!(
-            next_req_json.contains("SELF_MEM.md")
-                && next_req_json.contains("Self Compact Memory"),
-            "expected hook-mounted SELF_MEM.md metadata in Round 2 request: {next_req_json}"
+            next["items"].as_array().unwrap().iter().any(|item| {
+                item.pointer("/State/state/references")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|references| references.iter().any(|reference| {
+                        reference["path"] == expected_path
+                            && reference["subjects"].as_array().is_some_and(|subjects| {
+                                subjects.iter().any(|subject| subject["title"] == "Self Compact Memory")
+                            })
+                    }))
+            }),
+            "expected hook-mounted {expected_path} with its markdown title in Round 2"
         );
     }
     let written_mem = std::fs::read_to_string(dir.path().join("SELF_MEM.md")).unwrap();
@@ -636,6 +664,8 @@ async fn oneshot_denies_self_compact_while_delegated_child_allows_it_and_duplica
             .collect(),
         Arc::new(AllowTools::new(["self_compact"])),
     )
+    .unwrap()
+    .with_agent_binding(agent_one.lifecycle())
     .unwrap();
     let one_err = Session::builder_arc(Arc::new(ScriptedClient::new(vec![])), runtime_one)
         .kind(SessionKind::OneShot)
@@ -683,11 +713,11 @@ async fn oneshot_denies_self_compact_while_delegated_child_allows_it_and_duplica
             let runtime = Runtime::new(
                 agent.tools().into_iter().map(ToolRegistration::Wasm).collect(),
                 Arc::new(AllowTools::new(allowed)),
-            )?;
+            )?
+            .with_agent_binding(agent.lifecycle())?;
             let perms = PermissionConfig {
                 agent: info.name.clone(),
                 mode: mode.clone(),
-                initialization: Action::Allow,
                 overrides: AllowTools::new(allowed).initial_overrides(),
                 ..Default::default()
             };
@@ -727,16 +757,31 @@ async fn oneshot_denies_self_compact_while_delegated_child_allows_it_and_duplica
         &[LifecycleEventKind::AfterCompactSummary],
         SelfCompactHookMode::AckOnly,
     );
-    let bytes_del = wat::parse_str(&wat_del).unwrap();
+    // Both owners must bind the same bytes. Only Delegate creation sets the
+    // child's invocation marker; New leaves the parent instance unmarked.
+    let child_setup = READY_INIT.replacen(
+        "(local $result i32)",
+        "(local $result i32) local.get $origin i32.const 2 i32.eq if i32.const 32768 i32.const 1 i32.store else local.get $origin if unreachable end end",
+        1,
+    );
+    assert!(wat_del.contains(READY_INIT));
+    // The child must actually run creation before its first invocation.
+    let guarded = wat_del.replacen(READY_INIT, &child_setup, 1).replacen(
+        ";; 'd' = 100 -> dup_compact",
+        "i32.const 32768 i32.load i32.const 1 i32.ne if unreachable end",
+        1,
+    );
+    assert!(guarded.contains("i32.const 32768 i32.load"));
+    let component = wat::parse_str(guarded).unwrap();
     let parent_agent =
-        WasmAgent::load(&bytes_del, WasmLimits::default(), host_del.clone()).unwrap();
+        WasmAgent::load(&component, WasmLimits::default(), host_del.clone()).unwrap();
     let child_client = Arc::new(ScriptedClient::new(vec![
         ScriptedResponse::tools(vec![tool_call("c_dup", "dup_compact")]),
         ScriptedResponse::text("DELEGATED_SUMMARY"),
         ScriptedResponse::text("delegated finished"),
     ]));
     let factory = Arc::new(DelegatedFactory {
-        wasm_bytes: bytes_del,
+        wasm_bytes: component,
         host: host_del.clone(),
         child_client: child_client.clone(),
         spawned: Mutex::new(vec![]),
@@ -753,11 +798,12 @@ async fn oneshot_denies_self_compact_while_delegated_child_allows_it_and_duplica
         Arc::new(AllowTools::new(["ping", "self_compact", "dup_compact", "delegate"])),
     )
     .unwrap()
+    .with_agent_binding(parent_agent.lifecycle())
+    .unwrap()
     .with_delegate_executor(executor);
     let parent_perms = PermissionConfig {
         agent: "self-compact-agent".into(),
         mode: "build".into(),
-        initialization: Action::Allow,
         overrides: AllowTools::new(["ping", "self_compact", "dup_compact", "delegate"])
             .initial_overrides(),
         ..Default::default()

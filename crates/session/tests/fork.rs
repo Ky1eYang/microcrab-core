@@ -35,7 +35,7 @@ impl Client for Answers {
         _: &dyn Auditor,
         _: &dyn VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         self.requests.lock().unwrap().push(content.clone());
         let first = self.calls.fetch_add(1, Ordering::SeqCst) == 0;
         Ok(Response {
@@ -86,7 +86,7 @@ fn snapshot_value(session: &Session) -> Value {
 }
 fn request(snapshot: microcrab_session::context::ContextSnapshot) -> Value {
     let context = Context::from_snapshot(snapshot).unwrap();
-    serde_json::to_value(microcrab_transport::render_ast(&context.content(1024).unwrap()).unwrap())
+    serde_json::to_value(microcrab_generate_transport::render_ast(&context.content(1024).unwrap()).unwrap())
         .unwrap()
 }
 
@@ -190,7 +190,7 @@ async fn fork_preserves_complete_frozen_prefix_with_old_epoch_tool_witnesses() {
     target.submit("new branch input").await.unwrap();
     let sent = observer.requests.lock().unwrap()[0].clone();
     let baseline = request(source.context_snapshot().unwrap());
-    let actual = serde_json::to_value(microcrab_transport::render_ast(&sent).unwrap()).unwrap();
+    let actual = serde_json::to_value(microcrab_generate_transport::render_ast(&sent).unwrap()).unwrap();
     assert_eq!(actual["tools"], baseline["tools"]);
     let prefix = baseline["messages"].as_array().unwrap();
     assert_eq!(
@@ -271,7 +271,7 @@ async fn fork_preserves_actual_openai_request_body_with_identical_model_settings
     // One transport instance fixes model/settings. These calls examine the exact
     // frozen prefix before new input; they do not admit another Session turn.
     let provider =
-        microcrab_transport::OpenAiCompatible::new(microcrab_transport::OpenAiCompatibleConfig {
+        microcrab_generate_transport::OpenAiCompatible::new(microcrab_generate_transport::OpenAiCompatibleConfig {
             endpoint,
             model: "same-fork-model".into(),
             api_key: None,
@@ -423,10 +423,10 @@ impl Client for HeldModel {
         _: &dyn Auditor,
         _: &dyn VariableView,
         cancel: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         self.0.notify_one();
         cancel.cancelled().await;
-        Err(microcrab_transport::Error::Cancelled)
+        Err(microcrab_generate_transport::Error::Cancelled)
     }
 }
 #[tokio::test]
@@ -518,7 +518,7 @@ impl Client for ExpandInherited {
         _: &dyn Auditor,
         _: &dyn VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         Ok(Response {
             provider_metadata: None,
             content: "expanded".into(),

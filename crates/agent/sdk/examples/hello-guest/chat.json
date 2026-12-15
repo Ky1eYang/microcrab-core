@@ -1,0 +1,13 @@
+[
+  {
+    "name": "hello-chat",
+    "modes": [
+      {
+        "name": "talk",
+        "description": "Conversation without Guest tools.",
+        "prompt": "Greet the user in conversation.",
+        "role": "both"
+      }
+    ]
+  }
+]

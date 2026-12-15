@@ -33,7 +33,7 @@ impl Client for Once {
         _: &dyn Auditor,
         _: &dyn VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         let mut first = self.0.lock().unwrap();
         let calls = if *first {
             *first = false;
@@ -63,7 +63,7 @@ impl Client for ResolvedGlobTurns {
         _: &dyn Auditor,
         variables: &dyn VariableView,
         _: CancellationToken,
-    ) -> Result<Response, microcrab_transport::Error> {
+    ) -> Result<Response, microcrab_generate_transport::Error> {
         let mut step = self.0.lock().unwrap();
         if *step == 0 {
             assert_eq!(
@@ -135,7 +135,7 @@ async fn maintained_coding_glob_injects_concrete_live_paths_only_on_the_dispatch
     std::fs::write(root.path().join("sub/.ignore"), "*.png\n").unwrap();
     let host = Arc::new(NativeHost::new(root.path(), ResourceLimits::default()).unwrap());
     let bytes = std::fs::read(std::env::var_os("MICROCRAB_CODING_WASM").unwrap()).unwrap();
-    let agent = WasmAgent::load(&bytes, WasmLimits::default(), host.clone()).unwrap();
+    let agent = WasmAgent::load_selected(&bytes, WasmLimits::default(), host.clone(), "coding", "plan").unwrap();
     let runtime = Runtime::new(
         agent
             .tools()
@@ -144,12 +144,13 @@ async fn maintained_coding_glob_injects_concrete_live_paths_only_on_the_dispatch
             .collect(),
         Arc::new(DenyAll),
     )
+    .unwrap()
+    .with_agent_binding(agent.lifecycle())
     .unwrap();
     let session = Session::builder(ResolvedGlobTurns(Mutex::new(0)), runtime)
         .session_id("coding-resolved-glob")
         .host(host)
         .agent(agent.agents()[0].clone())
-        .permissions(serde_json::from_value(json!({"initialization":"allow"})).unwrap())
         .build()
         .unwrap();
     session.select_mode("plan").await.unwrap();
@@ -308,6 +309,9 @@ impl HostAPI for VersionedReadHost {
     fn capabilities(&self) -> &microcrab_host_api::Capabilities {
         self.0.capabilities()
     }
+    fn supports(&self, operation: &str) -> bool {
+        !operation.starts_with("process.") && self.0.supports(operation)
+    }
 }
 #[async_trait]
 impl Host for VersionedReadHost {
@@ -381,7 +385,7 @@ async fn maintained_coding_large_read_preserves_escaped_unicode_through_closed_b
     } else {
         Arc::new(VersionedReadHost(local.clone()))
     };
-    let agent = WasmAgent::load(&bytes, WasmLimits::default(), host.clone()).unwrap();
+    let agent = WasmAgent::load_selected(&bytes, WasmLimits::default(), host.clone(), "coding", "build").unwrap();
     let runtime = Runtime::new(
         agent
             .tools()
@@ -390,6 +394,8 @@ async fn maintained_coding_large_read_preserves_escaped_unicode_through_closed_b
             .collect(),
         Arc::new(DenyAll),
     )
+    .unwrap()
+    .with_agent_binding(agent.lifecycle())
     .unwrap();
     let session = Session::builder(Once(Mutex::new(true)), runtime)
         .session_id("coding-buffered-read")
@@ -399,7 +405,6 @@ async fn maintained_coding_large_read_preserves_escaped_unicode_through_closed_b
             max_tool_output_bytes: 256 * 1024,
             ..Limits::default()
         })
-        .permissions(serde_json::from_value(json!({"initialization":"allow"})).unwrap())
         .build()
         .unwrap();
     session.select_mode("plan").await.unwrap();
@@ -537,6 +542,10 @@ async fn maintained_coding_layered_fs_async_prunes_target_and_nested_git_across_
         fn capabilities(&self) -> &microcrab_host_api::Capabilities {
             self.inner.capabilities()
         }
+
+        fn supports(&self, operation: &str) -> bool {
+            !operation.starts_with("process.") && self.inner.supports(operation)
+        }
     }
 
     #[async_trait]
@@ -592,7 +601,7 @@ async fn maintained_coding_layered_fs_async_prunes_target_and_nested_git_across_
             _: &dyn Auditor,
             _: &dyn VariableView,
             _: CancellationToken,
-        ) -> Result<Response, microcrab_transport::Error> {
+        ) -> Result<Response, microcrab_generate_transport::Error> {
             let mut turn = self.0.lock().unwrap();
             let calls = match *turn {
                 0 => vec![ToolCall {
@@ -654,17 +663,18 @@ async fn maintained_coding_layered_fs_async_prunes_target_and_nested_git_across_
             .expect("MICROCRAB_CODING_WASM must point to the built coding component"),
     )
     .unwrap();
-    let agent = WasmAgent::load(&bytes, WasmLimits::default(), host.clone()).unwrap();
+    let agent = WasmAgent::load_selected(&bytes, WasmLimits::default(), host.clone(), "coding", "plan").unwrap();
     let runtime = Runtime::new(
         agent.tools().into_iter().map(ToolRegistration::Wasm).collect(),
         Arc::new(DenyAll),
     )
+    .unwrap()
+    .with_agent_binding(agent.lifecycle())
     .unwrap();
     let session = Session::builder(SearchTurns(Mutex::new(0)), runtime)
         .session_id("coding-layered-traversal")
         .host(host.clone())
         .agent(agent.agents()[0].clone())
-        .permissions(serde_json::from_value(json!({"initialization": "allow"})).unwrap())
         .build()
         .unwrap();
     session.select_mode("plan").await.unwrap();

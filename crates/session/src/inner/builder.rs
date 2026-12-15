@@ -2,6 +2,27 @@
 use super::*;
 use crate::runtime::execution::process::ProcessControl;
 
+#[cfg(feature = "wasm")]
+fn initial_agent_mode<'a>(configured: &'a str, resolved: Option<&'a str>) -> Result<&'a str, Error> {
+    match resolved {
+        Some(mode) if !configured.is_empty() && configured != mode => Err(Error::config(
+            "Initial Session mode differs from the resolved Agent mode",
+        )),
+        Some(mode) => Ok(mode),
+        None => Ok(configured),
+    }
+}
+
+#[cfg(all(test, feature = "wasm"))]
+#[test]
+fn initial_agent_mode_preserves_resolution_and_rejects_conflicting_policy() {
+    assert_eq!(initial_agent_mode("", Some("talk")).unwrap(), "talk");
+    assert_eq!(initial_agent_mode("talk", Some("talk")).unwrap(), "talk");
+    assert_eq!(initial_agent_mode("default", None).unwrap(), "default");
+    let error = initial_agent_mode("default", Some("talk")).unwrap_err();
+    assert!(error.to_string().contains("resolved Agent mode"), "{error}");
+}
+
 impl SessionInner {
     pub(crate) fn new(parts: SessionParts) -> Result<Arc<Self>, Error> {
         parts.limits.validate()?;
@@ -88,7 +109,11 @@ impl SessionInner {
             State::new(parts.limits).bind_writer(closed.clone(), faulted.clone());
         #[cfg(feature = "wasm")]
         state.update(|snapshot| {
-            snapshot.agent_initialization_pending = !parts.runtime.wasm_lifecycles().is_empty();
+            if let Some(binding) = parts.runtime.agent_binding() {
+                snapshot.agent_component = Some(binding.component().to_owned());
+                snapshot.agent_tools = Some(parts.runtime.registry().agent_tool_names(binding.identity()));
+                snapshot.agent_initialization_pending = true;
+            }
         });
         state.install_processes(process_control);
         #[cfg(feature = "wasm")]
@@ -141,13 +166,19 @@ impl SessionInner {
             let snapshot = controller
                 .snapshot()
                 .map_err(|e| Error::config_with_private(e.public_reason(), e.to_string()))?;
-            let selected = if snapshot.config.mode.is_empty() {
+            let configured = snapshot.config.mode.as_str();
+            #[cfg(feature = "wasm")]
+            let configured = initial_agent_mode(
+                configured,
+                parts.runtime.agent_binding().map(|binding| binding.resolved_mode()),
+            )?;
+            let selected = if configured.is_empty() {
                 agent
                     .modes
                     .iter()
                     .find(|mode| crate::session::mode_role_eligible(parts.is_main, mode.role))
             } else {
-                agent.modes.iter().find(|m| m.name == snapshot.config.mode)
+                agent.modes.iter().find(|m| m.name == configured)
             };
             if let Some(mode) = selected {
                 if !crate::session::mode_role_eligible(parts.is_main, mode.role) {
@@ -176,7 +207,6 @@ impl SessionInner {
             })?;
             let mut config = current.config;
             config.overrides = user.overrides;
-            config.initialization = user.initialization;
             config.review = user.review;
             config.review_model = user.review_model;
             controller
@@ -252,6 +282,7 @@ impl SessionInner {
                     closed_children: Mutex::new(std::collections::VecDeque::new()),
                     parent_relationship: Mutex::new(None),
                 },
+                collaboration_queue: Mutex::new(Default::default()),
                 _notice_sink: notice_sink,
                 observation: crate::observation::activity::ActivityPublisher::default(),
                 inbox,
@@ -268,6 +299,8 @@ impl SessionInner {
                     pending_mode_event: Mutex::new(None),
                     pending_tools: Mutex::new(None),
                     applied_tools: std::sync::atomic::AtomicU64::new(0),
+                    #[cfg(feature = "wasm")]
+                    refreshing_agent: AtomicBool::new(false),
                 },
                 route: parts.route,
                 model_admission: parts.model_admission,
@@ -316,6 +349,8 @@ impl SessionInner {
                 pending_self_compact: Mutex::new(None),
                 self_compacted_this_turn: AtomicBool::new(false),
                 compact_boundary_aborted: AtomicBool::new(false),
+                pending_rename_requested: AtomicBool::new(false),
+                rename_requested_this_turn: AtomicBool::new(false),
             }
         });
         inner.register_communication_self()?;

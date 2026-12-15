@@ -111,6 +111,8 @@ pub(crate) struct ModeConfig {
     )]
     pub(crate) pending_tools: Mutex<Option<(u64, Vec<Arc<dyn crate::runtime::tool::Tool>>)>>,
     pub(crate) applied_tools: std::sync::atomic::AtomicU64,
+    #[cfg(feature = "wasm")]
+    refreshing_agent: AtomicBool,
 }
 
 pub(crate) struct PendingSelfCompact {
@@ -171,6 +173,7 @@ pub(crate) struct SessionInner {
     context_measurement_changes: tokio::sync::watch::Sender<()>,
     runtime: Runtime,
     auditor: Arc<crate::observation::hooks::BoundAuditor>,
+    collaboration_queue: Mutex<lifecycle::CollaborationQueue>,
     rename: Mutex<Option<functional::RenameTask>>,
     one_shots: Arc<functional::one_shot::SessionOneShot>,
     active: Mutex<Option<commands::ActiveOperation>>,
@@ -195,6 +198,8 @@ pub(crate) struct SessionInner {
     pub(crate) pending_self_compact: Mutex<Option<PendingSelfCompact>>,
     pub(crate) self_compacted_this_turn: AtomicBool,
     pub(crate) compact_boundary_aborted: AtomicBool,
+    pub(crate) pending_rename_requested: AtomicBool,
+    pub(crate) rename_requested_this_turn: AtomicBool,
 }
 
 pub(crate) struct SessionParts {
@@ -232,6 +237,9 @@ pub(crate) struct SessionParts {
 }
 
 impl SessionInner {
+    pub(super) fn lifecycle_subagent_id(&self) -> Option<String> {
+        (!self.is_main).then(|| self.state.processes().session_id().to_owned())
+    }
     pub(crate) fn is_faulted(&self) -> bool {
         self.faulted.load(Ordering::Acquire)
     }
@@ -280,14 +288,13 @@ impl SessionInner {
         if let Some((from_mode, to_mode)) = transition
             && self.started.load(Ordering::SeqCst)
         {
-            self.dispatch_lifecycle_event(
+            self.notify_lifecycle_event(
                 crate::inner::lifecycle::LifecycleEvent::OnModeChanged(
                     crate::inner::lifecycle::ModeChangedEvent { from_mode, to_mode },
                 ),
                 cancel,
-                None,
             )
-            .await?;
+            .await;
         }
         Ok(())
     }
@@ -295,6 +302,10 @@ impl SessionInner {
         self.validate_mode(&mode)?;
         self.ensure_open()?;
         let mut configured = lock_unpoisoned(&self.mode_config.configured_mode);
+        #[cfg(feature = "wasm")]
+        if self.mode_config.refreshing_agent.load(Ordering::Acquire) {
+            return Err(Error::StateObservationConflict);
+        }
         if let Some(expected) = expected
             && (expected.generation != configured.0 || expected.epoch != self.state().epoch_id)
         {
@@ -307,9 +318,7 @@ impl SessionInner {
             .checked_add(1)
             .ok_or_else(|| Error::config("mode admission generation overflow"))?;
         if let Some(expected) = expected {
-            let agent = self
-                .agent
-                .as_ref()
+            let agent = self.state.agent_metadata()
                 .ok_or_else(|| Error::config("Session has no Agent modes"))?;
             let selected = agent
                 .modes
@@ -328,13 +337,12 @@ impl SessionInner {
             self.install_policy_mode(Some(&mode))?;
         }
 
-        self.state
-            .update(|state| state.selected_mode = Some(mode.clone()));
+        let mut from_mode = None;
+        self.state.update(|state| from_mode = state.selected_mode.replace(mode.clone()));
         if let Err(error) = self.state.refresh_preview(Boundary::SessionRestored) {
             self.faulted.store(true, Ordering::Release);
             return Err(error);
         }
-        let from_mode = configured.1.clone();
         *configured = (generation, Some(mode.clone()));
         if from_mode.as_deref() != Some(mode.as_str()) {
             *lock_unpoisoned(&self.mode_config.pending_mode_event) = Some((from_mode, mode));
@@ -342,7 +350,7 @@ impl SessionInner {
         Ok(())
     }
     fn install_policy_mode(&self, mode: Option<&str>) -> Result<(), Error> {
-        let Some(agent) = &self.agent else {
+        let Some(agent) = self.state.agent_metadata() else {
             if mode.is_some() {
                 return Err(Error::config("session has no agent modes"));
             }
@@ -557,12 +565,75 @@ impl Drop for TurnGuard {
     }
 }
 
+struct CreationCommit<'a> {
+    original: &'a crate::State,
+    candidate: &'a crate::State,
+    mode: Option<&'a PendingMode>,
+}
+
 struct PendingMode {
     target: String,
     epoch: u64,
     revision: u64,
     generation: u64,
 }
+
+#[cfg(feature = "wasm")]
+struct CreationModeGuard<'a>(&'a Mutex<Option<PendingMode>>);
+
+#[cfg(feature = "wasm")]
+impl Drop for CreationModeGuard<'_> {
+    fn drop(&mut self) {
+        lock_unpoisoned(self.0).take();
+    }
+}
+
+impl SessionInner {
+    fn validate_creation_mode(&self, pending: &PendingMode) -> Result<(), Error> {
+        self.validate_mode(&pending.target)?;
+        let configured = lock_unpoisoned(&self.mode_config.configured_mode);
+        let policy = self.permission_controller().snapshot()
+            .map_err(|e| Error::config_with_private(e.public_reason(), e.to_string()))?;
+        if pending.generation != configured.0 || pending.epoch != self.state().epoch_id
+            || pending.revision != policy.revision
+        {
+            return Err(Error::StateObservationConflict);
+        }
+        Ok(())
+    }
+}
+
+impl SessionInner {
+    pub(crate) fn latest_user_text_for_rename(&self) -> Option<String> {
+        let context = self.context.lock().unwrap_or_else(|e| e.into_inner());
+        let (_, items) = context.admitted_items();
+        let extract = |parts: &[microcrab_protocol::InputPart]| {
+            let joined = parts
+                .iter()
+                .filter_map(|part| match part {
+                    microcrab_protocol::InputPart::Text { text } if !text.trim().is_empty() => {
+                        Some(text.trim())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            (!joined.is_empty()).then_some(joined)
+        };
+        crate::context::latest_direct_user(items)
+            .and_then(|item| match item {
+                crate::context::ContentItem::User { parts, .. } => extract(parts),
+                _ => None,
+            })
+            .or_else(|| {
+                items.iter().rev().find_map(|item| match item {
+                    crate::context::ContentItem::User { parts, .. } => extract(parts),
+                    _ => None,
+                })
+            })
+    }
+}
+
 #[async_trait::async_trait]
 impl crate::runtime::tool::switch_mode::SessionControl for SessionInner {
     fn request_mode(
@@ -683,6 +754,37 @@ impl crate::runtime::tool::switch_mode::SessionControl for SessionInner {
             "scheduled": true,
         }))
     }
+    fn request_session_rename(
+        &self,
+        invocation: &crate::runtime::tool::ToolContext,
+    ) -> Result<Value, Error> {
+        self.ensure_open()?;
+        if matches!(self.kind, crate::SessionKind::OneShot) {
+            return Err(Error::denied("one-shot Sessions cannot request rename"));
+        }
+        if !invocation.subject.is_tool() {
+            return Err(Error::denied(
+                "session::rename requires an active tool invocation",
+            ));
+        }
+        if invocation.session_id != self.state.processes().session_id() {
+            return Err(Error::denied("session::rename belongs to another Session"));
+        }
+        if self
+            .rename_requested_this_turn
+            .swap(true, Ordering::AcqRel)
+        {
+            return Err(crate::budget::reject(
+                crate::LimitKind::Rounds,
+                "session::rename already requested in this Turn",
+            ));
+        }
+        self.pending_rename_requested
+            .store(true, Ordering::Release);
+        Ok(serde_json::json!({
+            "requested": true,
+        }))
+    }
 }
 
 #[cfg(test)]
@@ -706,7 +808,7 @@ mod self_compact_tests {
             _: &dyn Auditor,
             _: &dyn VariableView,
             _: CancellationToken,
-        ) -> Result<Response, microcrab_transport::Error> {
+        ) -> Result<Response, microcrab_generate_transport::Error> {
             Ok(Response {
                 provider_metadata: None,
                 content: "ok".into(),
@@ -789,5 +891,64 @@ mod self_compact_tests {
                 .compact_boundary_aborted
                 .load(std::sync::atomic::Ordering::Acquire)
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn session_rename_control_stages_once_per_turn_and_denies_oneshot() {
+        let runtime =
+            Runtime::new(vec![], Arc::new(AllowTools::new(Vec::<String>::new()))).unwrap();
+        let session = Session::builder_arc(Arc::new(DummyClient), runtime)
+            .build()
+            .unwrap();
+        session.submit("rename target prompt").await.unwrap();
+        let epoch_before = session.state().epoch_id;
+        let control = session
+            .inner
+            .state
+            .builtin_control()
+            .expect("session control attached");
+        let tc = ToolContext::new(
+            session.inner.state.clone(),
+            ProcessRegistry::detached(Default::default()),
+            CancellationToken::new(),
+            "c1".into(),
+            "rename_tool".into(),
+            session.inner.state.processes().session_id().to_owned(),
+            String::new(),
+            None,
+        );
+        let receipt = control.request_session_rename(&tc).unwrap();
+        assert_eq!(receipt, serde_json::json!({"requested": true}));
+        assert_eq!(session.state().epoch_id, epoch_before);
+        // Second call in same turn fails
+        assert!(control.request_session_rename(&tc).is_err());
+        assert!(session.take_pending_rename());
+        assert!(!session.take_pending_rename());
+        assert_eq!(
+            session.latest_user_text_for_rename().as_deref(),
+            Some("rename target prompt")
+        );
+
+        let oneshot_rt =
+            Runtime::new(vec![], Arc::new(AllowTools::new(Vec::<String>::new()))).unwrap();
+        let oneshot = Session::builder_arc(Arc::new(DummyClient), oneshot_rt)
+            .kind(SessionKind::OneShot)
+            .build()
+            .unwrap();
+        let oneshot_ctrl = oneshot.inner.state.builtin_control().unwrap();
+        let oneshot_tc = ToolContext::new(
+            oneshot.inner.state.clone(),
+            ProcessRegistry::detached(Default::default()),
+            CancellationToken::new(),
+            "c2".into(),
+            "rename_tool".into(),
+            oneshot.inner.state.processes().session_id().to_owned(),
+            String::new(),
+            None,
+        );
+        assert!(matches!(
+            oneshot_ctrl.request_session_rename(&oneshot_tc),
+            Err(crate::Error::Denied(_))
+        ));
     }
 }

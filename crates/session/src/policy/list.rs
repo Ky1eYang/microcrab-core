@@ -56,7 +56,6 @@ pub struct CurrentToolPermission {
 pub struct PermissionInventory {
     pub agent: String,
     pub modes: Vec<PermissionInventoryMode>,
-    pub initialization: PermissionInitialization,
 }
 
 #[derive(Debug, Serialize)]
@@ -92,31 +91,6 @@ pub struct PermissionOwner {
     pub revision: u64,
     pub agent: String,
     pub mode: String,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum PermissionInitialization {
-    AllOf { policies: Vec<InitializationPolicy> },
-}
-
-#[derive(Debug, Serialize)]
-pub struct InitializationPolicy {
-    pub revision: u64,
-    pub agent: String,
-    pub mode: String,
-    pub action: super::Action,
-}
-
-impl From<&PolicySnapshot> for InitializationPolicy {
-    fn from(snapshot: &PolicySnapshot) -> Self {
-        Self {
-            revision: snapshot.revision,
-            agent: snapshot.config.agent.clone(),
-            mode: snapshot.config.mode.clone(),
-            action: snapshot.config.initialization,
-        }
-    }
 }
 
 /// Enforce a response-wide bound while accumulating rows and alternate modes.
@@ -204,9 +178,6 @@ mod tests {
         let tool_inventory = PermissionInventory {
             agent: String::new(),
             modes: vec![mode],
-            initialization: PermissionInitialization::AllOf {
-                policies: vec![(&policy).into()],
-            },
         };
         let response = PermissionList::Management {
             current,

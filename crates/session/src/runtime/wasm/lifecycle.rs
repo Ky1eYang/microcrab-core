@@ -8,6 +8,62 @@ pub struct AgentLifecycle {
     pub(super) compiled: Arc<Compiled>,
 }
 impl AgentLifecycle {
+    pub(crate) fn declares_agent(&self, name: &str) -> bool {
+        self.compiled.identities.agents().iter().any(|agent| agent.name == name)
+    }
+
+    /// Prepare a new invocation owner using the exact registered bytes and
+    /// limits, never a mutable file path or the previous owner's tool handles.
+    pub fn resolve_selected(
+        &self,
+        host: Arc<dyn Host>,
+        agent: &str,
+        mode: &str,
+        bootstrap: Option<&ResolveBootstrap>,
+    ) -> Result<WasmAgent, Error> {
+        inspect_component(
+            &self.compiled.source,
+            self.compiled.limits.clone(),
+            host,
+            Some((agent, mode)),
+            bootstrap,
+        )
+        .map(|inspected| inspected.agent)
+        .map_err(|failure| failure.error)
+    }
+
+    /// Resolve in isolation, but keep the Session's initialized execution owner.
+    /// Discovery never supplies an invocation handle for a different Host.
+    #[expect(
+        clippy::type_complexity,
+        reason = "Returns the resolved agent metadata, projected tool list, and cached host info snapshot"
+    )]
+    pub(crate) fn refresh_projection(
+        &self,
+        bootstrap: ResolveBootstrap,
+    ) -> Result<(AgentInfo, Vec<Arc<dyn Tool>>, Arc<Result<String, String>>), Error> {
+        let host = self.compiled.host.clone()
+            .ok_or_else(|| Error::config("Agent refresh requires the bound Host"))?;
+        let resolved = self.resolve_selected(host, &bootstrap.agent, &bootstrap.mode, Some(&bootstrap))?;
+        let [agent] = resolved.agents() else {
+            return Err(Error::config("Agent refresh requires one selected identity"));
+        };
+        let tools = resolved.tools.iter().map(|tool| {
+            Arc::new(WasmTool {
+                compiled: self.compiled.clone(),
+                definition: tool.definition(),
+            }) as Arc<dyn Tool>
+        }).collect();
+        Ok((agent.clone(), tools, resolved.lifecycle.compiled.host_info_json.clone()))
+    }
+
+    pub(crate) fn resolved_mode(&self) -> &str {
+        &self.compiled.resolved_mode
+    }
+
+    pub(crate) fn agents(&self) -> &[AgentInfo] {
+        self.compiled.agents.get().expect("validated catalog installed before publishing binding")
+    }
     pub(crate) fn identity(&self) -> usize {
         Arc::as_ptr(&self.compiled) as usize
     }
@@ -18,26 +74,38 @@ impl AgentLifecycle {
         &self.compiled.evidence_component
     }
     pub(crate) fn supports_mutation_travel(&self) -> bool {
-        self.compiled.mutation_travel
+        self.compiled.mutation_interface.is_some()
     }
     pub(crate) fn subscribes_to(
         &self,
         agent_name: &str,
         kind: microcrab_agent_types::LifecycleEventKind,
     ) -> bool {
-        self.compiled
-            .has_lifecycle
-            && self
-                .compiled
-                .lifecycle_subscriptions
-                .get()
-                .and_then(|subs| subs.get(agent_name))
-                .is_some_and(|events| events.contains(&kind))
+        self.compiled.lifecycle_interface.is_some()
+            && self.agents().iter().any(|agent| {
+                agent.name == agent_name && agent.lifecycle_events.contains(&kind)
+            })
     }
-    pub(crate) fn is_initialized_for_close(&self, state: &crate::State) -> bool {
-        state
-            .wasm_instances()
-            .is_initialized_for_close(&self.compiled)
+    pub(crate) fn subscribes_to_round(
+        &self,
+        agent_name: &str,
+        edge: microcrab_agent_types::RoundEdge,
+    ) -> bool {
+        self.compiled.round_interface.is_some()
+            && self
+                .agents()
+                .iter()
+                .any(|agent| agent.name == agent_name && agent.round_hooks.contains(&edge))
+    }
+    pub(crate) fn subscribes_to_collaboration(
+        &self,
+        agent_name: &str,
+        kind: microcrab_agent_types::CollaborationEventKind,
+    ) -> bool {
+        self.compiled.collaboration_interface.is_some()
+            && self.agents().iter().any(|agent| {
+                agent.name == agent_name && agent.collaboration_events.contains(&kind)
+            })
     }
     pub fn generation(&self, state: &crate::State) -> Result<u64, Error> {
         Ok(state.wasm_instances().slot(&self.compiled)?.generation)
@@ -54,20 +122,10 @@ impl AgentLifecycle {
     pub(crate) fn reset(&self, state: &crate::State) {
         state.wasm_instances().reset(&self.compiled);
     }
-    pub(crate) fn import_scope(&self) -> Vec<String> {
-        self.compiled
-            .host_info_json
-            .as_ref()
-            .ok()
-            .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
-            .and_then(|value| value.get("capabilities").cloned())
-            .and_then(|value| serde_json::from_value(value).ok())
-            .unwrap_or_default()
-    }
     /// Direct embedding must supply a separately admitted AgentInit subject,
     /// typed admission proof and execution identity, and persist its own intent.
     /// Session supplies these duties automatically before ordinary model sending.
-    pub async fn initialize(&self, mut invocation: ToolContext) -> Result<Vec<String>, Error> {
+    pub async fn initialize(&self, mut invocation: ToolContext) -> Result<(), Error> {
         invocation
             .ensure_admitted(Some(self.admission_identity()))
             .map_err(admission_error)?;
@@ -120,7 +178,7 @@ impl AgentLifecycle {
                     // A replacement inherits only the settled permission to
                     // invoke. It never repeats the initialization export.
                     return (
-                        Ok(Vec::new()),
+                        Ok(()),
                         super::actor::ActorOutcomeMeta {
                             init_ready: true,
                             poisoned: false,
@@ -155,7 +213,6 @@ impl AgentLifecycle {
                 };
                 let super::actor::InitReply {
                     result,
-                    excluded_tools,
                     mut meta,
                 } = reply;
                 let final_res = match result {
@@ -167,12 +224,12 @@ impl AgentLifecycle {
                             biased;
                             _ = epoch.cancelled() => {
                                 commit_cancel.cancel();
-                                commit.await.map(|_| excluded_tools)
+                                commit.await.map(|_| ())
                             }
-                            res = &mut commit => res.map(|_| excluded_tools),
+                            res = &mut commit => res.map(|_| ()),
                         }
                     }
-                    Ok(None) => Ok(excluded_tools),
+                    Ok(None) => Ok(()),
                     Err(err) => Err(err),
                 };
                 meta.init_ready = final_res.is_ok();
@@ -183,15 +240,16 @@ impl AgentLifecycle {
         .await
     }
 
-    /// Dispatch a subscribed `microcrab:agent/lifecycle@0.11.2` event into the
+    /// Dispatch a subscribed `microcrab:agent/lifecycle` event into the
     /// retained instance without re-running `init` or triggering tool `Ask` prompts.
-    pub(crate) async fn dispatch_event(
+    pub(crate) async fn dispatch_event_with_wake(
         &self,
         invocation: ToolContext,
         event: super::lifecycle_hooks::LifecycleEvent,
+        staged_wake: Option<Arc<std::sync::Mutex<Option<crate::runtime::lifecycle::StagedWakeIntent>>>>,
         timeout_ms: u64,
     ) -> Result<super::lifecycle_hooks::LifecycleOutcome, Error> {
-        if !self.compiled.has_lifecycle {
+        if self.compiled.lifecycle_interface.is_none() {
             return Ok(super::lifecycle_hooks::LifecycleOutcome::Ack);
         }
         invocation
@@ -245,6 +303,7 @@ impl AgentLifecycle {
                         binding,
                         invocation.clone(),
                         ingress,
+                        staged_wake.clone(),
                         timeout_ms,
                         runtime,
                     )
@@ -289,6 +348,178 @@ impl AgentLifecycle {
         .await
     }
 
+    /// Dispatch a subscribed `microcrab:agent/round` callback into the retained instance
+    /// with bounded snapshot and transactional Vars staging.
+    pub(crate) async fn dispatch_round(
+        &self,
+        invocation: ToolContext,
+        event: super::round_hooks::RoundHookEvent,
+        snapshot: crate::runtime::round_snapshot::RoundSnapshotHandle,
+        staged_vars: Arc<Mutex<crate::runtime::round_snapshot::StagedRoundVars>>,
+        timeout_ms: u64,
+    ) -> Result<(), Error> {
+        if self.compiled.round_interface.is_none() {
+            return Ok(());
+        }
+        invocation
+            .ensure_admitted(Some(self.admission_identity()))
+            .map_err(admission_error)?;
+        let crate::policy::InvocationSubject::AgentLifecycle {
+            component,
+            event: subject_kind,
+        } = &invocation.subject
+        else {
+            return Err(Error::lifecycle(
+                "round dispatch requires an AgentLifecycle subject",
+            ));
+        };
+        let expected_subject = format!("round:{}", event.edge.as_str());
+        if component != self.component()
+            || subject_kind != &expected_subject
+            || invocation.execution_id.is_none()
+            || !invocation.tool.is_empty()
+        {
+            return Err(Error::lifecycle(
+                "round dispatch identity or execution mismatch",
+            ));
+        }
+        invocation
+            .begin_dispatch(Some(self.admission_identity()))
+            .map_err(admission_error)?;
+        let slot = invocation.state.wasm_instances().slot(&self.compiled)?;
+        let cancellation = invocation.cancellation.child_token();
+        let _cancel = CancelOnDrop(cancellation.clone());
+        let lease = slot.lease(&cancellation).await?;
+        let runtime = tokio::runtime::Handle::current();
+        let binding = invocation
+            .state
+            .is_attached()
+            .then(|| SessionBinding::from_state(invocation.state.clone()));
+        slot.run_actor(lease, &runtime, |actor, _epoch| {
+            let invocation = invocation.clone();
+            let cancellation = cancellation.clone();
+            let runtime = runtime.clone();
+            let snapshot = snapshot.clone();
+            let staged_vars = Arc::clone(&staged_vars);
+            async move {
+                let reply = actor
+                    .round(
+                        event,
+                        snapshot,
+                        staged_vars,
+                        cancellation.clone(),
+                        binding,
+                        invocation,
+                        timeout_ms,
+                        runtime,
+                    )
+                    .await;
+                match reply {
+                    Ok(super::actor::RoundReply { result, mut meta }) => {
+                        meta.init_ready = false;
+                        (result, meta)
+                    }
+                    Err(err) => {
+                        let failure_evidence = FailureEvidence::from_error(&err);
+                        (
+                            Err(err),
+                            super::actor::ActorOutcomeMeta {
+                                init_ready: false,
+                                poisoned: true,
+                                failure_evidence,
+                                recovery_cleanup: None,
+                            },
+                        )
+                    }
+                }
+            }
+        })
+        .await
+    }
+
+    /// Dispatch a subscribed `microcrab:agent/collaboration` notification into the
+    /// retained instance without interactive Ask prompts.
+    pub(crate) async fn dispatch_collaboration(
+        &self,
+        invocation: ToolContext,
+        event: super::collaboration_hooks::CollaborationEvent,
+        timeout_ms: u64,
+    ) -> Result<(), Error> {
+        if self.compiled.collaboration_interface.is_none() {
+            return Ok(());
+        }
+        invocation
+            .ensure_admitted(Some(self.admission_identity()))
+            .map_err(admission_error)?;
+        let crate::policy::InvocationSubject::AgentLifecycle {
+            component,
+            event: subject_kind,
+        } = &invocation.subject
+        else {
+            return Err(Error::lifecycle(
+                "collaboration dispatch requires an AgentLifecycle subject",
+            ));
+        };
+        let expected_subject = format!("collaboration:{}", event.kind().as_str());
+        if component != self.component()
+            || subject_kind != &expected_subject
+            || invocation.execution_id.is_none()
+            || !invocation.tool.is_empty()
+        {
+            return Err(Error::lifecycle(
+                "collaboration dispatch identity or execution mismatch",
+            ));
+        }
+        invocation
+            .begin_dispatch(Some(self.admission_identity()))
+            .map_err(admission_error)?;
+        let slot = invocation.state.wasm_instances().slot(&self.compiled)?;
+        let cancellation = invocation.cancellation.child_token();
+        let _cancel = CancelOnDrop(cancellation.clone());
+        let lease = slot.lease(&cancellation).await?;
+        let runtime = tokio::runtime::Handle::current();
+        let binding = invocation
+            .state
+            .is_attached()
+            .then(|| SessionBinding::from_state(invocation.state.clone()));
+        slot.run_actor(lease, &runtime, |actor, _epoch| {
+            let invocation = invocation.clone();
+            let cancellation = cancellation.clone();
+            let runtime = runtime.clone();
+            async move {
+                let reply = actor
+                    .collaboration(
+                        event,
+                        cancellation.clone(),
+                        binding,
+                        invocation,
+                        timeout_ms,
+                        runtime,
+                    )
+                    .await;
+                match reply {
+                    Ok(super::actor::CollaborationReply { result, mut meta }) => {
+                        meta.init_ready = false;
+                        (result, meta)
+                    }
+                    Err(err) => {
+                        let failure_evidence = FailureEvidence::from_error(&err);
+                        (
+                            Err(err),
+                            super::actor::ActorOutcomeMeta {
+                                init_ready: false,
+                                poisoned: true,
+                                failure_evidence,
+                                recovery_cleanup: None,
+                            },
+                        )
+                    }
+                }
+            }
+        })
+        .await
+    }
+
     pub(crate) async fn travel_mutation(
         &self,
         state: &crate::State,
@@ -296,13 +527,13 @@ impl AgentLifecycle {
         request: super::mutation_travel::TravelRequest,
         cancellation: CancellationToken,
     ) -> Result<TravelStepOutcome, Error> {
-        if !self.compiled.mutation_travel {
+        let Some(mutation_interface) = self.compiled.mutation_interface.clone() else {
             return Err(Error::wasm(
                 "Agent component does not support mutation travel for its ABI",
             ));
-        }
-        let _ = state;
+        };
         let compiled = self.compiled.clone();
+        let host_info = state.wasm_instances().host_info(&compiled);
         let runtime = tokio::runtime::Handle::current();
         let travel_scope = scope.clone();
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
@@ -314,6 +545,7 @@ impl AgentLifecycle {
                 let mut ephemeral: Option<Instance> = None;
                 compiled.run_with_instance(
                     &mut ephemeral,
+                    host_info,
                     cancellation,
                     CancellationToken::new(),
                     Some(runtime),
@@ -327,7 +559,7 @@ impl AgentLifecycle {
                         super::mutation_travel::call_travel_mutation(
                             &instance.component_instance,
                             &mut instance.store,
-                            compiled.abi.mutation(),
+                            &mutation_interface,
                             request,
                         )
                         .map_err(|error| compiled.execution_failure(boundary, error, Phase::Travel))

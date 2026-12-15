@@ -24,6 +24,11 @@ enum VariableCommand {
         expected: Option<VariableWitness>,
         reply: oneshot::Sender<Result<VariableCommit, Error>>,
     },
+    ChangedBatch {
+        changes: Vec<VariablesChange>,
+        actor: VariableRole,
+        reply: oneshot::Sender<Result<(), Error>>,
+    },
 }
 
 pub(crate) struct VariableEndpoint {
@@ -95,6 +100,23 @@ impl VariableEndpoint {
                 change,
                 actor,
                 expected,
+                reply,
+            })
+            .map_err(|_| Error::Closed)?;
+        received.await.map_err(|_| Error::Closed)?
+    }
+
+    pub(crate) async fn change_batch(
+        self: &Arc<Self>,
+        changes: Vec<VariablesChange>,
+        actor: VariableRole,
+    ) -> Result<(), Error> {
+        self.ensure_open()?;
+        let (reply, received) = oneshot::channel();
+        self.sender()
+            .send(VariableCommand::ChangedBatch {
+                changes,
+                actor,
                 reply,
             })
             .map_err(|_| Error::Closed)?;
@@ -208,6 +230,16 @@ impl VariableEndpoint {
                     });
                     let _ = reply.send(result);
                 }
+                VariableCommand::ChangedBatch {
+                    changes,
+                    actor,
+                    reply,
+                } => {
+                    let result = endpoint.ensure_open().and_then(|()| {
+                        endpoint.state.apply_change_batch(changes, actor)
+                    });
+                    let _ = reply.send(result);
+                }
             }
         }
         receiver.close();
@@ -222,6 +254,9 @@ impl VariableEndpoint {
                 let _ = reply.send(Err(Error::Closed));
             }
             VariableCommand::Changed { reply, .. } => {
+                let _ = reply.send(Err(Error::Closed));
+            }
+            VariableCommand::ChangedBatch { reply, .. } => {
                 let _ = reply.send(Err(Error::Closed));
             }
         }

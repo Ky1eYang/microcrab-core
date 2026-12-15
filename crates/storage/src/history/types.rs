@@ -390,23 +390,21 @@ mod failure_cause_tests {
 
     #[test]
     fn frozen_legacy_agent_round_trips_without_becoming_live_authority() {
-        let fixture = frozen_fixture();
+        let mut fixture = frozen_fixture();
+        let agent = &mut fixture["checkpoint"]["recover"]["agent"];
+        agent["variables"]["description"] = serde_json::json!("Historical Agent");
+        agent["modes"][0]["description"] = serde_json::json!("Historical plan");
         let id = content_hash(&fixture).unwrap();
         let original = canonical_bytes(&fixture).unwrap();
         let decoded: HistoryNode = serde_json::from_slice(&original).unwrap();
         decoded.validate(&id).unwrap();
         assert_eq!(decoded.id().unwrap(), id);
         assert_eq!(canonical_bytes(&decoded).unwrap(), original);
-        assert!(
-            decoded
-                .checkpoint
-                .recover
-                .agent
-                .as_ref()
-                .unwrap()
-                .current()
-                .is_err()
-        );
+        let agent = decoded.checkpoint.recover.agent.as_ref().unwrap();
+        assert_eq!(agent.description(), Some("Historical Agent"));
+        assert_eq!(agent.mode_description("plan"), Some("Historical plan"));
+        assert_eq!(agent.mode_description("execute"), None);
+        assert!(agent.current().is_err());
         let copied: HistoryNode =
             serde_json::from_slice(&canonical_bytes(&decoded.clone()).unwrap()).unwrap();
         assert_eq!(copied.id().unwrap(), id);

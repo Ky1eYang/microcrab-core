@@ -454,7 +454,7 @@ impl PermissionController {
         issuer: &crate::context::Content,
         component: Option<String>,
     ) -> Result<Arc<AdmittedInvocation>, PermissionError> {
-        if request.session_id != invocation.session_id
+        if !request.subject.is_tool() || request.session_id != invocation.session_id
             || request.call_id != invocation.call_id
             || request.subject != invocation.subject
             || request.tool != invocation.tool
@@ -524,12 +524,12 @@ impl PermissionController {
         invocation: &ToolContext,
         component: String,
     ) -> Result<Arc<AdmittedInvocation>, PermissionError> {
-        if !invocation.subject.is_lifecycle()
+        if !matches!(invocation.subject, InvocationSubject::AgentInit { .. } | InvocationSubject::AgentLifecycle { .. })
             || !invocation.tool.is_empty()
             || invocation.call_id.is_empty()
         {
             return Err(PermissionError::InvalidConfiguration(
-                "lifecycle admission requires an AgentLifecycle subject, empty tool name, and non-empty call_id".into(),
+                "lifecycle admission requires a non-tool Guest subject, empty tool name, and non-empty call_id".into(),
             ));
         }
         let execution_id = invocation.execution_id.ok_or_else(|| {
@@ -614,7 +614,7 @@ impl PermissionController {
         );
         // Preserve owner order even when all members are Static. Each Ask belongs
         // to that owner, and matcher work is bounded across the complete chain.
-        let (mut actions, mut sources) = if request.subject.is_tool() {
+        let (mut actions, mut sources) = {
             let policies = chain
                 .iter()
                 .map(|(_, snapshot)| compile(snapshot, &request.tool).map_err(configuration))
@@ -639,16 +639,8 @@ impl PermissionController {
                 });
             }
             (actions, sources)
-        } else {
-            let actions: Vec<Action> = chain
-                .iter()
-                .map(|(_, snapshot)| snapshot.config.initialization)
-                .collect();
-            let sources = vec![AdmissionSource::Static; actions.len()];
-            (actions, sources)
         };
-        if request.subject.is_tool()
-            && (request.tool == "escalate"
+        if (request.tool == "escalate"
                 || (request.tool == "send_message"
                     && request
                         .arguments
@@ -675,12 +667,7 @@ impl PermissionController {
                 controller: owner.identity,
                 revision: snapshot.revision,
                 reason: format!(
-                    "{} policy for agent {:?}, mode {:?}, tool {:?} resolved Deny",
-                    if request.subject.is_tool() {
-                        "compiled tool"
-                    } else {
-                        "initialization"
-                    },
+                    "compiled tool policy for agent {:?}, mode {:?}, tool {:?} resolved Deny",
                     snapshot.config.agent,
                     snapshot.config.mode,
                     request.tool

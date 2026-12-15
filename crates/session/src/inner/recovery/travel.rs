@@ -119,7 +119,7 @@ impl SessionInner {
             #[cfg(feature = "wasm")]
             {
                 let outcome = inner
-                    .execute_travel_locked(&plan, tools.as_deref(), &token)
+                    .execute_travel_locked(&plan, &token)
                     .await?;
                 match outcome {
                     TravelStepPlanResult::SkipCommit(outcome) => Ok(*outcome),
@@ -250,23 +250,6 @@ async fn host_matches_state(
 
 #[cfg(feature = "wasm")]
 impl SessionInner {
-    fn collect_lifecycles(
-        &self,
-        tools: Option<&[Arc<dyn crate::runtime::tool::Tool>]>,
-    ) -> Vec<AgentLifecycle> {
-        let mut out = self.runtime.wasm_lifecycles();
-        if let Some(extra) = tools {
-            for tool in extra {
-                if let Some(lc) = tool.wasm_lifecycle()
-                    && !out.iter().any(|existing| existing.component() == lc.component())
-                {
-                    out.push(lc);
-                }
-            }
-        }
-        out
-    }
-
     async fn run_travel_step(
         &self,
         env: &TravelStepEnv<'_>,
@@ -421,7 +404,6 @@ impl SessionInner {
     async fn execute_travel_locked(
         &self,
         plan: &TravelPlan,
-        tools: Option<&[Arc<dyn crate::runtime::tool::Tool>]>,
         cancel: &CancellationToken,
     ) -> Result<TravelStepPlanResult, Error> {
         let Some(owner) = self.state.mutation_owner() else {
@@ -568,7 +550,6 @@ impl SessionInner {
                 "current Host workspace does not authenticate file versions",
             )));
         };
-        let lifecycles = self.collect_lifecycles(tools);
         let mut step_lifecycles = Vec::with_capacity(plan.mutations.len());
         for (idx, record) in plan.mutations.iter().enumerate() {
             if record.host_authority != host_authority {
@@ -576,9 +557,8 @@ impl SessionInner {
                     "file mutations belong to a different Host workspace authority",
                 )));
             }
-            let Some(lifecycle) = lifecycles
-                .iter()
-                .find(|lc| lc.component() == record.component && lc.supports_mutation_travel())
+            let Some(lifecycle) = self.runtime.agent_binding()
+                .filter(|lc| lc.component() == record.component && lc.supports_mutation_travel())
                 .cloned()
             else {
                 return Ok(TravelStepPlanResult::skip(rejected(

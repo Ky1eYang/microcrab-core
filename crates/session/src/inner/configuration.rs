@@ -12,16 +12,7 @@ impl SessionInner {
     pub(crate) async fn apply_limits(self: &Arc<Self>, desired: Limits) -> Result<(), Error> {
         self.ensure_open()?;
         desired.validate()?;
-        let _foreground = self
-            .foreground
-            .clone()
-            .try_lock_owned()
-            .map_err(|_| Error::Busy)?;
-        let _operation = self
-            .operation
-            .clone()
-            .try_lock_owned()
-            .map_err(|_| Error::Busy)?;
+        let _reservation = self.reserve().await?;
         let _fence = self.endpoint.fence().await?;
         self.ensure_open()?;
         if self.has_continuation() || self.state.executions().has_pending() {
@@ -30,6 +21,7 @@ impl SessionInner {
         let old = self.state().limits;
         let mut safe = old.clone();
         safe.max_rounds = desired.max_rounds;
+        safe.max_consecutive_agent_wakes = desired.max_consecutive_agent_wakes;
         safe.max_tool_calls_per_round = desired.max_tool_calls_per_round;
         safe.max_output_tokens = desired.max_output_tokens;
         safe.interaction_timeout_ms = desired.interaction_timeout_ms;
@@ -55,16 +47,7 @@ impl SessionInner {
     ) -> Result<(), Error> {
         self.ensure_open()?;
         policy.validate()?;
-        let _foreground = self
-            .foreground
-            .clone()
-            .try_lock_owned()
-            .map_err(|_| Error::Busy)?;
-        let _operation = self
-            .operation
-            .clone()
-            .try_lock_owned()
-            .map_err(|_| Error::Busy)?;
+        let _reservation = self.reserve().await?;
         self.ensure_open()?;
         if self.has_continuation() {
             return Err(Error::Busy);

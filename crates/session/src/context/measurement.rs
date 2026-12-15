@@ -113,7 +113,7 @@ impl ContextMeasurement {
                 ContentItem::State(frame) => {
                     categories.state += size;
                     counts.state_frames += 1;
-                    microcrab_transport::apply_state_patch(&mut state, frame)
+                    microcrab_generate_transport::apply_state_patch(&mut state, frame)
                         .map_err(Error::protocol)?;
                     if let (Some(epoch), Some(turn)) = (
                         state

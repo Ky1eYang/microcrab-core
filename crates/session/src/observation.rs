@@ -4,6 +4,7 @@ pub mod activity;
 pub mod diagnostics;
 mod facts;
 pub(crate) mod hooks;
+pub(crate) mod lifecycle;
 #[cfg(feature = "wasm")]
 pub(crate) mod wasm;
 

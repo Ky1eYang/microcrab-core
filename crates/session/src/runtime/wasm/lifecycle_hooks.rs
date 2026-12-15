@@ -1,12 +1,12 @@
-//! Discover, bind, and invoke optional `microcrab:agent/lifecycle@0.11.2` exports.
+//! Discover, bind, and invoke optional `microcrab:agent/lifecycle` exports.
 use super::RuntimeState;
 use crate::Error;
 pub(crate) use crate::runtime::lifecycle::{
     CompactDecision, CompactTrigger, EpochReason, LifecycleEvent, LifecycleEventKind,
-    LifecycleOutcome,
+    LifecycleOutcome, TurnOrigin, TurnSettlement,
 };
 use crate::runtime::execution::ToolFailure;
-use microcrab_agent_wit::LIFECYCLE_INTERFACE;
+use microcrab_agent_wit::{LIFECYCLE_INTERFACE, LIFECYCLE_INTERFACE_NAME};
 use wasmtime::component::types::{Component, ComponentFunc, ComponentItem, Record, Type};
 use wasmtime::component::{
     Accessor, ComponentType, Instance as ComponentInstance, Lift, Lower, TypedFunc,
@@ -39,6 +39,8 @@ pub(super) enum WitEpochReason {
     EnvironmentRefresh,
     #[component(name = "protocol-change")]
     ProtocolChange,
+    #[component(name = "initial")]
+    Initial,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, ComponentType, Lower, Lift)]
@@ -73,6 +75,44 @@ pub(super) struct WitSessionCloseEvent {
     epoch_id: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ComponentType, Lower, Lift)]
+#[repr(u8)]
+#[component(enum)]
+pub(super) enum WitTurnOrigin {
+    #[component(name = "user")]
+    User,
+    #[component(name = "framework")]
+    Framework,
+    #[component(name = "agent")]
+    Agent,
+    #[component(name = "external")]
+    External,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, ComponentType, Lower, Lift)]
+#[component(record)]
+pub(super) struct WitTurnStartedEvent {
+    #[component(name = "epoch-id")]
+    epoch_id: u64,
+    #[component(name = "turn-id")]
+    turn_id: u64,
+    origin: WitTurnOrigin,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ComponentType, Lower, Lift)]
+#[repr(u8)]
+#[component(enum)]
+pub(super) enum WitTurnSettlement {
+    #[component(name = "completed")]
+    Completed,
+    #[component(name = "cancelled")]
+    Cancelled,
+    #[component(name = "failed")]
+    Failed,
+    #[component(name = "budget-ended")]
+    BudgetEnded,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, ComponentType, Lower, Lift)]
 #[component(record)]
 pub(super) struct WitTurnEndedEvent {
@@ -80,6 +120,7 @@ pub(super) struct WitTurnEndedEvent {
     epoch_id: u64,
     #[component(name = "turn-id")]
     turn_id: u64,
+    outcome: WitTurnSettlement,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, ComponentType, Lower, Lift)]
@@ -106,6 +147,19 @@ pub(super) enum WitLifecycleEvent {
     OnTurnEnded(WitTurnEndedEvent),
     #[component(name = "on-mode-changed")]
     OnModeChanged(WitModeChangedEvent),
+    #[component(name = "before-turn-complete")]
+    BeforeTurnComplete(WitTurnCompletionEvent),
+    #[component(name = "on-turn-started")]
+    OnTurnStarted(WitTurnStartedEvent),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, ComponentType, Lower, Lift)]
+#[component(record)]
+pub(super) struct WitTurnCompletionEvent {
+    #[component(name = "epoch-id")]
+    epoch_id: u64,
+    #[component(name = "turn-id")]
+    turn_id: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, ComponentType, Lower, Lift)]
@@ -147,6 +201,7 @@ impl From<EpochReason> for WitEpochReason {
             EpochReason::Rollback => Self::Rollback,
             EpochReason::EnvironmentRefresh => Self::EnvironmentRefresh,
             EpochReason::ProtocolChange => Self::ProtocolChange,
+            EpochReason::Initial => Self::Initial,
         }
     }
 }
@@ -176,9 +231,29 @@ impl From<LifecycleEvent> for WitLifecycleEvent {
                     epoch_id: ev.epoch_id,
                 })
             }
+            LifecycleEvent::OnTurnStarted(ev) => Self::OnTurnStarted(WitTurnStartedEvent {
+                epoch_id: ev.epoch_id,
+                turn_id: ev.turn_id,
+                origin: match ev.origin {
+                    TurnOrigin::User => WitTurnOrigin::User,
+                    TurnOrigin::Framework => WitTurnOrigin::Framework,
+                    TurnOrigin::Agent => WitTurnOrigin::Agent,
+                    TurnOrigin::External => WitTurnOrigin::External,
+                },
+            }),
+            LifecycleEvent::BeforeTurnComplete(ev) => Self::BeforeTurnComplete(WitTurnCompletionEvent {
+                epoch_id: ev.epoch_id,
+                turn_id: ev.turn_id,
+            }),
             LifecycleEvent::OnTurnEnded(ev) => Self::OnTurnEnded(WitTurnEndedEvent {
                 epoch_id: ev.epoch_id,
                 turn_id: ev.turn_id,
+                outcome: match ev.outcome {
+                    TurnSettlement::Completed => WitTurnSettlement::Completed,
+                    TurnSettlement::Cancelled => WitTurnSettlement::Cancelled,
+                    TurnSettlement::Failed => WitTurnSettlement::Failed,
+                    TurnSettlement::BudgetEnded => WitTurnSettlement::BudgetEnded,
+                },
             }),
             LifecycleEvent::OnModeChanged(ev) => Self::OnModeChanged(WitModeChangedEvent {
                 from_mode: ev.from_mode,
@@ -202,33 +277,41 @@ impl From<WitLifecycleOutcome> for LifecycleOutcome {
 pub(super) type OnEventFunc =
     TypedFunc<(WitLifecycleEvent,), (Result<WitLifecycleOutcome, WitLifecycleFailure>,)>;
 
-pub(super) fn discover(component: &Component, engine: &Engine) -> Result<bool, Error> {
-    let Some((_, export)) = component
-        .exports(engine)
-        .find(|(name, _)| *name == LIFECYCLE_INTERFACE)
+pub(super) fn discover(component: &Component, engine: &Engine) -> Result<Option<String>, Error> {
+    let Some(matched) = super::find_unique_agent_interface(
+        component.exports(engine).map(|(name, _)| name),
+        LIFECYCLE_INTERFACE_NAME,
+        "export",
+    )?
     else {
-        return Ok(false);
+        return Ok(None);
+    };
+    let Some(export) = component.get_export(engine, &matched) else {
+        return Ok(None);
     };
     let ComponentItem::ComponentInstance(interface) = export.ty else {
-        return Err(invalid());
+        return Err(invalid(&matched));
     };
     match interface
         .get_export(engine, "on-event")
         .map(|item| item.ty)
     {
-        Some(ComponentItem::ComponentFunc(function)) if matches_signature(&function) => Ok(true),
-        _ => Err(invalid()),
+        Some(ComponentItem::ComponentFunc(function)) if matches_signature(&function) => {
+            Ok(Some(matched))
+        }
+        _ => Err(invalid(&matched)),
     }
 }
 
 pub(super) fn bind(
     store: &mut Store<RuntimeState>,
     instance: &ComponentInstance,
+    lifecycle_interface: &str,
 ) -> wasmtime::Result<OnEventFunc> {
     let interface = instance
-        .get_export_index(&mut *store, None, LIFECYCLE_INTERFACE)
+        .get_export_index(&mut *store, None, lifecycle_interface)
         .ok_or_else(|| {
-            wasmtime::Error::msg(format!("missing Agent lifecycle interface {LIFECYCLE_INTERFACE}"))
+            wasmtime::Error::msg(format!("missing Agent lifecycle interface {lifecycle_interface}"))
         })?;
     let export = instance
         .get_export_index(&mut *store, Some(&interface), "on-event")
@@ -287,8 +370,13 @@ pub(super) fn map_guest_failure(failure: WitLifecycleFailure) -> Result<Lifecycl
     Err(Error::ToolFailure(tool_failure))
 }
 
-fn invalid() -> Error {
-    Error::Wasm(format!("Agent lifecycle export does not match {LIFECYCLE_INTERFACE}").into())
+fn invalid(interface: &str) -> Error {
+    Error::Wasm(
+        format!(
+            "Agent lifecycle export `{interface}` does not match `{LIFECYCLE_INTERFACE}` contract"
+        )
+        .into(),
+    )
 }
 
 fn matches_signature(function: &ComponentFunc) -> bool {

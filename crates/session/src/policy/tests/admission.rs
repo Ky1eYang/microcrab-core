@@ -454,7 +454,7 @@ async fn admitted_authority_is_pinned_and_scope_cannot_be_reused() {
     assert!(invocation().ensure_admitted(None).is_err());
 }
 #[tokio::test]
-async fn lifecycle_is_independent_of_wildcard_tool_allow_and_inherits_parent() {
+async fn registered_creation_bypasses_tool_asks_but_cannot_use_tool_admission() {
     let adapter = Arc::new(BatchAsk::default());
     let local = Arc::new(PermissionController::new(adapter.clone()));
     let before = local.snapshot().unwrap();
@@ -464,8 +464,6 @@ async fn lifecycle_is_independent_of_wildcard_tool_allow_and_inherits_parent() {
         tool: None,
         ..batch_rule(Action::Allow)
     }];
-    assert_eq!(config.initialization, Action::Allow);
-    config.initialization = Action::Ask;
     local.replace(before.revision, config).unwrap();
     let mut context = invocation();
     context.tool.clear();
@@ -475,25 +473,7 @@ async fn lifecycle_is_independent_of_wildcard_tool_allow_and_inherits_parent() {
         attempt: 1,
     };
     reserve(&mut context);
-    local
-        .admit(
-            &request(
-                &local,
-                &context,
-                json!({"component":"component","imports":["file-write"]}),
-            ),
-            &context,
-            &issuer(),
-            Some("component".into()),
-        )
-        .await
-        .unwrap();
-    assert_eq!(adapter.calls.load(Ordering::SeqCst), 1);
     let parent = Arc::new(PermissionController::new(Arc::new(CompatibilityAllow)));
-    let before = parent.snapshot().unwrap();
-    let mut config = before.config;
-    config.initialization = Action::Deny;
-    parent.replace(before.revision, config).unwrap();
     local.set_parent(parent).unwrap();
     assert!(matches!(
         local
@@ -504,9 +484,14 @@ async fn lifecycle_is_independent_of_wildcard_tool_allow_and_inherits_parent() {
                 Some("component".into())
             )
             .await,
-        Err(PermissionError::PolicyDenied { .. })
+        Err(PermissionError::InvalidConfiguration(_))
     ));
-    assert_eq!(adapter.calls.load(Ordering::SeqCst), 1);
+    local.admit_lifecycle(&context, "component".into()).unwrap();
+    assert!(matches!(
+        local.admit_lifecycle(&context, "component".into()),
+        Err(PermissionError::AlreadyDispatched)
+    ));
+    assert_eq!(adapter.calls.load(Ordering::SeqCst), 0);
 }
 #[test]
 fn native_job_six_actions_allow_in_every_mode() {

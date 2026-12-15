@@ -1,0 +1,11 @@
+[
+  {
+    "name": "hello-guest",
+    "modes": [{
+      "name": "default",
+      "description": "Starter greeting agent",
+      "prompt": "Use the `greet` tool when asked to greet someone.",
+      "role": "main_agent"
+    }]
+  }
+]

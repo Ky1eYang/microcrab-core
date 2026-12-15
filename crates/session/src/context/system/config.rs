@@ -467,6 +467,8 @@ mod tests {
                 action_review: Some("AGENT REVIEW {{ tool }}".into()),
             }),
             lifecycle_events: vec![],
+            round_hooks: vec![],
+            collaboration_events: vec![],
         };
 
         let (merged, prov) = PromptConfig::default()

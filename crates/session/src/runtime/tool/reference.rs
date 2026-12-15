@@ -573,6 +573,7 @@ async fn execute_add(
         }
     });
     let write = ReferenceWrite {
+        id: None,
         title,
         media_type,
         payload,

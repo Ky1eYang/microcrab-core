@@ -67,6 +67,7 @@ pub(super) async fn start(
     timeout_ms: Option<u64>,
     interaction: crate::state::communication::SessionInteraction,
     focus: crate::state::reference::focus::CapturedFocus,
+    context_seed: crate::runtime::tool::delegate::CapturedContextSeed,
     options: crate::runtime::tool::delegate::DelegateStartOptions,
     invocation: ToolContext,
 ) -> Result<ToolOutput, Error> {
@@ -127,11 +128,12 @@ pub(super) async fn start(
         let work = async {
             child = Some(
                 factory
-                    .create_for_epoch(
+                    .create_for_request(
                         invocation.mode.as_deref(),
                         &target,
                         mode.as_deref(),
                         &context_mode,
+                        options.model_id.as_deref(),
                         invocation.processes.clone(),
                         issuer_epoch,
                     )
@@ -220,12 +222,33 @@ pub(super) async fn start(
             if let Some(progress) = &invocation.execution_progress {
                 progress.mark_delegate_adopted(agent_id.clone());
             }
-            let started = serde_json::to_string(&json!({
-                "child_id": child.id,
-                "agent_id": agent_id,
-                "role": options.role,
-                "started": true
-            }))?;
+            if let Some(seed_md) = context_seed.markdown.as_deref()
+                && seed_md.len() > child.session.state().limits.max_context_bytes
+            {
+                return Err(Error::tool(
+                    "seeded parent conversation exceeds child context budget",
+                ));
+            }
+            let started = if context_seed.markdown.is_some() {
+                serde_json::to_string(&json!({
+                    "child_id": child.id,
+                    "agent_id": agent_id,
+                    "role": options.role,
+                    "started": true,
+                    "context_seeding": {
+                        "mode": context_seed.mode.as_str(),
+                        "copied_rounds": context_seed.copied_rounds,
+                        "omitted_rounds": context_seed.omitted_rounds,
+                    }
+                }))?
+            } else {
+                serde_json::to_string(&json!({
+                    "child_id": child.id,
+                    "agent_id": agent_id,
+                    "role": options.role,
+                    "started": true
+                }))?
+            };
             writer.append(Some("update"), &format!("{started}\n"))?;
             child.session.start().await.inspect_err(|error| {
                 let mut diagnostic = error.tool_diagnostic();
@@ -235,13 +258,20 @@ pub(super) async fn start(
                 start_diagnostic = Some(diagnostic);
             })?;
 
+            let initial_input = match context_seed.markdown {
+                Some(seed_md) => format!("{seed_md}\n\n---\n\n## Delegated Task\n\n{input}"),
+                None => input,
+            };
+            let execution_id = invocation.execution_id.map_or(0, |id| id.0);
             observe(
                 child,
-                input,
+                initial_input,
                 &target,
                 &writer,
                 output_budget,
                 invocation.execution_progress.as_ref(),
+                executor_parent.as_ref().and_then(std::sync::Weak::upgrade),
+                execution_id,
             )
             .await
         };
@@ -360,6 +390,10 @@ fn reply(
     writer.append(Some("reply"), &format!("{text}\n"))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Delegation background observation carries distinct target, output writer, progress and parent correlation handles"
+)]
 async fn observe(
     child: &ChildSession,
     input: String,
@@ -367,7 +401,13 @@ async fn observe(
     writer: &OutputWriter,
     budget: usize,
     progress: Option<&crate::runtime::execution::ExecutionProgress>,
+    parent: Option<Arc<dyn crate::runtime::tool::delegate::DelegateParent>>,
+    execution_id: u64,
 ) -> Result<(), Error> {
+    let child_agent_id = child
+        .session
+        .communication_identity()
+        .map(|id| id.agent_id.to_string());
     if child
         .session
         .communication_identity()
@@ -375,13 +415,44 @@ async fn observe(
             identity.interaction == crate::state::communication::SessionInteraction::Return
         })
     {
-        let outcome = child
+        let res = child
             .session
             .inner
             .submit(SessionInput::text(input), None)
-            .await?;
-        reply(child, target, outcome, writer, budget)?;
-        return Ok(());
+            .await;
+        match res {
+            Ok(outcome) => {
+                if let Some(parent) = &parent {
+                    let turn_id = Some(child.session.state().last_turn_id);
+                    parent.child_turn_settled(
+                        &child.id,
+                        child_agent_id.as_deref(),
+                        target,
+                        execution_id,
+                        turn_id,
+                        true,
+                        false,
+                    );
+                }
+                reply(child, target, outcome, writer, budget)?;
+                return Ok(());
+            }
+            Err(error) => {
+                if let Some(parent) = &parent {
+                    let turn_id = child.session.state().turn_id;
+                    parent.child_turn_settled(
+                        &child.id,
+                        child_agent_id.as_deref(),
+                        target,
+                        execution_id,
+                        turn_id,
+                        false,
+                        matches!(error, Error::Cancelled),
+                    );
+                }
+                return Err(error);
+            }
+        }
     }
     let mut turns = child.session.subscribe_turns();
     let mut notices = child.session.subscribe_notices();
@@ -397,6 +468,18 @@ async fn observe(
         .submit(SessionInput::text(input), None)
         .await
     {
+        if let Some(parent) = &parent {
+            let turn_id = child.session.state().turn_id;
+            parent.child_turn_settled(
+                &child.id,
+                child_agent_id.as_deref(),
+                target,
+                execution_id,
+                turn_id,
+                false,
+                matches!(error, Error::Cancelled),
+            );
+        }
         let text = serde_json::to_string(
             &json!({"child_id":child.id,"turn_error":error.tool_diagnostic().result_json(),"paused":true}),
         )?;
@@ -408,7 +491,20 @@ async fn observe(
     loop {
         loop {
             match turns.try_recv() {
-                Ok(turn) => reply(child, target, turn.outcome, writer, budget)?,
+                Ok(turn) => {
+                    if let Some(parent) = &parent {
+                        parent.child_turn_settled(
+                            &child.id,
+                            child_agent_id.as_deref(),
+                            target,
+                            execution_id,
+                            Some(turn.turn),
+                            true,
+                            false,
+                        );
+                    }
+                    reply(child, target, turn.outcome, writer, budget)?;
+                }
                 Err(broadcast::error::TryRecvError::Empty) => break,
                 Err(broadcast::error::TryRecvError::Lagged(count)) => {
                     return Err(broadcast_error(broadcast::error::RecvError::Lagged(count)));
@@ -437,7 +533,21 @@ async fn observe(
             return Ok(());
         }
         tokio::select! {
-            turn = turns.recv() => reply(child, target, turn.map_err(broadcast_error)?.outcome, writer, budget)?,
+            turn = turns.recv() => {
+                let turn = turn.map_err(broadcast_error)?;
+                if let Some(parent) = &parent {
+                    parent.child_turn_settled(
+                        &child.id,
+                        child_agent_id.as_deref(),
+                        target,
+                        execution_id,
+                        Some(turn.turn),
+                        true,
+                        false,
+                    );
+                }
+                reply(child, target, turn.outcome, writer, budget)?;
+            },
             notice = notices.recv() => {
                 let notice = notice.map_err(broadcast_error)?;
                 let text = serde_json::to_string(&json!({"child_id":child.id,"notice":notice}))?;

@@ -148,7 +148,7 @@ impl Context {
                             let state = projected
                                 .as_mut()
                                 .ok_or_else(|| Error::protocol("state patch precedes snapshot"))?;
-                            microcrab_transport::apply_state_patch(state, frame)
+                            microcrab_generate_transport::apply_state_patch(state, frame)
                                 .map_err(Error::protocol)?;
                         }
                     }

@@ -1,0 +1,35 @@
+package microcrab:agent@0.13.2;
+
+/// Minimal required world every MicroCrab Agent Component must satisfy.
+@since(version = 0.12.0)
+world essential {
+  @since(version = 0.12.0)
+  import microcrab:host/host-info@0.2.0;
+  @since(version = 0.12.0)
+  import microcrab:session/session@0.6.0;
+
+  /// Prepare a single selected identity. Bootstrap is a read-only JSON object.
+  /// Success yields ResolvedAgent JSON; failure has no usable projection.
+  @since(version = 0.13.0)
+  export resolve: async func(agent: string, mode: string, bootstrap: string) -> result<string, string>;
+}
+
+/// Optional one-time preparation for a newly admitted owner. Restore and
+/// subsequent Epochs never grant another creation attempt.
+@since(version = 0.13.0)
+world creation {
+  enum creation-origin { %new, fork, delegate }
+  record init-error { code: string, message: string }
+  variant init-result { ready, failed(init-error) }
+  export on-session-created: async func(origin: creation-origin) -> init-result;
+}
+
+/// Optional invocation capability for Guests with executable tools.
+world tools {
+  use microcrab:session/types@0.6.0.{tool-output, tool-failure};
+  /// Consume ToolProjection JSON once on the same instance, without probing again.
+  @since(version = 0.13.0)
+  export project-tools: func() -> result<string, string>;
+  @since(version = 0.12.0)
+  export invoke: async func(name: string, arguments: string) -> result<tool-output, tool-failure>;
+}

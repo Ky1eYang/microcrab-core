@@ -38,6 +38,7 @@ pub struct AgentInitRecord {
     pub status: AgentInitStatus,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cache_points: Vec<RecordedCachePoint>,
+    /// Historical evidence only. The frozen projection owns catalog membership.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub excluded_tools: Vec<String>,
 }
@@ -96,6 +97,22 @@ impl HistoricalAgent {
     /// replacement component and cannot establish activation compatibility.
     pub fn name(&self) -> Option<&str> {
         self.0.get("name").and_then(serde_json::Value::as_str)
+    }
+
+    /// Display text remains readable even when historical permissions cannot be admitted.
+    pub fn description(&self) -> Option<&str> {
+        self.0.get("variables")?.get("description")?.as_str()
+    }
+
+    pub fn mode_description(&self, name: &str) -> Option<&str> {
+        let mut modes = self.0.get("modes")?.as_array()?.iter().filter(|mode| {
+            mode.get("name").and_then(serde_json::Value::as_str) == Some(name)
+        });
+        let mode = modes.next()?;
+        if modes.next().is_some() {
+            return None;
+        }
+        mode.get("description")?.as_str()
     }
 
     /// Activation must explicitly admit the complete strict current descriptor.
@@ -233,12 +250,37 @@ impl Recover {
                 self.state.last_turn_id(),
             )?;
         }
+        if let Some(component) = &self.state.agent_component
+            && !super::mutation::valid_sha256(component)
+        {
+            return Err(Error::config("invalid frozen Agent component digest"));
+        }
+        if let Some(names) = &self.state.agent_tools
+            && (self.state.agent_component.is_none()
+                || names.len() > self.context.tools.len()
+                || names.windows(2).any(|pair| pair[0] >= pair[1])
+                || names.iter().any(|name| !self.context.tools.iter().any(|tool| &tool.name == name)))
+        {
+            return Err(Error::config("frozen Agent tool ownership differs from the catalog"));
+        }
+        if self.state.agent_fork_pending
+            && (!self.state.agent_initialization_pending
+                || self.state.agent_component.is_none()
+                || self.state.agent_tools.is_none()
+                || self.state.parent_relationship.is_some()
+                || self.continuation.is_some())
+        {
+            return Err(Error::config("inconsistent pending fork creation evidence"));
+        }
         if self.state.agent_init.len() > 128 {
             return Err(Error::config("initialization evidence capacity exceeded"));
         }
         let mut components = std::collections::HashSet::new();
         for record in &self.state.agent_init {
             record.validate()?;
+            if self.state.agent_component.as_ref().is_some_and(|pin| pin != &record.component) {
+                return Err(Error::config("initialization evidence differs from frozen Agent component"));
+            }
             if !components.insert(&record.component) {
                 return Err(Error::config("duplicate initialization evidence"));
             }

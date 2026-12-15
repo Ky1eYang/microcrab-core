@@ -124,8 +124,24 @@ impl Reference for InMemoryTestReference {
             });
             return Err(err);
         }
-        guard.seq += 1;
-        let id = format!("ref_{:020}", guard.seq);
+        let id = match input.id {
+            Some(id) => {
+                if !crate::state::reference::valid_library_id(&id) {
+                    return Err(ReferenceError::config("invalid reference id"));
+                }
+                if guard.entries.contains_key(&id) {
+                    return Err(ReferenceError::config("reference id already exists"));
+                }
+                id
+            }
+            None => loop {
+                guard.seq += 1;
+                let candidate = format!("ref_{:020}", guard.seq);
+                if !guard.entries.contains_key(&candidate) {
+                    break candidate;
+                }
+            },
+        };
         let entry = ReferenceEntry {
             id: id.clone(),
             node_kind: ReferenceNodeKind::File,

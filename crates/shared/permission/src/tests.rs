@@ -208,19 +208,9 @@ fn initialization_is_separate_and_stale_requests_fail() {
         generation: 1,
         attempt: 2,
     };
-    assert_eq!(evaluate(&s, &r).unwrap().action, Action::Allow);
-    for action in [Action::Allow, Action::Ask, Action::Deny] {
-        s.config.initialization = action;
-        assert_eq!(evaluate(&s, &r).unwrap().action, action);
-    }
+    assert!(evaluate(&s, &r).unwrap_err().0.contains("lifecycle subject"));
     r.revision = 2;
     assert!(evaluate(&s, &r).unwrap_err().0.contains("stale"));
-    assert_eq!(
-        serde_json::from_value::<PermissionConfig>(json!({}))
-            .unwrap()
-            .initialization,
-        Action::Allow
-    );
 }
 #[test]
 fn all_of_preserves_members_and_strictest_raw_action() {
@@ -410,10 +400,7 @@ fn policy_evaluators_accept_arguments_above_the_retired_byte_limit() {
         generation: 1,
         attempt: 2,
     };
-    s.config.initialization = Action::Ask;
-    let decision = evaluate(&s, &r).unwrap();
-    assert_eq!(decision.action, Action::Ask);
-    assert_eq!(decision.source, "lifecycle");
+    assert!(evaluate(&s, &r).unwrap_err().0.contains("lifecycle subject"));
 }
 
 #[test]

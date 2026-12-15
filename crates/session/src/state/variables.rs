@@ -171,6 +171,18 @@ impl Variables {
                 .collect(),
         )
     }
+    /// Bootstrap is a read-only value projection, never the checkpoint wire
+    /// encoding (which also carries private values and governance metadata).
+    #[cfg(feature = "wasm")]
+    pub(crate) fn resolve_bootstrap(&self) -> Result<String, Error> {
+        let visible = self.entries.iter().filter(|(key, entry)| {
+            key != crate::admission::variables::EXECUTION_CAPACITY_KEY
+                && entry.metadata.visibility == VariableVisibility::Visible
+                && entry.metadata.persistence != VariablePersistence::Ephemeral
+        }).map(|(key, entry)| (key, &entry.value)).collect::<BTreeMap<_, _>>();
+        Ok(serde_json::to_string(&visible)?)
+    }
+
     pub(crate) fn injection_view(&self) -> InjectionView {
         let mut visible = BTreeMap::new();
         let mut invisible = std::collections::BTreeSet::new();

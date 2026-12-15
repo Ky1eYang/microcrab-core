@@ -6,9 +6,9 @@ use microcrab_protocol::ToolDefinition;
 use serde_json::{Value, json};
 mod arguments;
 mod batch;
-#[cfg(test)]
+#[cfg(all(test, feature = "wasm"))]
 mod batch_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "wasm"))]
 mod max_bytes_tests;
 mod redirect;
 mod result;
@@ -208,43 +208,43 @@ async fn execute_parsed(
     parsed: arguments::Arguments<'_>,
     context: ToolContext,
 ) -> Result<ToolOutput, Error> {
-        if let Some(redirect) = parsed.redirect {
-            let source = resolve(parsed.ids[0].as_ref(), &context.session_id)?;
-            return redirect::execute(source, redirect, context).await;
-        }
-        if parsed.batch {
-            return batch::execute(parsed, context).await;
-        }
-        let id = parsed.ids[0].as_ref();
-        let action = parsed.action;
-        let args = parsed.args;
-        let execution_id = resolve(id, &context.session_id)?;
-        let registry = context.state.executions();
-        let maximum = output_budget(&context.state.snapshot().limits);
-        if action == "write" {
-            registry.merge_redaction(execution_id, &context.redaction_handle())?;
-        }
-        let operation = batch::operate::<false>(
-            &registry,
-            execution_id,
-            action,
-            &args,
-            maximum,
-            args.get("revision").and_then(Value::as_u64),
-            context.cancellation.clone(),
-        );
-        let signal = context
-            .observation_interrupt
-            .as_ref()
-            .filter(|_| action == "wait");
-        let Some(result) = observe(signal, operation).await else {
-            return Ok(interrupted());
-        };
-        let result = result?;
-        let result = if context.state.short_model_refs() {
-            result.with_model_metadata()
-        } else {
-            result
-        };
-        Ok(ToolOutput::text(serde_json::to_string(&result)?))
+    if let Some(redirect) = parsed.redirect {
+        let source = resolve(parsed.ids[0].as_ref(), &context.session_id)?;
+        return redirect::execute(source, redirect, context).await;
+    }
+    if parsed.batch {
+        return batch::execute(parsed, context).await;
+    }
+    let id = parsed.ids[0].as_ref();
+    let action = parsed.action;
+    let args = parsed.args;
+    let execution_id = resolve(id, &context.session_id)?;
+    let registry = context.state.executions();
+    let maximum = output_budget(&context.state.snapshot().limits);
+    if action == "write" {
+        registry.merge_redaction(execution_id, &context.redaction_handle())?;
+    }
+    let operation = batch::operate::<false>(
+        &registry,
+        execution_id,
+        action,
+        &args,
+        maximum,
+        args.get("revision").and_then(Value::as_u64),
+        context.cancellation.clone(),
+    );
+    let signal = context
+        .observation_interrupt
+        .as_ref()
+        .filter(|_| action == "wait");
+    let Some(result) = observe(signal, operation).await else {
+        return Ok(interrupted());
+    };
+    let result = result?;
+    let result = if context.state.short_model_refs() {
+        result.with_model_metadata()
+    } else {
+        result
+    };
+    Ok(ToolOutput::text(serde_json::to_string(&result)?))
 }

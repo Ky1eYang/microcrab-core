@@ -46,6 +46,7 @@ pub(super) fn host_info_import(
     let state = caller.data();
     let result = state
         .host_info_json
+        .as_ref()
         .clone()
         .map_err(|message| failure(CommunicationErrorCode::Rejected, message));
     // This value is also an invoke/describe argument, so both budgets apply.

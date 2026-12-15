@@ -1,0 +1,30 @@
+package microcrab:agent@0.13.2;
+
+/// Optional bounded per-Round hook export.
+@since(version = 0.13.1)
+interface round {
+  @since(version = 0.13.1)
+  enum round-edge {
+    before-round,
+    after-round,
+  }
+
+  @since(version = 0.13.1)
+  record round-event {
+    session-id: string,
+    epoch-id: u64,
+    turn-id: u64,
+    round-id: u64,
+    edge: round-edge,
+    revision: u64,
+  }
+
+  @since(version = 0.13.1)
+  record failure {
+    code: string,
+    message: string,
+  }
+
+  @since(version = 0.13.1)
+  on-round: async func(event: round-event) -> result<_, failure>;
+}

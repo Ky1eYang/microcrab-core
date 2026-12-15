@@ -124,7 +124,7 @@ impl SessionInner {
                 self.faulted.store(true, Ordering::Release);
                 return Err(error);
             }
-            self.apply_catalog(registry, context).await?;
+            self.apply_catalog(registry, context, None, None).await?;
         }
         Ok(())
     }

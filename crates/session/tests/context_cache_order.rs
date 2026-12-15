@@ -1,6 +1,6 @@
 use microcrab_protocol::{Response, ToolCall, ToolDefinition, Usage};
 use microcrab_session::context::{ContentItem, Context};
-use microcrab_transport::render_ast;
+use microcrab_generate_transport::render_ast;
 use serde_json::{Value, json};
 
 fn schema() -> Value {
@@ -114,7 +114,7 @@ fn first_admission_freezes_nested_schema_state_and_tool_argument_bytes_across_re
             .unwrap();
     let changed_bytes = serde_json::to_vec(&changed).unwrap();
     context.synchronize_state(&changed).unwrap();
-    let ContentItem::State(microcrab_transport::StateFrame::StatePatch { set, remove, .. }) =
+    let ContentItem::State(microcrab_generate_transport::StateFrame::StatePatch { set, remove, .. }) =
         context.items().last().unwrap()
     else {
         panic!("new state patch");
@@ -157,7 +157,7 @@ fn restoring_legacy_context_does_not_normalize_historical_values_or_text() {
         .unwrap();
     let mut legacy = context.snapshot().unwrap();
     legacy.tools[0].parameters = schema();
-    let ContentItem::State(microcrab_transport::StateFrame::StateSnapshot { state }) =
+    let ContentItem::State(microcrab_generate_transport::StateFrame::StateSnapshot { state }) =
         &mut legacy.items[0]
     else {
         panic!("initial state frame");
