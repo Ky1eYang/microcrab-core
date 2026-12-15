@@ -160,9 +160,11 @@ macro_rules! __microcrab_round_hooks {
                     },
                 )
                 .await
-                .map_err(|error| $crate::bindings::exports::microcrab::agent::round::Failure {
-                    code: error.code,
-                    message: error.message,
+                .map_err(|error| {
+                    $crate::bindings::exports::microcrab::agent::round::Failure {
+                        code: error.code,
+                        message: error.message,
+                    }
                 })
             }
         }

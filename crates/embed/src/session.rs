@@ -195,12 +195,19 @@ impl EmbedSession {
             let agent = if let Some(saved) = &recover {
                 let bootstrap = ResolveBootstrap::from_recover(saved)?;
                 WasmAgent::load_restored(
-                    &bytes, limits, host.clone(), bootstrap.agent(), bootstrap.mode(), &bootstrap,
+                    &bytes,
+                    limits,
+                    host.clone(),
+                    bootstrap.agent(),
+                    bootstrap.mode(),
+                    &bootstrap,
                 )?
             } else if let Some(mode) = &config.initial_mode {
                 let catalog = static_catalog(&bytes, limits.clone())?;
                 let [identity] = catalog.agents() else {
-                    return Err(EmbedError::Config("Embed requires a single Agent identity".into()));
+                    return Err(EmbedError::Config(
+                        "Embed requires a single Agent identity".into(),
+                    ));
                 };
                 WasmAgent::load_selected(&bytes, limits, host.clone(), &identity.name, mode)?
             } else {
@@ -271,7 +278,11 @@ impl EmbedSession {
             journal,
             auditor_bridge,
             external_tools,
-            initial_mode: if config.wasm_agent.is_none() { config.initial_mode } else { None },
+            initial_mode: if config.wasm_agent.is_none() {
+                config.initial_mode
+            } else {
+                None
+            },
             wasm_agent_digest,
             active_turn: Arc::new(Mutex::new(None)),
             start_gate: tokio::sync::Mutex::new(false),

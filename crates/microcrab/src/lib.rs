@@ -54,10 +54,11 @@ pub use microcrab_permission::{Action, Matcher, Permission, PermissionConfig, Po
 
 // --- Audit & Observation ---
 pub use microcrab_auditor::{
-    AuditBody, AuditOutcome, AuditRecord, Auditor, ChannelAuditor, CollectorMetrics, EndpointStatus,
-    HookContext, HookPayload, Injection, KindSummary, LifecycleCollector, LifecycleEventPhase,
-    LifecycleReceiver, LifecycleSpan, LifecycleSpanKind, LifecycleSpanOutcome, Moment, NoopAuditor,
-    ObservingAuditor, ReconstructedSpan, SpanCause, SpanCauseKind, TimelineSummary, VariableView,
+    AuditBody, AuditOutcome, AuditRecord, Auditor, ChannelAuditor, CollectorMetrics,
+    EndpointStatus, HookContext, HookPayload, Injection, KindSummary, LifecycleCollector,
+    LifecycleEventPhase, LifecycleReceiver, LifecycleSpan, LifecycleSpanKind, LifecycleSpanOutcome,
+    Moment, NoopAuditor, ObservingAuditor, ReconstructedSpan, SpanCause, SpanCauseKind,
+    TimelineSummary, VariableView,
 };
 #[cfg(feature = "creator")]
 pub use microcrab_creator::audit::{NativeAuditor, RecorderOptions};
