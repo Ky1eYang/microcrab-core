@@ -2,16 +2,36 @@ name: CI
 
 on:
   push:
-    branches: ["main", "dev_*"]
+    branches: ["main"]
+    paths:
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/ci.yml"
   pull_request:
-    branches: ["main", "dev_*"]
+    branches: ["main"]
+    paths:
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/ci.yml"
+  workflow_dispatch:
+    inputs:
+      cross_platform:
+        description: "Also run macOS and Windows feature matrix"
+        type: boolean
+        default: false
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
   architecture-and-docs:
-    name: Architecture & Docs
+    name: Architecture, Policy & Docs
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -22,10 +42,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Fetch locked workspace dependencies
         run: cargo fetch --locked
-      - name: Check formatting (new crates) and Session ownership
+      - name: Check formatting, Session ownership & crate version policy
         run: |
           cargo fmt -p microcrab -p microcrab-decision-transport -p microcrab-agent-sdk -p microcrab-embed -- --check
           cargo xtask check-session
+          cargo xtask release-plan --check-only
       - name: Verify examples, wasm32 SDK target & docs (no broken intra-doc links)
         env:
           RUSTDOCFLAGS: "-D warnings"
@@ -34,12 +55,12 @@ jobs:
           cargo check -p microcrab-agent-sdk --target wasm32-unknown-unknown --locked --offline
           cargo doc -p microcrab -p microcrab-agent-sdk -p microcrab-embed --no-deps --all-features --locked --offline
 
-  cross-platform-features:
+  features-and-tests:
     name: Features & Tests (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: ${{ (github.event_name == 'workflow_dispatch' && inputs.cross_platform) && fromJSON('["ubuntu-latest","macos-latest","windows-latest"]') || fromJSON('["ubuntu-latest"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -68,3 +89,4 @@ jobs:
           cargo test -p microcrab-embed --all-features --locked --offline -- --test-threads=1
           cargo test -p microcrab-session --lib --all-features --locked --offline -- --test-threads=1
           cargo test -p microcrab-creator --all-features --locked --offline -- --test-threads=1
+          cargo test -p microcrab-xtask --locked --offline -- --test-threads=1

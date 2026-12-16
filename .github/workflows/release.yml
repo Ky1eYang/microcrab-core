@@ -1,0 +1,105 @@
+name: Release to crates.io
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry-run publish without uploading to crates.io or pushing tags"
+        type: boolean
+        default: true
+      crates:
+        description: "Optional comma-separated crate names to publish in topological order (empty = auto-detect changed crates)"
+        type: string
+        default: ""
+      base_ref:
+        description: "Optional Git ref baseline when crates have no <crate>-v* tags yet"
+        type: string
+        default: ""
+      push_tags:
+        description: "Create and push <crate>-v<version> Git tags after publishing"
+        type: boolean
+        default: true
+
+concurrency:
+  group: crates-io-release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  publish:
+    name: Incremental crates.io Publish
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: crates-io
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Fetch locked workspace dependencies
+        run: cargo fetch --locked
+      - name: Enforce workspace version & dependency policy
+        run: cargo xtask release-plan --check-only
+      - name: Compute topological publish plan
+        id: plan
+        shell: bash
+        env:
+          INPUT_CRATES: ${{ inputs.crates }}
+          INPUT_BASE_REF: ${{ inputs.base_ref }}
+        run: |
+          args=(release-plan --emit-names)
+          if [ -n "$INPUT_CRATES" ]; then
+            args+=(--crates "$INPUT_CRATES")
+          elif [ -n "$INPUT_BASE_REF" ]; then
+            args+=(--base "$INPUT_BASE_REF")
+          fi
+          cargo xtask "${args[@]}" > release-plan.txt
+          echo "=== Planned publish order ==="
+          cat release-plan.txt
+          if [ ! -s release-plan.txt ]; then
+            echo "empty=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "empty=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Publish crates in topological order
+        if: steps.plan.outputs.empty == 'false'
+        shell: bash
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          PUSH_TAGS: ${{ inputs.push_tags }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          while read -r crate version; do
+            [ -z "$crate" ] && continue
+            echo "=== Checking $crate v$version ==="
+            status=$(curl -s -o /dev/null -w "%{http_code}" \
+              -H "User-Agent: microcrab-core-release-workflow/1.0" \
+              "https://crates.io/api/v1/crates/${crate}/${version}")
+            if [ "$status" = "200" ]; then
+              echo "Skipping ${crate} v${version}: already published on crates.io."
+              continue
+            fi
+
+            if [ "$DRY_RUN" = "true" ]; then
+              cargo publish --dry-run -p "$crate" --locked
+            else
+              cargo publish -p "$crate" --locked
+              if [ "$PUSH_TAGS" = "true" ]; then
+                tag="${crate}-v${version}"
+                if ! git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
+                  git tag -a "$tag" -m "Release ${crate} v${version}"
+                  git push origin "refs/tags/${tag}"
+                fi
+              fi
+            fi
+          done < release-plan.txt

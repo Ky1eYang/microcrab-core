@@ -23,7 +23,8 @@ members = [
 exclude = ["crates/agent/sdk/examples/hello-guest"]
 
 [workspace.package]
-version = "0.6.19"
+# Each publishable crate owns an independent crates.io SemVer version starting at 0.6.19.
+# Keep internal [workspace.dependencies] at minimum compatible caret floors (never `=` pins).
 edition = "2024"
 rust-version = "1.95.0"
 license = "MIT"
