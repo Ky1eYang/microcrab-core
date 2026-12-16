@@ -4,19 +4,15 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: "Dry-run publish without uploading to crates.io or pushing tags"
+        description: "Dry-run: inspect crates.io diff, run offline package checks & workspace check without uploading or pushing tags"
         type: boolean
         default: true
       crates:
-        description: "Optional comma-separated crate names to publish in topological order (empty = auto-detect changed crates)"
-        type: string
-        default: ""
-      base_ref:
-        description: "Optional Git ref baseline when crates have no <crate>-v* tags yet"
+        description: "Optional comma-separated crate names to restrict publishing (empty = auto-detect all crates whose Cargo.toml version is not yet on crates.io)"
         type: string
         default: ""
       push_tags:
-        description: "Create and push <crate>-v<version> Git tags after publishing"
+        description: "Create and push top-level v<microcrab-version> Git tag when `microcrab` is published"
         type: boolean
         default: true
 
@@ -46,60 +42,84 @@ jobs:
         run: cargo fetch --locked
       - name: Enforce workspace version & dependency policy
         run: cargo xtask release-plan --check-only
-      - name: Compute topological publish plan
+      - name: Resolve unpublished crates in topological order
         id: plan
         shell: bash
         env:
           INPUT_CRATES: ${{ inputs.crates }}
-          INPUT_BASE_REF: ${{ inputs.base_ref }}
         run: |
+          set -euo pipefail
           args=(release-plan --emit-names)
           if [ -n "$INPUT_CRATES" ]; then
             args+=(--crates "$INPUT_CRATES")
-          elif [ -n "$INPUT_BASE_REF" ]; then
-            args+=(--base "$INPUT_BASE_REF")
+          else
+            args+=(--all)
           fi
-          cargo xtask "${args[@]}" > release-plan.txt
-          echo "=== Planned publish order ==="
-          cat release-plan.txt
-          if [ ! -s release-plan.txt ]; then
+          cargo xtask "${args[@]}" > candidates.txt
+          : > to-publish.txt
+
+          while read -r crate version; do
+            [ -z "$crate" ] && continue
+            status=$(curl -sS -o /dev/null -w "%{http_code}" \
+              -H "User-Agent: microcrab-core-release-workflow/1.0" \
+              "https://crates.io/api/v1/crates/${crate}/${version}")
+            if [ "$status" = "200" ]; then
+              echo "SKIP    ${crate} v${version} (already published on crates.io)"
+            elif [ "$status" = "404" ]; then
+              echo "PUBLISH ${crate} v${version} (not yet on crates.io)"
+              echo "${crate} ${version}" >> to-publish.txt
+            else
+              echo "::error::Unexpected HTTP ${status} checking ${crate} v${version} on crates.io"
+              exit 1
+            fi
+          done < candidates.txt
+
+          if [ ! -s to-publish.txt ]; then
+            echo "All candidate crates are already published on crates.io; nothing to do."
             echo "empty=true" >> "$GITHUB_OUTPUT"
           else
+            echo "=== Final topological publish queue ==="
+            cat to-publish.txt
             echo "empty=false" >> "$GITHUB_OUTPUT"
           fi
+      - name: Dry-run packaging & workspace verification
+        if: steps.plan.outputs.empty == 'false' && inputs.dry_run
+        shell: bash
+        run: |
+          set -euo pipefail
+          while read -r crate version; do
+            [ -z "$crate" ] && continue
+            echo "=== Dry-run package check: ${crate} v${version} ==="
+            cargo package -p "$crate" --no-verify --locked --offline
+          done < to-publish.txt
+          cargo check -p microcrab --all-features --locked --offline
       - name: Publish crates in topological order
-        if: steps.plan.outputs.empty == 'false'
+        if: steps.plan.outputs.empty == 'false' && !inputs.dry_run
         shell: bash
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-          DRY_RUN: ${{ inputs.dry_run }}
           PUSH_TAGS: ${{ inputs.push_tags }}
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
+          published_facade_version=""
           while read -r crate version; do
             [ -z "$crate" ] && continue
-            echo "=== Checking $crate v$version ==="
-            status=$(curl -s -o /dev/null -w "%{http_code}" \
-              -H "User-Agent: microcrab-core-release-workflow/1.0" \
-              "https://crates.io/api/v1/crates/${crate}/${version}")
-            if [ "$status" = "200" ]; then
-              echo "Skipping ${crate} v${version}: already published on crates.io."
-              continue
+            echo "=== Publishing ${crate} v${version} ==="
+            cargo publish -p "$crate" --locked
+            if [ "$crate" = "microcrab" ]; then
+              published_facade_version="$version"
             fi
+          done < to-publish.txt
 
-            if [ "$DRY_RUN" = "true" ]; then
-              cargo publish --dry-run -p "$crate" --locked
+          if [ "$PUSH_TAGS" = "true" ] && [ -n "$published_facade_version" ]; then
+            tag="v${published_facade_version}"
+            if ! git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
+              git tag -a "$tag" -m "Release microcrab ${tag}"
+              git push origin "refs/tags/${tag}"
             else
-              cargo publish -p "$crate" --locked
-              if [ "$PUSH_TAGS" = "true" ]; then
-                tag="${crate}-v${version}"
-                if ! git rev-parse -q --verify "refs/tags/${tag}" >/dev/null; then
-                  git tag -a "$tag" -m "Release ${crate} v${version}"
-                  git push origin "refs/tags/${tag}"
-                fi
-              fi
+              echo "Tag ${tag} already exists; skipping tag push."
             fi
-          done < release-plan.txt
+          fi

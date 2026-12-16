@@ -14,7 +14,7 @@
    - **Backward-compatible new public API**: Bump the defining crate's Patch (`0.6.20`), raise the dependency floor in `[workspace.dependencies]` (or in the caller) to `"0.6.20"`, and publish only the defining crate plus callers that actually use the new API.
    - **Breaking public change (`0.x -> 0.(x+1)`)**: Bump the defining crate's Minor (`0.7.0`), raise `[workspace.dependencies]` to `"0.7.0"`, and synchronously bump/publish every upstream crate that re-exports or exposes those types in its public API (including `microcrab` / `microcrab-embed` when affected) so consumers never split types across incompatible minors.
    - **WIT contract changes (`microcrab-agent-wit`)**: Bump Patch for additive WIT interfaces or Minor for breaking WIT changes, and publish only `microcrab-agent-wit` plus guests/hosts (`microcrab-session`, `microcrab-agent-sdk`) whose bindings changed.
-4. **Per-crate release tags**: Tag published commits as `<crate-name>-v<semver>` (for example, `microcrab-session-v0.6.20`) so incremental diffs can determine exactly which crates changed since their last publication.
+4. **Release tag & authority**: `crates.io` itself is the single source of truth for which `(crate, version)` pairs are already published. When the top-level `microcrab` facade crate publishes a new version, tag the release commit with `v<microcrab-version>` (for example, `v0.6.20`) rather than creating per-subcrate tags.
 
 ## Planning & Validating an Incremental Release
 
@@ -53,9 +53,9 @@ When publishing a subset, preserve this relative dependency order and wait brief
 
 `.github/workflows/release.yml` publishes incrementally from `main` via manual `workflow_dispatch` using the protected `crates-io` environment (`CARGO_REGISTRY_TOKEN` scoped to `publish-update` for `microcrab*`):
 
-- Defaults to `dry_run: true` so accidental runs never upload.
-- Accepts optional `crates` (comma-separated, automatically reordered topologically by `cargo xtask release-plan --emit-names`) or auto-detects changed crates from `<crate>-v*` tags / `base_ref`.
-- Skips any `<crate> v<version>` already present on `crates.io` (idempotent re-runs) and optionally pushes `<crate>-v<version>` Git tags after upload.
+- **Automatic version-diff detection**: Leaving `crates` empty scans all 16 publishable crates in strict topological order via `cargo xtask release-plan --all --emit-names`, checks `crates.io` API for each `(crate, version)`, skips any `200` already-published version with zero compilation, fails fast on unexpected HTTP errors, and builds/publishes only `404` newly bumped versions.
+- **Safe `dry_run: true` default**: Prints the exact filtered publish queue and runs offline `cargo package --no-verify --locked --offline` plus `cargo check -p microcrab --all-features --locked --offline` (supporting multi-crate linked floor bumps without false errors).
+- **Top-level tagging**: When `dry_run: false` and `push_tags: true`, automatically creates and pushes `v<microcrab-version>` once `microcrab` itself is published.
 
 ## Pre-Publish Verification Checklist
 
