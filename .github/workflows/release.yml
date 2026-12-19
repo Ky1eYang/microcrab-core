@@ -90,7 +90,7 @@ jobs:
           while read -r crate version; do
             [ -z "$crate" ] && continue
             echo "=== Dry-run package check: ${crate} v${version} ==="
-            cargo package -p "$crate" --no-verify --locked --offline
+            cargo package -p "$crate" --no-verify --locked
           done < to-publish.txt
           cargo check -p microcrab --all-features --locked --offline
       - name: Publish crates in topological order
