@@ -69,7 +69,7 @@ microcrab-decision-transport = { version = "0.7.0", path = "crates/transport/dec
 microcrab-host-api = { version = "0.6.19", path = "crates/host/api" }
 microcrab-host-native = { version = "0.6.19", path = "crates/host/native" }
 microcrab-agent-wit = { version = "0.7.0", path = "crates/agent/wit" }
-microcrab-agent-types = { version = "0.6.19", path = "crates/agent/types" }
+microcrab-agent-types = { version = "0.7.0", path = "crates/agent/types" }
 microcrab-session = { version = "0.7.0", path = "crates/session", default-features = false }
 microcrab-storage = { version = "0.7.0", path = "crates/storage", default-features = false }
 microcrab-creator = { version = "0.7.0", path = "crates/creator", default-features = false }
