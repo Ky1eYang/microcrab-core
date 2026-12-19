@@ -83,7 +83,11 @@ impl OpenAiDecisionClient {
                                 l.insert("value".into(), json!(lvl.value));
                                 l.insert(
                                     "description".into(),
-                                    json!(lvl.description.clone().unwrap_or_else(|| lvl.label.clone())),
+                                    json!(
+                                        lvl.description
+                                            .clone()
+                                            .unwrap_or_else(|| lvl.label.clone())
+                                    ),
                                 );
                                 Value::Object(l)
                             })

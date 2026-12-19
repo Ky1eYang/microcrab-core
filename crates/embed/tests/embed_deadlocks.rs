@@ -685,7 +685,11 @@ fn finished_embed_turn_releases_settlement_for_submit_checkpoint_and_close() {
                 }
             }
             // End-of-stream None also leaves ownership released.
-            assert!(await_within("t1.eof", DEFAULT_DEADLOCK_TIMEOUT, t1.next()).await.is_none());
+            assert!(
+                await_within("t1.eof", DEFAULT_DEADLOCK_TIMEOUT, t1.next())
+                    .await
+                    .is_none()
+            );
 
             // Checkpoint, next submit, and bounded close must all succeed while `t1` stays alive.
             await_within("checkpoint", DEFAULT_DEADLOCK_TIMEOUT, session.checkpoint())
@@ -728,8 +732,9 @@ fn error_or_dropped_embed_turn_releases_ownership_and_allows_recovery() {
             let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
             Box::pin(async move {
                 if n == 1 {
-                    let items: Vec<Result<ModelEvent, EmbedError>> =
-                        vec![Err(EmbedError::Transport("simulated stream failure".into()))];
+                    let items: Vec<Result<ModelEvent, EmbedError>> = vec![Err(
+                        EmbedError::Transport("simulated stream failure".into()),
+                    )];
                     Ok(Box::pin(stream::iter(items)) as BoxStream<Result<ModelEvent, EmbedError>>)
                 } else {
                     let items: Vec<Result<ModelEvent, EmbedError>> = vec![
@@ -756,9 +761,13 @@ fn error_or_dropped_embed_turn_releases_ownership_and_allows_recovery() {
             });
             let cfg =
                 engine.session_config(dir.path().to_path_buf(), EmbedModelSource::Custom(model));
-            let session = await_within("open_session", DEFAULT_DEADLOCK_TIMEOUT, engine.open_session(cfg))
-                .await
-                .unwrap();
+            let session = await_within(
+                "open_session",
+                DEFAULT_DEADLOCK_TIMEOUT,
+                engine.open_session(cfg),
+            )
+            .await
+            .unwrap();
             await_within("start", DEFAULT_DEADLOCK_TIMEOUT, session.start())
                 .await
                 .unwrap();
@@ -773,9 +782,13 @@ fn error_or_dropped_embed_turn_releases_ownership_and_allows_recovery() {
             .unwrap();
             let first = await_within("t_err.next", DEFAULT_DEADLOCK_TIMEOUT, t_err.next()).await;
             assert!(matches!(first, Some(Err(_))), "{first:?}");
-            await_within("checkpoint after err", DEFAULT_DEADLOCK_TIMEOUT, session.checkpoint())
-                .await
-                .unwrap();
+            await_within(
+                "checkpoint after err",
+                DEFAULT_DEADLOCK_TIMEOUT,
+                session.checkpoint(),
+            )
+            .await
+            .unwrap();
 
             // 2. Drop handle early without draining to Finished.
             let t_drop = await_within(
@@ -794,12 +807,16 @@ fn error_or_dropped_embed_turn_releases_ownership_and_allows_recovery() {
                         Err(EmbedError::Session(msg)) if msg.contains("busy") => {
                             tokio::time::sleep(Duration::from_millis(5)).await;
                         }
-                        Err(other) => panic!("unexpected submit error after dropping turn: {other:?}"),
+                        Err(other) => {
+                            panic!("unexpected submit error after dropping turn: {other:?}")
+                        }
                     }
                 }
             })
             .await;
-            while let Some(ev) = await_within("t_ok.next", DEFAULT_DEADLOCK_TIMEOUT, t_ok.next()).await {
+            while let Some(ev) =
+                await_within("t_ok.next", DEFAULT_DEADLOCK_TIMEOUT, t_ok.next()).await
+            {
                 if matches!(ev.unwrap(), EmbedEvent::Finished { .. }) {
                     break;
                 }
@@ -845,9 +862,13 @@ fn busy_slash_read_preserves_active_turn_cancellation_owner() {
             });
             let cfg =
                 engine.session_config(dir.path().to_path_buf(), EmbedModelSource::Custom(model));
-            let session = await_within("open_session", DEFAULT_DEADLOCK_TIMEOUT, engine.open_session(cfg))
-                .await
-                .unwrap();
+            let session = await_within(
+                "open_session",
+                DEFAULT_DEADLOCK_TIMEOUT,
+                engine.open_session(cfg),
+            )
+            .await
+            .unwrap();
             await_within("start", DEFAULT_DEADLOCK_TIMEOUT, session.start())
                 .await
                 .unwrap();
@@ -859,7 +880,12 @@ fn busy_slash_read_preserves_active_turn_cancellation_owner() {
             )
             .await
             .unwrap();
-            await_within("provider entered", DEFAULT_DEADLOCK_TIMEOUT, entered.notified()).await;
+            await_within(
+                "provider entered",
+                DEFAULT_DEADLOCK_TIMEOUT,
+                entered.notified(),
+            )
+            .await;
 
             // Busy slash query must fail cleanly without clobbering active_turn's cancellation token.
             let slash_err = await_within(
@@ -883,7 +909,8 @@ fn busy_slash_read_preserves_active_turn_cancellation_owner() {
                 session.cancel_turn(),
                 "active turn cancellation owner must remain intact after busy slash query"
             );
-            let cancelled = await_within("active.next", DEFAULT_DEADLOCK_TIMEOUT, active.next()).await;
+            let cancelled =
+                await_within("active.next", DEFAULT_DEADLOCK_TIMEOUT, active.next()).await;
             assert!(
                 matches!(cancelled, Some(Err(EmbedError::Cancelled))),
                 "expected cancelled active turn, got {cancelled:?}"

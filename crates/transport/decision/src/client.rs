@@ -50,7 +50,8 @@ pub(crate) struct HttpTransport {
     pub(crate) config: std::sync::Arc<DecisionConfig>,
     pub(crate) endpoint: reqwest::Url,
     pub(crate) http: reqwest::Client,
-    pub(crate) headers: std::sync::Arc<[(reqwest::header::HeaderName, reqwest::header::HeaderValue)]>,
+    pub(crate) headers:
+        std::sync::Arc<[(reqwest::header::HeaderName, reqwest::header::HeaderValue)]>,
 }
 
 impl HttpTransport {

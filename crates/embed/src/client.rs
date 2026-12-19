@@ -435,11 +435,15 @@ pub struct EmbedDecisionClient {
 
 impl EmbedDecisionClient {
     pub fn from_model(model: microcrab_session::Model<dyn DecisionClient>) -> Self {
-        Self { inner: model.client() }
+        Self {
+            inner: model.client(),
+        }
     }
 
     pub fn new(config: DecisionConfig) -> Result<Self, EmbedError> {
-        Ok(Self::from_model(microcrab_session::Model::decision(config)?))
+        Ok(Self::from_model(microcrab_session::Model::decision(
+            config,
+        )?))
     }
 
     pub(crate) fn inner_arc(&self) -> Arc<dyn DecisionClient> {

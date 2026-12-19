@@ -262,9 +262,7 @@ macro_rules! __microcrab_slash_commands {
 #[macro_export]
 macro_rules! __microcrab_slash_commands {
     ($agent_ty:ty) => {
-        impl $crate::bindings::exports::microcrab::agent::slash::Guest
-            for __MicroCrabSdkComponent
-        {
+        impl $crate::bindings::exports::microcrab::agent::slash::Guest for __MicroCrabSdkComponent {
             async fn list_commands() -> ::std::result::Result<
                 ::std::vec::Vec<
                     $crate::bindings::exports::microcrab::agent::slash::SlashCommandSpec,

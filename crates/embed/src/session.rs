@@ -258,7 +258,9 @@ impl EmbedSession {
         };
 
         if config.decision_client.is_some() && config.roles.functional_decision.is_some() {
-            return Err(EmbedError::Config("duplicate Functional Decision selection".into()));
+            return Err(EmbedError::Config(
+                "duplicate Functional Decision selection".into(),
+            ));
         }
         let (client, main_identity, main_max_output_tokens): (
             Arc<dyn Client>,
@@ -572,8 +574,9 @@ impl EmbedSession {
         &self,
         request: DecisionRequest,
         cancel: CancellationToken,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<DecisionResponse, EmbedError>> + Send + '_>>
-    {
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<DecisionResponse, EmbedError>> + Send + '_>,
+    > {
         let closed = self.closed.load(Ordering::Acquire);
         let prepared = (!closed).then(|| self.session.prepare_decision());
         Box::pin(async move {
@@ -595,7 +598,11 @@ impl EmbedSession {
         request: ControlGenerateRequest,
         cancel: CancellationToken,
     ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<ControlGenerateResponse, EmbedError>> + Send + '_>,
+        Box<
+            dyn std::future::Future<Output = Result<ControlGenerateResponse, EmbedError>>
+                + Send
+                + '_,
+        >,
     > {
         let closed = self.closed.load(Ordering::Acquire);
         let prepared = (!closed).then(|| self.session.prepare_generate(request));

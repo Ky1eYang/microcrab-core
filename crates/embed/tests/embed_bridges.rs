@@ -890,7 +890,9 @@ async fn embed_model_roles_route_functional_without_server_and_reject_duplicate_
     let hits_clone = helper_hits.clone();
     let server = tokio::spawn(async move {
         loop {
-            let Ok((mut sock, _)) = listener.accept().await else { break };
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
             let hits = hits_clone.clone();
             tokio::spawn(async move {
                 let mut buf = [0u8; 4096];
@@ -977,12 +979,13 @@ async fn embed_model_roles_route_functional_without_server_and_reject_duplicate_
     });
     let decision_model =
         Model::decision(serde_json::from_value(decision_cfg.clone()).unwrap()).unwrap();
-    dup_cfg.decision_client = Some(
-        EmbedDecisionClient::new(serde_json::from_value(decision_cfg).unwrap()).unwrap(),
-    );
+    dup_cfg.decision_client =
+        Some(EmbedDecisionClient::new(serde_json::from_value(decision_cfg).unwrap()).unwrap());
     dup_cfg.roles.functional_decision = Some(DecisionModel::Native(decision_model));
     let err = engine.open_session(dup_cfg).await.err().unwrap();
-    assert!(matches!(err, EmbedError::Config(msg) if msg.contains("duplicate Functional Decision")));
+    assert!(
+        matches!(err, EmbedError::Config(msg) if msg.contains("duplicate Functional Decision"))
+    );
 }
 
 #[tokio::test]
@@ -1002,7 +1005,9 @@ async fn embed_generated_decision_only_model_evaluates_and_rejects_malformed_wit
     let bad_clone = return_bad.clone();
     let server = tokio::spawn(async move {
         loop {
-            let Ok((mut sock, _)) = listener.accept().await else { break };
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
             let hits = hits_clone.clone();
             let bad = bad_clone.clone();
             tokio::spawn(async move {
@@ -1282,19 +1287,23 @@ async fn embed_pre_poll_binding_unpolled_drop_and_native_no_fallback() {
     // Pre-poll binding + unpolled drop for EmbedSession::generate.
     session
         .replace_model_roles(ModelRoles {
-            functional_generate: Some(Model::generate(
-                microcrab_embed::TransportConfig {
-                    protocol: microcrab_embed::Protocol::OpenaiCompatible,
-                    auth: microcrab_embed::AuthMode::Bearer,
-                    endpoint: "http://127.0.0.1:9/v1/chat/completions".into(),
-                    model: "gen-a".into(),
-                    api_key: Some("k".into()),
-                    timeout_ms: 100,
-                    max_request_bytes: None,
-                    headers: Default::default(),
-                },
-                Default::default(),
-            ).unwrap().into_generate()),
+            functional_generate: Some(
+                Model::generate(
+                    microcrab_embed::TransportConfig {
+                        protocol: microcrab_embed::Protocol::OpenaiCompatible,
+                        auth: microcrab_embed::AuthMode::Bearer,
+                        endpoint: "http://127.0.0.1:9/v1/chat/completions".into(),
+                        model: "gen-a".into(),
+                        api_key: Some("k".into()),
+                        timeout_ms: 100,
+                        max_request_bytes: None,
+                        headers: Default::default(),
+                    },
+                    Default::default(),
+                )
+                .unwrap()
+                .into_generate(),
+            ),
             delegate_generate: None,
             functional_decision: None,
         })
@@ -1318,9 +1327,7 @@ async fn embed_pre_poll_binding_unpolled_drop_and_native_no_fallback() {
         CancellationToken::new(),
     ));
     assert_eq!(main_model.seen_requests.lock().unwrap().len(), 0);
-    session
-        .replace_model_roles(ModelRoles::default())
-        .unwrap();
+    session.replace_model_roles(ModelRoles::default()).unwrap();
     let _ = gen_fut_a.await.unwrap_err(); // hits closed port 9 on gen-a, confirming pre-poll capture; never calls main_model!
     assert_eq!(main_model.seen_requests.lock().unwrap().len(), 0);
 

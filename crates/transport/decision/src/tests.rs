@@ -332,8 +332,14 @@ async fn google_decisions_round_trip_uses_x_goog_api_key_and_noul_map() {
 fn decision_protocol_names_aliases_and_endpoint_idempotence() {
     use std::str::FromStr;
 
-    assert_eq!(DecisionProtocol::from_str("systemone").unwrap(), DecisionProtocol::SystemOne);
-    assert_eq!(DecisionProtocol::from_str("system-one").unwrap(), DecisionProtocol::SystemOne);
+    assert_eq!(
+        DecisionProtocol::from_str("systemone").unwrap(),
+        DecisionProtocol::SystemOne
+    );
+    assert_eq!(
+        DecisionProtocol::from_str("system-one").unwrap(),
+        DecisionProtocol::SystemOne
+    );
     assert_eq!(
         DecisionProtocol::from_str("typesafe-decision").unwrap(),
         DecisionProtocol::SystemOne
@@ -408,11 +414,17 @@ async fn upstream_openai_google_and_systemone_wire_schemas_and_refusals() {
         server.await.unwrap();
         let cap = captured.lock().unwrap().take().unwrap();
         let qs = cap.body["questions"].as_array().unwrap();
-        assert!(qs.iter().any(|q| q["name"] == "route" && q["instructions"] == "Select route"));
+        assert!(
+            qs.iter()
+                .any(|q| q["name"] == "route" && q["instructions"] == "Select route")
+        );
         assert!(qs.iter().any(|q| {
             q["name"] == "safe"
                 && q["type"] == "predicate"
-                && q["instructions"].as_str().unwrap().contains("No shell injection")
+                && q["instructions"]
+                    .as_str()
+                    .unwrap()
+                    .contains("No shell injection")
         }));
         assert!(matches!(
             resp.answers.get("safe"),
@@ -450,11 +462,16 @@ async fn upstream_openai_google_and_systemone_wire_schemas_and_refusals() {
         server.await.unwrap();
         let cap = captured.lock().unwrap().take().unwrap();
         assert_eq!(cap.body["questions"]["safe"]["type"], "noul");
-        assert!(cap.body["questions"]["safe"]["instructions"]
-            .as_str()
-            .unwrap()
-            .contains("No shell injection"));
-        assert_eq!(cap.body["questions"]["route"]["criteria"]["fast"], "Use System 1");
+        assert!(
+            cap.body["questions"]["safe"]["instructions"]
+                .as_str()
+                .unwrap()
+                .contains("No shell injection")
+        );
+        assert_eq!(
+            cap.body["questions"]["route"]["criteria"]["fast"],
+            "Use System 1"
+        );
         assert!(cap.body["questions"]["route"]["criteria"]["deep"].is_null());
         assert!(cap.body["questions"]["risk"]["criteria"].is_array());
         assert!(matches!(

@@ -12,12 +12,14 @@ mod tool;
 mod types;
 
 pub use auditor::{EmbedAuditor, EmbedAuditorBridge, EmbedAuditorConfig, EmbedHookContext};
-pub use microcrab_session::{DecisionModel, Model, ModelIdentity, ModelProtocol, ModelRoles, SessionModels};
 pub use client::{EmbedDecisionClient, EmbedModelClient, EmbedModelRequest};
 pub use engine::{EmbedEngine, EngineConfig};
 pub use error::EmbedError;
 pub use log::{
     EmbedLogBridge, EmbedLogFilter, EmbedLogLayer, EmbedLogLevel, EmbedLogRecord, EmbedLogSink,
+};
+pub use microcrab_session::{
+    DecisionModel, Model, ModelIdentity, ModelProtocol, ModelRoles, SessionModels,
 };
 pub use permission::{EmbedPermissionReviewer, PermissionDecision, PermissionReviewRequest};
 pub use session::{EmbedModelSource, EmbedSession, EmbedSessionConfig, EmbedTurn};
