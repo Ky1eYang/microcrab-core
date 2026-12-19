@@ -89,9 +89,10 @@ jobs:
           set -euo pipefail
           while read -r crate version; do
             [ -z "$crate" ] && continue
-            echo "=== Dry-run package check: ${crate} v${version} ==="
-            cargo package -p "$crate" --no-verify --locked
+            echo "=== Dry-run package list check: ${crate} v${version} ==="
+            cargo package --list -p "$crate" --locked --offline
           done < to-publish.txt
+          echo "=== Verifying combined workspace graph ==="
           cargo check -p microcrab --all-features --locked --offline
       - name: Publish crates in topological order
         if: steps.plan.outputs.empty == 'false' && !inputs.dry_run
@@ -108,7 +109,17 @@ jobs:
           while read -r crate version; do
             [ -z "$crate" ] && continue
             echo "=== Publishing ${crate} v${version} ==="
-            cargo publish -p "$crate" --locked
+            for attempt in 1 2 3; do
+              if cargo publish -p "$crate" --locked; then
+                break
+              fi
+              if [ "$attempt" -eq 3 ]; then
+                echo "::error::Failed to publish ${crate} v${version} after ${attempt} attempts"
+                exit 1
+              fi
+              echo "Attempt ${attempt} failed for ${crate} v${version}; waiting 15s for crates.io index propagation..."
+              sleep 15
+            done
             if [ "$crate" = "microcrab" ]; then
               published_facade_version="$version"
             fi
