@@ -745,6 +745,7 @@ fn find_universal_wasm_path() -> std::path::PathBuf {
 }
 
 #[tokio::test]
+#[ignore = "requires prebuilt universal.wasm (set MICROCRAB_UNIVERSAL_WASM or build universal.wasm)"]
 async fn universal_slash_catalog_is_empty_and_removed_commands_reject_before_admission() {
     let dir = tempfile::tempdir().unwrap();
     let engine = engine_with_current_runtime();
