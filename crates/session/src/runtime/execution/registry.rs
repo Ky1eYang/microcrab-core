@@ -326,6 +326,7 @@ impl ExecutionRegistry {
         }
         entry.revision
     }
+    #[cfg(test)]
     pub(crate) fn observe_terminal(
         &self,
         id: ExecutionId,

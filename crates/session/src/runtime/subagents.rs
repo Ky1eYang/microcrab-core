@@ -26,6 +26,7 @@ pub trait OneShotExecutor: Send + Sync {
 }
 
 pub(crate) mod action_review;
+pub(crate) use action_review::ActionReviewEvaluator;
 pub(crate) mod auto_compact;
 pub(crate) mod compact;
 mod prompt;
@@ -59,12 +60,9 @@ pub(crate) fn prepare_configured(
         "compact" => &config.compact_template,
         "auto_compact" => &config.auto_compact_template,
         "rename" => &config.rename_template,
-        "action_review" => &config.action_review_template,
+        "action_review" => return Err(Error::config("action_review uses Decision evaluation directly")),
         _ => return Err(Error::config("unknown configured helper")),
     };
-    if name == "action_review" {
-        return action_review::prepare_review(issuer, template, bindings);
-    }
     entry.definition().prepare_markdown(
         if template.is_empty() {
             entry.prompt
@@ -147,9 +145,6 @@ pub fn prepare(
         .iter()
         .find(|entry| entry.name == name && entry.source == source)
         .ok_or_else(|| Error::config("unknown functional subagent for this source"))?;
-    if name == "action_review" {
-        return action_review::prepare_review(issuer, entry.prompt, bindings);
-    }
     entry
         .definition()
         .prepare_markdown(entry.prompt, issuer, bindings)

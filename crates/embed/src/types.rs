@@ -11,8 +11,9 @@ pub use microcrab_auditor::{
     AuditBody, AuditOutcome, AuditRecord, AuditorError, HookPayload, Injection, Moment,
 };
 pub use microcrab_decision_transport::{
-    DecisionAnswer, DecisionConfig, DecisionInput, DecisionProtocol, DecisionQuestion,
-    DecisionRequest, DecisionResponse,
+    ChoiceOption, DecisionAnswer, DecisionBackendKind, DecisionClient, DecisionConfig,
+    DecisionError, DecisionInput, DecisionProtocol, DecisionQuestion, DecisionRequest,
+    DecisionResponse, DecisionUsage, ScoreLevel, create_decision_client,
 };
 pub use microcrab_generate_transport::{
     AuthMode, ContentItem, ModelEvent, Protocol, TransportConfig,
@@ -28,7 +29,11 @@ pub use microcrab_protocol::{
 };
 pub use microcrab_session::runtime::TurnOutcome;
 pub use microcrab_session::runtime::wasm::{WasmLimits, WasmProbeReport};
-pub use microcrab_session::{Limits, SessionEvent};
+pub use microcrab_session::{
+    ControlGenerateRequest, ControlGenerateResponse, Limits, ResolvedSlashDirective, SessionEvent,
+    SlashArgSpec, SlashCommandSpec, SlashControlOutput, SlashInvocation, SlashTurnDirective,
+    SlashTurnSettlement, TurnContextVisibility,
+};
 pub use microcrab_storage::Travel;
 pub use tokio_util::sync::CancellationToken;
 

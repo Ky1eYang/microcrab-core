@@ -19,9 +19,7 @@ pub struct AdmittedInvocation {
     tool: String,
     component: Option<String>,
     arguments: serde_json::Value,
-    file_version_policy_arguments: Option<Arc<serde_json::Value>>,
     cancellation: CancellationToken,
-    grants: std::sync::Mutex<Vec<super::grants::StagedGrant>>,
     interactions: Vec<Arc<dyn PermissionInteraction>>,
     witness: AdmissionWitness,
     subordinate: bool,
@@ -104,15 +102,6 @@ impl AdmittedInvocation {
                 std::sync::atomic::Ordering::Acquire,
             )
             .map_err(|_| PermissionError::AlreadyDispatched)?;
-        let grants = std::mem::take(
-            &mut *self
-                .grants
-                .lock()
-                .map_err(|_| PermissionError::Unavailable)?,
-        );
-        for grant in grants {
-            grant.dispatch();
-        }
         Ok(())
     }
     pub(crate) fn original_arguments(&self) -> &serde_json::Value {
@@ -165,9 +154,7 @@ impl AdmittedInvocation {
             tool: self.tool.clone(),
             component: self.component.clone(),
             arguments: self.arguments.clone(),
-            file_version_policy_arguments: self.file_version_policy_arguments.clone(),
             cancellation: sub_cancel,
-            grants: std::sync::Mutex::new(Vec::new()),
             interactions: Vec::new(),
             witness: self.witness.clone(),
             subordinate: true,
@@ -306,15 +293,6 @@ impl AdmittedInvocation {
             Some("invocation subject differs")
         } else if self.tool != context.tool {
             Some("tool identity differs")
-        } else if !match (
-            &self.file_version_policy_arguments,
-            &context.file_version_policy_arguments,
-        ) {
-            (None, None) => true,
-            (Some(expected), Some(actual)) => Arc::ptr_eq(expected, actual),
-            _ => false,
-        } {
-            Some("file version admission witness differs")
         } else if component.is_some_and(|actual| self.component.as_deref() != Some(actual)) {
             Some("component identity differs")
         } else {
@@ -389,19 +367,6 @@ impl PermissionController {
         revision: u64,
         expected: &[(Arc<PermissionController>, PolicySnapshot)],
     ) -> Result<(), PermissionError> {
-        if self
-            .grant_faulted
-            .load(std::sync::atomic::Ordering::Acquire)
-            || expected.iter().any(|(owner, _)| {
-                owner
-                    .grant_faulted
-                    .load(std::sync::atomic::Ordering::Acquire)
-            })
-        {
-            return Err(PermissionError::PersistenceUncertain(
-                "controller lineage requires recovery after an unacknowledged policy write".into(),
-            ));
-        }
         let local = self
             .policy
             .read()
@@ -473,7 +438,7 @@ impl PermissionController {
             match self.admit_once(request, invocation, issuer).await {
                 Err(PermissionError::StalePolicy) => continue,
                 Err(error) => return Err(error),
-                Ok((grants, interactions, witness, owners)) => {
+                Ok((interactions, witness, owners)) => {
                     if invocation.cancellation.is_cancelled() {
                         return Err(PermissionError::Cancelled);
                     }
@@ -498,11 +463,7 @@ impl PermissionController {
                         tool: invocation.tool.clone(),
                         component,
                         arguments: request.arguments.clone(),
-                        file_version_policy_arguments: invocation
-                            .file_version_policy_arguments
-                            .clone(),
                         cancellation: invocation.cancellation.clone(),
-                        grants: std::sync::Mutex::new(grants),
                         interactions,
                         witness,
                         subordinate: false,
@@ -569,9 +530,7 @@ impl PermissionController {
                 tool: invocation.tool.clone(),
                 component: Some(component),
                 arguments: serde_json::Value::Null,
-                file_version_policy_arguments: None,
                 cancellation: invocation.cancellation.clone(),
-                grants: std::sync::Mutex::new(Vec::new()),
                 interactions: Vec::new(),
                 witness: AdmissionWitness {
                     root: self.clone(),
@@ -593,7 +552,6 @@ impl PermissionController {
         issuer: &crate::context::Content,
     ) -> Result<
         (
-            Vec<super::grants::StagedGrant>,
             Vec<Arc<dyn PermissionInteraction>>,
             AdmissionWitness,
             Vec<OwnerAdmission>,
@@ -621,10 +579,7 @@ impl PermissionController {
                 .collect::<Result<Vec<_>, _>>()?;
             let evaluations = microcrab_permission::evaluate_compiled_members_detailed(
                 &CompiledToolPolicy::AllOf { policies },
-                invocation
-                    .file_version_policy_arguments
-                    .as_deref()
-                    .unwrap_or(&request.arguments),
+                &request.arguments,
             )
             .map_err(configuration)?;
             let mut actions = Vec::with_capacity(evaluations.len());
@@ -674,10 +629,7 @@ impl PermissionController {
                 ),
             });
         }
-        let eval_args = invocation
-            .file_version_policy_arguments
-            .as_deref()
-            .unwrap_or(&request.arguments);
+        let eval_args = &request.arguments;
         if request.subject.is_tool()
             && !lineage.is_empty()
             && request.tool != "escalate"
@@ -715,7 +667,6 @@ impl PermissionController {
                 }
             }
         }
-        let mut grants = Vec::new();
         let mut interactions = Vec::new();
         let mut owners = Vec::with_capacity(chain.len());
         for (((owner, snapshot), action), source) in chain.into_iter().zip(actions).zip(sources) {
@@ -743,7 +694,7 @@ impl PermissionController {
                 // A stale Deny or unavailable result also belongs to the old
                 // witness. Discard it before interpreting that result.
                 self.ensure_witness(local.revision, &lineage)?;
-                let (action, grant, interaction, denial) = result?;
+                let (action, interaction, denial) = result?;
                 if let Some(interaction) = interaction {
                     interactions.push(interaction);
                 }
@@ -763,31 +714,6 @@ impl PermissionController {
                     action: Action::Allow,
                     source: AdmissionSource::ResolvedAsk,
                 });
-                // Exact predicates saw the canonical version, but this Ask/review
-                // presented authored references. Never promote that view to a reusable grant.
-                if let Some(grant) = grant
-                    && invocation.file_version_policy_arguments.is_none()
-                {
-                    grants.push(super::grants::StagedGrant {
-                        owner: owner.clone(),
-                        expected: snapshot.clone(),
-                        request: owned.clone(),
-                        grant,
-                        root: self.clone(),
-                        root_revision: local.revision,
-                        lineage: lineage.clone(),
-                        cancellation: cancellation.clone(),
-                        terminal: invocation
-                            .state
-                            .executions()
-                            .observe_terminal(
-                                invocation
-                                    .execution_id
-                                    .ok_or(PermissionError::Unavailable)?,
-                            )
-                            .map_err(configuration)?,
-                    });
-                }
             } else {
                 owners.push(OwnerAdmission {
                     owner,
@@ -802,7 +728,6 @@ impl PermissionController {
         }
         self.ensure_witness(local.revision, &lineage)?;
         Ok((
-            grants,
             interactions,
             AdmissionWitness {
                 root: self.clone(),

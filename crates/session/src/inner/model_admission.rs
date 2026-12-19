@@ -134,17 +134,15 @@ impl SessionInner {
     /// capability: the detached task retains the checkpoint and witness.
     pub(crate) async fn reconcile_model_catalog(self: &Arc<Self>) -> Result<(), Error> {
         let reservation = self.reserve_model().await?;
-        if reservation.model_admission.is_none() {
+        if reservation.model_admission().is_none() {
             return Ok(());
         }
         let inner = self.clone();
         tokio::spawn(async move {
-            if let Some(prepared) = &reservation.model_admission {
+            if let Some(prepared) = reservation.model_admission() {
                 inner.publish_model_catalog(prepared).await?;
             }
             inner.resume_model_admission_inbox();
-            // Capture the full reservation (Rust otherwise captures just the
-            // witness field); do not release Session guards before the ACK.
             drop(reservation);
             Ok(())
         })

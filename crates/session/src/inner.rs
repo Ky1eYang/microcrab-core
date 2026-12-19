@@ -4,7 +4,12 @@ mod builder;
 mod commands;
 pub(crate) mod delegation;
 mod execution;
-pub(crate) use execution::OperationReservation;
+pub(crate) use execution::{OperationReservation, ReservationLocks};
+mod slash;
+#[cfg(test)]
+pub(crate) use slash::DirectSlashSettlement;
+pub(crate) use slash::{PreparedAgentSlash, StagedSlashControl};
+mod turn_facts;
 mod communication;
 mod configuration;
 mod fork;
@@ -14,7 +19,6 @@ pub(crate) mod lifecycle;
 mod model_admission;
 mod permissions;
 mod recovery;
-pub use recovery::{TravelOutcome, TravelPlan};
 use crate::boundary::Boundary;
 use crate::context::Context;
 use crate::runtime::{Runtime, TurnOutcome};
@@ -24,6 +28,7 @@ use crate::{Client, Error, Limits, SessionState, State};
 use futures_util::FutureExt;
 use microcrab_agent_types::AgentInfo;
 use microcrab_auditor::Auditor;
+pub use recovery::{TravelOutcome, TravelPlan};
 use serde_json::Value;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -155,6 +160,9 @@ pub(crate) struct SessionInner {
     model_admission: Option<Arc<dyn crate::ModelAdmission>>,
     inbox_validation_failed: AtomicBool,
     client: Arc<dyn Client>,
+    main_identity: Option<crate::ModelIdentity>,
+    main_max_output_tokens: Option<u32>,
+    roles: std::sync::RwLock<crate::ModelRoles>,
     auto_compaction: Mutex<
         Option<(
             crate::context::AutoCompactionPolicy,
@@ -200,6 +208,13 @@ pub(crate) struct SessionInner {
     pub(crate) compact_boundary_aborted: AtomicBool,
     pub(crate) pending_rename_requested: AtomicBool,
     pub(crate) rename_requested_this_turn: AtomicBool,
+    pub(crate) active_pending_slash: Mutex<Option<crate::runtime::slash::PendingSlashSettlement>>,
+    pub(crate) turn_tool_calls_executed: std::sync::atomic::AtomicU32,
+    pub(crate) turn_context_cursor: Mutex<(u64, usize)>,
+    pub(crate) wake_stuck_tracker: Mutex<crate::runtime::lifecycle::WakeStuckTracker>,
+    pub(crate) last_wake_evaluation:
+        tokio::sync::watch::Sender<Option<crate::runtime::lifecycle::TurnWakeEvaluated>>,
+    pub(crate) admitted_inputs: Mutex<crate::runtime::lifecycle::AdmittedTurnInputTracker>,
 }
 
 pub(crate) struct SessionParts {
@@ -208,6 +223,9 @@ pub(crate) struct SessionParts {
     pub dialogue_reply_store:
         Option<Arc<dyn crate::state::communication::reply::DialogueReplyStore>>,
     pub client: Arc<dyn Client>,
+    pub main_identity: Option<crate::ModelIdentity>,
+    pub main_max_output_tokens: Option<u32>,
+    pub roles: crate::ModelRoles,
     pub route: Option<Arc<dyn crate::session::TurnRouting>>,
     pub model_admission: Option<Arc<dyn crate::ModelAdmission>>,
     pub auto_compaction: Option<(
@@ -232,7 +250,6 @@ pub(crate) struct SessionParts {
     pub catalog: Vec<AgentInfo>,
     pub is_main: bool,
     pub permissions: Option<crate::policy::PermissionConfig>,
-    pub review_client: Option<Arc<dyn Client>>,
     pub permission_parent: Option<Arc<crate::policy::PermissionController>>,
 }
 
@@ -318,7 +335,9 @@ impl SessionInner {
             .checked_add(1)
             .ok_or_else(|| Error::config("mode admission generation overflow"))?;
         if let Some(expected) = expected {
-            let agent = self.state.agent_metadata()
+            let agent = self
+                .state
+                .agent_metadata()
                 .ok_or_else(|| Error::config("Session has no Agent modes"))?;
             let selected = agent
                 .modes
@@ -338,7 +357,8 @@ impl SessionInner {
         }
 
         let mut from_mode = None;
-        self.state.update(|state| from_mode = state.selected_mode.replace(mode.clone()));
+        self.state
+            .update(|state| from_mode = state.selected_mode.replace(mode.clone()));
         if let Err(error) = self.state.refresh_preview(Boundary::SessionRestored) {
             self.faulted.store(true, Ordering::Release);
             return Err(error);
@@ -592,9 +612,12 @@ impl SessionInner {
     fn validate_creation_mode(&self, pending: &PendingMode) -> Result<(), Error> {
         self.validate_mode(&pending.target)?;
         let configured = lock_unpoisoned(&self.mode_config.configured_mode);
-        let policy = self.permission_controller().snapshot()
+        let policy = self
+            .permission_controller()
+            .snapshot()
             .map_err(|e| Error::config_with_private(e.public_reason(), e.to_string()))?;
-        if pending.generation != configured.0 || pending.epoch != self.state().epoch_id
+        if pending.generation != configured.0
+            || pending.epoch != self.state().epoch_id
             || pending.revision != policy.revision
         {
             return Err(Error::StateObservationConflict);
@@ -674,8 +697,7 @@ impl crate::runtime::tool::switch_mode::SessionControl for SessionInner {
         )
     }
     fn apply_pending_mode(&self) -> Result<(), Error> {
-        let Some(pending) = lock_unpoisoned(&self.mode_config.pending_mode).take()
-        else {
+        let Some(pending) = lock_unpoisoned(&self.mode_config.pending_mode).take() else {
             return Ok(());
         };
         self.select_mode_now(pending.target.clone(), Some(&pending))
@@ -683,10 +705,7 @@ impl crate::runtime::tool::switch_mode::SessionControl for SessionInner {
     fn discard_pending_mode(&self) {
         lock_unpoisoned(&self.mode_config.pending_mode).take();
     }
-    async fn dispatch_pending_mode_changed(
-        &self,
-        cancel: &CancellationToken,
-    ) -> Result<(), Error> {
+    async fn dispatch_pending_mode_changed(&self, cancel: &CancellationToken) -> Result<(), Error> {
         SessionInner::dispatch_pending_mode_changed(self, cancel).await
     }
     fn request_self_compact(
@@ -770,20 +789,248 @@ impl crate::runtime::tool::switch_mode::SessionControl for SessionInner {
         if invocation.session_id != self.state.processes().session_id() {
             return Err(Error::denied("session::rename belongs to another Session"));
         }
-        if self
-            .rename_requested_this_turn
-            .swap(true, Ordering::AcqRel)
-        {
+        if self.rename_requested_this_turn.swap(true, Ordering::AcqRel) {
             return Err(crate::budget::reject(
                 crate::LimitKind::Rounds,
                 "session::rename already requested in this Turn",
             ));
         }
-        self.pending_rename_requested
-            .store(true, Ordering::Release);
+        self.pending_rename_requested.store(true, Ordering::Release);
         Ok(serde_json::json!({
             "requested": true,
         }))
+    }
+    async fn control_decision(
+        &self,
+        request: &microcrab_decision_transport::DecisionRequest,
+        cancel: &CancellationToken,
+    ) -> Result<microcrab_decision_transport::DecisionResponse, Error> {
+        self.control_decision(request, cancel.clone()).await
+    }
+    async fn control_generate(
+        &self,
+        request: crate::runtime::control_model::ControlGenerateRequest,
+        cancel: &CancellationToken,
+    ) -> Result<crate::runtime::control_model::ControlGenerateResponse, Error> {
+        self.control_generate(request, cancel.clone()).await
+    }
+}
+
+impl SessionInner {
+    pub(crate) fn model_roles(&self) -> crate::ModelRoles {
+        self.roles.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub(crate) fn replace_model_roles(&self, roles: crate::ModelRoles) -> Result<(), Error> {
+        self.ensure_open()?;
+        *self.roles.write().unwrap_or_else(|e| e.into_inner()) = roles;
+        Ok(())
+    }
+
+    fn main_at(&self, epoch: u64) -> Arc<dyn Client> {
+        self.route.as_ref().map(|route| route.client(epoch)).unwrap_or_else(|| self.client.clone())
+    }
+
+    fn main_identity_at(&self, epoch: u64) -> Option<crate::ModelIdentity> {
+        self.route
+            .as_ref()
+            .and_then(|route| route.model_identity(epoch))
+            .or_else(|| self.main_identity.clone())
+    }
+
+    fn main_max_output_tokens_at(&self, epoch: u64) -> Option<u32> {
+        self.route
+            .as_ref()
+            .and_then(|route| route.max_output_tokens(epoch))
+            .or(self.main_max_output_tokens)
+    }
+
+    pub(crate) fn prepare_control_decision(
+        &self,
+    ) -> Result<crate::runtime::control_model::PreparedControlDecision, Error> {
+        self.ensure_open()?;
+        let session_id = self.state.processes().session_id().to_owned();
+        let roles = self.model_roles();
+        let epoch = self.context.lock().unwrap_or_else(|e| e.into_inner()).epoch();
+        if let Some(crate::DecisionModel::Native(model)) = roles.functional_decision {
+            return Ok(crate::runtime::control_model::PreparedControlDecision::Native {
+                client: model.client(),
+                model_hint: model.identity().map(|id| id.model.clone()),
+                session_id,
+                epoch,
+            });
+        }
+        let max_bytes = {
+            let context = self.context.lock().unwrap_or_else(|e| e.into_inner());
+            context.measure()?.limit_bytes
+        };
+        let state = self.state.preview();
+        let limits = state.snapshot().limits;
+        let variables_visible = state.model_variables()?;
+        let variables_all = state.view_all()?;
+        let (client, model_hint, model_max_output_tokens) = match roles.functional_decision {
+            Some(crate::DecisionModel::Generate(model)) => (
+                model.client(),
+                model.identity().map(|id| id.model.clone()),
+                model.max_output_tokens(),
+            ),
+            Some(crate::DecisionModel::Native(_)) => unreachable!("handled above"),
+            None => match roles.functional_generate {
+                Some(model) => (
+                    model.client(),
+                    model.identity().map(|id| id.model.clone()),
+                    model.max_output_tokens(),
+                ),
+                None => (
+                    self.main_at(epoch),
+                    self.main_identity_at(epoch).map(|id| id.model),
+                    self.main_max_output_tokens_at(epoch),
+                ),
+            },
+        };
+        Ok(crate::runtime::control_model::PreparedControlDecision::Generated {
+            client,
+            model_hint,
+            model_max_output_tokens,
+            variables_visible,
+            variables_all,
+            session_id,
+            epoch,
+            max_bytes,
+            default_max_output_tokens: limits.max_output_tokens,
+        })
+    }
+
+    pub(crate) async fn execute_prepared_decision(
+        &self,
+        prepared: crate::runtime::control_model::PreparedControlDecision,
+        request: &microcrab_decision_transport::DecisionRequest,
+        cancellation: CancellationToken,
+    ) -> Result<microcrab_decision_transport::DecisionResponse, Error> {
+        match prepared {
+            crate::runtime::control_model::PreparedControlDecision::Native {
+                client,
+                model_hint,
+                session_id,
+                epoch,
+            } => {
+                crate::runtime::control_model::execute_decision(
+                    client.as_ref(),
+                    model_hint.as_deref(),
+                    self.auditor.inner.as_ref(),
+                    &session_id,
+                    epoch,
+                    request,
+                    cancellation,
+                )
+                .await
+            }
+            crate::runtime::control_model::PreparedControlDecision::Generated {
+                client,
+                model_hint,
+                model_max_output_tokens,
+                variables_visible,
+                variables_all,
+                session_id,
+                epoch,
+                max_bytes,
+                default_max_output_tokens,
+            } => {
+                let variables = crate::runtime::control_model::ControlVariables {
+                    visible: variables_visible,
+                    all: variables_all,
+                };
+                crate::runtime::control_model::execute_generated_decision(
+                    client.as_ref(),
+                    model_hint.as_deref(),
+                    model_max_output_tokens,
+                    self.auditor.inner.as_ref(),
+                    &variables,
+                    &session_id,
+                    epoch,
+                    max_bytes,
+                    default_max_output_tokens,
+                    request,
+                    cancellation,
+                )
+                .await
+            }
+        }
+    }
+
+    pub(crate) async fn control_decision(
+        &self,
+        request: &microcrab_decision_transport::DecisionRequest,
+        cancellation: CancellationToken,
+    ) -> Result<microcrab_decision_transport::DecisionResponse, Error> {
+        let prepared = self.prepare_control_decision()?;
+        self.execute_prepared_decision(prepared, request, cancellation)
+            .await
+    }
+
+    pub(crate) fn prepare_control_generate(
+        &self,
+        request: crate::runtime::control_model::ControlGenerateRequest,
+    ) -> Result<crate::runtime::control_model::PreparedControlGenerate, Error> {
+        self.ensure_open()?;
+        let (epoch, max_bytes) = {
+            let context = self.context.lock().unwrap_or_else(|e| e.into_inner());
+            (context.epoch(), context.measure()?.limit_bytes)
+        };
+        let state = self.state.preview();
+        let limits = state.snapshot().limits;
+        let variables_visible = state.model_variables()?;
+        let variables_all = state.view_all()?;
+        let roles = self.model_roles();
+        let (client, model_max_output_tokens) = match roles.functional_generate {
+            Some(model) => (model.client(), model.max_output_tokens()),
+            None => (self.main_at(epoch), self.main_max_output_tokens_at(epoch)),
+        };
+        let session_id = self.state.processes().session_id().to_owned();
+        Ok(crate::runtime::control_model::PreparedControlGenerate {
+            client,
+            model_max_output_tokens,
+            variables_visible,
+            variables_all,
+            session_id,
+            epoch,
+            max_bytes,
+            default_max_output_tokens: limits.max_output_tokens,
+            request,
+        })
+    }
+
+    pub(crate) async fn execute_prepared_generate(
+        &self,
+        prepared: crate::runtime::control_model::PreparedControlGenerate,
+        cancellation: CancellationToken,
+    ) -> Result<crate::runtime::control_model::ControlGenerateResponse, Error> {
+        let variables = crate::runtime::control_model::ControlVariables {
+            visible: prepared.variables_visible,
+            all: prepared.variables_all,
+        };
+        crate::runtime::control_model::execute_generate(
+            prepared.client.as_ref(),
+            prepared.model_max_output_tokens,
+            self.auditor.inner.as_ref(),
+            &variables,
+            &prepared.session_id,
+            prepared.epoch,
+            prepared.max_bytes,
+            prepared.default_max_output_tokens,
+            prepared.request,
+            cancellation,
+        )
+        .await
+    }
+
+    pub(crate) async fn control_generate(
+        &self,
+        request: crate::runtime::control_model::ControlGenerateRequest,
+        cancellation: CancellationToken,
+    ) -> Result<crate::runtime::control_model::ControlGenerateResponse, Error> {
+        let prepared = self.prepare_control_generate(request)?;
+        self.execute_prepared_generate(prepared, cancellation).await
     }
 }
 
@@ -841,9 +1088,7 @@ mod self_compact_tests {
             String::new(),
             None,
         );
-        let err = control
-            .request_self_compact(None, None, &tc)
-            .unwrap_err();
+        let err = control.request_self_compact(None, None, &tc).unwrap_err();
         assert!(
             matches!(err, crate::Error::Denied(_))
                 && err

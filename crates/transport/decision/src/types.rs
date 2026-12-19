@@ -110,10 +110,19 @@ pub struct DecisionUsage {
     pub cached_tokens: Option<u64>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionBackendKind {
+    Native,
+    Generated,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DecisionResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<DecisionBackendKind>,
     pub answers: BTreeMap<String, DecisionAnswer>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<DecisionUsage>,

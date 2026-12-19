@@ -126,7 +126,7 @@ impl SessionInner {
         let helper_issuer = self.functional_issuer(issued.clone());
         let generated = subagents::auto_compact::run(
             self.one_shots.as_ref(),
-            self.client.clone(),
+            self.main_at(helper_issuer.epoch),
             self.auditor.inner.clone(),
             Arc::new(self.state.clone()),
             &helper_issuer,
@@ -254,7 +254,11 @@ impl SessionInner {
         // bytes; cancellation during a commit is not a rollback guarantee.
         replacement.mark_auto_compaction_attempt(witness);
         replacement.acknowledge_auto_compaction();
-        self.persist(&replacement, continuation).await?;
+        self.persist_compacted(&replacement, continuation).await?;
+        self.admitted_inputs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .on_baseline_compacted(replacement.epoch(), replacement.baseline_generation());
         *context = replacement;
 
         self.auto_compaction_interrupted

@@ -36,6 +36,8 @@ pub enum AuditStatus {
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct AuditAttempt {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decision: Option<microcrab_auditor::DecisionAudit>,
     pub request_hash: String,
     pub sequence: u64,
     /// First actual transport publication, distinct from effective preparation.
@@ -633,6 +635,7 @@ fn query_mode(
     let mut effective: Vec<(String, u64, Value)> = vec![];
     let mut sent: HashMap<String, String> = HashMap::new();
     let mut transmitted = HashSet::new();
+    let mut decisions = HashMap::new();
     let mut transmitted_sequences = HashMap::new();
     let mut outcomes: HashMap<String, Value> = HashMap::new();
     let mut completed: HashMap<String, Value> = HashMap::new();
@@ -746,6 +749,12 @@ fn query_mode(
                     ));
                 }
                 if let Some(id) = text(data, "request_hash") {
+                    if let Some(decision) = record.get("decision").filter(|v| !v.is_null()) {
+                        decisions.insert(
+                            id.clone(),
+                            serde_json::from_value(decision.clone()).map_err(json_error)?,
+                        );
+                    }
                     if record["event"] == "request_prepared" || record["sent_request"].is_string() {
                         transmitted.insert(id.clone());
                         transmitted_sequences.entry(id.clone()).or_insert(sequence);
@@ -1205,6 +1214,7 @@ fn query_mode(
             .or_else(|| if parent.is_none() { Some(serde_json::json!({"input_tokens":0,"cache_read_tokens":0,"cache_write_tokens":0,"output_tokens":0,"total_tokens":0})) } else { None });
         let token_delta = token_delta(usage.as_ref(), baseline_usage.as_ref());
         attempts.push(AuditAttempt {
+            decision: decisions.remove(id),
             request_hash: id.clone(),
             sequence: *number,
             transmitted_sequence: transmitted_sequences.get(id).copied(),

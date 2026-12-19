@@ -339,7 +339,8 @@ mod tests {
             reasoning_present: true,
             finish: microcrab_generate_transport::EmptyCompletionFinish::Stop,
         };
-        let error = Error::Provider(microcrab_generate_transport::ProviderError::empty_completion(facts));
+        let error =
+            Error::Provider(microcrab_generate_transport::ProviderError::empty_completion(facts));
         match inbox_failure(&error) {
             InboxFailureKind::Provider {
                 empty_completion,
@@ -396,7 +397,10 @@ mod tests {
         let failures = [
             Error::protocol_with_private_reason(reason, private.into()),
             Error::Provider(microcrab_generate_transport::ProviderError::protocol(
-                microcrab_generate_transport::ProtocolError::with_private_reason(reason, private.into()),
+                microcrab_generate_transport::ProtocolError::with_private_reason(
+                    reason,
+                    private.into(),
+                ),
             )),
             Error::Protocol(private.into()),
             Error::Provider(private.into()),
@@ -553,6 +557,7 @@ mod tests {
             rounds: 64,
             usage: Default::default(),
             stop_reason: crate::runtime::TurnStopReason::RoundLimit,
+            slash: None,
         };
         publisher
             .publish(|| ActivityProjection::Completed {

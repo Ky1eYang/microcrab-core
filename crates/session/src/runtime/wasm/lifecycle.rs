@@ -76,6 +76,9 @@ impl AgentLifecycle {
     pub(crate) fn supports_mutation_travel(&self) -> bool {
         self.compiled.mutation_interface.is_some()
     }
+    pub(crate) fn supports_slash_commands(&self) -> bool {
+        self.compiled.slash_interface.is_some()
+    }
     pub(crate) fn subscribes_to(
         &self,
         agent_name: &str,
@@ -242,11 +245,12 @@ impl AgentLifecycle {
 
     /// Dispatch a subscribed `microcrab:agent/lifecycle` event into the
     /// retained instance without re-running `init` or triggering tool `Ask` prompts.
-    pub(crate) async fn dispatch_event_with_wake(
+    pub(crate) async fn dispatch_event_with_wake_and_facts(
         &self,
         invocation: ToolContext,
         event: super::lifecycle_hooks::LifecycleEvent,
         staged_wake: Option<Arc<std::sync::Mutex<Option<crate::runtime::lifecycle::StagedWakeIntent>>>>,
+        turn_facts: Option<crate::runtime::lifecycle::TurnCompletionFacts>,
         timeout_ms: u64,
     ) -> Result<super::lifecycle_hooks::LifecycleOutcome, Error> {
         if self.compiled.lifecycle_interface.is_none() {
@@ -295,6 +299,7 @@ impl AgentLifecycle {
             let invocation = invocation.clone();
             let cancellation = cancellation.clone();
             let runtime = runtime.clone();
+            let turn_facts = turn_facts.clone();
             async move {
                 let reply = actor
                     .lifecycle(
@@ -304,6 +309,7 @@ impl AgentLifecycle {
                         invocation.clone(),
                         ingress,
                         staged_wake.clone(),
+                        turn_facts,
                         timeout_ms,
                         runtime,
                     )
@@ -499,6 +505,100 @@ impl AgentLifecycle {
                     .await;
                 match reply {
                     Ok(super::actor::CollaborationReply { result, mut meta }) => {
+                        meta.init_ready = false;
+                        (result, meta)
+                    }
+                    Err(err) => {
+                        let failure_evidence = FailureEvidence::from_error(&err);
+                        (
+                            Err(err),
+                            super::actor::ActorOutcomeMeta {
+                                init_ready: false,
+                                poisoned: true,
+                                failure_evidence,
+                                recovery_cleanup: None,
+                            },
+                        )
+                    }
+                }
+            }
+        })
+        .await
+    }
+
+    pub(crate) async fn list_slash_commands(
+        &self,
+        state: &crate::State,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<crate::SlashCommandSpec>, Error> {
+        if !self.supports_slash_commands() {
+            return Ok(Vec::new());
+        }
+        let compiled = self.compiled.clone();
+        let host_info = state.wasm_instances().host_info(&compiled);
+        let binding = state
+            .is_attached()
+            .then(|| SessionBinding::from_state(state.clone()));
+        let cancel = cancellation.child_token();
+        let _cancel = CancelOnDrop(cancel.clone());
+        let runtime = tokio::runtime::Handle::current();
+        let dispatch = tracing::dispatcher::get_default(Clone::clone);
+        tokio::task::spawn_blocking(move || {
+            tracing::dispatcher::with_default(&dispatch, || {
+                compiled.list_slash_commands(host_info, binding, cancel, runtime)
+            })
+        })
+        .await
+        .map_err(|_| Error::wasm("WASM slash list worker failed"))?
+    }
+
+    pub(crate) async fn execute_slash(
+        &self,
+        state: &crate::State,
+        request: crate::SlashRequest,
+        batch_facts: Option<crate::runtime::slash::SlashBatchFacts>,
+        cancellation: &CancellationToken,
+    ) -> Result<crate::SlashTurnDirective, Error> {
+        if !self.supports_slash_commands() {
+            return Err(Error::config("active Agent does not implement slash commands"));
+        }
+        let compiled = self.compiled.clone();
+        let host_info = state.wasm_instances().host_info(&compiled);
+        let binding = state
+            .is_attached()
+            .then(|| SessionBinding::from_state(state.clone()));
+        let runtime = tokio::runtime::Handle::current();
+        let cancel = cancellation.child_token();
+        let _cancel = CancelOnDrop(cancel.clone());
+        if request.session_busy {
+            let dispatch = tracing::dispatcher::get_default(Clone::clone);
+            return tokio::task::spawn_blocking(move || {
+                tracing::dispatcher::with_default(&dispatch, || {
+                    compiled.execute_slash_busy(
+                        request,
+                        batch_facts,
+                        host_info,
+                        binding,
+                        cancel,
+                        runtime,
+                    )
+                })
+            })
+            .await
+            .map_err(|_| Error::wasm("WASM busy slash worker failed"))?;
+        }
+        let slot = state.wasm_instances().slot(&self.compiled)?;
+        let lease = slot.lease(&cancel).await?;
+        slot.run_actor(lease, &runtime, |actor, _epoch| {
+            let cancel = cancel.clone();
+            let runtime = runtime.clone();
+            let batch_facts = batch_facts.clone();
+            async move {
+                let reply = actor
+                    .slash_execute(request, batch_facts, host_info, cancel, binding, runtime)
+                    .await;
+                match reply {
+                    Ok(super::actor::SlashReply { result, mut meta }) => {
                         meta.init_ready = false;
                         (result, meta)
                     }

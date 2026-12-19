@@ -1,20 +1,16 @@
 //! Host-aware universal execute agent. The guest has no direct OS access.
 
+#[cfg(test)]
+use microcrab_agent_types::AgentRole;
 use microcrab_agent_types::{
     AgentInfo, Hint, HostInfo, OsFamily, Rule, Variable, catalog::StaticCatalog,
     resolution::Resolution,
 };
-#[cfg(test)]
-use microcrab_agent_types::AgentRole;
 use microcrab_protocol::ToolDefinition;
 use serde_json::{Value, json};
 
 fn shell_tool(host: &HostInfo) -> Result<Option<(&str, &'static str)>, String> {
-    if !host
-        .capabilities
-        .iter()
-        .any(|linked| linked == "process")
-    {
+    if !host.capabilities.iter().any(|linked| linked == "process") {
         return Ok(None);
     }
     let name = host
@@ -97,11 +93,20 @@ fn describe(host: &HostInfo) -> Result<Vec<AgentInfo>, String> {
 }
 
 /// Resolve one explicit selection without probing the Host during tool projection.
-pub fn resolve(host: &HostInfo, agent: &str, mode: &str) -> Result<(ResolvedAgent, ToolProjection), String> {
+pub fn resolve(
+    host: &HostInfo,
+    agent: &str,
+    mode: &str,
+) -> Result<(ResolvedAgent, ToolProjection), String> {
     prepare(&StaticCatalog::from_json(CATALOG)?, host, agent, mode)
 }
 
-fn prepare(catalog: &StaticCatalog, host: &HostInfo, name: &str, mode: &str) -> Result<(ResolvedAgent, ToolProjection), String> {
+fn prepare(
+    catalog: &StaticCatalog,
+    host: &HostInfo,
+    name: &str,
+    mode: &str,
+) -> Result<(ResolvedAgent, ToolProjection), String> {
     catalog.resolve(name, mode, |agent| {
         project(host, agent).unwrap_or_else(Resolution::Incompatible)
     })
@@ -127,9 +132,7 @@ fn project(host: &HostInfo, mut agent: AgentInfo) -> Result<Resolution, String> 
             "additionalProperties":false
         }),
     }).collect();
-    if private
-        && let Some(tool) = tools.first_mut()
-    {
+    if private && let Some(tool) = tools.first_mut() {
         tool.parameters["properties"]["capture"] = json!({"type":"string","enum":["text","private"],"description":"Omit for ordinary text. Private capture retains raw stdout without an initial page, discards stderr and closes stdin; it always returns an execution handle."});
         tool.parameters["properties"]["media_type"] = json!({"type":"string","maxLength":127,"pattern":"^[a-z0-9][a-z0-9!#$&^_.+-]*/[a-z0-9][a-z0-9!#$&^_.+-]*$","description":"Required for private capture only. Declared MIME (use application/octet-stream if unknown); this does not verify the contents."});
         tool.parameters["allOf"] = json!([
@@ -307,10 +310,10 @@ mod component {
             name: &str,
             read_arguments: impl FnOnce() -> Result<super::Value, ToolFailure>,
         ) -> Result<ShellOutput, ToolFailure> {
-            use microcrab::host::process;
             use microcrab::auxiliary::process::{
                 self as runner, ObserveOptions, ProcessError, RunOutcome, Stage,
             };
+            use microcrab::host::process;
             let imported = microcrab::host::host_info::host_info()
                 .map_err(|error| failure("host_info", error.message))?;
             let host: super::HostInfo =
@@ -413,11 +416,14 @@ mod component {
     }
     impl Guest for Universal {
         async fn resolve(agent: String, mode: String, bootstrap: String) -> Result<String, String> {
-            PROJECTION.with_borrow_mut(|pending| pending.prepare(&bootstrap, true, |_| {
-                let imported = microcrab::host::host_info::host_info().map_err(|error| error.message)?;
-                let host = serde_json::from_str(&imported).map_err(|e| e.to_string())?;
-                super::resolve(&host, &agent, &mode)
-            }))
+            PROJECTION.with_borrow_mut(|pending| {
+                pending.prepare(&bootstrap, true, |_| {
+                    let imported =
+                        microcrab::host::host_info::host_info().map_err(|error| error.message)?;
+                    let host = serde_json::from_str(&imported).map_err(|e| e.to_string())?;
+                    super::resolve(&host, &agent, &mode)
+                })
+            })
         }
 
         fn project_tools() -> Result<String, String> {
@@ -634,15 +640,23 @@ mod tests {
             let agents = describe(&host(family)).unwrap();
             let agent = &agents[0];
             assert_eq!(agent.name, "universal");
-            StaticCatalog::from_json(CATALOG).unwrap().verify_loaded(&agents).unwrap();
+            StaticCatalog::from_json(CATALOG)
+                .unwrap()
+                .verify_loaded(&agents)
+                .unwrap();
             assert_eq!(agent.modes[0].name, "execute");
             assert_eq!(agent.modes[0].role, AgentRole::Both);
             let expected: Vec<_> = serde_json::from_value(json!([
                 {"tool":{"kind":"exact","value":name},"args":[],"action":"allow"}
-            ])).unwrap();
+            ]))
+            .unwrap();
             assert_eq!(agent.modes[0].permissions, expected);
             let rules: Vec<Rule> = agent.variables.extract("rules").unwrap().unwrap();
-            assert!(rules.iter().any(|r| r.description.contains("Use the advertised Host shell")));
+            assert!(
+                rules
+                    .iter()
+                    .any(|r| r.description.contains("Use the advertised Host shell"))
+            );
             assert_eq!(agent.tools.len(), 1);
             assert_eq!(agent.tools[0].name, name);
             assert!(agent.tools[0].description.contains(syntax));
@@ -746,14 +760,22 @@ mod tests {
                 assert_eq!(agent.modes[0].name, "execute");
                 assert_eq!(agent.modes[0].role, AgentRole::Both);
                 assert!(agent.modes[0].permissions.is_empty());
-                StaticCatalog::from_json(CATALOG).unwrap().verify_loaded(std::slice::from_ref(&agent)).unwrap();
+                StaticCatalog::from_json(CATALOG)
+                    .unwrap()
+                    .verify_loaded(std::slice::from_ref(&agent))
+                    .unwrap();
                 assert!(
                     !agent.modes[0]
                         .prompt
                         .contains("Use the advertised Host shell")
                 );
                 let rules: Vec<Rule> = agent.variables.extract("rules").unwrap().unwrap();
-                assert!(rules.iter().any(|r| r.description.contains("Shell execution is unavailable") && r.description.contains("do not claim")));
+                assert!(
+                    rules
+                        .iter()
+                        .any(|r| r.description.contains("Shell execution is unavailable")
+                            && r.description.contains("do not claim"))
+                );
                 let hints: Vec<Hint> = agent.variables.extract("hints").unwrap().unwrap();
                 assert!(hints.iter().any(|hint| hint.name == "shell_unavailable"));
                 assert!(!hints.iter().any(|hint| hint.name == "shell_syntax"));
@@ -804,7 +826,10 @@ mod tests {
         assert_eq!(spec.program, win.shell);
         assert_eq!(spec.cwd.as_deref(), Some("sub"));
         assert!(!spec.private);
-        assert_eq!(spec.args[..4], ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"]);
+        assert_eq!(
+            spec.args[..4],
+            ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"]
+        );
         assert!(spec.args[4].contains("[Console]::OutputEncoding"));
         assert!(spec.args[4].ends_with("\necho hi"));
 

@@ -77,8 +77,8 @@ fn derive_prompt_cache_key(model: &str, system: &str) -> String {
 #[derive(Clone)]
 pub struct OpenAiResponse {
     auth: crate::AuthMode,
-    headers: Vec<(reqwest::header::HeaderName, reqwest::header::HeaderValue)>,
-    config: OpenAiResponseConfig,
+    headers: std::sync::Arc<[(reqwest::header::HeaderName, reqwest::header::HeaderValue)]>,
+    config: std::sync::Arc<OpenAiResponseConfig>,
     options: OpenAiResponseRequestOptions,
     resolved_endpoint: String,
     http: reqwest::Client,
@@ -112,8 +112,8 @@ impl OpenAiResponse {
         )?;
         Ok(Self {
             auth: crate::AuthMode::default(),
-            headers: Vec::new(),
-            config,
+            headers: Default::default(),
+            config: std::sync::Arc::new(config),
             options: OpenAiResponseRequestOptions::default(),
             resolved_endpoint: endpoint,
             http,
@@ -140,7 +140,7 @@ impl OpenAiResponse {
         mut self,
         headers: std::collections::BTreeMap<String, String>,
     ) -> Result<Self, Error> {
-        self.headers = crate::config::parse_custom_headers(&headers)?;
+        self.headers = crate::config::parse_custom_headers(&headers)?.into();
         Ok(self)
     }
 

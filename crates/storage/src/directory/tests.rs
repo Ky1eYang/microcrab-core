@@ -22,7 +22,6 @@ fn session() -> SessionRecord {
         pending_resolution: None,
         permissions: vec![],
         review: true,
-        review_model: None,
         revision: 0,
         archived: false,
         created_at_ms: 1,
@@ -897,4 +896,20 @@ fn projectless_identity_is_explicit_and_legacy_project_strings_stay_readable() {
     projectless.project_id = Some(String::new());
     assert!(projectless.validate().is_err());
     assert_eq!(serde_json::to_vec(&original).unwrap(), frozen);
+}
+
+#[test]
+fn retired_review_model_in_session_record_fails_actionably() {
+    let original = session();
+    for review_model_value in [
+        serde_json::json!({"provider_id": "p", "model": "m"}),
+        serde_json::Value::Null,
+    ] {
+        let mut raw = serde_json::to_value(&original).unwrap();
+        raw["review_model"] = review_model_value;
+        let err = serde_json::from_value::<SessionRecord>(raw)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("functional_decision"), "got: {err}");
+    }
 }

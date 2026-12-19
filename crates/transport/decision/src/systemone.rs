@@ -4,7 +4,7 @@ use crate::client::{
 };
 use crate::config::DecisionConfig;
 use crate::error::DecisionError;
-use crate::types::{DecisionRequest, DecisionResponse, finalize_answers};
+use crate::types::{DecisionBackendKind, DecisionRequest, DecisionResponse, finalize_answers};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -61,6 +61,7 @@ impl SystemOneDecisionClient {
                 .get("model")
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned),
+            backend: Some(DecisionBackendKind::Native),
             answers,
             usage: parse_usage(obj.get("usage")),
         })
@@ -74,9 +75,21 @@ impl DecisionClient for SystemOneDecisionClient {
         request: &DecisionRequest,
         cancellation: CancellationToken,
     ) -> Result<DecisionResponse, DecisionError> {
+        self.evaluate_observed(request, cancellation, None).await
+    }
+
+    async fn evaluate_observed(
+        &self,
+        request: &DecisionRequest,
+        cancellation: CancellationToken,
+        observer: Option<&mut dyn crate::client::DecisionObserver>,
+    ) -> Result<DecisionResponse, DecisionError> {
         request.validate()?;
         let body = self.encode_request(request);
-        let raw = self.transport.post_json(&body, None, &cancellation).await?;
+        let raw = self
+            .transport
+            .post_json(&body, None, &cancellation, observer)
+            .await?;
         self.decode_response(request, &raw)
     }
 }

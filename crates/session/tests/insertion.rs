@@ -14,7 +14,7 @@ use std::time::Duration;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
-#[path = "blocked_job_steering.rs"]
+#[path = "insertion/blocked_job_steering.rs"]
 mod blocked_job_steering;
 
 struct Gate {
@@ -333,6 +333,9 @@ async fn continuation_preserves_total_ordinal_and_unattended_count() {
                 usage: Usage::default(),
                 request_prepared: false,
                 state_observation_pending: false,
+                pending_slash: None,
+                turn_tool_calls_executed: 0,
+                turn_start_item_index: None,
             }),
             workspace: None,
             cache_report: None,

@@ -1,6 +1,6 @@
 [package]
 name = "microcrab-agent-sdk"
-version = "0.6.19"
+version = "0.7.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -14,6 +14,7 @@ categories = ["wasm", "development-tools"]
 tools = []
 round-hooks = []
 collaboration-hooks = []
+slash-commands = []
 
 [dependencies]
 microcrab-agent-types.workspace = true
@@ -24,7 +25,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 
 [build-dependencies]
-microcrab-agent-wit.workspace = true
+microcrab-agent-wit = { version = "0.7.0", path = "../wit" }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wit-bindgen = "0.57.1"

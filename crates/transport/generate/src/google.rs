@@ -50,8 +50,8 @@ impl std::fmt::Debug for GoogleConfig {
 #[derive(Clone)]
 pub struct Google {
     auth: crate::AuthMode,
-    headers: Vec<(reqwest::header::HeaderName, reqwest::header::HeaderValue)>,
-    config: GoogleConfig,
+    headers: std::sync::Arc<[(reqwest::header::HeaderName, reqwest::header::HeaderValue)]>,
+    config: std::sync::Arc<GoogleConfig>,
     function_response_media: bool,
     http: reqwest::Client,
     observer: Option<std::sync::Arc<dyn crate::ModelObserver>>,
@@ -78,8 +78,8 @@ impl Google {
         )?;
         Ok(Self {
             auth: crate::AuthMode::default(),
-            headers: Vec::new(),
-            config,
+            headers: Default::default(),
+            config: std::sync::Arc::new(config),
             function_response_media: false,
             http,
             observer: None,
@@ -102,7 +102,7 @@ impl Google {
         mut self,
         headers: std::collections::BTreeMap<String, String>,
     ) -> Result<Self, Error> {
-        self.headers = crate::config::parse_custom_headers(&headers)?;
+        self.headers = crate::config::parse_custom_headers(&headers)?.into();
         Ok(self)
     }
 

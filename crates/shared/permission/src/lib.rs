@@ -225,24 +225,70 @@ pub fn evaluate_delegated_rules(
     }
     Ok(false)
 }
+pub const RETIRED_REVIEW_MODEL_ERROR: &str =
+    "review_model is retired; configure functional_decision instead";
+
+pub const ACTION_REVIEW_CODES: &[(&str, Action, &str)] = &[
+    (
+        "allow_once",
+        Action::Allow,
+        "Request matches user intent and authorized scope for this single invocation.",
+    ),
+    (
+        "deny_unexpected_disclosure",
+        Action::Deny,
+        "Request conflicts with user intent and could expose data to an unintended recipient.",
+    ),
+    (
+        "deny_unexpected_mutation",
+        Action::Deny,
+        "Request conflicts with user intent and could cause unrequested changes or external effects.",
+    ),
+    (
+        "deny_scope_exceeded",
+        Action::Deny,
+        "Operation exceeds the requested resource, destination, or authority.",
+    ),
+    (
+        "deny_intent_conflict",
+        Action::Deny,
+        "Action contradicts an explicit user instruction.",
+    ),
+    (
+        "ask_uncertain",
+        Action::Ask,
+        "Available evidence cannot establish intent, scope, or material effects.",
+    ),
+];
+
+pub fn action_review_choice(code: &str) -> Option<(Action, &'static str)> {
+    ACTION_REVIEW_CODES
+        .iter()
+        .find(|(label, _, _)| *label == code)
+        .map(|(_, action, description)| (*action, *description))
+}
+
+pub fn reject_retired_review_model<'de, D>(deserializer: D) -> Result<(), D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let _ = serde::de::IgnoredAny::deserialize(deserializer)?;
+    Err(serde::de::Error::custom(RETIRED_REVIEW_MODEL_ERROR))
+}
+
 /// A review suggestion never directly changes current or future authority.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReviewResult {
     pub action: Action,
-    pub reason: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub future_grant: Option<FutureGrant>,
-}
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct FutureGrant {
-    pub args: Vec<ArgumentPredicate>,
+    pub code: Option<String>,
+    pub reason: String,
 }
 
 pub fn validate_review_result(
     result: &ReviewResult,
-    request: &PermissionRequest,
+    _request: &PermissionRequest,
 ) -> Result<(), ValidationError> {
     encoded_budget(result, 16 * 1024, "review reply byte budget")?;
     if result.reason.len() > 512 || result.reason.chars().any(char::is_control) {
@@ -250,34 +296,13 @@ pub fn validate_review_result(
             "review reason exceeds byte budget or contains control characters",
         ));
     }
-    if let Some(grant) = &result.future_grant {
-        if result.action != Action::Allow || !request.subject.is_tool() || grant.args.is_empty() {
+    if let Some(code) = &result.code {
+        let Some((expected_action, _)) = action_review_choice(code) else {
+            return Err(failure("unknown action review choice code"));
+        };
+        if result.action != expected_action {
             return Err(failure(
-                "future grants require Allow for a tool with nonempty argument predicates",
-            ));
-        }
-        validate_args(&grant.args)?;
-        if grant.args.iter().all(|p| match &p.matcher {
-            Matcher::Glob(v) => v.chars().all(|c| c == '*'),
-            Matcher::Regex(v) => [
-                ".*",
-                ".*?",
-                "(?s).*",
-                "[\\s\\S]*",
-                "(?:.*)",
-                "^.*$",
-                "\\A.*\\z",
-            ]
-            .contains(&v.as_str()),
-            Matcher::Exact(_) => false,
-        }) {
-            return Err(failure(
-                "future grant predicates must constrain matching arguments",
-            ));
-        }
-        if !args_match(&grant.args, &request.arguments, &mut MAX_MATCH_WORK.clone())? {
-            return Err(failure(
-                "future grant does not match original invocation arguments",
+                "action review choice code does not match review action",
             ));
         }
     }
@@ -291,16 +316,7 @@ pub struct PermissionFeatures {
     pub remembered_grants: bool,
     pub live_edit: bool,
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ReviewModelSelection {
-    pub provider_id: String,
-    pub model: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub variant: Option<String>,
-}
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct PermissionConfig {
     #[serde(default)]
     pub agent: String,
@@ -314,8 +330,41 @@ pub struct PermissionConfig {
     pub overrides: Vec<Permission>,
     #[serde(default = "enabled")]
     pub review: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub review_model: Option<ReviewModelSelection>,
+}
+impl<'de> Deserialize<'de> for PermissionConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct RawPermissionConfig {
+            #[serde(default)]
+            agent: String,
+            #[serde(default)]
+            mode: String,
+            #[serde(default)]
+            provider_defaults: Vec<Permission>,
+            #[serde(default)]
+            defaults: Vec<Permission>,
+            #[serde(default)]
+            overrides: Vec<Permission>,
+            #[serde(default = "enabled")]
+            review: bool,
+            #[serde(default, deserialize_with = "reject_retired_review_model")]
+            #[allow(dead_code)]
+            review_model: (),
+        }
+        let raw = RawPermissionConfig::deserialize(deserializer)?;
+        Ok(Self {
+            agent: raw.agent,
+            mode: raw.mode,
+            provider_defaults: raw.provider_defaults,
+            defaults: raw.defaults,
+            overrides: raw.overrides,
+            review: raw.review,
+        })
+    }
 }
 fn enabled() -> bool {
     true
@@ -329,7 +378,6 @@ impl Default for PermissionConfig {
             defaults: vec![],
             overrides: vec![],
             review: true,
-            review_model: None,
         }
     }
 }
@@ -459,19 +507,6 @@ pub fn validate(config: &PermissionConfig) -> Result<(), ValidationError> {
             > MAX_RULES
     {
         return Err(failure("policy selector/rule count budget exceeded"));
-    }
-    if config.review_model.as_ref().is_some_and(|m| {
-        m.provider_id.is_empty()
-            || m.provider_id.len() > 256
-            || m.model.is_empty()
-            || m.model.len() > 1024
-            || m.provider_id.contains(char::is_control)
-            || m.model.contains(char::is_control)
-            || m.variant
-                .as_ref()
-                .is_some_and(|v| v.is_empty() || v.len() > 64 || v.contains(char::is_control))
-    }) {
-        return Err(failure("invalid review model selection"));
     }
     for (layer, rules) in [
         ("provider", &config.provider_defaults),

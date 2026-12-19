@@ -1,7 +1,5 @@
 //! Rhai native bindings for `vars`, `refs`, `state`, and `session` modules.
-use super::{
-    CapabilityGroup, ScriptFault, ScriptRuntimeContext, block_on_session, with_ctx,
-};
+use super::{CapabilityGroup, ScriptFault, ScriptRuntimeContext, block_on_session, with_ctx};
 use crate::Error;
 use crate::runtime::execution::job;
 use crate::runtime::journal::{EvidenceRef, MAX_EVIDENCE_BLOB_BYTES, valid_sha256};
@@ -81,9 +79,7 @@ pub(super) fn register_vars(module: &mut Module) {
                 .binding
                 .as_ref()
                 .ok_or_else(|| ScriptFault::unavailable("no active Session binding"))?;
-            let val = binding
-                .get_all()
-                .map_err(ScriptFault::from_session_error)?;
+            let val = binding.get_all().map_err(ScriptFault::from_session_error)?;
             to_dynamic(val).map_err(|e| ScriptFault::invalid(e.to_string()))
         })
     });
@@ -108,6 +104,11 @@ pub(super) fn register_vars(module: &mut Module) {
 
     module.set_native_fn("set", |name: &str, value: Dynamic| {
         with_ctx(CapabilityGroup::VarsReadWrite, |ctx| {
+            if ctx.slash_read_only {
+                return Err(ScriptFault::denied(
+                    "read-only busy slash cannot mutate session variables",
+                ));
+            }
             let json_val: Value =
                 from_dynamic(&value).map_err(|e| ScriptFault::invalid(e.to_string()))?;
             let mut set = JsonMap::new();
@@ -151,6 +152,11 @@ pub(super) fn register_vars(module: &mut Module) {
 
     module.set_native_fn("remove", |name: &str| {
         with_ctx(CapabilityGroup::VarsReadWrite, |ctx| {
+            if ctx.slash_read_only {
+                return Err(ScriptFault::denied(
+                    "read-only busy slash cannot mutate session variables",
+                ));
+            }
             let change = VariablesChange {
                 set: JsonMap::new(),
                 remove: vec![name.to_owned()],
@@ -176,6 +182,11 @@ pub(super) fn register_vars(module: &mut Module) {
 
     module.set_native_fn("change", |raw: Map| {
         with_ctx(CapabilityGroup::VarsReadWrite, |ctx| {
+            if ctx.slash_read_only {
+                return Err(ScriptFault::denied(
+                    "read-only busy slash cannot mutate session variables",
+                ));
+            }
             let dyn_map = Dynamic::from_map(raw);
             let change: VariablesChange =
                 from_dynamic(&dyn_map).map_err(|e| ScriptFault::invalid(e.to_string()))?;
@@ -199,12 +210,9 @@ pub(super) fn register_vars(module: &mut Module) {
 
     module.set_native_fn("call_facts", || {
         with_ctx(CapabilityGroup::CallFacts, |ctx| {
-            let context = ctx
-                .tool_context
-                .as_ref()
-                .ok_or_else(|| {
-                    ScriptFault::unavailable("vars::call_facts requires an active invocation")
-                })?;
+            let context = ctx.tool_context.as_ref().ok_or_else(|| {
+                ScriptFault::unavailable("vars::call_facts requires an active invocation")
+            })?;
             let observed_at_unix_ms = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_err(|_| ScriptFault::unavailable("system clock unavailable"))?
@@ -227,6 +235,11 @@ fn commit_scoped_var(
     editors: Option<Array>,
 ) -> Result<Dynamic, Box<rhai::EvalAltResult>> {
     with_ctx(CapabilityGroup::VarsReadWrite, |ctx| {
+        if ctx.slash_read_only {
+            return Err(ScriptFault::denied(
+                "read-only busy slash cannot mutate session variables",
+            ));
+        }
         let json_val: Value =
             from_dynamic(&value).map_err(|e| ScriptFault::invalid(e.to_string()))?;
         let vis = match visibility {
@@ -351,21 +364,17 @@ pub(super) fn register_refs(module: &mut Module) {
         })
     });
 
-    module.set_native_fn(
-        "create",
-        |title: &str, media_type: &str, data: Dynamic| stage_create_impl(title, media_type, data),
-    );
+    module.set_native_fn("create", |title: &str, media_type: &str, data: Dynamic| {
+        stage_create_impl(title, media_type, data)
+    });
 
     module.set_native_fn(
         "create_base64",
         |title: &str, media_type: &str, b64: &str| {
             with_ctx(CapabilityGroup::RefsSharedWrite, |ctx| {
-                let ingress = ctx
-                    .references
-                    .as_ref()
-                    .ok_or_else(|| {
-                        ScriptFault::unavailable("references staging is not active for this invocation")
-                    })?;
+                let ingress = ctx.references.as_ref().ok_or_else(|| {
+                    ScriptFault::unavailable("references staging is not active for this invocation")
+                })?;
                 let raw = STANDARD
                     .decode(b64.trim())
                     .map_err(|_| ScriptFault::invalid("invalid base64 payload"))?;
@@ -525,7 +534,9 @@ fn mount_host_impl(specs: Dynamic) -> Result<Dynamic, Box<rhai::EvalAltResult>> 
                     let path = map
                         .get("path")
                         .and_then(Value::as_str)
-                        .ok_or_else(|| ScriptFault::invalid("host reference spec requires string `path`"))?
+                        .ok_or_else(|| {
+                            ScriptFault::invalid("host reference spec requires string `path`")
+                        })?
                         .to_owned();
                     let title = map.get("title").and_then(Value::as_str).map(str::to_owned);
                     let target_kind = map
@@ -548,7 +559,9 @@ fn mount_host_impl(specs: Dynamic) -> Result<Dynamic, Box<rhai::EvalAltResult>> 
                 }
             };
             if path.is_empty() || path.contains('\0') {
-                return Err(ScriptFault::invalid("host path must be nonempty without NUL"));
+                return Err(ScriptFault::invalid(
+                    "host path must be nonempty without NUL",
+                ));
             }
             let host_clone = host.clone();
             let path_clone = path.clone();
@@ -584,9 +597,7 @@ fn request_compact_impl(arg: Option<Dynamic>) -> Result<Dynamic, Box<rhai::EvalA
                             continue;
                         }
                         let s = v.into_string().map_err(|_| {
-                            ScriptFault::invalid(
-                                "request_compact `instructions` must be a string",
-                            )
+                            ScriptFault::invalid("request_compact `instructions` must be a string")
                         })?;
                         if s.contains('\0') || s.len() > 8192 {
                             return Err(ScriptFault::invalid(
@@ -668,10 +679,12 @@ fn mount_inline_impl(
 pub(super) fn register_state(module: &mut Module) {
     module.set_native_fn("mode", || {
         with_ctx(CapabilityGroup::StateRead, |ctx| {
-            let Some(tc) = ctx.tool_context.as_ref() else {
-                return Ok(Dynamic::UNIT);
-            };
-            match tc.state.snapshot().selected_mode {
+            let mode = ctx
+                .tool_context
+                .as_ref()
+                .and_then(|tc| tc.state.snapshot().selected_mode)
+                .or_else(|| ctx.binding.as_ref().and_then(|b| b.selected_mode()));
+            match mode {
                 Some(mode) => Ok(Dynamic::from(mode)),
                 None => Ok(Dynamic::UNIT),
             }
@@ -680,11 +693,23 @@ pub(super) fn register_state(module: &mut Module) {
 
     module.set_native_fn("session_id", || {
         with_ctx(CapabilityGroup::StateRead, |ctx| {
-            Ok(Dynamic::from(
-                ctx.tool_context
-                    .as_ref()
-                    .map_or_else(|| "detached".to_owned(), |tc| tc.session_id.clone()),
-            ))
+            let sid = ctx
+                .tool_context
+                .as_ref()
+                .map(|tc| tc.session_id.clone())
+                .or_else(|| ctx.binding.as_ref().map(|b| b.session_id()))
+                .unwrap_or_else(|| "detached".to_owned());
+            Ok(Dynamic::from(sid))
+        })
+    });
+
+    module.set_native_fn("turn_facts", || {
+        with_ctx(CapabilityGroup::TurnCompletionFacts, |ctx| {
+            let facts = ctx
+                .turn_completion_facts
+                .clone()
+                .ok_or_else(|| ScriptFault::unavailable("turn completion facts are unavailable"))?;
+            to_dynamic(facts).map_err(|e| ScriptFault::invalid(e.to_string()))
         })
     });
 }
@@ -694,7 +719,9 @@ pub(super) fn register_session(module: &mut Module) {
         with_ctx(CapabilityGroup::SessionControlBuiltin, |ctx| {
             let invocation = invocation_context(ctx)?;
             if path.is_empty() || path.len() > 4096 || path.contains('\0') {
-                return Err(ScriptFault::invalid("capture_file requires a nonempty path without NUL"));
+                return Err(ScriptFault::invalid(
+                    "capture_file requires a nonempty path without NUL",
+                ));
             }
             let max_bytes = usize::try_from(max_bytes)
                 .ok()
@@ -739,9 +766,7 @@ pub(super) fn register_session(module: &mut Module) {
         })
     });
 
-    module.set_native_fn("request_compact", || {
-        request_compact_impl(None)
-    });
+    module.set_native_fn("request_compact", || request_compact_impl(None));
 
     module.set_native_fn("request_compact", |arg: Dynamic| {
         request_compact_impl(Some(arg))
@@ -750,9 +775,10 @@ pub(super) fn register_session(module: &mut Module) {
     module.set_native_fn("rename", || {
         with_ctx(CapabilityGroup::SessionRename, |ctx| {
             let tc = invocation_context(ctx)?;
-            let control = tc.state.builtin_control().ok_or_else(|| {
-                ScriptFault::unavailable("session rename control unavailable")
-            })?;
+            let control = tc
+                .state
+                .builtin_control()
+                .ok_or_else(|| ScriptFault::unavailable("session rename control unavailable"))?;
             let receipt = control
                 .request_session_rename(&tc)
                 .map_err(ScriptFault::from_session_error)?;
@@ -763,8 +789,8 @@ pub(super) fn register_session(module: &mut Module) {
     module.set_native_fn("sleep", |args: Map| {
         with_ctx(CapabilityGroup::SessionControlBuiltin, |ctx| {
             let tc = invocation_context(ctx)?;
-            let args_json: Value =
-                from_dynamic(&Dynamic::from_map(args)).map_err(|e| ScriptFault::invalid(e.to_string()))?;
+            let args_json: Value = from_dynamic(&Dynamic::from_map(args))
+                .map_err(|e| ScriptFault::invalid(e.to_string()))?;
             let output = block_on_session(ctx, "session::sleep", |_cancel| async move {
                 sleep::Sleep.execute(args_json, tc).await
             })?;
@@ -775,8 +801,8 @@ pub(super) fn register_session(module: &mut Module) {
     module.set_native_fn("job", |args: Map| {
         with_ctx(CapabilityGroup::SessionControlBuiltin, |ctx| {
             let tc = invocation_context(ctx)?;
-            let args_json: Value =
-                from_dynamic(&Dynamic::from_map(args)).map_err(|e| ScriptFault::invalid(e.to_string()))?;
+            let args_json: Value = from_dynamic(&Dynamic::from_map(args))
+                .map_err(|e| ScriptFault::invalid(e.to_string()))?;
             let output = block_on_session(ctx, "session::job", |_cancel| async move {
                 job::execute_admitted(args_json, tc).await
             })?;
@@ -821,7 +847,9 @@ pub(super) fn register_session(module: &mut Module) {
                     let sub_admission = match tc
                         .admission
                         .as_ref()
-                        .ok_or_else(|| Error::denied("subordinate delegate requires admitted invocation"))
+                        .ok_or_else(|| {
+                            Error::denied("subordinate delegate requires admitted invocation")
+                        })
                         .and_then(|admission| {
                             admission
                                 .derive_subordinate(&tc, sub_id, sub_cancel.clone())
@@ -839,7 +867,8 @@ pub(super) fn register_session(module: &mut Module) {
                     sub_tc.execution_id = Some(sub_id);
                     sub_tc.execution_progress = Some(sub_progress);
                     sub_tc.cancellation = sub_cancel;
-                    match delegate::execute_admitted(executor.as_deref(), &args_json, sub_tc).await {
+                    match delegate::execute_admitted(executor.as_deref(), &args_json, sub_tc).await
+                    {
                         Err(err) => {
                             registry.finish_error(sub_id, &err).await;
                             Err(err)
@@ -849,13 +878,15 @@ pub(super) fn register_session(module: &mut Module) {
                             Ok(crate::runtime::tool::ToolOutput::Final(f))
                         }
                         Ok(crate::runtime::tool::ToolOutput::Buffered(buffered)) => {
-                            let receipt_str =
-                                registry.adopt_subordinate_buffered(sub_id, buffered).await?;
+                            let receipt_str = registry
+                                .adopt_subordinate_buffered(sub_id, buffered)
+                                .await?;
                             let timeout = std::time::Duration::from_millis(
                                 tc.state.snapshot().limits.lifecycle_timeout_ms,
                             );
-                            let (child_id, agent_id) =
-                                registry.wait_for_delegate_adopted(sub_id, timeout, cancel).await?;
+                            let (child_id, agent_id) = registry
+                                .wait_for_delegate_adopted(sub_id, timeout, cancel)
+                                .await?;
                             let mut receipt: Value = serde_json::from_str(&receipt_str)
                                 .unwrap_or_else(|_| json!({ "raw": receipt_str }));
                             if let Some(obj) = receipt.as_object_mut() {
@@ -890,8 +921,8 @@ pub(super) fn register_session(module: &mut Module) {
     module.set_native_fn("send_message", |args: Map| {
         with_ctx(CapabilityGroup::SessionControlBuiltin, |ctx| {
             let tc = invocation_context(ctx)?;
-            let args_json: Value =
-                from_dynamic(&Dynamic::from_map(args)).map_err(|e| ScriptFault::invalid(e.to_string()))?;
+            let args_json: Value = from_dynamic(&Dynamic::from_map(args))
+                .map_err(|e| ScriptFault::invalid(e.to_string()))?;
             let output = block_on_session(ctx, "session::send_message", |_cancel| async move {
                 messaging::send_message_admitted(args_json, tc).await
             })?;
@@ -953,10 +984,7 @@ pub(super) fn register_session(module: &mut Module) {
         with_ctx(CapabilityGroup::ConditionalConfirmation, |ctx| {
             let claim = claim.to_owned();
             let reason = reason.to_owned();
-            if claim.trim().is_empty()
-                || claim.len() > 128
-                || claim.chars().any(char::is_control)
-            {
+            if claim.trim().is_empty() || claim.len() > 128 || claim.chars().any(char::is_control) {
                 return Err(ScriptFault::invalid(
                     "confirm_conditional claim must be 1..=128 non-control UTF-8 bytes",
                 ));
@@ -1023,6 +1051,54 @@ pub(super) fn register_session(module: &mut Module) {
             stage_wake_request(ctx, req)
         })
     });
+
+    module.set_native_fn("decision", |request: Map| {
+        with_ctx(CapabilityGroup::ControlModel, |ctx| {
+            if ctx.slash_read_only {
+                return Err(ScriptFault::denied(
+                    "read-only busy slash cannot invoke control model",
+                ));
+            }
+            let req: crate::runtime::control_model::DecisionRequest =
+                from_dynamic(&Dynamic::from_map(request)).map_err(|e| {
+                    ScriptFault::invalid(format!("invalid session::decision request: {e}"))
+                })?;
+            let control = control_port(ctx)?;
+            let resp = block_on_session(ctx, "session::decision", |cancel| async move {
+                control.control_decision(&req, &cancel).await
+            })?;
+            to_dynamic(resp).map_err(|e| ScriptFault::invalid(e.to_string()))
+        })
+    });
+
+    module.set_native_fn("generate", |request: Map| {
+        with_ctx(CapabilityGroup::ControlModel, |ctx| {
+            if ctx.slash_read_only {
+                return Err(ScriptFault::denied(
+                    "read-only busy slash cannot invoke control model",
+                ));
+            }
+            let req: crate::runtime::control_model::ControlGenerateRequest =
+                from_dynamic(&Dynamic::from_map(request)).map_err(|e| {
+                    ScriptFault::invalid(format!("invalid session::generate request: {e}"))
+                })?;
+            let control = control_port(ctx)?;
+            let resp = block_on_session(ctx, "session::generate", |cancel| async move {
+                control.control_generate(req, &cancel).await
+            })?;
+            to_dynamic(resp).map_err(|e| ScriptFault::invalid(e.to_string()))
+        })
+    });
+}
+
+fn control_port(
+    ctx: &ScriptRuntimeContext,
+) -> Result<std::sync::Arc<dyn crate::runtime::tool::switch_mode::SessionControl>, ScriptFault> {
+    ctx.tool_context
+        .as_ref()
+        .and_then(|tc| tc.state.builtin_control())
+        .or_else(|| ctx.binding.as_ref().and_then(|b| b.builtin_control()))
+        .ok_or_else(|| ScriptFault::unavailable("Session control-plane bridge is unavailable"))
 }
 
 #[derive(serde::Deserialize)]
@@ -1043,9 +1119,7 @@ fn stage_wake_request(
         ));
     }
     if let Some(reason) = &req.reason
-        && (reason.trim().is_empty()
-            || reason.len() > 256
-            || reason.chars().any(char::is_control))
+        && (reason.trim().is_empty() || reason.len() > 256 || reason.chars().any(char::is_control))
     {
         return Err(ScriptFault::invalid(
             "session::request_wake reason must be 1..=256 non-control UTF-8 bytes",
@@ -1098,15 +1172,15 @@ fn invocation_context(ctx: &ScriptRuntimeContext) -> Result<ToolContext, ScriptF
     let tc = ctx
         .tool_context
         .as_ref()
-        .ok_or_else(|| {
-            ScriptFault::denied("Session operations require an admitted invocation")
-        })?;
+        .ok_or_else(|| ScriptFault::denied("Session operations require an admitted invocation"))?;
     tc.ensure_admitted(None)
         .map_err(|e| ScriptFault::from_session_error(admission_error(e)))?;
     Ok(tc.clone())
 }
 
-fn tool_output_to_dynamic(output: crate::runtime::tool::ToolOutput) -> Result<Dynamic, ScriptFault> {
+fn tool_output_to_dynamic(
+    output: crate::runtime::tool::ToolOutput,
+) -> Result<Dynamic, ScriptFault> {
     match output {
         crate::runtime::tool::ToolOutput::Final(f) => {
             if let Some(failure) = f.failure {
@@ -1121,9 +1195,9 @@ fn tool_output_to_dynamic(output: crate::runtime::tool::ToolOutput) -> Result<Dy
                 Ok(Dynamic::from(f.content))
             }
         }
-        crate::runtime::tool::ToolOutput::Buffered(_) => {
-            Err(ScriptFault::invalid("buffered output cannot be returned synchronously inside Rhai"))
-        }
+        crate::runtime::tool::ToolOutput::Buffered(_) => Err(ScriptFault::invalid(
+            "buffered output cannot be returned synchronously inside Rhai",
+        )),
     }
 }
 
@@ -1194,13 +1268,10 @@ pub(super) fn register_mutation(module: &mut Module) {
                     cancel,
                     deadline: None,
                 };
-                let normalized = ResourceApi::normalize_resource(
-                    host.as_ref(),
-                    &op,
-                    PathBuf::from(&requested),
-                )
-                .await
-                .map_err(crate::Error::from_host_error)?;
+                let normalized =
+                    ResourceApi::normalize_resource(host.as_ref(), &op, PathBuf::from(&requested))
+                        .await
+                        .map_err(crate::Error::from_host_error)?;
                 if let Some(scope) = &scope {
                     scope.check_travel_path(&normalized)?;
                 }
@@ -1251,14 +1322,18 @@ pub(super) fn register_mutation(module: &mut Module) {
                     "reserve_evidence is not allowed during travel",
                 ));
             }
-            let bytes = u64::try_from(bytes)
-                .map_err(|_| ScriptFault::invalid("evidence byte reservation must be non-negative"))?;
+            let bytes = u64::try_from(bytes).map_err(|_| {
+                ScriptFault::invalid("evidence byte reservation must be non-negative")
+            })?;
             let owner = ctx
                 .mutation_owner
                 .clone()
                 .ok_or_else(|| ScriptFault::unavailable("mutation owner unavailable"))?;
             block_on_session(ctx, "mutation::reserve_evidence", |_cancel| async move {
-                owner.journal().reserve_evidence(owner.session(), bytes).await
+                owner
+                    .journal()
+                    .reserve_evidence(owner.session(), bytes)
+                    .await
             })?;
             Ok(Dynamic::UNIT)
         })
@@ -1275,7 +1350,9 @@ pub(super) fn register_mutation(module: &mut Module) {
                 return Err(ScriptFault::invalid("invalid evidence capture path"));
             }
             if !valid_sha256(expected_sha256) {
-                return Err(ScriptFault::invalid("expected_sha256 must be 64 lowercase hex"));
+                return Err(ScriptFault::invalid(
+                    "expected_sha256 must be 64 lowercase hex",
+                ));
             }
             let host = ctx
                 .host
@@ -1291,59 +1368,64 @@ pub(super) fn register_mutation(module: &mut Module) {
                 .map_or_else(String::new, |tc| tc.call_id.clone());
             let requested = path.to_owned();
             let expected = expected_sha256.to_owned();
-            let reference = block_on_session(ctx, "mutation::capture_evidence", |cancel| async move {
-                let op = OpContext {
-                    trace_id,
-                    principal: owner.session().to_owned(),
-                    cancel,
-                    deadline: None,
-                };
-                if supports_fs_api(host.as_ref()) {
-                    let normalized = ResourceApi::normalize_resource(
+            let reference =
+                block_on_session(ctx, "mutation::capture_evidence", |cancel| async move {
+                    let op = OpContext {
+                        trace_id,
+                        principal: owner.session().to_owned(),
+                        cancel,
+                        deadline: None,
+                    };
+                    if supports_fs_api(host.as_ref()) {
+                        let normalized = ResourceApi::normalize_resource(
+                            host.as_ref(),
+                            &op,
+                            PathBuf::from(&requested),
+                        )
+                        .await
+                        .map_err(crate::Error::from_host_error)?;
+                        let (_, version, _, data) = observe_via_fs_api(
+                            host.as_ref(),
+                            &op,
+                            normalized,
+                            MAX_EVIDENCE_BLOB_BYTES,
+                            true,
+                        )
+                        .await?;
+                        let Some(data) = data else {
+                            return Err(crate::Error::config(
+                                "capture_evidence target path is absent",
+                            ));
+                        };
+                        if version.as_deref() != Some(expected.as_str()) {
+                            return Err(crate::Error::config(
+                                "capture_evidence observed file version differs from expected hash",
+                            ));
+                        }
+                        return owner.journal().put_evidence(owner.session(), data).await;
+                    }
+                    let point = CachePointApi::cache_point(
                         host.as_ref(),
                         &op,
-                        PathBuf::from(&requested),
+                        CachePointRequest {
+                            path: PathBuf::from(&requested),
+                            max_bytes: MAX_EVIDENCE_BLOB_BYTES,
+                        },
                     )
                     .await
                     .map_err(crate::Error::from_host_error)?;
-                    let (_, version, _, data) = observe_via_fs_api(
-                        host.as_ref(),
-                        &op,
-                        normalized,
-                        MAX_EVIDENCE_BLOB_BYTES,
-                        true,
-                    )
-                    .await?;
-                    let Some(data) = data else {
-                        return Err(crate::Error::config("capture_evidence target path is absent"));
+                    let Some(data) = point.data else {
+                        return Err(crate::Error::config(
+                            "capture_evidence target path is absent",
+                        ));
                     };
-                    if version.as_deref() != Some(expected.as_str()) {
+                    if point.version.as_deref() != Some(expected.as_str()) {
                         return Err(crate::Error::config(
                             "capture_evidence observed file version differs from expected hash",
                         ));
                     }
-                    return owner.journal().put_evidence(owner.session(), data).await;
-                }
-                let point = CachePointApi::cache_point(
-                    host.as_ref(),
-                    &op,
-                    CachePointRequest {
-                        path: PathBuf::from(&requested),
-                        max_bytes: MAX_EVIDENCE_BLOB_BYTES,
-                    },
-                )
-                .await
-                .map_err(crate::Error::from_host_error)?;
-                let Some(data) = point.data else {
-                    return Err(crate::Error::config("capture_evidence target path is absent"));
-                };
-                if point.version.as_deref() != Some(expected.as_str()) {
-                    return Err(crate::Error::config(
-                        "capture_evidence observed file version differs from expected hash",
-                    ));
-                }
-                owner.journal().put_evidence(owner.session(), data).await
-            })?;
+                    owner.journal().put_evidence(owner.session(), data).await
+                })?;
             to_dynamic(reference).map_err(|e| ScriptFault::invalid(e.to_string()))
         })
     });
@@ -1360,9 +1442,10 @@ pub(super) fn register_mutation(module: &mut Module) {
                 .clone()
                 .ok_or_else(|| ScriptFault::unavailable("mutation owner unavailable"))?;
             let bytes = decode_evidence_bytes(data)?;
-            let reference = block_on_session(ctx, "mutation::put_evidence", |_cancel| async move {
-                owner.journal().put_evidence(owner.session(), bytes).await
-            })?;
+            let reference =
+                block_on_session(ctx, "mutation::put_evidence", |_cancel| async move {
+                    owner.journal().put_evidence(owner.session(), bytes).await
+                })?;
             to_dynamic(reference).map_err(|e| ScriptFault::invalid(e.to_string()))
         })
     });
@@ -1372,7 +1455,9 @@ pub(super) fn register_mutation(module: &mut Module) {
         |sha256: &str, offset: i64, max_bytes: i64| {
             with_ctx(CapabilityGroup::MutationProof, |ctx| {
                 if !valid_sha256(sha256) {
-                    return Err(ScriptFault::invalid("evidence sha256 must be 64 lowercase hex"));
+                    return Err(ScriptFault::invalid(
+                        "evidence sha256 must be 64 lowercase hex",
+                    ));
                 }
                 let offset = usize::try_from(offset)
                     .map_err(|_| ScriptFault::invalid("evidence offset must be non-negative"))?;
@@ -1383,18 +1468,23 @@ pub(super) fn register_mutation(module: &mut Module) {
                         ScriptFault::invalid("read_evidence max_bytes must be in 1..=524288")
                     })?;
                 if let Some(scope) = &ctx.mutation_scope {
-                    scope.check_read_evidence(sha256).map_err(ScriptFault::from_session_error)?;
+                    scope
+                        .check_read_evidence(sha256)
+                        .map_err(ScriptFault::from_session_error)?;
                 }
                 let owner = ctx
                     .mutation_owner
                     .clone()
                     .ok_or_else(|| ScriptFault::unavailable("mutation owner unavailable"))?;
                 let digest = sha256.to_owned();
-                let bytes = block_on_session(ctx, "mutation::read_evidence", |_cancel| async move {
-                    owner.journal().get_evidence(owner.session(), &digest).await
-                })?;
+                let bytes =
+                    block_on_session(ctx, "mutation::read_evidence", |_cancel| async move {
+                        owner.journal().get_evidence(owner.session(), &digest).await
+                    })?;
                 if offset > bytes.len() {
-                    return Err(ScriptFault::invalid("read_evidence offset exceeds blob length"));
+                    return Err(ScriptFault::invalid(
+                        "read_evidence offset exceeds blob length",
+                    ));
                 }
                 let end = offset.saturating_add(max_bytes).min(bytes.len());
                 let payload = json!({
@@ -1494,10 +1584,9 @@ fn decode_evidence_bytes(data: Dynamic) -> Result<Vec<u8>, ScriptFault> {
             .get("encoding")
             .and_then(Value::as_str)
             .unwrap_or("utf8");
-        let raw = val
-            .get("data")
-            .and_then(Value::as_str)
-            .ok_or_else(|| ScriptFault::invalid("evidence data map requires string `data` field"))?;
+        let raw = val.get("data").and_then(Value::as_str).ok_or_else(|| {
+            ScriptFault::invalid("evidence data map requires string `data` field")
+        })?;
         return match enc {
             "utf8" => Ok(raw.as_bytes().to_vec()),
             "base64" => STANDARD
@@ -1617,9 +1706,10 @@ pub(super) fn register_round(module: &mut Module) {
 
     module.set_native_fn("fields", |scope: Map| {
         with_ctx(CapabilityGroup::RoundSnapshot, |ctx| {
-            let handle = ctx.round_snapshot.as_ref().ok_or_else(|| {
-                ScriptFault::unavailable("no active Round snapshot handle")
-            })?;
+            let handle = ctx
+                .round_snapshot
+                .as_ref()
+                .ok_or_else(|| ScriptFault::unavailable("no active Round snapshot handle"))?;
             let scope = parse_scope(scope)?;
             let fields = handle.fields(&scope).map_err(map_op_err)?;
             to_dynamic(fields).map_err(|e| ScriptFault::invalid(e.to_string()))
@@ -1633,9 +1723,10 @@ pub(super) fn register_round(module: &mut Module) {
         max_matches: Option<i64>,
     ) -> Result<Dynamic, Box<rhai::EvalAltResult>> {
         with_ctx(CapabilityGroup::RoundSnapshot, |ctx| {
-            let handle = ctx.round_snapshot.as_ref().ok_or_else(|| {
-                ScriptFault::unavailable("no active Round snapshot handle")
-            })?;
+            let handle = ctx
+                .round_snapshot
+                .as_ref()
+                .ok_or_else(|| ScriptFault::unavailable("no active Round snapshot handle"))?;
             let scope = parse_scope(scope)?;
             let field_name = if field.is_unit() {
                 None
@@ -1673,9 +1764,10 @@ pub(super) fn register_round(module: &mut Module) {
 
     module.set_native_fn("text", |scope: Map, field: &str, start: i64, len: i64| {
         with_ctx(CapabilityGroup::RoundSnapshot, |ctx| {
-            let handle = ctx.round_snapshot.as_ref().ok_or_else(|| {
-                ScriptFault::unavailable("no active Round snapshot handle")
-            })?;
+            let handle = ctx
+                .round_snapshot
+                .as_ref()
+                .ok_or_else(|| ScriptFault::unavailable("no active Round snapshot handle"))?;
             let scope = parse_scope(scope)?;
             let start = usize::try_from(start)
                 .map_err(|_| ScriptFault::invalid("round::text start must be non-negative"))?;
@@ -1688,14 +1780,27 @@ pub(super) fn register_round(module: &mut Module) {
 
     module.set_native_fn("patch", |scope: Map, edits: Array| {
         with_ctx(CapabilityGroup::RoundSnapshot, |ctx| {
-            let handle = ctx.round_snapshot.as_ref().ok_or_else(|| {
-                ScriptFault::unavailable("no active Round snapshot handle")
-            })?;
+            let handle = ctx
+                .round_snapshot
+                .as_ref()
+                .ok_or_else(|| ScriptFault::unavailable("no active Round snapshot handle"))?;
             let scope = parse_scope(scope)?;
             let parsed_edits: Vec<RoundPatch> = from_dynamic(&Dynamic::from_array(edits))
                 .map_err(|e| ScriptFault::invalid(format!("invalid round::patch edits: {e}")))?;
             let outcome = handle.patch(&scope, parsed_edits).map_err(map_op_err)?;
             to_dynamic(outcome).map_err(|e| ScriptFault::invalid(e.to_string()))
+        })
+    });
+}
+
+pub(super) fn register_slash(module: &mut Module) {
+    module.set_native_fn("batch_facts", || {
+        with_ctx(CapabilityGroup::SlashDirective, |ctx| {
+            let facts = ctx
+                .slash_batch_facts
+                .clone()
+                .ok_or_else(|| ScriptFault::unavailable("slash batch facts are unavailable"))?;
+            to_dynamic(facts).map_err(|e| ScriptFault::invalid(e.to_string()))
         })
     });
 }

@@ -100,10 +100,13 @@ impl PreparedFork {
     /// The creator owns the fresh Journal and the exact destination pin.
     #[cfg(feature = "wasm")]
     pub fn into_pending_agent_fork(mut self, destination: &str) -> Result<Recover, Error> {
-        if destination.is_empty() || destination == self.source.process_control().session_id()
+        if destination.is_empty()
+            || destination == self.source.process_control().session_id()
             || self.recover.state.agent_component.is_none()
         {
-            return Err(Error::config("pending Agent fork requires a fresh identity and a pinned Guest"));
+            return Err(Error::config(
+                "pending Agent fork requires a fresh identity and a pinned Guest",
+            ));
         }
         Self::reset_ownership(&mut self.recover, SessionKind::Interactive, true);
         self.recover.validate()?;
@@ -151,6 +154,13 @@ pub trait TurnRouting: Send + Sync {
     async fn prepare(&self) -> Result<Option<crate::ConfigurationEffect>, Error>;
     fn apply(&self, epoch: u64) -> Result<(), Error>;
     fn client(&self, epoch: u64) -> Arc<dyn Client>;
+    fn model_identity(&self, _epoch: u64) -> Option<crate::ModelIdentity> {
+        None
+    }
+    /// Resolve any model-specific output ceiling captured synchronously for fallback helper requests.
+    fn max_output_tokens(&self, _epoch: u64) -> Option<u32> {
+        None
+    }
     /// Resolve the output budget for the currently admitted primary route.
     /// Returning None delegates to the configured Session limit.
     async fn output_tokens(&self) -> Result<Option<std::num::NonZeroU32>, Error> {
@@ -186,11 +196,13 @@ pub struct SessionBuilder {
     route: Option<Arc<dyn TurnRouting>>,
     model_admission: Option<Arc<dyn crate::ModelAdmission>>,
     client: Arc<dyn Client>,
+    main_identity: Option<crate::ModelIdentity>,
+    main_max_output_tokens: Option<u32>,
+    roles: crate::ModelRoles,
     auto_compaction: Option<(
         crate::context::AutoCompactionPolicy,
         Arc<dyn crate::context::TokenEstimator>,
     )>,
-    review_client: Option<Arc<dyn Client>>,
     runtime: Runtime,
     prompt_config: PromptConfig,
     prompt_provenance: Option<crate::context::system::PromptProvenance>,
@@ -222,7 +234,14 @@ pub enum SessionEvent {
 /// Dropping it before worker settlement is safe: the worker retains its own owner.
 #[must_use = "retain until the terminal stream receipt has settled"]
 pub struct SettlementGuard {
-    _reservation: Arc<crate::inner::OperationReservation>,
+    _locks: Option<Arc<crate::inner::ReservationLocks>>,
+}
+
+impl SettlementGuard {
+    /// Whether this guard currently owns foreground and storage admission locks.
+    pub fn holds_reservation(&self) -> bool {
+        self._locks.is_some()
+    }
 }
 
 /// Dropping a stream interrupts its owned worker; it never abandons tool cleanup.
@@ -255,6 +274,25 @@ impl Session {
     pub fn builder<C: Client>(client: C, runtime: Runtime) -> SessionBuilder {
         Self::builder_arc(Arc::new(client), runtime)
     }
+    pub fn builder_models(models: crate::SessionModels, runtime: Runtime) -> SessionBuilder {
+        let identity = models.main.identity().cloned();
+        let max_output_tokens = models.main.max_output_tokens();
+        let mut builder = Self::builder_arc(models.main.client(), runtime).model_roles(models.roles);
+        if let Some(id) = identity {
+            builder = builder.main_identity(id);
+        }
+        builder.main_max_output_tokens(max_output_tokens)
+    }
+
+    pub fn model_roles(&self) -> crate::ModelRoles {
+        self.inner.model_roles()
+    }
+
+    /// Publish validated overrides for future requests. Existing handles stay pinned.
+    pub fn replace_model_roles(&self, roles: crate::ModelRoles) -> Result<(), Error> {
+        self.inner.replace_model_roles(roles)
+    }
+
     pub fn builder_arc(client: Arc<dyn Client>, runtime: Runtime) -> SessionBuilder {
         SessionBuilder {
             kind: None,
@@ -264,8 +302,10 @@ impl Session {
             route: None,
             model_admission: None,
             client,
+            main_identity: None,
+            main_max_output_tokens: None,
+            roles: Default::default(),
             auto_compaction: None,
-            review_client: None,
             runtime,
             prompt_config: PromptConfig::default(),
             prompt_provenance: None,
@@ -303,7 +343,8 @@ impl Session {
     }
     pub fn parent_relationship(&self) -> Option<DelegationRelationship> {
         self.inner
-            .delegation.parent_relationship
+            .delegation
+            .parent_relationship
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
@@ -531,17 +572,6 @@ impl Session {
     ) -> Result<Option<crate::state::communication::inbox::QueuedReceipt>, Error> {
         self.inner.delivery_receipt(operation_id).await
     }
-    /// User edits affect only explicit overrides/review, never native/provider declarations.
-    /// Creator supplies the prepared review client; None deliberately follows main.
-    pub fn replace_permissions_with_review(
-        &self,
-        expected_revision: u64,
-        config: crate::policy::PermissionConfig,
-        review_client: Option<Arc<dyn Client>>,
-    ) -> Result<crate::policy::PolicySnapshot, crate::policy::PermissionError> {
-        self.inner
-            .replace_permissions_with_review(expected_revision, config, review_client)
-    }
     pub async fn apply_limits(&self, limits: Limits) -> Result<(), Error> {
         self.inner.apply_limits(limits).await
     }
@@ -643,6 +673,88 @@ impl Session {
     }
     pub async fn start(&self) -> Result<(), Error> {
         self.inner.start().await
+    }
+    /// Capture the active Decision route synchronously before first poll; HTTP remains lazy.
+    #[doc(hidden)]
+    pub fn prepare_decision(
+        &self,
+    ) -> Result<crate::runtime::control_model::PreparedControlDecision, Error> {
+        self.inner.prepare_control_decision()
+    }
+    /// Execute an already-captured Decision handle.
+    #[doc(hidden)]
+    pub async fn execute_prepared_decision(
+        &self,
+        prepared: crate::runtime::control_model::PreparedControlDecision,
+        request: &crate::runtime::control_model::DecisionRequest,
+        cancellation: CancellationToken,
+    ) -> Result<crate::runtime::control_model::DecisionResponse, Error> {
+        self.inner
+            .execute_prepared_decision(prepared, request, cancellation)
+            .await
+    }
+    /// Capture the active functional Generate route synchronously before first poll; HTTP remains lazy.
+    #[doc(hidden)]
+    pub fn prepare_generate(
+        &self,
+        request: crate::runtime::control_model::ControlGenerateRequest,
+    ) -> Result<crate::runtime::control_model::PreparedControlGenerate, Error> {
+        self.inner.prepare_control_generate(request)
+    }
+    /// Execute an already-captured functional Generate handle.
+    #[doc(hidden)]
+    pub async fn execute_prepared_generate(
+        &self,
+        prepared: crate::runtime::control_model::PreparedControlGenerate,
+        cancellation: CancellationToken,
+    ) -> Result<crate::runtime::control_model::ControlGenerateResponse, Error> {
+        self.inner
+            .execute_prepared_generate(prepared, cancellation)
+            .await
+    }
+    /// Evaluate a strong-typed System 1 `DecisionRequest` without mutating Context,
+    /// binding the resolved route and budget synchronously at issue before first `.poll()`.
+    pub fn decision<'a>(
+        &'a self,
+        request: &'a crate::runtime::control_model::DecisionRequest,
+        cancellation: CancellationToken,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<crate::runtime::control_model::DecisionResponse, Error>,
+                > + Send
+                + 'a,
+        >,
+    > {
+        let prepared = self.inner.prepare_control_decision();
+        Box::pin(async move {
+            let prepared = prepared?;
+            self.inner
+                .execute_prepared_decision(prepared, request, cancellation)
+                .await
+        })
+    }
+    /// Run an isolated, tool-less System 2 generation without mutating Context,
+    /// binding the resolved route and budget synchronously at issue before first `.poll()`.
+    pub fn generate(
+        &self,
+        request: crate::runtime::control_model::ControlGenerateRequest,
+        cancellation: CancellationToken,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<crate::runtime::control_model::ControlGenerateResponse, Error>,
+                > + Send
+                + '_,
+        >,
+    > {
+        let prepared = self.inner.prepare_control_generate(request);
+        Box::pin(async move {
+            let prepared = prepared?;
+            self.inner
+                .execute_prepared_generate(prepared, cancellation)
+                .await
+        })
     }
     /// Provenance for the currently retained compaction summary, if any.
     pub fn compaction(&self) -> Option<crate::context::CompactionMarker> {
@@ -914,6 +1026,338 @@ impl Session {
         )
         .await
     }
+    /// Most recent post-settlement wake evaluation and veto outcome for this session.
+    pub fn last_wake_evaluation(&self) -> Option<crate::TurnWakeEvaluated> {
+        self.inner.last_wake_evaluation.borrow().clone()
+    }
+    /// Watch post-settlement wake evaluation and veto transitions across completed turns.
+    pub fn subscribe_wake_evaluations(
+        &self,
+    ) -> tokio::sync::watch::Receiver<Option<crate::TurnWakeEvaluated>> {
+        self.inner.last_wake_evaluation.subscribe()
+    }
+    /// Query dynamic control-plane slash commands exported by the bound Agent Guest.
+    pub async fn list_slash_commands(&self) -> Result<Vec<crate::SlashCommandSpec>, Error> {
+        self.list_slash_commands_with_cancellation(CancellationToken::new())
+            .await
+    }
+    /// Query dynamic control-plane slash commands with cooperative cancellation.
+    pub async fn list_slash_commands_with_cancellation(
+        &self,
+        cancellation: CancellationToken,
+    ) -> Result<Vec<crate::SlashCommandSpec>, Error> {
+        self.require_interactive()?;
+        self.inner.list_slash_commands(&cancellation).await
+    }
+    /// Execute one or more Agent Guest slash commands plus optional user input atomically.
+    ///
+    /// If the Session foreground is busy, succeeds immediately (non-blocking, read-only,
+    /// `Ephemeral`) when `user_input` is `None` and every command declares `allow_while_busy`.
+    pub async fn stream_agent_slash_batch_with_settlement(
+        &self,
+        commands: Vec<crate::SlashInvocation>,
+        user_input: Option<crate::SessionInput>,
+        operation_id: Option<String>,
+        cancellation: CancellationToken,
+    ) -> Result<(SessionStream, SettlementGuard), Error> {
+        self.stream_agent_slash_batch_with_resolver(
+            commands,
+            user_input,
+            operation_id,
+            None,
+            cancellation,
+        )
+        .await
+    }
+    /// Execute one or more Agent Guest slash commands plus optional user input atomically
+    /// with an embedding admission resolver bound to any resulting model Turn.
+    pub async fn stream_agent_slash_batch_with_resolver(
+        &self,
+        commands: Vec<crate::SlashInvocation>,
+        user_input: Option<crate::SessionInput>,
+        operation_id: Option<String>,
+        resolver: Option<Arc<dyn crate::InputAdmissionResolver>>,
+        cancellation: CancellationToken,
+    ) -> Result<(SessionStream, SettlementGuard), Error> {
+        self.require_interactive()?;
+        let prepared = self
+            .inner
+            .prepare_agent_slash_batch(commands, user_input, operation_id, &cancellation)
+            .await?;
+        match prepared {
+            crate::inner::PreparedAgentSlash::Busy {
+                epoch_id,
+                turn_id,
+                invocations,
+                output,
+                control_outputs,
+                rejected,
+            } => {
+                let cancellation = cancellation.child_token();
+                let interrupt_reason = Arc::new(std::sync::Mutex::new(None));
+                let (sender, receiver) = mpsc::channel(8);
+                let settlement = SettlementGuard { _locks: None };
+                let outcome = crate::runtime::slash::build_direct_slash_outcome(
+                    epoch_id,
+                    turn_id,
+                    invocations,
+                    output.clone(),
+                    control_outputs,
+                    crate::TurnContextVisibility::Ephemeral,
+                    rejected,
+                );
+                tokio::spawn(async move {
+                    if !output.is_empty() {
+                        let _ = sender
+                            .send(Ok(SessionEvent::Model {
+                                event: crate::ModelEvent::TextDelta { text: output },
+                            }))
+                            .await;
+                    }
+                    let _ = sender
+                        .send(Ok(SessionEvent::Model {
+                            event: crate::ModelEvent::Finished {
+                                usage: microcrab_protocol::Usage::default(),
+                            },
+                        }))
+                        .await;
+                    let _ = sender.send(Ok(SessionEvent::Finished { outcome })).await;
+                });
+                Ok((
+                    SessionStream {
+                        receiver,
+                        cancellation,
+                        interrupt_reason,
+                    },
+                    settlement,
+                ))
+            }
+            crate::inner::PreparedAgentSlash::IdleDeferred {
+                canonical_commands,
+                user_input,
+                reservation,
+            } => {
+                let cancellation = cancellation.child_token();
+                let interrupt_reason = reservation.interrupt_reason.clone();
+                let settlement = SettlementGuard {
+                    _locks: Some(reservation.locks.clone()),
+                };
+                let active_guard = self
+                    .inner
+                    .begin_deferred_slash_active(cancellation.clone(), interrupt_reason.clone())?;
+                let (sender, receiver) = mpsc::channel(32);
+                let token = cancellation.clone();
+                let inner = self.inner.clone();
+                tokio::spawn(async move {
+                    let (events, mut received) = mpsc::channel(16);
+                    let forwarding = sender.clone();
+                    let forwarding_token = token.clone();
+                    let forward = tokio::spawn(async move {
+                        while let Some(event) = received.recv().await {
+                            tokio::select! {
+                                biased;
+                                _ = forwarding_token.cancelled() => break,
+                                result = forwarding.send(Ok(SessionEvent::Model { event })) => {
+                                    if result.is_err() {
+                                        forwarding_token.cancel();
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    let worker_token = token.child_token();
+                    let result = inner
+                        .execute_deferred_agent_slash(
+                            canonical_commands,
+                            user_input,
+                            resolver,
+                            *reservation,
+                            active_guard,
+                            Some(events),
+                            worker_token,
+                        )
+                        .await;
+                    let _ = forward.await;
+                    let message = result.map(|outcome| SessionEvent::Finished { outcome });
+                    let _ = sender.send(message).await;
+                });
+                Ok((
+                    SessionStream {
+                        receiver,
+                        cancellation,
+                        interrupt_reason,
+                    },
+                    settlement,
+                ))
+            }
+        }
+    }
+    /// Execute one or more Agent Guest slash commands plus optional user input and return its settled `TurnOutcome`.
+    pub async fn execute_agent_slash_batch(
+        &self,
+        commands: Vec<crate::SlashInvocation>,
+        user_input: Option<crate::SessionInput>,
+        cancellation: CancellationToken,
+    ) -> Result<TurnOutcome, Error> {
+        let (stream, guard) = self
+            .stream_agent_slash_batch_with_settlement(commands, user_input, None, cancellation)
+            .await?;
+        drain_slash_stream(stream, guard, "agent slash batch stream ended without outcome").await
+    }
+    /// Test-only helper executing a pre-resolved slash batch directly without a WASM guest.
+    #[cfg(test)]
+    pub(crate) async fn stream_slash_batch_with_settlement(
+        &self,
+        resolved: Vec<crate::ResolvedSlashDirective>,
+        user_input: Option<crate::SessionInput>,
+        operation_id: Option<String>,
+        cancellation: CancellationToken,
+    ) -> Result<(SessionStream, SettlementGuard), Error> {
+        self.require_interactive()?;
+        let review_commands = crate::runtime::slash::review_commands(&resolved);
+        let composed = crate::compose_slash_batch(resolved, user_input)?;
+        let needs_model = composed.needs_model();
+        let mut reservation = tokio::select! {
+            biased;
+            result = async {
+                if needs_model {
+                    self.inner.reserve_model().await
+                } else {
+                    self.inner.reserve().await
+                }
+            } => result?,
+            _ = cancellation.cancelled() => return Err(Error::Cancelled),
+        };
+        reservation.submission_operation_id = operation_id;
+        reservation.review_commands = review_commands;
+        Ok(self.stream_composed_with_reservation(composed, None, None, reservation, cancellation))
+    }
+    #[cfg(test)]
+    pub(crate) fn stream_composed_with_reservation(
+        &self,
+        composed: crate::ComposedSlashBatch,
+        staged_control: Option<crate::inner::StagedSlashControl>,
+        resolver: Option<Arc<dyn crate::InputAdmissionResolver>>,
+        mut reservation: crate::inner::OperationReservation,
+        cancellation: CancellationToken,
+    ) -> (SessionStream, SettlementGuard) {
+        match composed {
+            crate::ComposedSlashBatch::ContinueWithLlm {
+                input,
+                invocations,
+                control_outputs,
+                generated_part_count,
+            } => {
+                reservation.user_target = Some(false);
+                reservation.admission_resolver = resolver;
+                reservation.staged_slash_control = staged_control;
+                reservation.pending_slash = Some(crate::runtime::slash::PendingSlashSettlement {
+                    invocations,
+                    control_outputs,
+                    generated_part_count,
+                    submission_operation_id: reservation.submission_operation_id.clone(),
+                });
+                self.stream_reserved(Some(input), Arc::new(reservation), cancellation)
+            }
+            crate::ComposedSlashBatch::SettleDirect {
+                invocations,
+                output,
+                control_outputs,
+                visibility,
+                rejected,
+            } => {
+                let reservation = Arc::new(reservation);
+                let cancellation = cancellation.child_token();
+                let interrupt_reason = reservation.interrupt_reason.clone();
+                let settlement = SettlementGuard {
+                    _locks: Some(reservation.locks.clone()),
+                };
+                let (sender, receiver) = mpsc::channel(32);
+                let token = cancellation.clone();
+                let inner = self.inner.clone();
+                tokio::spawn(async move {
+                    let (events, mut received) = mpsc::channel(16);
+                    let forwarding = sender.clone();
+                    let forwarding_token = token.clone();
+                    let forward = tokio::spawn(async move {
+                        while let Some(event) = received.recv().await {
+                            tokio::select! {
+                                biased;
+                                _ = forwarding_token.cancelled() => break,
+                                result = forwarding.send(Ok(SessionEvent::Model { event })) => {
+                                    if result.is_err() {
+                                        forwarding_token.cancel();
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    let worker_token = token.child_token();
+                    let result = inner
+                        .execute_direct_slash_reserved(
+                            crate::inner::DirectSlashSettlement {
+                                invocations,
+                                output,
+                                control_outputs,
+                                visibility,
+                                rejected,
+                                staged_control,
+                            },
+                            Some(events),
+                            reservation,
+                            worker_token,
+                        )
+                        .await;
+                    let _ = forward.await;
+                    let message = result.map(|outcome| SessionEvent::Finished { outcome });
+                    let _ = sender.send(message).await;
+                });
+                (
+                    SessionStream {
+                        receiver,
+                        cancellation,
+                        interrupt_reason,
+                    },
+                    settlement,
+                )
+            }
+        }
+    }
+    #[cfg(test)]
+    pub(crate) async fn execute_slash_batch(
+        &self,
+        resolved: Vec<crate::ResolvedSlashDirective>,
+        user_input: Option<crate::SessionInput>,
+        cancellation: CancellationToken,
+    ) -> Result<TurnOutcome, Error> {
+        let (stream, guard) = self
+            .stream_slash_batch_with_settlement(resolved, user_input, None, cancellation)
+            .await?;
+        drain_slash_stream(stream, guard, "slash batch stream ended without outcome").await
+    }
+    #[cfg(test)]
+    pub(crate) async fn execute_slash_directive(
+        &self,
+        command: impl Into<String>,
+        raw_args: impl Into<String>,
+        directive: crate::SlashTurnDirective,
+        cancellation: CancellationToken,
+    ) -> Result<TurnOutcome, Error> {
+        self.execute_slash_batch(
+            vec![crate::ResolvedSlashDirective {
+                invocation: crate::SlashInvocation {
+                    command: command.into(),
+                    raw_args: raw_args.into(),
+                },
+                directive,
+            }],
+            None,
+            cancellation,
+        )
+        .await
+    }
     async fn stream_turn(
         &self,
         input: Option<crate::SessionInput>,
@@ -948,7 +1392,7 @@ impl Session {
         let cancellation = cancellation.child_token();
         let interrupt_reason = reservation.interrupt_reason.clone();
         let settlement = SettlementGuard {
-            _reservation: reservation.clone(),
+            _locks: Some(reservation.locks.clone()),
         };
         let (sender, receiver) = mpsc::channel(32);
         let token = cancellation.clone();
@@ -1155,10 +1599,17 @@ impl Session {
             self.validate_mode(mode)?;
             recover.state.selected_mode = Some(mode.to_owned());
         }
-        Ok(PreparedFork { source: self.clone(), recover })
+        Ok(PreparedFork {
+            source: self.clone(),
+            recover,
+        })
     }
 
-    async fn install_fork(&self, mut builder: SessionBuilder, mut recover: Recover) -> Result<Self, Error> {
+    async fn install_fork(
+        &self,
+        mut builder: SessionBuilder,
+        mut recover: Recover,
+    ) -> Result<Self, Error> {
         if builder.session_id == self.process_control().session_id()
             || builder.processes_parent.is_some()
             || builder.permission_parent.is_some()
@@ -1172,7 +1623,11 @@ impl Session {
         let pending = builder.runtime.agent_binding().is_some();
         #[cfg(not(feature = "wasm"))]
         let pending = false;
-        PreparedFork::reset_ownership(&mut recover, builder.kind.unwrap_or(SessionKind::Interactive), pending);
+        PreparedFork::reset_ownership(
+            &mut recover,
+            builder.kind.unwrap_or(SessionKind::Interactive),
+            pending,
+        );
         if builder.references.is_empty() {
             builder.references = recover.state.references.iter().cloned().collect();
             if builder.default_writable_reference.is_none() {
@@ -1257,9 +1712,31 @@ impl SessionBuilder {
         self.attachment_resolver = Some(resolver);
         self
     }
-    /// Initial user overrides/review. Native/provider fields are ignored at assembly.
-    pub fn review_client(mut self, client: Arc<dyn Client>) -> Self {
-        self.review_client = Some(client);
+    /// Record optional public model identity for the main Generate fallback route.
+    pub fn main_identity(mut self, identity: crate::ModelIdentity) -> Self {
+        self.main_identity = Some(identity);
+        self
+    }
+
+    /// Record optional model-level output cap for the main Generate fallback route.
+    pub fn main_max_output_tokens(mut self, max_output_tokens: Option<u32>) -> Self {
+        self.main_max_output_tokens = max_output_tokens;
+        self
+    }
+
+    /// Replace all optional model role overrides on this builder.
+    /// Call after `decision_client` only if `roles.functional_decision` carries the full desired choice.
+    pub fn model_roles(mut self, roles: crate::ModelRoles) -> Self {
+        self.roles = roles;
+        self
+    }
+
+    /// Install an optional System 1 decision transport client for control-plane hooks.
+    pub fn decision_client(
+        mut self,
+        client: Arc<dyn microcrab_decision_transport::DecisionClient>,
+    ) -> Self {
+        self.roles.functional_decision = Some(crate::DecisionModel::Native(crate::Model::from_decision_client(client)));
         self
     }
     pub fn permissions(mut self, config: crate::policy::PermissionConfig) -> Self {
@@ -1438,6 +1915,9 @@ impl SessionBuilder {
                     SessionKind::Delegated
                 }),
                 client: self.client,
+                main_identity: self.main_identity,
+                main_max_output_tokens: self.main_max_output_tokens,
+                roles: self.roles,
                 route: self.route,
                 model_admission: self.model_admission,
                 auto_compaction: self.auto_compaction,
@@ -1459,7 +1939,6 @@ impl SessionBuilder {
                 catalog: self.catalog,
                 is_main,
                 permissions: self.permissions,
-                review_client: self.review_client,
                 permission_parent: self.permission_parent,
             })?,
         })
@@ -1471,3 +1950,25 @@ impl SessionBuilder {
         self
     }
 }
+
+async fn drain_slash_stream(
+    mut stream: SessionStream,
+    guard: SettlementGuard,
+    missing_outcome_msg: &'static str,
+) -> Result<TurnOutcome, Error> {
+    let mut outcome = None;
+    while let Some(event) = stream.recv().await {
+        match event? {
+            SessionEvent::Model { .. } => {}
+            SessionEvent::Finished { outcome: finished } => {
+                outcome = Some(finished);
+                break;
+            }
+        }
+    }
+    drop(guard);
+    outcome.ok_or_else(|| Error::protocol(missing_outcome_msg))
+}
+
+#[cfg(test)]
+mod slash_turn_tests;

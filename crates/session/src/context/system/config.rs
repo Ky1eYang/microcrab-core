@@ -69,6 +69,9 @@ pub fn validate_agent_prompt_overrides(
             ));
         }
         crate::runtime::subagents::validate_template(template, bindings, MAX_PROMPT_CONFIG_BYTES)?;
+        if slot == "action_review" {
+            crate::runtime::subagents::action_review::validate_criteria_template(template)?;
+        }
     }
     Ok(())
 }
@@ -147,11 +150,12 @@ impl PromptConfig {
                     format!("SYSTEM template syntax failed: {error}"),
                 )
             })?;
-        for (template, bindings) in [
-            (config.compact_template.as_str(), &["user_input"][..]),
-            (config.auto_compact_template.as_str(), &[][..]),
-            (config.rename_template.as_str(), &["user_input"][..]),
+        for (slot, template, bindings) in [
+            ("compact", config.compact_template.as_str(), &["user_input"][..]),
+            ("auto_compact", config.auto_compact_template.as_str(), &[][..]),
+            ("rename", config.rename_template.as_str(), &["user_input"][..]),
             (
+                "action_review",
                 config.action_review_template.as_str(),
                 crate::runtime::subagents::action_review::BINDINGS,
             ),
@@ -161,6 +165,9 @@ impl PromptConfig {
                 bindings,
                 MAX_PROMPT_CONFIG_BYTES,
             )?;
+            if slot == "action_review" {
+                crate::runtime::subagents::action_review::validate_criteria_template(template)?;
+            }
         }
         Ok(())
     }
@@ -401,10 +408,8 @@ mod tests {
                 .unwrap()
                 .contains("CUSTOM AUTO")
         );
-        let review = prepare_configured(
-            "action_review",
-            Source::System,
-            &issuer,
+        let criteria = crate::runtime::subagents::action_review::render_criteria(
+            &config.action_review_template,
             &[
                 ("tool", "read"),
                 ("tool_name", "read"),
@@ -412,15 +417,15 @@ mod tests {
                 ("tool_args", "{{ literal }}"),
                 ("user_input", "{% literal %}"),
             ],
-            &config,
+            crate::context::system::MAX_PROMPT_CONFIG_BYTES,
         )
         .unwrap();
         assert_eq!(
-            review.system,
-            "REVIEW read|read|Read bounded UTF-8 file.|{{ literal }}|{% literal %}"
+            criteria,
+            vec!["REVIEW read|read|Read bounded UTF-8 file.|{{ literal }}|{% literal %}"]
         );
-        assert!(review.tools.is_empty());
         assert_eq!(issuer.system, "FROZEN");
+        assert!(prepare_configured("action_review", Source::System, &issuer, &[], &config).is_err());
         assert!(prepare_configured("action_review", Source::User, &issuer, &[], &config).is_err());
     }
     #[test]

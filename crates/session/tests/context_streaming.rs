@@ -129,7 +129,7 @@ async fn fragmented_interleaved_sse_returns_validated_tools_trailing_usage_and_e
     );
     let drain = async {
         let mut events = Vec::new();
-        while let Some(event) = receiver.recv().await {
+        while let Some(event) = tokio::time::timeout(std::time::Duration::from_secs(10), receiver.recv()).await.expect("timed out waiting for model event") {
             events.push(event);
         }
         events
@@ -227,7 +227,7 @@ async fn gateway_text_done_with_usage_completes_without_inventing_finish_reason(
     assert_eq!(response.usage.input_tokens, Some(46588));
     assert_eq!(response.usage.output_tokens, Some(1488));
     let mut events = Vec::new();
-    while let Some(event) = receiver.recv().await {
+    while let Some(event) = tokio::time::timeout(std::time::Duration::from_secs(10), receiver.recv()).await.expect("timed out waiting for model event") {
         events.push(event);
     }
     assert_eq!(
@@ -336,19 +336,28 @@ async fn json_fallback_is_explicit_and_still_sends_stream_true() {
         .await
         .unwrap();
     assert_eq!(
-        receiver.recv().await,
+        tokio::time::timeout(std::time::Duration::from_secs(10), receiver.recv())
+            .await
+            .expect("timed out waiting for TextDelta"),
         Some(ModelEvent::TextDelta {
             text: "json".into()
         })
     );
     assert!(matches!(
-        receiver.recv().await,
+        tokio::time::timeout(std::time::Duration::from_secs(10), receiver.recv())
+            .await
+            .expect("timed out waiting for Finished"),
         Some(ModelEvent::Finished { usage }) if usage.samples == 1
             && usage.input_tokens.is_none()
             && usage.output_tokens.is_none()
             && usage.provider_details.is_empty()
     ));
-    assert!(receiver.recv().await.is_none());
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(10), receiver.recv())
+            .await
+            .expect("timed out waiting for channel close")
+            .is_none()
+    );
     let request: Value = serde_json::from_slice(&task.await.unwrap()).unwrap();
     assert_eq!(request["stream"], true);
 }

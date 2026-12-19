@@ -1,12 +1,8 @@
 //! Runtime-owned policy publication and object-safe policy/interaction ports.
 mod admission;
-mod grants;
 mod interaction;
 pub use admission::AdmittedInvocation;
-pub use interaction::{
-    AskAttribution, FutureGrantAdoption, FutureGrantPersistence, FutureGrantProposal,
-    PermissionInteraction,
-};
+pub use interaction::{AskAttribution, PermissionInteraction};
 mod list;
 mod profiles;
 mod projection;
@@ -147,15 +143,6 @@ pub trait SessionPermission: Send + Sync {
     ) -> Result<Option<Arc<dyn PermissionInteraction>>, PermissionError> {
         Ok(None)
     }
-    /// Called only after the invocation's dispatch acknowledgement. Transport
-    /// starts its independent deadline; adoption remains controller-owned.
-    async fn propose_future_grant(
-        &self,
-        _: FutureGrantProposal,
-        _: Arc<dyn FutureGrantAdoption>,
-    ) -> Result<(), PermissionError> {
-        Err(PermissionError::Unavailable)
-    }
     async fn ask(&self, _: &PermissionRequest) -> Result<AskReply, PermissionError> {
         Err(PermissionError::Unavailable)
     }
@@ -163,13 +150,11 @@ pub trait SessionPermission: Send + Sync {
 
 #[derive(Clone)]
 struct ReviewServices {
-    client: Arc<dyn crate::Client>,
-    review_client: Option<Arc<dyn crate::Client>>,
-    one_shot_auditor: Arc<dyn crate::Auditor>,
-    one_shot_executor: Option<Arc<dyn crate::runtime::subagents::OneShotExecutor>>,
+    evaluator: Arc<dyn crate::runtime::subagents::ActionReviewEvaluator>,
+    prompt_config: crate::context::system::PromptConfig,
 }
 
-/// Shares the policy writer reservation with durable grants. No lock spans Journal I/O.
+/// Serializes policy mutation reservations across concurrent writers. No lock spans Journal I/O.
 pub(crate) struct ReservedPolicy {
     controller: Arc<PermissionController>,
     next: PolicySnapshot,
@@ -177,7 +162,9 @@ pub(crate) struct ReservedPolicy {
 
 impl Drop for ReservedPolicy {
     fn drop(&mut self) {
-        self.controller.grant_reserved.store(false, std::sync::atomic::Ordering::Release);
+        self.controller
+            .policy_reserved
+            .store(false, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -217,13 +204,87 @@ pub struct PermissionController {
     project_id: RwLock<Option<String>>,
     delegated_grants: RwLock<Vec<DelegatedGrant>>,
     session_closed: RwLock<Option<Arc<std::sync::atomic::AtomicBool>>>,
-    grant_persistence: RwLock<Option<Arc<dyn FutureGrantPersistence>>>,
-    grant_reserved: std::sync::atomic::AtomicBool,
-    grant_faulted: std::sync::atomic::AtomicBool,
+    policy_reserved: std::sync::atomic::AtomicBool,
     changed: tokio::sync::watch::Sender<()>,
     lifetime: RwLock<CancellationToken>,
 }
 impl PermissionController {
+    pub fn bind_session_id(&self, id: &str) -> Result<(), PermissionError> {
+        if id.is_empty() || id.len() > 256 {
+            return Err(PermissionError::InvalidConfiguration(
+                "invalid permission owning Session identity".into(),
+            ));
+        }
+        let mut slot = self
+            .session_id
+            .write()
+            .map_err(|_| PermissionError::Unavailable)?;
+        if slot.as_deref().is_some_and(|current| current != id) {
+            return Err(PermissionError::InvalidConfiguration(
+                "controller already belongs to another Session".into(),
+            ));
+        }
+        *slot = Some(id.into());
+        Ok(())
+    }
+    pub(crate) fn bind_closed(
+        &self,
+        closed: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<(), PermissionError> {
+        *self
+            .session_closed
+            .write()
+            .map_err(|_| PermissionError::Unavailable)? = Some(closed);
+        Ok(())
+    }
+    pub(crate) fn close_interactions(&self) {
+        if let Ok(lifetime) = self.lifetime.read() {
+            lifetime.cancel();
+        }
+    }
+    pub(crate) fn bind_lifetime(&self, lifetime: CancellationToken) -> Result<(), PermissionError> {
+        *self
+            .lifetime
+            .write()
+            .map_err(|_| PermissionError::Unavailable)? = lifetime;
+        Ok(())
+    }
+    pub(super) async fn lineage_changed(
+        &self,
+        revision: u64,
+        lineage: &[(Arc<PermissionController>, PolicySnapshot)],
+    ) -> Result<(), PermissionError> {
+        let mut receivers = vec![self.changed.subscribe()];
+        receivers.extend(lineage.iter().map(|(owner, _)| owner.changed.subscribe()));
+        self.ensure_witness(revision, lineage)?;
+        let waits = receivers
+            .into_iter()
+            .map(|mut receiver| {
+                Box::pin(async move {
+                    let _ = receiver.changed().await;
+                })
+            })
+            .collect::<Vec<_>>();
+        let _ = futures_util::future::select_all(waits).await;
+        Ok(())
+    }
+    pub(super) fn owning_session_id(&self) -> Result<String, PermissionError> {
+        self.session_id
+            .read()
+            .map_err(|_| PermissionError::Unavailable)?
+            .clone()
+            .ok_or(PermissionError::Unavailable)
+    }
+    pub(super) fn ensure_not_reserved(&self) -> Result<(), PermissionError> {
+        if self
+            .policy_reserved
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            Err(PermissionError::StalePolicy)
+        } else {
+            Ok(())
+        }
+    }
     #[cfg(test)]
     pub(crate) fn compiled_inventory(
         &self,
@@ -257,9 +318,7 @@ impl PermissionController {
             project_id: RwLock::new(None),
             delegated_grants: RwLock::new(Vec::new()),
             session_closed: RwLock::new(None),
-            grant_persistence: RwLock::new(None),
-            grant_reserved: std::sync::atomic::AtomicBool::new(false),
-            grant_faulted: std::sync::atomic::AtomicBool::new(false),
+            policy_reserved: std::sync::atomic::AtomicBool::new(false),
             changed: tokio::sync::watch::channel(()).0,
             lifetime: RwLock::new(CancellationToken::new()),
         }
@@ -403,7 +462,10 @@ impl PermissionController {
         next.revision = expected_revision.checked_add(1).ok_or_else(|| {
             PermissionError::InvalidConfiguration("revision exhausted".into())
         })?;
-        if self.grant_reserved.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        if self
+            .policy_reserved
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
             return Err(PermissionError::StalePolicy);
         }
         Ok(ReservedPolicy { controller: self.clone(), next })
@@ -457,88 +519,15 @@ impl PermissionController {
         }
         self.replace(expected_revision, config)
     }
-    /// Publish the target and policy under the policy lock; readers pin both to
-    /// one revision before awaiting. Client construction remains Creator-owned.
-    pub(crate) fn replace_user_with_review(
+    pub(crate) fn bind_decision_evaluator(
         &self,
-        expected_revision: u64,
-        config: PermissionConfig,
-        review_client: Option<Arc<dyn crate::Client>>,
-    ) -> Result<PolicySnapshot, PermissionError> {
-        validate(&config)
-            .map_err(|error| PermissionError::InvalidConfiguration(error.to_string()))?;
-        let mut policy = self.policy.write().map_err(|_| PermissionError::Denied)?;
-        self.ensure_not_reserved()?;
-        if policy.revision != expected_revision {
-            return Err(PermissionError::StalePolicy);
-        }
-        if config.agent != policy.config.agent
-            || config.mode != policy.config.mode
-            || config.defaults != policy.config.defaults
-            || config.provider_defaults != policy.config.provider_defaults
-            || config.review_model.is_some() != review_client.is_some()
-        {
-            return Err(PermissionError::InvalidConfiguration(
-                "review target must be assembled and native policy is read-only".into(),
-            ));
-        }
-        let revision = policy
-            .revision
-            .checked_add(1)
-            .ok_or_else(|| PermissionError::InvalidConfiguration("revision exhausted".into()))?;
-        let mut services = self.services.write().map_err(|_| PermissionError::Review)?;
-        let current = services.as_mut().ok_or(PermissionError::Review)?;
-        current.review_client = review_client;
-        *policy = PolicySnapshot { revision, config };
-        self.changed.send_replace(());
-        Ok(policy.clone())
-    }
-    /// A coherent assembly witness used by inherited child policy and rollback.
-    pub fn review_binding(
-        &self,
-    ) -> Result<(PolicySnapshot, Option<Arc<dyn crate::Client>>), PermissionError> {
-        let policy = self.policy.read().map_err(|_| PermissionError::Denied)?;
-        let services = self.services.read().map_err(|_| PermissionError::Review)?;
-        Ok((
-            policy.clone(),
-            services
-                .as_ref()
-                .and_then(|services| services.review_client.clone()),
-        ))
-    }
-    pub(crate) fn bind(
-        &self,
-        client: Arc<dyn crate::Client>,
-        auditor: Arc<dyn crate::Auditor>,
+        evaluator: Arc<dyn crate::runtime::subagents::ActionReviewEvaluator>,
+        prompt_config: crate::context::system::PromptConfig,
     ) -> Result<(), PermissionError> {
         *self.services.write().map_err(|_| PermissionError::Review)? = Some(ReviewServices {
-            client,
-            review_client: None,
-            one_shot_auditor: auditor,
-            one_shot_executor: None,
+            evaluator,
+            prompt_config,
         });
-        Ok(())
-    }
-    pub(crate) fn bind_one_shot_executor(
-        &self,
-        executor: Arc<dyn crate::runtime::subagents::OneShotExecutor>,
-    ) -> Result<(), PermissionError> {
-        let mut services = self.services.write().map_err(|_| PermissionError::Review)?;
-        services
-            .as_mut()
-            .ok_or(PermissionError::Review)?
-            .one_shot_executor = Some(executor);
-        Ok(())
-    }
-    pub(crate) fn bind_one_shot_auditor(
-        &self,
-        auditor: Arc<dyn crate::Auditor>,
-    ) -> Result<(), PermissionError> {
-        let mut services = self.services.write().map_err(|_| PermissionError::Review)?;
-        services
-            .as_mut()
-            .ok_or(PermissionError::Review)?
-            .one_shot_auditor = auditor;
         Ok(())
     }
     pub fn identity(&self) -> u64 {
@@ -659,11 +648,6 @@ impl PermissionController {
         if policy.revision != expected_revision {
             return Err(PermissionError::StalePolicy);
         }
-        if config.review_model != policy.config.review_model {
-            return Err(PermissionError::InvalidConfiguration(
-                "review model changes require an assembled client".into(),
-            ));
-        }
         let revision = policy
             .revision
             .checked_add(1)
@@ -764,7 +748,6 @@ impl PermissionController {
     ) -> Result<
         (
             Action,
-            Option<FutureGrant>,
             Option<Arc<dyn PermissionInteraction>>,
             Option<interaction::Denial>,
         ),
@@ -781,7 +764,7 @@ impl PermissionController {
                 .clone()
         };
         if !self.adapter.features().interactive_ask {
-            return Ok((Action::Deny, None, None, Some(interaction::Denial::unavailable())));
+            return Ok((Action::Deny, None, Some(interaction::Denial::unavailable())));
         }
         let attribution = AskAttribution {
             controller_id: self.identity,
@@ -813,25 +796,19 @@ impl PermissionController {
                 .is_some_and(|rules| !rules.is_empty());
         let review_cancellation = cancellation.child_token();
         let _cancel_review = crate::utils::cancel::CancelOnDrop(review_cancellation.clone());
-        let review_enabled = !is_delegated_grant_start
-            && snapshot.config.review
-            && services
-                .as_ref()
-                .is_some_and(|services| services.one_shot_executor.is_some());
+        let review_enabled =
+            !is_delegated_grant_start && snapshot.config.review && services.is_some();
         let review = async {
             if !is_delegated_grant_start
                 && snapshot.config.review
                 && let Some(ReviewServices {
-                    client,
-                    review_client,
-                    one_shot_auditor,
-                    one_shot_executor: Some(one_shot_executor),
+                    evaluator,
+                    prompt_config,
                 }) = services
             {
                 crate::runtime::subagents::action_review::run(
-                    one_shot_executor.as_ref(),
-                    review_client.unwrap_or(client),
-                    one_shot_auditor,
+                    evaluator.as_ref(),
+                    &prompt_config,
                     state,
                     issuer,
                     request,
@@ -867,14 +844,14 @@ impl PermissionController {
                             .as_deref()
                             .is_some_and(|r| validate_user_reason(r).is_err())
                     {
-                        return Ok((Action::Deny, None, None, Some(interaction::Denial::invalid_reply())));
+                        return Ok((Action::Deny, None, Some(interaction::Denial::invalid_reply())));
                     }
                     let denial = (answer.action != Action::Allow).then(|| interaction::Denial::from_reply(&answer, None, state));
-                    return Ok((answer.action, None, Some(interaction.clone()), denial));
+                    return Ok((answer.action, Some(interaction.clone()), denial));
                 },
                 result = &mut review, if !review_done => {
                     review_done = true;
-                    let received_at=tokio::time::Instant::now();
+                    let received_at = tokio::time::Instant::now();
                     if let Ok(result) = result
                         && result.action != Action::Ask
                         && received_at < initial_deadline
@@ -887,16 +864,13 @@ impl PermissionController {
                 },
                 _ = tokio::time::sleep_until(deadline) => {
                     review_cancellation.cancel();
-                    let (decision, grant) = match suggestion.take() {
-                        Some(result) => (Decision::new(result.action, result.reason, "review"), result.future_grant),
-                        None => (Decision::new(Action::Deny, "permission deadline exceeded", "timeout"), None),
+                    let decision = match suggestion.take() {
+                        Some(result) => Decision::new(result.action, result.reason, "review"),
+                        None => Decision::new(Action::Deny, "permission deadline exceeded", "timeout"),
                     };
                     let answer = interaction.settle(&decision).await?;
-                    // A transport accepted user answer at the timer boundary wins;
-                    // retaining a losing review proposal would manufacture authority.
-                    let selected_review = answer.reason == "review_auto";
                     let denial = (answer.action != Action::Allow).then(|| interaction::Denial::from_reply(&answer, Some(&decision), state));
-                    return Ok((answer.action, if selected_review && answer.action == Action::Allow { grant } else { None }, Some(interaction.clone()), denial));
+                    return Ok((answer.action, Some(interaction.clone()), denial));
                 }
             }
         }

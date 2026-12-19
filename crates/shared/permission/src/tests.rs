@@ -383,17 +383,14 @@ fn policy_evaluators_accept_arguments_above_the_retired_byte_limit() {
     );
     let review = ReviewResult {
         action: Action::Allow,
+        code: Some("allow_once".into()),
         reason: "matches the original path".into(),
-        future_grant: Some(FutureGrant {
-            args: guarded_rule.args.clone(),
-        }),
     };
     validate_review_result(&review, &r).unwrap();
     assert!(evaluate_delegated_rules(&[guarded_rule], "read", &r.arguments).unwrap());
 
     r.arguments["path"] = json!("other");
     assert_eq!(evaluate_compiled(&compiled, &r.arguments).unwrap(), Action::Deny);
-    assert!(validate_review_result(&review, &r).is_err());
 
     r.subject = InvocationSubject::AgentInit {
         component: "hash".into(),

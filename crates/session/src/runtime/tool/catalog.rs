@@ -310,27 +310,6 @@ impl ToolRegistry {
                 BuiltinTool::SendMessage | BuiltinTool::Report | BuiltinTool::LegacyEscalate,
                 _,
             ) => Some(ToolPresentation::MessageReceipt),
-            #[cfg(feature = "wasm")]
-            Implementation::Wasm(tool) if tool.presents_file_hashes() => {
-                Some(ToolPresentation::CodingFile)
-            }
-            #[cfg(feature = "wasm")]
-            Implementation::Wasm(tool) if tool.file_version_host().is_some() => {
-                const FILE_VERSION_PATTERN: &str =
-                    "^(fv_([a-f0-9]{16}|[a-f0-9]{20}|[a-f0-9]{24})|[a-fA-F0-9]{64})$";
-                let schema = &entry.definition.parameters;
-                let known = match name {
-                    "read" => super::short_model_refs(std::slice::from_ref(&entry.definition)),
-                    "write" | "edit" | "patch" => schema
-                        .pointer("/properties/expected_version/pattern")
-                        .and_then(Value::as_str) == Some(FILE_VERSION_PATTERN),
-                    "apply_patch" => schema
-                        .pointer("/properties/preconditions/items/properties/expected/oneOf/1/properties/version/pattern")
-                        .and_then(Value::as_str) == Some(FILE_VERSION_PATTERN),
-                    _ => false,
-                };
-                known.then_some(ToolPresentation::CodingFile)
-            }
             _ => None,
         }
     }
@@ -378,24 +357,6 @@ impl ToolRegistry {
             .values()
             .map(|e| e.definition.clone())
             .collect()
-    }
-    #[cfg(feature = "wasm")]
-    pub(crate) async fn bind_file_versions(
-        &self,
-        call: &ToolCall,
-        invocation: &mut ToolContext,
-    ) -> Result<(), Error> {
-        if let Some(Entry {
-            implementation: Implementation::Wasm(tool),
-            ..
-        }) = self.entries.get(&call.name)
-        {
-            invocation.file_version_policy_arguments = tool
-                .bind_file_version_arguments(invocation, &call.arguments)
-                .await?
-                .map(Arc::new);
-        }
-        Ok(())
     }
     pub(crate) fn resolve_call(
         &self,

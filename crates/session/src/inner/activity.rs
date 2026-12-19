@@ -39,24 +39,23 @@ impl SessionInner {
     fn observation_position(&self) -> crate::observation::Position {
         self.state.observation_position()
     }
-    pub(super) fn publish_completed(
+    pub(super) fn publish_completed_at(
         &self,
+        epoch: u64,
+        turn: u64,
         outcome: &TurnOutcome,
         autonomous: bool,
     ) -> Result<(), Error> {
-        // Foreground remains reserved. TurnEnded can clear active IDs, so use
-        // the authoritative monotonic last-turn identity under publication fence.
-        self.observation.publish(|| {
-            let position = self.state.completion_position();
-            crate::observation::activity::ActivityProjection::Completed {
-                epoch: position.epoch,
-                turn: position
-                    .turn
-                    .expect("completion position retains last turn"),
+        // Publish using the exact settled coordinates captured for this turn so
+        // intervening ephemeral slash notifications cannot shift retry turn IDs.
+        self.observation.publish(
+            || crate::observation::activity::ActivityProjection::Completed {
+                epoch,
+                turn,
                 outcome,
                 autonomous,
-            }
-        })
+            },
+        )
     }
     pub(super) fn publish_inbox_failure(
         &self,

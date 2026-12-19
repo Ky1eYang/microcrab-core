@@ -46,7 +46,6 @@ impl ToolContext {
             resolved_arguments: None,
             literal_mask: super::injection::LiteralMask::default(),
             redirect_destination: None,
-            file_version_policy_arguments: None,
             redaction,
             cache_scope,
         }
@@ -98,7 +97,6 @@ impl ToolContext {
             resolved_arguments: None,
             literal_mask: super::injection::LiteralMask::default(),
             redirect_destination: None,
-            file_version_policy_arguments: None,
             redaction,
             admission: None,
             cache_scope,

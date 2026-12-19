@@ -294,6 +294,37 @@ pub(crate) fn complete_wake_delivery(
     ));
 }
 
+/// Emits a `WakeDelivery::Completed(Skipped)` span when post-settlement veto logic rejects a wake.
+pub(crate) fn emit_wake_vetoed(
+    auditor: &dyn Auditor,
+    session_id: &str,
+    subagent_id: Option<&str>,
+    epoch_id: u64,
+    turn_id: u64,
+    operation_id: &str,
+    reason: &str,
+) {
+    if !auditor.observes_lifecycle() {
+        return;
+    }
+    let meta = SpanMeta {
+        session_id: Some(session_id.to_owned()),
+        subagent_id: subagent_id.map(str::to_owned),
+        epoch: Some(epoch_id),
+        turn: Some(turn_id),
+        call_id: Some(operation_id.to_owned()),
+        ..Default::default()
+    };
+    auditor.publish_lifecycle(build_span(
+        next_span_id(),
+        LifecycleSpanKind::WakeDelivery,
+        LifecycleEventPhase::Completed,
+        &meta,
+        Some(LifecycleSpanOutcome::Skipped),
+        Some(reason.to_owned()),
+    ));
+}
+
 pub(crate) fn outcome_from_error(error: &Error) -> (LifecycleSpanOutcome, &'static str) {
     match error {
         Error::Cancelled => (LifecycleSpanOutcome::Cancelled, "cancelled"),

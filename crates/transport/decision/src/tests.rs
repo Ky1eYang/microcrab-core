@@ -169,6 +169,78 @@ fn base_config(protocol: DecisionProtocol, endpoint: String) -> DecisionConfig {
     }
 }
 
+#[test]
+fn p1_native_choice_rejects_ambiguous_or_extended_approvals() {
+    let duplicate = br#"{"answers":{"action_review":{"choice":"deny","choice":"allow_once"}}}"#;
+    assert!(matches!(
+        crate::generated::decode_json(duplicate),
+        Err(DecisionError::Protocol(_))
+    ));
+    let mut request = sample_request();
+    request.questions = BTreeMap::from([(
+        "action_review".into(),
+        DecisionQuestion::Choice {
+            prompt: "Review one invocation".into(),
+            options: ["allow_once", "deny_unexpected_mutation"]
+                .map(|label| ChoiceOption {
+                    label: label.into(),
+                    description: None,
+                })
+                .into(),
+            criteria: None,
+        },
+    )]);
+    let config = |protocol| base_config(protocol, "http://127.0.0.1:1/v1".into());
+    let system = crate::SystemOneDecisionClient::new(config(DecisionProtocol::SystemOne)).unwrap();
+    let google = crate::GoogleDecisionClient::new(config(DecisionProtocol::Google)).unwrap();
+    let openai = crate::OpenAiDecisionClient::new(config(DecisionProtocol::Openai)).unwrap();
+    let decode = |mut answer: Value| {
+        let map = json!({"answers": {"action_review": answer}});
+        answer["name"] = json!("action_review");
+        let array = json!({"answers": [answer]});
+        [
+            system.decode_response(&request, &map),
+            google.decode_response(&request, &map),
+            openai.decode_response(&request, &array),
+        ]
+    };
+    for field in ["choice", "selected", "value"] {
+        for result in decode(json!({(field): "allow_once"})) {
+            assert!(result.is_ok(), "{field}: {result:?}");
+        }
+    }
+    let mut accepted = Vec::new();
+    for (case, answer) in [
+        (
+            "conflict",
+            json!({"choice":"allow_once", "selected":"deny_unexpected_mutation"}),
+        ),
+        (
+            "grant",
+            json!({"selected":"allow_once", "future_grant":true}),
+        ),
+        ("extra", json!({"value":"allow_once", "extra":"unexpected"})),
+        (
+            "wrong type",
+            json!({"type":"predicate", "choice":"allow_once"}),
+        ),
+        ("wrong id", json!({"id":"other", "choice":"allow_once"})),
+    ] {
+        for (protocol, result) in ["systemone", "google", "openai"]
+            .into_iter()
+            .zip(decode(answer))
+        {
+            if result.is_ok() {
+                accepted.push((protocol, case));
+            }
+        }
+    }
+    assert!(
+        accepted.is_empty(),
+        "accepted invalid approvals: {accepted:?}"
+    );
+}
+
 #[tokio::test]
 async fn openai_decisions_round_trip_encodes_array_and_bearer_auth() {
     let (endpoint, captured, server) = spawn_mock_server(
@@ -254,6 +326,146 @@ async fn google_decisions_round_trip_uses_x_goog_api_key_and_noul_map() {
         resp.answers.get("risk"),
         Some(DecisionAnswer::Score { score, .. }) if (*score - 0.35).abs() < 1e-9
     ));
+}
+
+#[test]
+fn decision_protocol_names_aliases_and_endpoint_idempotence() {
+    use std::str::FromStr;
+
+    assert_eq!(DecisionProtocol::from_str("systemone").unwrap(), DecisionProtocol::SystemOne);
+    assert_eq!(DecisionProtocol::from_str("system-one").unwrap(), DecisionProtocol::SystemOne);
+    assert_eq!(
+        DecisionProtocol::from_str("typesafe-decision").unwrap(),
+        DecisionProtocol::SystemOne
+    );
+    assert_eq!(
+        DecisionProtocol::from_str("typesafe-decisions").unwrap(),
+        DecisionProtocol::SystemOne
+    );
+    assert_eq!(DecisionProtocol::SystemOne.as_str(), "systemone");
+
+    assert_eq!(
+        DecisionProtocol::from_str("openai-decision").unwrap(),
+        DecisionProtocol::Openai
+    );
+    assert_eq!(
+        DecisionProtocol::from_str("openai-decisions").unwrap(),
+        DecisionProtocol::Openai
+    );
+    assert_eq!(DecisionProtocol::Openai.as_str(), "openai-decision");
+
+    assert_eq!(
+        DecisionProtocol::from_str("google-decision").unwrap(),
+        DecisionProtocol::Google
+    );
+    assert_eq!(
+        DecisionProtocol::from_str("google-decisions").unwrap(),
+        DecisionProtocol::Google
+    );
+    assert_eq!(DecisionProtocol::Google.as_str(), "google-decision");
+
+    for bare in ["openai", "google", "gemini", "unknown-proto"] {
+        assert!(
+            DecisionProtocol::from_str(bare).is_err(),
+            "bare or unknown generate protocol `{bare}` must be rejected for native decision"
+        );
+    }
+
+    let idempotent_cfg = base_config(
+        DecisionProtocol::SystemOne,
+        "https://opencode.ai/inference/systemone/v1/systemone".into(),
+    );
+    assert_eq!(
+        idempotent_cfg.request_endpoint().unwrap().as_str(),
+        "https://opencode.ai/inference/systemone/v1/systemone"
+    );
+}
+
+#[tokio::test]
+async fn upstream_openai_google_and_systemone_wire_schemas_and_refusals() {
+    // OpenAI upstream `/v1/decisions`: `name` + `instructions` + `choices`/`levels`, `type: "refusal"`, array probabilities
+    {
+        let (endpoint, captured, server) = spawn_mock_server(
+            200,
+            json!({
+                "model": "gpt-decision",
+                "answers": [
+                    { "name": "safe", "type": "refusal", "reason": "policy refusal" },
+                    { "name": "route", "choice": "fast", "probabilities": [{"value": "fast", "probability": 0.9}, {"value": "deep", "probability": 0.1}] },
+                    { "name": "risk", "score": 0.25 }
+                ],
+                "usage": { "input_tokens": 11, "output_tokens": 4, "total_tokens": 15 }
+            }),
+            0,
+        )
+        .await;
+        let client =
+            create_decision_client(base_config(DecisionProtocol::Openai, endpoint)).unwrap();
+        let resp = client
+            .evaluate(&sample_request(), CancellationToken::new())
+            .await
+            .unwrap();
+        server.await.unwrap();
+        let cap = captured.lock().unwrap().take().unwrap();
+        let qs = cap.body["questions"].as_array().unwrap();
+        assert!(qs.iter().any(|q| q["name"] == "route" && q["instructions"] == "Select route"));
+        assert!(qs.iter().any(|q| {
+            q["name"] == "safe"
+                && q["type"] == "predicate"
+                && q["instructions"].as_str().unwrap().contains("No shell injection")
+        }));
+        assert!(matches!(
+            resp.answers.get("safe"),
+            Some(DecisionAnswer::Refused { reason }) if reason == "policy refusal"
+        ));
+        assert!(matches!(
+            resp.answers.get("route"),
+            Some(DecisionAnswer::Choice { selected, probabilities, .. })
+                if selected == "fast" && (probabilities["fast"] - 0.9).abs() < 1e-9
+        ));
+    }
+
+    // SystemOne & Google upstream map schema: `instructions` + `criteria` map/array + `noul`/`choice` + Google usage tokens
+    {
+        let (endpoint, captured, server) = spawn_mock_server(
+            200,
+            json!({
+                "model": "jev-1.14",
+                "answers": {
+                    "safe": { "noul": 0.88 },
+                    "route": { "choice": "fast" },
+                    "risk": { "score": 0.15 }
+                },
+                "usage": { "total_input_tokens": 30, "total_output_tokens": 5, "total_cached_tokens": 10 }
+            }),
+            0,
+        )
+        .await;
+        let client =
+            create_decision_client(base_config(DecisionProtocol::Google, endpoint)).unwrap();
+        let resp = client
+            .evaluate(&sample_request(), CancellationToken::new())
+            .await
+            .unwrap();
+        server.await.unwrap();
+        let cap = captured.lock().unwrap().take().unwrap();
+        assert_eq!(cap.body["questions"]["safe"]["type"], "noul");
+        assert!(cap.body["questions"]["safe"]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("No shell injection"));
+        assert_eq!(cap.body["questions"]["route"]["criteria"]["fast"], "Use System 1");
+        assert!(cap.body["questions"]["route"]["criteria"]["deep"].is_null());
+        assert!(cap.body["questions"]["risk"]["criteria"].is_array());
+        assert!(matches!(
+            resp.answers.get("safe"),
+            Some(DecisionAnswer::Predicate { probability, .. }) if (*probability - 0.88).abs() < 1e-9
+        ));
+        let usage = resp.usage.unwrap();
+        assert_eq!(usage.input_tokens, Some(30));
+        assert_eq!(usage.output_tokens, Some(5));
+        assert_eq!(usage.cached_tokens, Some(10));
+    }
 }
 
 #[tokio::test]
@@ -456,4 +668,199 @@ async fn request_budget_ssrf_http_error_and_cancellation_are_enforced() {
         Err(DecisionError::Cancelled)
     ));
     server.abort();
+}
+
+#[test]
+fn generated_decision_codec_parity_strict_json_and_redaction() {
+    use crate::DecisionBackendKind;
+    use crate::generated::{
+        GENERATED_DECISION_PROMPT_VERSION, GENERATED_DECISION_SYSTEM_PROMPT_V1,
+        decode_generated_response, encode_generated_prompt,
+    };
+
+    assert!(GENERATED_DECISION_SYSTEM_PROMPT_V1.contains(GENERATED_DECISION_PROMPT_VERSION));
+
+    let multi_questions = BTreeMap::from([
+        (
+            "pred".to_owned(),
+            DecisionQuestion::Predicate {
+                prompt: "Should continue?".into(),
+                criteria: Some(vec!["tests pass".into()]),
+            },
+        ),
+        (
+            "choice".to_owned(),
+            DecisionQuestion::Choice {
+                prompt: "Select state".into(),
+                options: vec![
+                    ChoiceOption {
+                        label: "ready".into(),
+                        description: Some("All green".into()),
+                    },
+                    ChoiceOption {
+                        label: "pending".into(),
+                        description: None,
+                    },
+                ],
+                criteria: None,
+            },
+        ),
+        (
+            "score".to_owned(),
+            DecisionQuestion::Score {
+                prompt: "Quality score".into(),
+                levels: vec![
+                    ScoreLevel {
+                        label: "low".into(),
+                        value: 0.0,
+                        description: None,
+                    },
+                    ScoreLevel {
+                        label: "high".into(),
+                        value: 5.0,
+                        description: None,
+                    },
+                ],
+                criteria: Some(vec!["clarity".into()]),
+            },
+        ),
+    ]);
+
+    // Parity across Text, Messages, and Json inputs + prompt contains only input and questions.
+    for input in [
+        DecisionInput::Text("SECRET_PROMPT_TEXT".into()),
+        DecisionInput::Messages(vec![DecisionMessage {
+            role: "user".into(),
+            content: "msg".into(),
+        }]),
+        DecisionInput::Json(json!({"step": 3, "ok": true})),
+    ] {
+        let req = DecisionRequest {
+            input,
+            questions: multi_questions.clone(),
+            safety_identifier: None,
+            metadata: None,
+        };
+        let prompt = encode_generated_prompt(&req).unwrap();
+        let parsed: Value = serde_json::from_str(&prompt).unwrap();
+        let obj = parsed.as_object().unwrap();
+        assert_eq!(obj.len(), 2);
+        assert!(obj.contains_key("input"));
+        assert!(obj.contains_key("questions"));
+        assert!(!prompt.contains("safety_identifier"));
+        assert!(!prompt.contains("metadata"));
+        assert!(!prompt.contains("noul"));
+
+        let raw = json!({
+            "answers": {
+                "pred": { "type": "predicate", "probability": 0.85, "confidence": 0.9 },
+                "choice": { "type": "choice", "selected": "pending", "probabilities": { "ready": 0.2, "pending": 0.8 } },
+                "score": { "type": "score", "score": 3.5 }
+            }
+        })
+        .to_string();
+        let decoded = decode_generated_response(
+            &req,
+            &raw,
+            Some("gen-model".into()),
+            Some(crate::DecisionUsage {
+                input_tokens: Some(40),
+                output_tokens: Some(12),
+                total_tokens: Some(52),
+                cached_tokens: Some(8),
+            }),
+        )
+        .unwrap();
+        assert_eq!(decoded.backend, Some(DecisionBackendKind::Generated));
+        assert_eq!(decoded.model.as_deref(), Some("gen-model"));
+        assert_eq!(decoded.usage.as_ref().unwrap().total_tokens, Some(52));
+        assert!(matches!(
+            decoded.answers.get("pred"),
+            Some(DecisionAnswer::Predicate { probability, .. }) if (*probability - 0.85).abs() < 1e-9
+        ));
+        assert!(matches!(
+            decoded.answers.get("choice"),
+            Some(DecisionAnswer::Choice { selected, .. }) if selected == "pending"
+        ));
+        assert!(matches!(
+            decoded.answers.get("score"),
+            Some(DecisionAnswer::Score { score, .. }) if (*score - 3.5).abs() < 1e-9
+        ));
+    }
+
+    // Unsupported transport policies must be rejected before sending.
+    let mut with_safety = DecisionRequest {
+        input: DecisionInput::Text("ok".into()),
+        questions: multi_questions.clone(),
+        safety_identifier: Some("sid-secret".into()),
+        metadata: None,
+    };
+    assert!(matches!(
+        encode_generated_prompt(&with_safety),
+        Err(DecisionError::Config(_))
+    ));
+    with_safety.safety_identifier = None;
+    with_safety.metadata = Some(BTreeMap::from([("trace".into(), json!("priv"))]));
+    assert!(matches!(
+        encode_generated_prompt(&with_safety),
+        Err(DecisionError::Config(_))
+    ));
+
+    let req = DecisionRequest {
+        input: DecisionInput::Text("SENSITIVE_INPUT".into()),
+        questions: multi_questions,
+        safety_identifier: None,
+        metadata: None,
+    };
+
+    // Explicit Refused & Error variants remain distinct from protocol errors.
+    let refused_json = json!({
+        "answers": {
+            "pred": { "type": "refused", "reason": "policy boundary" },
+            "choice": { "type": "error", "code": "eval_err", "message": "ambiguous options" },
+            "score": { "type": "score", "score": 2.0 }
+        }
+    })
+    .to_string();
+    let refused_resp = decode_generated_response(&req, &refused_json, None, None).unwrap();
+    assert!(matches!(
+        refused_resp.answers.get("pred"),
+        Some(DecisionAnswer::Refused { reason }) if reason == "policy boundary"
+    ));
+    assert!(matches!(
+        refused_resp.answers.get("choice"),
+        Some(DecisionAnswer::Error { code: Some(c), message }) if c == "eval_err" && message == "ambiguous options"
+    ));
+
+    // Adversarial strict decoding cases (no markdown stripping, no duplicate keys, no unknown fields, no extra prose).
+    let adversarial = [
+        "",
+        "Sure! {\"answers\":{}}",
+        "```json\n{\"answers\":{}}\n```",
+        "{\"answers\":{\"pred\":{\"type\":\"predicate\",\"probability\":0.5},\"choice\":{\"type\":\"choice\",\"selected\":\"ready\"},\"score\":{\"type\":\"score\",\"score\":1.0}}}{\"extra\":true}",
+        "{\"answers\":{\"pred\":{\"type\":\"predicate\",\"probability\":0.5},\"choice\":{\"type\":\"choice\",\"selected\":\"ready\"},\"score\":{\"type\":\"score\",\"score\":1.0}},\"extra\":1}",
+        "{\"answers\":{\"pred\":{\"type\":\"predicate\",\"probability\":0.5},\"choice\":{\"type\":\"choice\",\"selected\":\"ready\"},\"score\":{\"type\":\"score\",\"score\":1.0}},\"answers\":{}}",
+        "{\"answers\":{\"pred\":{\"type\":\"predicate\",\"probability\":0.5},\"pred\":{\"type\":\"predicate\",\"probability\":0.9},\"choice\":{\"type\":\"choice\",\"selected\":\"ready\"},\"score\":{\"type\":\"score\",\"score\":1.0}}}",
+        "{\"answers\":{\"pred\":{\"type\":\"predicate\",\"probability\":0.5},\"choice\":{\"type\":\"choice\",\"selected\":\"ready\",\"probabilities\":{\"ready\":0.5,\"ready\":0.5}},\"score\":{\"type\":\"score\",\"score\":1.0}}}",
+        "{\"answers\":{\"pred\":{\"type\":\"predicate\",\"probability\":0.5,\"unknown_field\":1},\"choice\":{\"type\":\"choice\",\"selected\":\"ready\"},\"score\":{\"type\":\"score\",\"score\":1.0}}}",
+        "{\"answers\":{\"pred\":{\"type\":\"predicate\",\"probability\":0.5},\"choice\":{\"type\":\"choice\",\"selected\":\"ready\"},\"score\":{\"type\":\"score\",\"score\":1.0},\"extra_q\":{\"type\":\"predicate\",\"probability\":0.1}}}",
+        "{\"answers\":{\"pred\":{\"type\":\"predicate\",\"probability\":0.5},\"choice\":{\"type\":\"choice\",\"selected\":\"ready\"}}}",
+        "{\"answers\":{\"pred\":{\"type\":\"choice\",\"selected\":\"ready\"},\"choice\":{\"type\":\"choice\",\"selected\":\"ready\"},\"score\":{\"type\":\"score\",\"score\":1.0}}}",
+        "{\"answers\":{\"pred\":{\"type\":\"predicate\",\"probability\":1.2},\"choice\":{\"type\":\"choice\",\"selected\":\"ready\"},\"score\":{\"type\":\"score\",\"score\":1.0}}}",
+        "{\"answers\":{\"pred\":{\"type\":\"predicate\",\"probability\":0.5},\"choice\":{\"type\":\"choice\",\"selected\":\"unknown\"},\"score\":{\"type\":\"score\",\"score\":1.0}}}",
+        "{\"answers\":{\"pred\":{\"type\":\"predicate\",\"probability\":0.5},\"choice\":{\"type\":\"choice\",\"selected\":\"ready\",\"probabilities\":{\"ready\":0.4,\"pending\":0.4}},\"score\":{\"type\":\"score\",\"score\":1.0}}}",
+        "{\"answers\":{\"pred\":{\"type\":\"predicate\",\"probability\":0.5},\"choice\":{\"type\":\"choice\",\"selected\":\"ready\"},\"score\":{\"type\":\"score\",\"score\":9.0}}}",
+        "{\"answers\":{\"pred\":{\"type\":\"predicate\",\"probability\":0.5},\"choice\":{\"type\":\"choice\",\"selected\":\"ready\",\"confidence\":1.5},\"score\":{\"type\":\"score\",\"score\":1.0}}}",
+        "{\"answers\":{\"pred\":{\"type\":\"refused\",\"reason\":\"   \"},\"choice\":{\"type\":\"choice\",\"selected\":\"ready\"},\"score\":{\"type\":\"score\",\"score\":1.0}}}",
+        "{\"answers\":{\"pred\":{\"type\":\"error\",\"code\":\"\",\"message\":\"bad\"},\"choice\":{\"type\":\"choice\",\"selected\":\"ready\"},\"score\":{\"type\":\"score\",\"score\":1.0}}}",
+        "{\"answers\":{\"pred\":\"SENSITIVE_RAW_ECHO\"",
+    ];
+    for bad in adversarial {
+        let err = decode_generated_response(&req, bad, None, None).unwrap_err();
+        let rendered = format!("{} | {:?}", err.diagnostic_reason(), err);
+        assert!(
+            !rendered.contains("SENSITIVE_RAW_ECHO") && !rendered.contains("SENSITIVE_INPUT"),
+            "diagnostic leaked raw prompt/response for payload {bad:?}: {rendered}"
+        );
+    }
 }

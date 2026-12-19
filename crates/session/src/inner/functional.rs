@@ -3,7 +3,7 @@ mod auto_compaction;
 pub(crate) mod one_shot;
 mod self_compaction;
 use super::*;
-use crate::runtime::subagents;
+use crate::runtime::{handler::RoundRecorder, subagents};
 use microcrab_protocol::Response;
 
 /// One independent helper; its worker never retains the Session owner.
@@ -115,11 +115,7 @@ impl SessionInner {
                 state: state.clone(),
                 completed: Mutex::new(None),
             });
-            let client = self
-                .route
-                .as_ref()
-                .map(|route| route.client(issued.epoch))
-                .unwrap_or_else(|| self.client.clone());
+            let client = self.model_roles().functional(|| self.main_at(issued.epoch));
             let cancellation = token.clone();
             let executor = self.one_shots.clone();
             let (done, receiver) = tokio::sync::watch::channel(false);
@@ -179,17 +175,18 @@ impl SessionInner {
         let _cancel = CancelOnDrop(token.clone());
         self.initialize(&token).await?;
         let limits = self.state().limits;
+        let output_tokens = self.resolve_output_tokens(limits.max_output_tokens).await?;
         // Clone only committed Context. Do not synchronize variables, refresh
         // builtins, materialize a pending epoch or emit a functional lifecycle.
         let issued = self
             .context
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .content(limits.max_output_tokens)?;
+            .content(output_tokens)?;
         let issued = self.functional_issuer(issued);
         let response = subagents::compact::run(
             self.one_shots.as_ref(),
-            self.client.clone(),
+            self.main_at(issued.epoch),
             self.auditor.inner.clone(),
             Arc::new(self.state.clone()),
             &issued,

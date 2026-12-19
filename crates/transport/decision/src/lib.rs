@@ -5,6 +5,7 @@ pub mod client;
 pub mod config;
 pub mod dispatcher;
 pub mod error;
+pub mod generated;
 pub mod google;
 pub mod openai;
 pub mod protocol;
@@ -24,6 +25,6 @@ pub use openai::OpenAiDecisionClient;
 pub use protocol::DecisionProtocol;
 pub use systemone::SystemOneDecisionClient;
 pub use types::{
-    ChoiceOption, DecisionAnswer, DecisionInput, DecisionMessage, DecisionQuestion,
-    DecisionRequest, DecisionResponse, DecisionUsage, ScoreLevel,
+    ChoiceOption, DecisionAnswer, DecisionBackendKind, DecisionInput, DecisionMessage,
+    DecisionQuestion, DecisionRequest, DecisionResponse, DecisionUsage, ScoreLevel,
 };

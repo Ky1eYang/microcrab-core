@@ -1,4 +1,4 @@
-//! Interaction transport and future-grant ports; Session policy owns settlement.
+//! Interaction transport ports; Session policy owns settlement.
 use super::*;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -86,35 +86,6 @@ pub trait PermissionInteraction: Send + Sync {
         received_at: Instant,
     ) -> Result<Instant, PermissionError>;
     async fn settle(&self, decision: &Decision) -> Result<AskReply, PermissionError>;
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct FutureGrantProposal {
-    pub session_id: String,
-    pub controller_id: u64,
-    pub revision: u64,
-    pub call_id: String,
-    pub agent: String,
-    pub mode: String,
-    pub tool: String,
-    pub args: Vec<ArgumentPredicate>,
-}
-
-/// Durable targeted Session policy CAS. Failure never publishes a live grant.
-#[async_trait]
-pub trait FutureGrantPersistence: Send + Sync {
-    async fn persist(
-        &self,
-        owning_session_id: &str,
-        controller_id: u64,
-        expected: &PolicySnapshot,
-        next: &PolicySnapshot,
-    ) -> Result<(), PermissionError>;
-}
-
-#[async_trait]
-pub trait FutureGrantAdoption: Send + Sync {
-    async fn adopt(&self) -> Result<PolicySnapshot, PermissionError>;
 }
 
 /// Compatibility adapters retain their old callback while using the same Session

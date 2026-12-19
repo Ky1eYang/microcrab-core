@@ -1,6 +1,6 @@
 [package]
 name = "microcrab-embed"
-version = "0.6.19"
+version = "0.7.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -34,14 +34,14 @@ tls-native = [
 async-trait.workspace = true
 futures-util.workspace = true
 microcrab-agent-types.workspace = true
-microcrab-auditor.workspace = true
+microcrab-auditor = { version = "0.7.0", path = "../auditor" }
 microcrab-decision-transport.workspace = true
 microcrab-generate-transport.workspace = true
 microcrab-host-api.workspace = true
 microcrab-host-native.workspace = true
 microcrab-permission.workspace = true
 microcrab-protocol.workspace = true
-microcrab-session = { workspace = true, features = ["wasm"] }
+microcrab-session = { version = "0.7.0", path = "../session", default-features = false, features = ["wasm"] }
 microcrab-storage.workspace = true
 microcrab-transport-common.workspace = true
 serde.workspace = true

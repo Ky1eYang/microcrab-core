@@ -37,10 +37,31 @@ impl DecisionClient for DecisionTransportClient {
         request: &DecisionRequest,
         cancellation: CancellationToken,
     ) -> Result<DecisionResponse, DecisionError> {
+        self.evaluate_observed(request, cancellation, None).await
+    }
+
+    async fn evaluate_observed(
+        &self,
+        request: &DecisionRequest,
+        cancellation: CancellationToken,
+        observer: Option<&mut dyn crate::client::DecisionObserver>,
+    ) -> Result<DecisionResponse, DecisionError> {
         match self {
-            Self::OpenAi(client) => client.evaluate(request, cancellation).await,
-            Self::Google(client) => client.evaluate(request, cancellation).await,
-            Self::SystemOne(client) => client.evaluate(request, cancellation).await,
+            Self::OpenAi(client) => {
+                client
+                    .evaluate_observed(request, cancellation, observer)
+                    .await
+            }
+            Self::Google(client) => {
+                client
+                    .evaluate_observed(request, cancellation, observer)
+                    .await
+            }
+            Self::SystemOne(client) => {
+                client
+                    .evaluate_observed(request, cancellation, observer)
+                    .await
+            }
         }
     }
 }

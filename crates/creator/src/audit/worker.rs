@@ -314,6 +314,7 @@ impl Auditor for NativeAuditor {
         };
         let restored = event == Moment::SessionRestored;
         let record = AuditRecord {
+            decision: body.decision,
             sequence: next,
             event,
             epoch: body.epoch,

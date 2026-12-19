@@ -1,4 +1,4 @@
-package microcrab:agent@0.13.2;
+package microcrab:agent@0.13.3;
 
 /// Optional generalized Agent lifecycle event handler.
 @since(version = 0.12.0)
@@ -75,7 +75,8 @@ interface lifecycle {
     outcome: turn-settlement,
   }
 
-  /// Normal completion is pending. This notification cannot veto it or schedule work.
+  /// Normal completion is pending. Lifecycle scripts may inspect turn facts and
+  /// request a bounded follow-up wake through the host wake pipeline.
   @since(version = 0.13.0)
   record turn-completion-event {
     epoch-id: u64,

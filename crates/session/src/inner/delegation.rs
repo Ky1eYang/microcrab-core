@@ -53,6 +53,7 @@ pub trait ChildFactory: Send + Sync {
         model_id: Option<&str>,
         parent_processes: Arc<dyn ProcessControl>,
         issuer_epoch: u64,
+        _issuer_models: Option<(Option<crate::Model<dyn crate::Client>>, crate::ModelRoles)>,
     ) -> Result<ChildSession, Error> {
         if model_id.is_some() {
             return Err(Error::tool(

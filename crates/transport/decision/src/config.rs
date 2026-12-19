@@ -89,3 +89,41 @@ impl DecisionConfig {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_endpoint_for_decisions_is_idempotent() {
+        for (protocol, base, expected) in [
+            (
+                DecisionProtocol::Openai,
+                "https://api.example.com/v1",
+                "https://api.example.com/v1/decisions",
+            ),
+            (
+                DecisionProtocol::Openai,
+                "https://api.example.com/v1/decisions",
+                "https://api.example.com/v1/decisions",
+            ),
+            (
+                DecisionProtocol::Google,
+                "https://generativelanguage.googleapis.com/v1beta/decisions",
+                "https://generativelanguage.googleapis.com/v1beta/decisions",
+            ),
+        ] {
+            let cfg = DecisionConfig {
+                auth: AuthMode::Bearer,
+                protocol,
+                endpoint: base.into(),
+                model: "m".into(),
+                api_key: None,
+                timeout_ms: 1000,
+                max_request_bytes: None,
+                headers: Default::default(),
+            };
+            assert_eq!(cfg.request_endpoint().unwrap().as_str(), expected);
+        }
+    }
+}

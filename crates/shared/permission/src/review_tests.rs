@@ -74,7 +74,7 @@ fn regex_work_budget_is_shared_across_ancestor_members() {
     );
 }
 #[test]
-fn reviewer_proposal_requires_allow_tool_and_original_arguments_match() {
+fn review_result_validates_closed_codes_and_rejects_grants_and_retired_review_model() {
     let request = PermissionRequest {
         subject: InvocationSubject::Tool,
         session_id: "owner".into(),
@@ -86,41 +86,48 @@ fn reviewer_proposal_requires_allow_tool_and_original_arguments_match() {
         revision: 1,
         confirmation: None,
     };
-    let grant = FutureGrant {
-        args: vec![ArgumentPredicate {
-            pointer: "/path".into(),
-            matcher: Matcher::Regex(r"src/[a-z]+\.rs".into()),
-        }],
-    };
-    let result = ReviewResult {
-        action: Action::Allow,
-        reason: "Read source files".into(),
-        future_grant: Some(grant),
-    };
-    validate_review_result(&result, &request).unwrap();
-    for action in [Action::Ask, Action::Deny] {
-        let mut invalid = result.clone();
-        invalid.action = action;
-        assert!(validate_review_result(&invalid, &request).is_err());
+    for &(code, action, summary) in ACTION_REVIEW_CODES {
+        let result = ReviewResult {
+            action,
+            code: Some(code.into()),
+            reason: summary.into(),
+        };
+        validate_review_result(&result, &request).unwrap();
     }
-    let mut missing = request.clone();
-    missing.arguments = json!({"path":"private/key"});
-    assert!(validate_review_result(&result, &missing).is_err());
-    let mut init = request;
-    init.subject = InvocationSubject::AgentInit {
-        component: "fixture".into(),
-        generation: 1,
-        attempt: 1,
+    let mismatched = ReviewResult {
+        action: Action::Allow,
+        code: Some("deny_unexpected_disclosure".into()),
+        reason: "mismatched".into(),
     };
-    assert!(validate_review_result(&result, &init).is_err());
+    assert!(validate_review_result(&mismatched, &request).is_err());
+    let unknown = ReviewResult {
+        action: Action::Deny,
+        code: Some("custom_code".into()),
+        reason: "unknown".into(),
+    };
+    assert!(validate_review_result(&unknown, &request).is_err());
     assert!(
         serde_json::from_value::<ReviewResult>(json!({"action":"allow","reason":"ok","policy":{}}))
             .is_err()
     );
     assert!(
         serde_json::from_value::<ReviewResult>(
-            json!({"action":"allow","reason":"ok","future_grant":{"args":[],"tool":"*"}})
+            json!({"action":"allow","reason":"ok","future_grant":{"args":[]}})
         )
         .is_err()
     );
+    let err = serde_json::from_value::<PermissionConfig>(json!({
+        "review": true,
+        "review_model": {"provider_id": "p", "model": "m"}
+    }))
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("functional_decision"), "got: {err}");
+    let null_err = serde_json::from_value::<PermissionConfig>(json!({
+        "review": true,
+        "review_model": null
+    }))
+    .unwrap_err()
+    .to_string();
+    assert!(null_err.contains("functional_decision"), "got: {null_err}");
 }

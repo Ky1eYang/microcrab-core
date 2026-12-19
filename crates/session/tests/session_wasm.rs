@@ -34,6 +34,10 @@ mod generic_guest_read;
 mod tool_diagnostics;
 #[path = "wasm.rs"]
 mod wasm;
+#[path = "slash_wasm.rs"]
+mod slash_wasm;
+#[path = "coding_goal_wasm.rs"]
+mod coding_goal_wasm;
 #[path = "wasm_coding.rs"]
 mod wasm_coding;
 #[path = "wasm_coding_media.rs"]

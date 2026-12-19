@@ -1,4 +1,4 @@
-package microcrab:agent@0.13.2;
+package microcrab:agent@0.13.3;
 
 /// Optional bounded per-Round hook export.
 @since(version = 0.13.1)

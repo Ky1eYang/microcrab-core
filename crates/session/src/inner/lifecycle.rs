@@ -327,11 +327,18 @@ impl SessionInner {
         cancel: &CancellationToken,
         timeout_override_ms: Option<u64>,
     ) -> Result<LifecycleOutcome, Error> {
-        self.dispatch_lifecycle_on_with_wake(state, event, cancel, timeout_override_ms, None)
-            .await
+        self.dispatch_lifecycle_on_with_wake_and_facts(
+            state,
+            event,
+            cancel,
+            timeout_override_ms,
+            None,
+            None,
+        )
+        .await
     }
 
-    pub(super) async fn dispatch_lifecycle_on_with_wake(
+    pub(super) async fn dispatch_lifecycle_on_with_wake_and_facts(
         &self,
         state: &crate::State,
         event: LifecycleEvent,
@@ -340,10 +347,11 @@ impl SessionInner {
         staged_wake: Option<
             std::sync::Arc<std::sync::Mutex<Option<crate::runtime::lifecycle::StagedWakeIntent>>>,
         >,
+        turn_facts: Option<crate::runtime::lifecycle::TurnCompletionFacts>,
     ) -> Result<LifecycleOutcome, Error> {
         #[cfg(not(feature = "wasm"))]
         {
-            let _ = staged_wake;
+            let _ = (staged_wake, turn_facts);
         }
         #[cfg(not(feature = "wasm"))]
         {
@@ -432,7 +440,13 @@ impl SessionInner {
                 },
             );
             let dispatch_result = lifecycle
-                .dispatch_event_with_wake(invocation, event, staged_wake.clone(), timeout_ms)
+                .dispatch_event_with_wake_and_facts(
+                    invocation,
+                    event,
+                    staged_wake.clone(),
+                    turn_facts,
+                    timeout_ms,
+                )
                 .await;
             if matches!(
                 &dispatch_result,

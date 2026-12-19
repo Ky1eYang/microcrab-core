@@ -4,7 +4,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-pub const ABI_VERSION: &str = "0.13.2";
+pub const ABI_VERSION: &str = "0.13.3";
 pub const AUXILIARY_ABI_VERSION: &str = "0.12.0";
 pub const AGENT_PACKAGE: &str = "microcrab:agent";
 pub const AUXILIARY_PACKAGE: &str = "microcrab:auxiliary";
@@ -18,6 +18,7 @@ pub const FRAMED_INVOKE_INTERFACE_NAME: &str = "framed-invoke";
 pub const LIFECYCLE_INTERFACE_NAME: &str = "lifecycle";
 pub const ROUND_INTERFACE_NAME: &str = "round";
 pub const COLLABORATION_INTERFACE_NAME: &str = "collaboration";
+pub const SLASH_INTERFACE_NAME: &str = "slash";
 
 pub const HOST_INFO_INTERFACE: &str = "microcrab:host/host-info@0.2.0";
 pub const HOST_PROCESS_INTERFACE: &str = "microcrab:host/process@0.2.0";
@@ -26,13 +27,14 @@ pub const HOST_FS_ASYNC_INTERFACE: &str = "microcrab:host/fs-async@0.2.0";
 pub const HOST_NET_INTERFACE: &str = "microcrab:host/net@0.2.0";
 pub const SESSION_TYPES_INTERFACE: &str = "microcrab:session/types@0.6.0";
 pub const SESSION_INTERFACE: &str = "microcrab:session/session@0.6.0";
-pub const ESSENTIAL_WORLD: &str = "microcrab:agent/essential@0.13.2";
-pub const MUTATION_INTERFACE: &str = "microcrab:agent/mutation@0.13.2";
-pub const TOOL_CONTENT_INTERFACE: &str = "microcrab:agent/tool-content@0.13.2";
-pub const FRAMED_INVOKE_INTERFACE: &str = "microcrab:agent/framed-invoke@0.13.2";
-pub const LIFECYCLE_INTERFACE: &str = "microcrab:agent/lifecycle@0.13.2";
-pub const ROUND_INTERFACE: &str = "microcrab:agent/round@0.13.2";
-pub const COLLABORATION_INTERFACE: &str = "microcrab:agent/collaboration@0.13.2";
+pub const ESSENTIAL_WORLD: &str = "microcrab:agent/essential@0.13.3";
+pub const MUTATION_INTERFACE: &str = "microcrab:agent/mutation@0.13.3";
+pub const TOOL_CONTENT_INTERFACE: &str = "microcrab:agent/tool-content@0.13.3";
+pub const FRAMED_INVOKE_INTERFACE: &str = "microcrab:agent/framed-invoke@0.13.3";
+pub const LIFECYCLE_INTERFACE: &str = "microcrab:agent/lifecycle@0.13.3";
+pub const ROUND_INTERFACE: &str = "microcrab:agent/round@0.13.3";
+pub const COLLABORATION_INTERFACE: &str = "microcrab:agent/collaboration@0.13.3";
+pub const SLASH_INTERFACE: &str = "microcrab:agent/slash@0.13.3";
 pub const AUX_FS_LISTER_INTERFACE: &str = "microcrab:auxiliary/fs-lister@0.12.0";
 pub const AUX_MCP_INTERFACE: &str = "microcrab:auxiliary/mcp@0.12.0";
 pub const AUX_NET_TRANSPORT_INTERFACE: &str = "microcrab:auxiliary/net-transport@0.12.0";
@@ -45,6 +47,7 @@ pub const AGENT_MUTATION_WIT_SOURCE: &str = include_str!("../agent/mutation.wit"
 pub const AGENT_LIFECYCLE_WIT_SOURCE: &str = include_str!("../agent/lifecycle.wit");
 pub const AGENT_ROUND_WIT_SOURCE: &str = include_str!("../agent/round.wit");
 pub const AGENT_COLLABORATION_WIT_SOURCE: &str = include_str!("../agent/collaboration.wit");
+pub const AGENT_SLASH_WIT_SOURCE: &str = include_str!("../agent/slash.wit");
 pub const AUX_FS_LISTER_WIT_SOURCE: &str = include_str!("../auxiliary/fs-lister.wit");
 pub const AUX_MCP_WIT_SOURCE: &str = include_str!("../auxiliary/mcp.wit");
 pub const AUX_NET_TRANSPORT_WIT_SOURCE: &str = include_str!("../auxiliary/net-transport.wit");
@@ -52,7 +55,7 @@ pub const AUX_PROCESS_WIT_SOURCE: &str = include_str!("../auxiliary/process.wit"
 pub const HOST_WIT_SOURCE: &str = include_str!("../host/host.wit");
 pub const SESSION_WIT_SOURCE: &str = include_str!("../session/session.wit");
 
-const STAGED_SUBDIR: &str = "wit-agent-0.13.2";
+const STAGED_SUBDIR: &str = "wit-agent-0.13.3";
 
 /// Parse a strict `major.minor.patch` semantic version string without pre-release suffixes.
 pub fn parse_semver(version: &str) -> Option<(u64, u64, u64)> {
@@ -115,6 +118,7 @@ pub fn stage_world(world_wit_source: &str, out_dir: &Path) -> io::Result<PathBuf
         ("deps/agent/lifecycle.wit", AGENT_LIFECYCLE_WIT_SOURCE),
         ("deps/agent/round.wit", AGENT_ROUND_WIT_SOURCE),
         ("deps/agent/collaboration.wit", AGENT_COLLABORATION_WIT_SOURCE),
+        ("deps/agent/slash.wit", AGENT_SLASH_WIT_SOURCE),
         ("deps/auxiliary/fs-lister.wit", AUX_FS_LISTER_WIT_SOURCE),
         ("deps/auxiliary/mcp.wit", AUX_MCP_WIT_SOURCE),
         (
@@ -198,6 +202,10 @@ mod tests {
             AGENT_COLLABORATION_WIT_SOURCE
         );
         assert_eq!(
+            fs::read_to_string(staged.join("deps/agent/slash.wit")).unwrap(),
+            AGENT_SLASH_WIT_SOURCE
+        );
+        assert_eq!(
             fs::read_to_string(staged.join("deps/auxiliary/fs-lister.wit")).unwrap(),
             AUX_FS_LISTER_WIT_SOURCE
         );
@@ -263,8 +271,13 @@ mod tests {
         assert!(is_compatible_version("0.13.0", ABI_VERSION));
         assert!(is_compatible_version("0.13.1", ABI_VERSION));
         assert!(is_compatible_version("0.13.2", ABI_VERSION));
-        assert!(!is_compatible_version("0.13.3", ABI_VERSION));
+        assert!(is_compatible_version("0.13.3", ABI_VERSION));
+        assert!(!is_compatible_version("0.13.4", ABI_VERSION));
         assert!(!is_compatible_version("0.14.0", ABI_VERSION));
+        assert_eq!(
+            match_agent_interface(SLASH_INTERFACE, SLASH_INTERFACE_NAME),
+            Some(SLASH_INTERFACE)
+        );
         assert_eq!(
             match_agent_interface(MUTATION_INTERFACE, MUTATION_INTERFACE_NAME),
             Some(MUTATION_INTERFACE)

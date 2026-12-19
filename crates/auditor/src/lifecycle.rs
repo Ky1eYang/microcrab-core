@@ -47,6 +47,7 @@ pub enum LifecycleSpanKind {
     RoundAttempt,
     ToolInvocation,
     JoinWait,
+    ControlModel,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

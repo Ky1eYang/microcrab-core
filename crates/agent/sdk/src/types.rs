@@ -226,3 +226,55 @@ impl ToolCallContext {
             .map_err(|error| AgentToolError::invalid_argument(error.to_string()))
     }
 }
+
+/// Control-plane Context visibility for direct slash settlement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlashVisibility {
+    Ephemeral,
+    Recorded,
+}
+
+/// Argument specification advertised by an agent slash command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlashArgSpec {
+    pub name: String,
+    pub description: String,
+    pub required: bool,
+}
+
+/// Slash command metadata exported via `microcrab:agent/slash`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlashCommandSpec {
+    pub name: String,
+    pub description: String,
+    pub usage: String,
+    pub args: Vec<SlashArgSpec>,
+    pub allow_while_busy: bool,
+}
+
+/// Invocation context passed to [`crate::AgentSlashCommands::execute_slash`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlashRequest {
+    pub name: String,
+    pub raw_args: String,
+    pub epoch_id: u64,
+    pub turn_id: u64,
+    pub session_busy: bool,
+    pub has_user_input: bool,
+    pub batch_index: u32,
+    pub batch_len: u32,
+}
+
+/// Execution directive returned by an agent slash handler.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SlashExecution {
+    DirectOutput {
+        content: String,
+        visibility: SlashVisibility,
+    },
+    ContinueWithLlm {
+        prompt: String,
+        preamble: Option<String>,
+    },
+    Rejected(String),
+}

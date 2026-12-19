@@ -26,18 +26,38 @@ pub use boundary::{ApplyPoint, ChangeOrigin, ConfigurationEffect, TransportImpac
 pub use budget::{LimitError, LimitKind, Limits};
 pub use error::{Error, ErrorReason, ProviderTimeoutDetails};
 pub use microcrab_auditor::{
-    AuditBody, AuditOutcome, AuditRecord, Auditor, AuditorError, ChannelAuditor, HookContext,
-    HookPayload, Injection, Moment, NoopAuditor, VariableView,
+    AuditBody, AuditOutcome, AuditRecord, Auditor, AuditorError, CONTROL_PLANE_SUBAGENT,
+    ChannelAuditor, HookContext, HookPayload, Injection, Moment, NoopAuditor, VariableView,
 };
+pub use microcrab_generate_transport::{Client, ImportantInput, ModelEvent, UserSource};
 pub use microcrab_protocol as protocol;
 pub use microcrab_protocol::{ImageSource, InputPart, SessionInput, VariablesChange};
-pub use microcrab_generate_transport::{Client, ImportantInput, ModelEvent, UserSource};
 pub use observation::activity::{
     CompletedTurn, InboxFailure, InboxFailureKind, RoundLimitStop, SessionActivity,
 };
+pub use microcrab_decision_transport as decision_transport;
+pub use microcrab_decision_transport::{
+    DecisionConfig, DecisionError, DecisionProtocol, create_decision_client,
+};
+pub use runtime::control_model::{
+    ChoiceOption, ControlGenerateRequest, ControlGenerateResponse, DecisionAnswer,
+    DecisionBackendKind, DecisionClient, DecisionInput, DecisionModel, DecisionQuestion,
+    DecisionRequest, DecisionResponse, DecisionUsage, Model, ModelIdentity, ModelProtocol,
+    ModelRoles, PreparedControlDecision, PreparedControlGenerate, ScoreLevel, SessionModels,
+};
+pub use runtime::lifecycle::{
+    AdmittedSlashInvocationFact, DirectUserInputFact, InputWatermarkFact, TurnCompletionFacts,
+    TurnWakeEvaluated, TurnWakeParentFact, WakeVetoReason,
+};
+pub use runtime::slash::{
+    ComposedSlashBatch, PendingSlashBodyFact, PendingSlashCommandFact, ResolvedSlashDirective,
+    SlashArgSpec, SlashBatchFacts, SlashCommandSpec, SlashControlOutput, SlashInvocation,
+    SlashRequest, SlashTurnDirective, SlashTurnSettlement, TurnContextVisibility,
+    compose_slash_batch,
+};
 pub use session::{
-    DelegateRequest, DelegationRelationship, HostDetachCode, InterruptReason,
-    PreparedFork, RecoveredChildReservation, Session, SessionBuilder, SessionEvent, SessionKind, SessionStream,
+    DelegateRequest, DelegationRelationship, HostDetachCode, InterruptReason, PreparedFork,
+    RecoveredChildReservation, Session, SessionBuilder, SessionEvent, SessionKind, SessionStream,
     SettlementGuard, TurnRouting,
 };
 pub use state::{

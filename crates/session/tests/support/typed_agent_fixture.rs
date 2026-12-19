@@ -5,6 +5,33 @@
 //! Final result. It is test construction code, never runtime result inference.
 use microcrab_session::runtime::execution::ToolOutput;
 
+/// Load built `universal.wasm` from env override, `CARGO_TARGET_DIR`, or standard workspace paths.
+pub(crate) fn universal_wasm_bytes() -> Vec<u8> {
+    if let Some(path) = std::env::var_os("MICROCRAB_UNIVERSAL_WASM") {
+        return std::fs::read(path).expect("read MICROCRAB_UNIVERSAL_WASM");
+    }
+    if let Some(target_dir) = std::env::var_os("CARGO_TARGET_DIR") {
+        let candidate = std::path::PathBuf::from(target_dir).join("universal.wasm");
+        if candidate.is_file() {
+            return std::fs::read(candidate).expect("read CARGO_TARGET_DIR/universal.wasm");
+        }
+    }
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    for rel in [
+        "../../../target/root-build/core/universal.wasm",
+        "../../target/universal.wasm",
+        "../../../target/universal.wasm",
+    ] {
+        let candidate = manifest_dir.join(rel);
+        if candidate.is_file() {
+            return std::fs::read(candidate).expect("read built universal.wasm");
+        }
+    }
+    panic!(
+        "universal.wasm not found; build it with `cargo xtask wasm agents -p microcrab-agent-universal --release` or set MICROCRAB_UNIVERSAL_WASM"
+    );
+}
+
 /// Admit Resolve with the selected Host so maintained Guests may probe available tools.
 pub(crate) async fn resolve_guest(
     bytes: &[u8],

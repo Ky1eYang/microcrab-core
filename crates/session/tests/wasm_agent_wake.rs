@@ -38,6 +38,8 @@ enum WakeBehavior {
     CoalesceOnTurn1,
     ConflictOnTurn1,
     IllegalInOnTurnEnded,
+    CustomBtc(&'static str),
+    CustomBtcNoVars(&'static str),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -304,10 +306,27 @@ fn wake_component_wat(behavior: WakeBehavior) -> String {
     }])
     .to_string();
 
-    let s_orig_u = r#"let x = if vars::has("origins") { vars::get("origins") } else { "" }; vars::set("origins", x + "u,"); "ok""#;
-    let s_orig_f = r#"let x = if vars::has("origins") { vars::get("origins") } else { "" }; vars::set("origins", x + "f,"); "ok""#;
-    let s_orig_a = r#"let x = if vars::has("origins") { vars::get("origins") } else { "" }; vars::set("origins", x + "a,"); "ok""#;
-    let s_orig_e = r#"let x = if vars::has("origins") { vars::get("origins") } else { "" }; vars::set("origins", x + "e,"); "ok""#;
+    let no_var_hooks = matches!(behavior, WakeBehavior::CustomBtcNoVars(_));
+    let s_orig_u = if no_var_hooks {
+        r#""ok""#
+    } else {
+        r#"let x = if vars::has("origins") { vars::get("origins") } else { "" }; vars::set("origins", x + "u,"); "ok""#
+    };
+    let s_orig_f = if no_var_hooks {
+        r#""ok""#
+    } else {
+        r#"let x = if vars::has("origins") { vars::get("origins") } else { "" }; vars::set("origins", x + "f,"); "ok""#
+    };
+    let s_orig_a = if no_var_hooks {
+        r#""ok""#
+    } else {
+        r#"let x = if vars::has("origins") { vars::get("origins") } else { "" }; vars::set("origins", x + "a,"); "ok""#
+    };
+    let s_orig_e = if no_var_hooks {
+        r#""ok""#
+    } else {
+        r#"let x = if vars::has("origins") { vars::get("origins") } else { "" }; vars::set("origins", x + "e,"); "ok""#
+    };
 
     let btc_script = match behavior {
         WakeBehavior::Always { .. } => {
@@ -320,12 +339,14 @@ fn wake_component_wat(behavior: WakeBehavior) -> String {
             r#"session::request_wake(#{ prompt: "first", reason: "r1" }); session::request_wake(#{ prompt: "second", reason: "r2" }); "ok""#
         }
         WakeBehavior::IllegalInOnTurnEnded => r#""ok""#,
+        WakeBehavior::CustomBtc(script) | WakeBehavior::CustomBtcNoVars(script) => script,
     };
 
     let ended_script = match behavior {
         WakeBehavior::IllegalInOnTurnEnded => {
             r#"session::request_wake("illegal outside before-turn-complete"); "ok""#
         }
+        WakeBehavior::CustomBtcNoVars(_) => r#""ok""#,
         _ => r#"vars::set("last_ended_ok", "yes"); "ok""#,
     };
 
@@ -534,6 +555,34 @@ fn wake_component_wat(behavior: WakeBehavior) -> String {
     wrapped.pop();
     wrapped.push_str(&export);
     wrapped
+}
+
+/// Build the independent Guest used by the Server-served Trajectory acceptance.
+#[test]
+#[ignore = "set MICROCRAB_DECISION_FIXTURE to a new disposable component path"]
+fn export_decision_audit_guest() {
+    let path = std::env::var_os("MICROCRAB_DECISION_FIXTURE").expect("explicit fixture path");
+    let script = r#"
+        let request = #{
+            input: #{ sample: "violet" },
+            questions: #{
+                palette: #{
+                    type: "choice", prompt: "Choose a palette",
+                    options: [#{ label: "cool" }, #{ label: "warm" }]
+                },
+                visible: #{ type: "predicate", prompt: "Is the sample visible?" }
+            }
+        };
+        session::decision(request);
+        session::decision(request);
+        "ok"
+    "#;
+    let bytes = wat::parse_str(wake_component_wat(WakeBehavior::CustomBtcNoVars(script))).unwrap();
+    use std::io::Write;
+    std::fs::File::create_new(path)
+        .unwrap()
+        .write_all(&bytes)
+        .unwrap();
 }
 
 fn wake_builder(
@@ -1239,4 +1288,274 @@ async fn wake_interrupt_and_recovery_clear_unclaimed_wake_and_keep_quiescence() 
     assert!(!activity.borrow().inbox_ready);
     assert_eq!(session.state().consecutive_agent_wakes, 0);
     session.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wake_turn_facts_counts_executed_tools_only_and_isolates_restored_turn_boundary() {
+    const RECORD_FACTS_NO_WAKE: &str = r#"
+let f = state::turn_facts();
+vars::set("last_facts_turn", f.turn_id.to_string());
+vars::set("last_facts_tools", f.tool_calls_executed.to_string());
+vars::set("last_facts_text", f.last_assistant_text);
+"ok"
+"#;
+
+    // 1. Proposed tool denied by policy counts as 0 executed.
+    {
+        let dir = tempfile::TempDir::new().unwrap();
+        let client = Arc::new(WakeTestClient::new(vec!["denied-final", "denied-round1"]));
+        client.ping_once.store(true, Ordering::SeqCst);
+        let session = wake_builder(
+            &dir,
+            WakeBehavior::CustomBtc(RECORD_FACTS_NO_WAKE),
+            Limits::default(),
+            client.clone(),
+            Arc::new(MemoryJournal::default()),
+            vec![],
+            &[],
+        )
+        .build()
+        .unwrap();
+        session.select_mode("build").await.unwrap();
+        session.start().await.unwrap();
+        session.submit("try denied tool").await.unwrap();
+        let vars = session.state().variables;
+        assert_eq!(vars.get("last_facts_tools").and_then(|v| v.as_str()), Some("0"));
+        assert_eq!(session.last_wake_evaluation().unwrap().tool_calls_executed, 0);
+        session.close().await.unwrap();
+    }
+
+    // 2. Admitted & executed tool counts as 1 executed, then Turn 2 resumes across Recover without counting Turn 1!
+    {
+        let dir = tempfile::TempDir::new().unwrap();
+        let journal = Arc::new(RecordingJournal::default());
+        let client = Arc::new(WakeTestClient::new(vec!["t2-fail", "t1-done", "t1-tool"]));
+        client.ping_once.store(true, Ordering::SeqCst);
+        let session = wake_builder(
+            &dir,
+            WakeBehavior::CustomBtc(RECORD_FACTS_NO_WAKE),
+            Limits::default(),
+            client.clone(),
+            journal.clone(),
+            vec![],
+            &["ping"],
+        )
+        .build()
+        .unwrap();
+        session.select_mode("build").await.unwrap();
+        session.start().await.unwrap();
+
+        session.submit("run tool in t1").await.unwrap();
+        assert_eq!(
+            session.state().variables.get("last_facts_tools").and_then(|v| v.as_str()),
+            Some("1")
+        );
+
+        // Turn 2 fails at provider with Transport before appending any assistant item -> suspended.
+        *client.fault.lock().unwrap() = Some(ClientFault::TransportOnCall(3));
+        let err = session.submit("turn 2 no tool").await.unwrap_err();
+        assert!(matches!(err, Error::Transport), "{err:?}");
+
+        let recover = journal.entries().last().cloned().expect("suspended Recover");
+        assert_eq!(recover.continuation.as_ref().unwrap().turn_tool_calls_executed, 0);
+        assert!(recover.continuation.as_ref().unwrap().turn_start_item_index.is_some());
+
+        // Restore current Recover with turn_start_item_index -> Turn 2 sees 0 tools & "t2-resumed".
+        {
+            let resume_client = Arc::new(WakeTestClient::new(vec!["t2-resumed"]));
+            let restored = wake_builder(
+                &dir,
+                WakeBehavior::CustomBtc(RECORD_FACTS_NO_WAKE),
+                Limits::default(),
+                resume_client,
+                Arc::new(MemoryJournal::default()),
+                vec![],
+                &["ping"],
+            );
+            let restored = Session::restore(restored, recover.clone()).await.unwrap();
+            let outcome = restored.resume().await.unwrap();
+            assert_eq!(outcome.content, "t2-resumed");
+            let vars = restored.state().variables;
+            assert_eq!(vars.get("last_facts_turn").and_then(|v| v.as_str()), Some("2"));
+            assert_eq!(vars.get("last_facts_tools").and_then(|v| v.as_str()), Some("0"));
+            assert_eq!(vars.get("last_facts_text").and_then(|v| v.as_str()), Some("t2-resumed"));
+            restored.close().await.unwrap();
+        }
+
+        // Legacy Recover without `turn_start_item_index` still uses fallback boundary without counting Turn 1.
+        let mut legacy_json = serde_json::to_value(&recover).unwrap();
+        legacy_json["continuation"]
+            .as_object_mut()
+            .unwrap()
+            .remove("turn_start_item_index");
+        let legacy: Recover = serde_json::from_value(legacy_json).unwrap();
+        let legacy_client = Arc::new(WakeTestClient::new(vec!["t2-legacy"]));
+        let restored_legacy = wake_builder(
+            &dir,
+            WakeBehavior::CustomBtc(RECORD_FACTS_NO_WAKE),
+            Limits::default(),
+            legacy_client,
+            Arc::new(MemoryJournal::default()),
+            vec![],
+            &["ping"],
+        );
+        let restored_legacy = Session::restore(restored_legacy, legacy).await.unwrap();
+        let outcome = restored_legacy.resume().await.unwrap();
+        assert_eq!(outcome.content, "t2-legacy");
+        let vars = restored_legacy.state().variables;
+        assert_eq!(vars.get("last_facts_tools").and_then(|v| v.as_str()), Some("0"));
+        assert_eq!(vars.get("last_facts_text").and_then(|v| v.as_str()), Some("t2-legacy"));
+        restored_legacy.close().await.unwrap();
+        session.close().await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wake_veto_precedence_budget_exceeded_and_stuck_reset() {
+    use microcrab_session::WakeVetoReason;
+
+    // 550-char prompt exceeds tight max_context_bytes (600) after Turn 1 completes.
+    const LARGE_WAKE_BTC: &str = r#"
+let pad = "wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww";
+let p = "";
+let i = 0;
+while i < 12 { p += pad; i += 1; }
+session::request_wake(#{ prompt: p, reason: "same" });
+"ok"
+"#;
+
+    // 1. Real BudgetExceeded veto when max_consecutive_agent_wakes > 0 and wake prompt overflows max_context_bytes.
+    {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (session, _client) = start_wake_session(
+            &dir,
+            WakeBehavior::CustomBtc(LARGE_WAKE_BTC),
+            Limits {
+                max_context_bytes: 600,
+                max_consecutive_agent_wakes: 2,
+                ..Limits::default()
+            },
+            vec!["ok"],
+            Arc::new(MemoryJournal::default()),
+        )
+        .await;
+        let mut turns = session.subscribe_turns();
+        session.submit("hi").await.unwrap();
+        expect_direct_turn(&mut turns, 1).await;
+        assert_no_more_turns(&mut turns).await;
+        let eval = session.last_wake_evaluation().unwrap();
+        assert!(eval.requested);
+        assert!(!eval.enqueued);
+        assert_eq!(eval.veto, Some(WakeVetoReason::BudgetExceeded));
+        session.close().await.unwrap();
+    }
+
+    // 2. MaxWakeupsReached beats BudgetExceeded when both fail.
+    {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (session, _client) = start_wake_session(
+            &dir,
+            WakeBehavior::CustomBtc(LARGE_WAKE_BTC),
+            Limits {
+                max_context_bytes: 600,
+                max_consecutive_agent_wakes: 0,
+                ..Limits::default()
+            },
+            vec!["ok"],
+            Arc::new(MemoryJournal::default()),
+        )
+        .await;
+        let mut turns = session.subscribe_turns();
+        session.submit("hi").await.unwrap();
+        expect_direct_turn(&mut turns, 1).await;
+        assert_no_more_turns(&mut turns).await;
+        let eval = session.last_wake_evaluation().unwrap();
+        assert_eq!(eval.veto, Some(WakeVetoReason::MaxWakeupsReached));
+        session.close().await.unwrap();
+    }
+
+    // 3. InboxPreempted beats MaxWakeupsReached & BudgetExceeded.
+    {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (session, client) = start_wake_session(
+            &dir,
+            WakeBehavior::CustomBtc(LARGE_WAKE_BTC),
+            Limits {
+                max_context_bytes: 600,
+                max_consecutive_agent_wakes: 0,
+                ..Limits::default()
+            },
+            vec!["ok", "queued-ok"],
+            Arc::new(MemoryJournal::default()),
+        )
+        .await;
+        let mut turns = session.subscribe_turns();
+        let mut wake_evals = session.subscribe_wake_evaluations();
+        client.pause_on_call.store(1, Ordering::SeqCst);
+        let fut = tokio::spawn({
+            let session = session.clone();
+            async move { session.submit("hi").await }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), client.blocked.notified())
+            .await
+            .expect("Turn 1 reached provider");
+        session
+            .queue_submission("preempt".into(), "op-preempt".into(), false, false)
+            .unwrap();
+        client.release.notify_one();
+        fut.await.unwrap().unwrap();
+        expect_direct_turn(&mut turns, 1).await;
+        let eval = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(eval) = wake_evals.borrow_and_update().clone()
+                    && eval.turn_id == 1
+                {
+                    return eval;
+                }
+                wake_evals.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("Turn 1 wake evaluation recorded");
+        assert_eq!(eval.veto, Some(WakeVetoReason::InboxPreempted));
+        assert_eq!(wait_for_completed_turns(&mut turns, 1).await, vec![2]);
+        session.close().await.unwrap();
+    }
+
+    // 4. StuckDetected after repeated 0-tool identical turns, then genuine tool execution resets tracker.
+    {
+        const STUCK_BTC: &str = r#"
+let f = state::turn_facts();
+if f.turn_id <= 3 {
+    session::request_wake(#{ prompt: "retry work", reason: "same" });
+}
+"ok"
+"#;
+        let dir = tempfile::TempDir::new().unwrap();
+        let (session, client) = start_wake_session(
+            &dir,
+            WakeBehavior::CustomBtcNoVars(STUCK_BTC),
+            Limits {
+                max_consecutive_agent_wakes: 5,
+                ..Limits::default()
+            },
+            vec!["same", "same", "call-ping", "tool-done", "after-t3"],
+            Arc::new(MemoryJournal::default()),
+        )
+        .await;
+        let mut turns = session.subscribe_turns();
+        session.submit("go").await.unwrap();
+        expect_direct_turn(&mut turns, 1).await;
+        assert_eq!(wait_for_completed_turns(&mut turns, 1).await, vec![2]);
+        assert_no_more_turns(&mut turns).await;
+        let stuck_eval = session.last_wake_evaluation().unwrap();
+        assert_eq!(stuck_eval.veto, Some(WakeVetoReason::StuckDetected));
+
+        // Now execute a genuine tool in Turn 3 -> stuck streak resets and Turn 4 wakes cleanly.
+        client.ping_once.store(true, Ordering::SeqCst);
+        session.submit("make real progress").await.unwrap();
+        expect_direct_turn(&mut turns, 3).await;
+        assert_eq!(wait_for_completed_turns(&mut turns, 1).await, vec![4]);
+        session.close().await.unwrap();
+    }
 }

@@ -204,6 +204,15 @@ pub struct RoundContinuation {
     /// acknowledged input and settled tool batches remain admitted exactly once.
     #[serde(default, skip_serializing_if = "is_false")]
     pub state_observation_pending: bool,
+    /// Original slash settlement metadata retained across retries and durable recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_slash: Option<crate::runtime::slash::PendingSlashSettlement>,
+    /// Execution-evidence count of tool invocations actually started during this Turn.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub turn_tool_calls_executed: u32,
+    /// Item index in `context.items` where this Turn's model outputs begin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_start_item_index: Option<usize>,
 }
 
 impl Recover {
@@ -293,6 +302,14 @@ impl Recover {
             return Err(Error::config("recovery state/context epoch mismatch"));
         }
         if let Some(continuation) = &self.continuation {
+            if continuation
+                .turn_start_item_index
+                .is_some_and(|index| index > self.context.items.len())
+            {
+                return Err(Error::config(
+                    "continuation turn start index exceeds recovered context length",
+                ));
+            }
             if continuation.request_prepared && continuation.state_observation_pending {
                 return Err(Error::config(
                     "continuation cannot have both a prepared request and pending State observation",
@@ -325,5 +342,9 @@ fn is_false(value: &bool) -> bool {
 }
 
 fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
+fn is_zero_u32(value: &u32) -> bool {
     *value == 0
 }

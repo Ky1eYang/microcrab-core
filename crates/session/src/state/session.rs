@@ -70,6 +70,7 @@ pub struct SessionState {
     pub(crate) travel_failure_barrier: Option<crate::runtime::journal::TravelFailureRecord>,
     pub consecutive_agent_wakes: usize,
     pub last_agent_wake: Option<AgentWakeReceipt>,
+    pub(crate) slash_item_prefixes: Vec<SlashItemPrefix>,
     // Immutable decoded history keeps its original limit keys for content hashes.
     // Live activation clears this marker; changing effective limits also retires it.
     historical_limits: Option<(serde_json::Value, Limits)>,
@@ -82,6 +83,21 @@ pub struct AgentWakeReceipt {
     pub epoch_id: u64,
     pub turn_id: u64,
     pub operation_id: String,
+}
+
+/// Persisted count of synthetic slash directive parts on an admitted user item
+/// so settled or cancelled slash turns do not replay directives as direct user text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SlashItemPrefix {
+    pub epoch_id: u64,
+    pub baseline_generation: u64,
+    pub item_index: u64,
+    pub generated_part_count: usize,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub review_commands: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<u64>,
 }
 
 fn is_zero_usize(value: &usize) -> bool {
@@ -148,6 +164,8 @@ impl Serialize for SessionState {
             consecutive_agent_wakes: usize,
             #[serde(skip_serializing_if = "Option::is_none")]
             last_agent_wake: &'a Option<AgentWakeReceipt>,
+            #[serde(skip_serializing_if = "Vec::is_empty")]
+            slash_item_prefixes: &'a Vec<SlashItemPrefix>,
         }
         let limits = match &self.historical_limits {
             Some((raw, decoded)) if decoded == &self.limits => LimitsEncoding::Historical(raw),
@@ -180,6 +198,7 @@ impl Serialize for SessionState {
             travel_failure_barrier: &self.travel_failure_barrier,
             consecutive_agent_wakes: self.consecutive_agent_wakes,
             last_agent_wake: &self.last_agent_wake,
+            slash_item_prefixes: &self.slash_item_prefixes,
         }
         .serialize(serializer)
     }
@@ -235,6 +254,8 @@ impl<'de> Deserialize<'de> for SessionState {
             consecutive_agent_wakes: usize,
             #[serde(default)]
             last_agent_wake: Option<AgentWakeReceipt>,
+            #[serde(default)]
+            slash_item_prefixes: Vec<SlashItemPrefix>,
         }
         let mut wire = Wire::deserialize(deserializer)?;
         wire.variables
@@ -279,6 +300,7 @@ impl<'de> Deserialize<'de> for SessionState {
             travel_failure_barrier: wire.travel_failure_barrier,
             consecutive_agent_wakes: wire.consecutive_agent_wakes,
             last_agent_wake: wire.last_agent_wake,
+            slash_item_prefixes: wire.slash_item_prefixes,
             historical_limits,
         })
     }
@@ -313,6 +335,22 @@ impl SessionState {
         // A dialogue certificate is valid only at its original coordinates.
         self.dialogue_turn = None;
         self.dialogue_turn_live = false;
+        self.slash_item_prefixes.clear();
+    }
+
+    pub(crate) fn record_slash_item_prefix(&mut self, prefix: SlashItemPrefix) {
+        self.slash_item_prefixes.retain_mut(|entry| {
+            // Only the newest direct input is eligible for review. Older
+            // prefix lengths are still required to rebuild the input tracker.
+            entry.review_commands = String::new();
+            entry.epoch_id == prefix.epoch_id
+                && entry.baseline_generation == prefix.baseline_generation
+                && entry.item_index != prefix.item_index
+        });
+        if self.slash_item_prefixes.len() >= 1024 {
+            self.slash_item_prefixes.remove(0);
+        }
+        self.slash_item_prefixes.push(prefix);
     }
 
     /// Last allocated Turn within this selected epoch, restored with its history.
@@ -383,6 +421,7 @@ impl SessionState {
             travel_failure_barrier: None,
             consecutive_agent_wakes: 0,
             last_agent_wake: None,
+            slash_item_prefixes: Vec::new(),
             historical_limits: None,
         }
     }

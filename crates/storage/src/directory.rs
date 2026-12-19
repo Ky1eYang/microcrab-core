@@ -42,8 +42,7 @@ pub struct ModelSelection {
     pub variant: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct SessionRecord {
     pub version: u32,
     pub id: String,
@@ -67,12 +66,68 @@ pub struct SessionRecord {
     pub pending_resolution: Option<String>,
     pub permissions: Vec<Permission>,
     pub review: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub review_model: Option<microcrab_permission::ReviewModelSelection>,
     pub revision: u64,
     pub archived: bool,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
+}
+impl<'de> Deserialize<'de> for SessionRecord {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct RawSessionRecord {
+            version: u32,
+            id: String,
+            owner: String,
+            title: String,
+            #[serde(default)]
+            project_id: Option<String>,
+            project_root: String,
+            agent: Option<String>,
+            mode: Option<String>,
+            #[serde(default)]
+            model_selection: Option<ModelSelection>,
+            #[serde(default)]
+            auto_compaction: Option<microcrab_session::context::AutoCompactionPolicy>,
+            #[serde(default)]
+            prompt_config: Option<microcrab_session::context::system::PromptConfig>,
+            #[serde(default)]
+            pending_resolution: Option<String>,
+            permissions: Vec<Permission>,
+            review: bool,
+            #[serde(default, deserialize_with = "microcrab_permission::reject_retired_review_model")]
+            #[allow(dead_code)]
+            review_model: (),
+            revision: u64,
+            archived: bool,
+            created_at_ms: u64,
+            updated_at_ms: u64,
+        }
+        let raw = RawSessionRecord::deserialize(deserializer)?;
+        Ok(Self {
+            version: raw.version,
+            id: raw.id,
+            owner: raw.owner,
+            title: raw.title,
+            project_id: raw.project_id,
+            project_root: raw.project_root,
+            agent: raw.agent,
+            mode: raw.mode,
+            model_selection: raw.model_selection,
+            auto_compaction: raw.auto_compaction,
+            prompt_config: raw.prompt_config,
+            pending_resolution: raw.pending_resolution,
+            permissions: raw.permissions,
+            review: raw.review,
+            revision: raw.revision,
+            archived: raw.archived,
+            created_at_ms: raw.created_at_ms,
+            updated_at_ms: raw.updated_at_ms,
+        })
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -294,7 +349,6 @@ impl SessionRecord {
             mode: self.mode.clone().unwrap_or_default(),
             overrides: self.permissions.clone(),
             review: self.review,
-            review_model: self.review_model.clone(),
             ..Default::default()
         })
         .map_err(|error| Error::Config(format!("stored session permissions: {error}").into()))?;

@@ -2,7 +2,7 @@
 
 `microcrab-core` separates **workspace/product milestone development** from **`crates.io` library releases**:
 
-- **Workspace track**: Everyday development in `microcrab-core` and sibling consumers (`microcrab-apps` via `git + rev` pins) uses local `path` dependencies and tracks superproject milestones (`docs/v<major>.<minor>/`). Routine commits do not require bumping `crates.io` versions or publishing to `crates.io`.
+- **Workspace track**: Everyday development in `microcrab-core` and sibling consumers (`microcrab-apps` via `git + rev` pins) uses local `path` dependencies and follows the superproject version workflow (`docs/architecture/ownership.md#versioning-and-plans` in the MicroCrab root): each crate is an independent version unit, the developer decides Minor/Major changes, and every crate changed by a root plan (`YYMMDD-N`) gets exactly one Patch bump at integration. Individual commits do not bump versions, and a version bump never implies publishing to `crates.io`.
 - **Registry track**: Each of the 16 publishable crates owns an **independent `crates.io` SemVer version** (starting from the `0.6.19` initial baseline). Internal tooling and non-library crates (`microcrab-xtask`, `microcrab-agent-universal`, auxiliary crates, and examples) set `publish = false` and are excluded.
 
 ## Per-Crate Versioning & Dependency Constraint Rules

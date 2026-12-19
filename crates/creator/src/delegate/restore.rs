@@ -173,12 +173,30 @@ impl NativeChildFactory {
             self.config.aggregate.clone(),
             sink,
         ));
-        let client = match &self.display_factory {
+        let display_factory = match &self.display_factory {
+            Some(factory) => Some(
+                factory
+                    .for_restore(&journal)
+                    .await?
+                    .unwrap_or_else(|| factory.clone()),
+            ),
+            None => None,
+        };
+        let configured_roles = self.current_model_roles();
+        let child_roles = if configured_roles.functional_generate.is_none()
+            && configured_roles.delegate_generate.is_none()
+            && configured_roles.functional_decision.is_none()
+        {
+            parent.model_roles()
+        } else {
+            configured_roles
+        };
+        let client = match &display_factory {
             Some(factory) => factory.create(&directory, &id, &journal, native).await?,
-            None => self.config.client.clone(),
+            None => child_roles.delegate(|| self.config.client.clone()),
         };
         let mut builder = inherit_policy(
-            Session::builder_arc(client, runtime),
+            Session::builder_arc(client, runtime).model_roles(child_roles),
             &self.config.permissions,
         )?
         .session_id(id.clone())

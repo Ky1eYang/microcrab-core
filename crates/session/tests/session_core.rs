@@ -48,3 +48,5 @@ mod usage;
 mod insertion;
 #[path = "round_limit.rs"]
 mod round_limit;
+#[path = "control_model.rs"]
+mod control_model;

@@ -1,13 +1,14 @@
 //! Embedded session configuration, streaming turn handle, and lifecycle controls.
 
 use crate::auditor::{EmbedAuditor, EmbedAuditorBridge, EmbedAuditorConfig};
-use crate::client::{EmbedModelClient, EmbedModelClientAdapter};
+use crate::client::{EmbedDecisionClient, EmbedModelClient, EmbedModelClientAdapter};
 use crate::error::EmbedError;
 use crate::permission::{EmbedPermissionAdapter, EmbedPermissionReviewer};
 use crate::tool::{EmbedExternalTool, EmbedToolAdapter};
 use crate::types::{
-    BoxStream, CancellationToken, ContentItem, EmbedEvent, EmbedStorageConfig, Limits,
-    PermissionConfig, ResourceLimits, SessionInput, TransportConfig, Travel, WasmAgentConfig,
+    BoxStream, CancellationToken, ContentItem, ControlGenerateRequest, ControlGenerateResponse,
+    DecisionRequest, DecisionResponse, EmbedEvent, EmbedStorageConfig, Limits, PermissionConfig,
+    ResourceLimits, SessionInput, TransportConfig, Travel, WasmAgentConfig,
 };
 use futures_util::stream;
 use microcrab_generate_transport::Client;
@@ -31,6 +32,7 @@ use uuid::Uuid;
 pub enum EmbedModelSource {
     /// Built-in HTTP/SSE provider client configured via [`TransportConfig`].
     Transport(TransportConfig),
+    Assembled(microcrab_session::Model<dyn Client>),
     /// Dynamic custom model implementation (e.g. Python/TS gateway or mock transport).
     Custom(Arc<dyn EmbedModelClient>),
 }
@@ -41,6 +43,8 @@ pub struct EmbedSessionConfig {
     pub workspace_root: PathBuf,
     pub host_limits: ResourceLimits,
     pub model: EmbedModelSource,
+    pub roles: microcrab_session::ModelRoles,
+    pub decision_client: Option<EmbedDecisionClient>,
     pub storage: EmbedStorageConfig,
     pub wasm_agent: Option<WasmAgentConfig>,
     pub initial_mode: Option<String>,
@@ -64,6 +68,8 @@ impl EmbedSessionConfig {
             workspace_root,
             host_limits: ResourceLimits::default(),
             model,
+            roles: Default::default(),
+            decision_client: None,
             storage: EmbedStorageConfig::default(),
             wasm_agent: None,
             initial_mode: None,
@@ -109,13 +115,19 @@ impl Drop for ActiveTurnSlot {
 pub struct EmbedTurn {
     stream: SessionStream,
     cancel: CancellationToken,
-    guard: ActiveTurnSlot,
+    guard: Option<ActiveTurnSlot>,
+    settlement: Option<microcrab_session::SettlementGuard>,
 }
 
 impl EmbedTurn {
     /// Cooperatively cancel this turn.
     pub fn cancel(&self) {
         self.cancel.cancel();
+    }
+
+    fn release_ownership(&mut self) {
+        drop(self.settlement.take());
+        drop(self.guard.take());
     }
 
     /// Receive the next owned event from the turn, or `None` once settled.
@@ -126,7 +138,7 @@ impl EmbedTurn {
             .await
             .map(|res| res.map(EmbedEvent::from).map_err(EmbedError::from));
         if next.is_none() || matches!(next, Some(Err(_)) | Some(Ok(EmbedEvent::Finished { .. }))) {
-            self.guard.clear();
+            self.release_ownership();
         }
         next
     }
@@ -136,6 +148,12 @@ impl EmbedTurn {
         Box::pin(stream::unfold(self, |mut turn| async move {
             turn.next().await.map(|item| (item, turn))
         }))
+    }
+}
+
+impl Drop for EmbedTurn {
+    fn drop(&mut self) {
+        self.release_ownership();
     }
 }
 
@@ -239,11 +257,27 @@ impl EmbedSession {
             None => runtime,
         };
 
-        let client: Arc<dyn Client> = match config.model {
-            EmbedModelSource::Transport(transport_cfg) => Arc::new(
-                microcrab_generate_transport::TransportClient::new(transport_cfg)?,
-            ),
-            EmbedModelSource::Custom(custom) => Arc::new(EmbedModelClientAdapter::new(custom)),
+        if config.decision_client.is_some() && config.roles.functional_decision.is_some() {
+            return Err(EmbedError::Config("duplicate Functional Decision selection".into()));
+        }
+        let (client, main_identity, main_max_output_tokens): (
+            Arc<dyn Client>,
+            Option<microcrab_session::ModelIdentity>,
+            Option<u32>,
+        ) = match config.model {
+            EmbedModelSource::Transport(config) => {
+                let model = microcrab_session::Model::generate(config, Default::default())?;
+                let identity = model.identity().cloned();
+                let cap = model.max_output_tokens();
+                (model.client(), identity, cap)
+            }
+            EmbedModelSource::Assembled(model) => {
+                let cap = model.max_output_tokens();
+                (model.client(), model.identity().cloned(), cap)
+            }
+            EmbedModelSource::Custom(custom) => {
+                (Arc::new(EmbedModelClientAdapter::new(custom)), None, None)
+            }
         };
 
         let auditor_bridge = config
@@ -251,11 +285,16 @@ impl EmbedSession {
             .map(|auditor| EmbedAuditorBridge::new(auditor, config.auditor_config, handle));
 
         let mut builder = Session::builder_arc(client, runtime)
+            .main_max_output_tokens(main_max_output_tokens)
+            .model_roles(config.roles)
             .session_id(session_id.clone())
             .host(host)
             .limits(config.limits)
             .permissions(config.permissions)
             .journal_arc(journal.clone());
+        if let Some(identity) = main_identity {
+            builder = builder.main_identity(identity);
+        }
 
         if let Some(agent) = loaded_agent_info {
             builder = builder.agent(agent);
@@ -265,6 +304,9 @@ impl EmbedSession {
         }
         if let Some(bridge) = &auditor_bridge {
             builder = builder.auditor(Arc::clone(bridge));
+        }
+        if let Some(decision_client) = config.decision_client {
+            builder = builder.decision_client(decision_client.inner_arc());
         }
 
         let session = match recover {
@@ -354,7 +396,70 @@ impl EmbedSession {
         Ok(EmbedTurn {
             stream,
             cancel,
+            guard: Some(guard),
+            settlement: None,
+        })
+    }
+
+    /// Query dynamic control-plane slash commands exported by the installed WASM Agent.
+    pub async fn list_slash_commands(
+        &self,
+        cancel: CancellationToken,
+    ) -> Result<Vec<crate::SlashCommandSpec>, EmbedError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(EmbedError::Closed);
+        }
+        self.session
+            .list_slash_commands_with_cancellation(cancel)
+            .await
+            .map_err(EmbedError::from)
+    }
+
+    /// Execute an atomic Agent Guest slash batch (plus optional user input).
+    /// Busy-safe read-only commands (`allow_while_busy`) stream without acquiring `active_turn`.
+    pub async fn execute_slash_batch(
+        &self,
+        commands: Vec<crate::SlashInvocation>,
+        user_input: Option<SessionInput>,
+        cancel: CancellationToken,
+    ) -> Result<EmbedTurn, EmbedError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(EmbedError::Closed);
+        }
+        let turn_id = NEXT_TURN_ID.fetch_add(1, Ordering::Relaxed);
+        let guard = {
+            let mut active = self.active_turn.lock().unwrap_or_else(|e| e.into_inner());
+            if active.is_none() {
+                *active = Some((turn_id, cancel.clone()));
+                Some(ActiveTurnSlot {
+                    active: Arc::clone(&self.active_turn),
+                    turn_id,
+                })
+            } else {
+                None
+            }
+        };
+        let (stream, settlement) = self
+            .session
+            .stream_agent_slash_batch_with_settlement(commands, user_input, None, cancel.clone())
+            .await?;
+        // The previous turn may have settled while the Guest catalog was
+        // being read. Only a real reservation may replace its cancellation slot.
+        let guard = settlement.holds_reservation().then(|| {
+            guard.unwrap_or_else(|| {
+                *self.active_turn.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some((turn_id, cancel.clone()));
+                ActiveTurnSlot {
+                    active: Arc::clone(&self.active_turn),
+                    turn_id,
+                }
+            })
+        });
+        Ok(EmbedTurn {
+            stream,
+            cancel,
             guard,
+            settlement: Some(settlement),
         })
     }
 
@@ -441,6 +546,69 @@ impl EmbedSession {
     /// Owned snapshot of admitted conversation items in the active epoch.
     pub fn messages(&self) -> Vec<ContentItem> {
         self.session.messages()
+    }
+
+    /// Read current effective `ModelRoles` configured on the Session.
+    pub fn model_roles(&self) -> microcrab_session::ModelRoles {
+        self.session.model_roles()
+    }
+
+    /// Publish updated `ModelRoles` for future control-plane calls; existing futures stay pinned.
+    pub fn replace_model_roles(
+        &self,
+        roles: microcrab_session::ModelRoles,
+    ) -> Result<(), EmbedError> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(EmbedError::Closed);
+        }
+        self.session
+            .replace_model_roles(roles)
+            .map_err(EmbedError::from)
+    }
+
+    /// Evaluate a strong-typed System 1 `DecisionRequest` without mutating Context,
+    /// capturing the active route and limits synchronously before first `.poll()`.
+    pub fn decision(
+        &self,
+        request: DecisionRequest,
+        cancel: CancellationToken,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<DecisionResponse, EmbedError>> + Send + '_>>
+    {
+        let closed = self.closed.load(Ordering::Acquire);
+        let prepared = (!closed).then(|| self.session.prepare_decision());
+        Box::pin(async move {
+            if closed {
+                return Err(EmbedError::Closed);
+            }
+            let prepared = prepared.expect("checked open").map_err(EmbedError::from)?;
+            self.session
+                .execute_prepared_decision(prepared, &request, cancel)
+                .await
+                .map_err(EmbedError::from)
+        })
+    }
+
+    /// Run an isolated, tool-less System 2 generation without mutating Context,
+    /// capturing the active route and limits synchronously before first `.poll()`.
+    pub fn generate(
+        &self,
+        request: ControlGenerateRequest,
+        cancel: CancellationToken,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<ControlGenerateResponse, EmbedError>> + Send + '_>,
+    > {
+        let closed = self.closed.load(Ordering::Acquire);
+        let prepared = (!closed).then(|| self.session.prepare_generate(request));
+        Box::pin(async move {
+            if closed {
+                return Err(EmbedError::Closed);
+            }
+            let prepared = prepared.expect("checked open").map_err(EmbedError::from)?;
+            self.session
+                .execute_prepared_generate(prepared, cancel)
+                .await
+                .map_err(EmbedError::from)
+        })
     }
 
     /// Flush queued audit records and surface any sticky backpressure or sink error.

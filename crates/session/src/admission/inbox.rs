@@ -9,6 +9,13 @@ use std::sync::{Arc, Mutex};
 
 pub(crate) const MAX_IDLE_CARRIERS: usize = 32;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EnqueueWakeOutcome {
+    Enqueued,
+    Preempted,
+    Duplicate,
+}
+
 /// Read-only user insertion facts from the shared inbox, excluding framework notices.
 #[derive(Clone, Debug, Serialize)]
 pub struct InboxSnapshot {
@@ -496,26 +503,31 @@ impl InboxState {
         self.user_bytes = used_bytes;
         Ok(cleared_wake)
     }
-    pub(crate) fn enqueue_agent_wake(&mut self, mut entry: AgentWakeEntry) -> Result<bool, Error> {
-        if self.retired
+    pub(crate) fn has_preempting_work(&self) -> bool {
+        self.retired
             || self.retiring
             || self.is_paused()
             || !self.users.is_empty()
             || !self.carriers.is_empty()
-        {
-            return Ok(false);
+    }
+    pub(crate) fn enqueue_agent_wake(
+        &mut self,
+        mut entry: AgentWakeEntry,
+    ) -> Result<EnqueueWakeOutcome, Error> {
+        if self.has_preempting_work() {
+            return Ok(EnqueueWakeOutcome::Preempted);
         }
         if self
             .agent_wake
             .as_ref()
             .is_some_and(|existing| existing.operation_id == entry.operation_id)
         {
-            return Ok(false);
+            return Ok(EnqueueWakeOutcome::Duplicate);
         }
         entry.id = self.id()?;
         entry.claimed = false;
         self.agent_wake = Some(entry);
-        Ok(true)
+        Ok(EnqueueWakeOutcome::Enqueued)
     }
     pub(crate) fn acknowledge_agent_wake(&mut self, operation_id: &str) -> Option<AgentWakeEntry> {
         if self
@@ -1058,8 +1070,14 @@ mod carrier_order_tests {
             claimed: false,
             span_anchor: None,
         };
-        assert!(inbox.enqueue_agent_wake(entry.clone()).unwrap());
-        assert!(!inbox.enqueue_agent_wake(entry.clone()).unwrap());
+        assert_eq!(
+            inbox.enqueue_agent_wake(entry.clone()).unwrap(),
+            EnqueueWakeOutcome::Enqueued
+        );
+        assert_eq!(
+            inbox.enqueue_agent_wake(entry.clone()).unwrap(),
+            EnqueueWakeOutcome::Duplicate
+        );
         // Agent Wake stays invisible from InboxSnapshot.items (no synthetic user item).
         assert!(inbox.snapshot().items.is_empty());
 
@@ -1075,9 +1093,16 @@ mod carrier_order_tests {
         assert!(inbox.next_turn().is_none());
 
         // Re-enqueue Agent Wake -> selected when idle & empty -> cleared cleanly by acknowledge.
-        assert!(inbox.enqueue_agent_wake(entry).unwrap());
+        assert_eq!(
+            inbox.enqueue_agent_wake(entry.clone()).unwrap(),
+            EnqueueWakeOutcome::Enqueued
+        );
         assert!(matches!(inbox.next_turn(), Some(TurnEntry::AgentWake(_))));
         inbox.acknowledge_agent_wake("agent-wake:0:1");
         assert!(inbox.next_turn().is_none());
+
+        // Ordinal exhaustion returns Err(Error::Limit) instead of collapsing to Preempted.
+        inbox.next_id = u64::MAX;
+        assert!(matches!(inbox.enqueue_agent_wake(entry), Err(Error::Limit(_))));
     }
 }

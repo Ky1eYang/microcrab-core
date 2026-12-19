@@ -2,7 +2,8 @@
 
 use crate::types::{
     AgentCollaborationError, AgentInfo, AgentInitError, AgentRoundError, AgentToolError,
-    AgentToolOutput, CollaborationEvent, HostInfo, RoundEvent, ToolCallContext,
+    AgentToolOutput, CollaborationEvent, HostInfo, RoundEvent, SlashCommandSpec, SlashExecution,
+    SlashRequest, ToolCallContext,
 };
 use crate::{Resolution, ResolvedAgent, StaticCatalog, ToolProjection, Variable};
 use std::future::Future;
@@ -61,6 +62,18 @@ pub trait AgentCollaborationHooks: MicroCrabAgent {
     ) -> impl Future<Output = Result<(), AgentCollaborationError>> + Send;
 }
 
+/// Implement only for Guests that export the optional `microcrab:agent/slash` interface.
+pub trait AgentSlashCommands: MicroCrabAgent {
+    /// List dynamic slash commands owned by this agent guest.
+    fn list_commands(&self) -> impl Future<Output = Result<Vec<SlashCommandSpec>, String>> + Send;
+
+    /// Execute one control-plane slash command invocation.
+    fn execute_slash(
+        &self,
+        request: SlashRequest,
+    ) -> impl Future<Output = Result<SlashExecution, String>> + Send;
+}
+
 /// Resolve only the requested identity. No invocation is authorized by this result.
 pub fn dispatch_resolve<A: MicroCrabAgent>(
     agent: &A,
@@ -100,4 +113,18 @@ pub async fn dispatch_collaboration<A: AgentCollaborationHooks>(
     event: CollaborationEvent,
 ) -> Result<(), AgentCollaborationError> {
     agent.on_collaboration(event).await
+}
+
+/// Pure host-testable adapter corresponding to WIT `list-commands` and `execute-slash`.
+pub async fn dispatch_list_commands<A: AgentSlashCommands>(
+    agent: &A,
+) -> Result<Vec<SlashCommandSpec>, String> {
+    agent.list_commands().await
+}
+
+pub async fn dispatch_execute_slash<A: AgentSlashCommands>(
+    agent: &A,
+    request: SlashRequest,
+) -> Result<SlashExecution, String> {
+    agent.execute_slash(request).await
 }

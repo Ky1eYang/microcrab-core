@@ -710,6 +710,13 @@ pub fn select_child(
 /// Prepared dependency validation and conversational controls owned by Session.
 #[async_trait]
 pub trait DelegateParent: Send + Sync {
+    fn issuer_models(
+        &self,
+        _epoch: u64,
+    ) -> Option<(Option<crate::Model<dyn crate::Client>>, crate::ModelRoles)> {
+        None
+    }
+
     async fn capture_focus(
         &self,
         selections: Vec<crate::state::reference::focus::FocusSelection>,

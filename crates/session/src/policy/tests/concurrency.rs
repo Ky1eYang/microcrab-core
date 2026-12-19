@@ -1,5 +1,4 @@
-//! Concurrency, dispatch and durable adoption behavior; these tests are not run
-//! in the implementation worktree.
+//! Controlled-clock arbitration, race, timeout, and revocation tests.
 use super::*;
 use std::sync::{
     Mutex,
@@ -83,12 +82,14 @@ fn timed(user_after: u64, user_action: Action, publication_delay: u64) -> Arc<Ti
         settled: AtomicBool::new(false),
     })
 }
-async fn resolve(adapter: Arc<dyn SessionPermission>, action: Action) -> (Action, Duration, Option<interaction::Denial>) {
+async fn resolve(
+    adapter: Arc<dyn SessionPermission>,
+    action: Action,
+) -> (Action, Duration, Option<interaction::Denial>) {
     let owner = PermissionController::new(adapter);
     let probe = review_probe(action);
-    owner.bind(probe, Arc::new(crate::NoopAuditor)).unwrap();
     owner
-        .bind_one_shot_executor(crate::Session::one_shot_executor())
+        .bind_decision_evaluator(probe, crate::context::system::PromptConfig::default())
         .unwrap();
     let policy = owner.snapshot().unwrap();
     let state = crate::State::new(Default::default());
@@ -106,7 +107,7 @@ async fn resolve(adapter: Arc<dyn SessionPermission>, action: Action) -> (Action
         )
         .await
         .unwrap();
-    (result.0, start.elapsed(), result.3)
+    (result.0, start.elapsed(), result.2)
 }
 #[tokio::test(start_paused = true)]
 async fn explicit_user_deny_during_grace_overrides_review_allow() {
@@ -115,10 +116,111 @@ async fn explicit_user_deny_during_grace_overrides_review_allow() {
         resolve(Arc::new(TimedAdapter(Some(port.clone()))), Action::Allow).await;
     assert_eq!(action, Action::Deny);
     let denial = denial.unwrap();
-    assert_eq!(denial.source, crate::observation::diagnostics::PermissionDecisionSource::User);
-    assert!(!denial.reason.as_str().contains("review fixture"));
+    assert_eq!(
+        denial.source,
+        crate::observation::diagnostics::PermissionDecisionSource::User
+    );
+    assert!(!denial.reason.as_str().contains("unrequested"));
     assert_eq!(elapsed, Duration::from_secs(2));
     assert!(!port.settled.load(Ordering::SeqCst));
+}
+#[tokio::test(start_paused = true)]
+async fn human_allow_overrides_suggested_deny_and_deadline_races() {
+    let port = timed(2, Action::Allow, 0);
+    let (action, elapsed, denial) =
+        resolve(Arc::new(TimedAdapter(Some(port.clone()))), Action::Deny).await;
+    assert_eq!(action, Action::Allow);
+    assert!(denial.is_none());
+    assert_eq!(elapsed, Duration::from_secs(2));
+    assert!(!port.settled.load(Ordering::SeqCst));
+
+    struct BoundaryRaceInteraction {
+        deadline: Instant,
+        settled_calls: AtomicUsize,
+        settle_reply: Mutex<Option<AskReply>>,
+    }
+    #[async_trait]
+    impl PermissionInteraction for BoundaryRaceInteraction {
+        fn deadline(&self) -> Instant {
+            self.deadline
+        }
+        async fn user_reply(&self) -> Result<AskReply, PermissionError> {
+            std::future::pending().await
+        }
+        async fn review(&self, _: &ReviewResult, _: Instant) -> Result<Instant, PermissionError> {
+            Ok(Instant::now() + Duration::from_secs(5))
+        }
+        async fn settle(&self, _decision: &Decision) -> Result<AskReply, PermissionError> {
+            self.settled_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.settle_reply.lock().unwrap().take().unwrap())
+        }
+    }
+    struct BoundaryRaceAdapter(Arc<BoundaryRaceInteraction>);
+    #[async_trait]
+    impl SessionPermission for BoundaryRaceAdapter {
+        async fn evaluate(
+            &self,
+            p: &PolicySnapshot,
+            r: &PermissionRequest,
+        ) -> Result<Decision, PermissionError> {
+            evaluate(p, r).map_err(|e| PermissionError::InvalidConfiguration(e.to_string()))
+        }
+        fn features(&self) -> PermissionFeatures {
+            PermissionFeatures {
+                interactive_ask: true,
+                ..Default::default()
+            }
+        }
+        async fn open_interaction(
+            &self,
+            _: &PermissionRequest,
+            _: &AskAttribution,
+        ) -> Result<Option<Arc<dyn PermissionInteraction>>, PermissionError> {
+            Ok(Some(self.0.clone()))
+        }
+    }
+
+    // Race 1: Review suggests Deny, human Allow arrives at settle timer boundary -> human wins.
+    let race_allow = Arc::new(BoundaryRaceInteraction {
+        deadline: Instant::now() + Duration::from_secs(120),
+        settled_calls: AtomicUsize::new(0),
+        settle_reply: Mutex::new(Some(AskReply {
+            action: Action::Allow,
+            reason: "user_once".into(),
+            user_reason: None,
+        })),
+    });
+    let (action, elapsed, denial) =
+        resolve(Arc::new(BoundaryRaceAdapter(race_allow.clone())), Action::Deny).await;
+    assert_eq!(action, Action::Allow);
+    assert!(denial.is_none());
+    assert!(elapsed >= Duration::from_secs(5));
+    assert_eq!(race_allow.settled_calls.load(Ordering::SeqCst), 1);
+
+    // Race 2: Review suggests Allow, human Deny arrives at settle timer boundary -> human wins.
+    let race_deny = Arc::new(BoundaryRaceInteraction {
+        deadline: Instant::now() + Duration::from_secs(120),
+        settled_calls: AtomicUsize::new(0),
+        settle_reply: Mutex::new(Some(AskReply {
+            action: Action::Deny,
+            reason: "user_once".into(),
+            user_reason: Some("human boundary deny".into()),
+        })),
+    });
+    let (action, elapsed, denial) =
+        resolve(Arc::new(BoundaryRaceAdapter(race_deny.clone())), Action::Allow).await;
+    assert_eq!(action, Action::Deny);
+    let denial = denial.unwrap();
+    assert_eq!(
+        denial.source,
+        crate::observation::diagnostics::PermissionDecisionSource::User
+    );
+    assert_eq!(
+        denial.user_reason.as_ref().map(|r| r.as_str()),
+        Some("human boundary deny")
+    );
+    assert!(elapsed >= Duration::from_secs(5));
+    assert_eq!(race_deny.settled_calls.load(Ordering::SeqCst), 1);
 }
 #[tokio::test(start_paused = true)]
 async fn delayed_review_publication_still_gets_full_five_seconds() {
@@ -135,26 +237,50 @@ async fn settled_review_denial_reaches_model_diagnostic() {
     use crate::observation::diagnostics::{EffectKnowledge, PermissionDecisionSource};
     let port = timed(200, Action::Allow, 0);
     let owner = Arc::new(PermissionController::new(Arc::new(TimedAdapter(Some(port)))));
-    owner.bind(review_probe(Action::Deny), Arc::new(crate::NoopAuditor)).unwrap();
-    owner.bind_one_shot_executor(crate::Session::one_shot_executor()).unwrap();
+    owner
+        .bind_decision_evaluator(
+            review_probe(Action::Deny),
+            crate::context::system::PromptConfig::default(),
+        )
+        .unwrap();
     let before = owner.snapshot().unwrap();
     let mut config = before.config;
     config.review = true;
-    config.overrides.push(Permission { agent: None, mode: None, tool: Some(Matcher::Exact("job".into())), args: vec![], action: Action::Ask });
+    config.overrides.push(Permission {
+        agent: None,
+        mode: None,
+        tool: Some(Matcher::Exact("job".into())),
+        args: vec![],
+        action: Action::Ask,
+    });
     owner.replace(before.revision, config).unwrap();
     let context = invocation();
-    let error = owner.admit(&request(&owner, &context, json!({})), &context, &issuer(), None).await.err().unwrap();
+    let error = owner
+        .admit(&request(&owner, &context, json!({})), &context, &issuer(), None)
+        .await
+        .err()
+        .unwrap();
     let result = error.into_runtime_error().tool_diagnostic();
     assert_eq!(result.decision_source, Some(PermissionDecisionSource::ActionReview));
     assert_eq!(result.effects, EffectKnowledge::NotStarted);
-    assert_eq!(result.reason.unwrap().as_str(), "Action Review denied the operation: review fixture");
+    let expected = crate::policy::action_review_choice("deny_unexpected_mutation")
+        .unwrap()
+        .1;
+    assert_eq!(
+        result.reason.unwrap().as_str(),
+        format!("Action Review denied the operation: {expected}")
+    );
 }
 
 #[tokio::test(start_paused = true)]
 async fn review_ask_keeps_waiting_for_user_without_automatic_allow() {
     let port = timed(9, Action::Deny, 0);
-    let (action, elapsed, denial) = resolve(Arc::new(TimedAdapter(Some(port.clone()))), Action::Ask).await;
-    assert_eq!(denial.unwrap().source, crate::observation::diagnostics::PermissionDecisionSource::User);
+    let (action, elapsed, denial) =
+        resolve(Arc::new(TimedAdapter(Some(port.clone()))), Action::Ask).await;
+    assert_eq!(
+        denial.unwrap().source,
+        crate::observation::diagnostics::PermissionDecisionSource::User
+    );
     assert_eq!(action, Action::Deny);
     assert_eq!(elapsed, Duration::from_secs(9));
     assert_eq!(port.review_calls.load(Ordering::SeqCst), 0);
@@ -162,10 +288,127 @@ async fn review_ask_keeps_waiting_for_user_without_automatic_allow() {
 #[tokio::test(start_paused = true)]
 async fn no_final_reply_identifies_timeout() {
     let port = timed(200, Action::Deny, 0);
-    let (action, elapsed, denial) = resolve(Arc::new(TimedAdapter(Some(port))), Action::Ask).await;
+    let (action, elapsed, denial) =
+        resolve(Arc::new(TimedAdapter(Some(port))), Action::Ask).await;
     assert_eq!(action, Action::Deny);
     assert_eq!(elapsed, Duration::from_secs(120));
-    assert_eq!(denial.unwrap().source, crate::observation::diagnostics::PermissionDecisionSource::Timeout);
+    assert_eq!(
+        denial.unwrap().source,
+        crate::observation::diagnostics::PermissionDecisionSource::Timeout
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_or_invalid_review_never_extends_deadline_and_review_disabled_skips_calls() {
+    struct ConfigurableEvaluator {
+        delay: Duration,
+        outcome: Result<&'static str, &'static str>,
+        calls: AtomicUsize,
+    }
+    #[async_trait]
+    impl crate::runtime::subagents::ActionReviewEvaluator for ConfigurableEvaluator {
+        async fn evaluate(
+            &self,
+            _: &microcrab_decision_transport::DecisionRequest,
+            _: &CancellationToken,
+        ) -> Result<microcrab_decision_transport::DecisionResponse, crate::Error> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if !self.delay.is_zero() {
+                tokio::time::sleep(self.delay).await;
+            }
+            let code = self
+                .outcome
+                .map_err(crate::Error::protocol)?;
+            Ok(microcrab_decision_transport::DecisionResponse {
+                model: None,
+                backend: None,
+                answers: std::collections::BTreeMap::from([(
+                    crate::runtime::subagents::action_review::QUESTION_ID.into(),
+                    microcrab_decision_transport::DecisionAnswer::Choice {
+                        selected: code.into(),
+                        probabilities: Default::default(),
+                        confidence: None,
+                    },
+                )]),
+                usage: None,
+            })
+        }
+    }
+
+    for (delay, outcome) in [
+        (Duration::from_secs(130), Ok("allow_once")),
+        (Duration::from_secs(1), Err("provider error")),
+        (Duration::from_secs(1), Ok("invalid_code")),
+        (Duration::from_secs(1), Ok("ask_uncertain")),
+    ] {
+        let port = timed(200, Action::Deny, 0);
+        let owner = PermissionController::new(Arc::new(TimedAdapter(Some(port.clone()))));
+        owner
+            .bind_decision_evaluator(
+                Arc::new(ConfigurableEvaluator {
+                    delay,
+                    outcome,
+                    calls: AtomicUsize::new(0),
+                }),
+                crate::context::system::PromptConfig::default(),
+            )
+            .unwrap();
+        let policy = owner.snapshot().unwrap();
+        let context = invocation();
+        let start = Instant::now();
+        let (action, _, denial) = owner
+            .resolve_ask(
+                &policy,
+                &request(&owner, &context, json!({})),
+                None,
+                &context.state,
+                &issuer(),
+                &context.cancellation,
+            )
+            .await
+            .unwrap();
+        assert_eq!(action, Action::Deny);
+        assert_eq!(start.elapsed(), Duration::from_secs(120));
+        assert_eq!(port.review_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            denial.unwrap().source,
+            crate::observation::diagnostics::PermissionDecisionSource::Timeout
+        );
+    }
+
+    // Disabled review makes 0 evaluator calls.
+    let port = timed(200, Action::Deny, 0);
+    let owner = PermissionController::new(Arc::new(TimedAdapter(Some(port.clone()))));
+    let evaluator = Arc::new(ConfigurableEvaluator {
+        delay: Duration::ZERO,
+        outcome: Ok("allow_once"),
+        calls: AtomicUsize::new(0),
+    });
+    owner
+        .bind_decision_evaluator(
+            evaluator.clone(),
+            crate::context::system::PromptConfig::default(),
+        )
+        .unwrap();
+    let before = owner.snapshot().unwrap();
+    let mut disabled = before.config;
+    disabled.review = false;
+    let policy = owner.replace(before.revision, disabled).unwrap();
+    let context = invocation();
+    let (action, _, _) = owner
+        .resolve_ask(
+            &policy,
+            &request(&owner, &context, json!({})),
+            None,
+            &context.state,
+            &issuer(),
+            &context.cancellation,
+        )
+        .await
+        .unwrap();
+    assert_eq!(action, Action::Deny);
+    assert_eq!(evaluator.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(port.review_calls.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -173,7 +416,7 @@ async fn missing_executor_prevents_even_valid_reviewer_from_starting() {
     let owner = PermissionController::new(Arc::new(TimedAdapter(None)));
     let probe = review_probe(Action::Allow);
     owner
-        .bind(probe.clone(), Arc::new(crate::NoopAuditor))
+        .bind_decision_evaluator(probe.clone(), crate::context::system::PromptConfig::default())
         .unwrap();
     let context = invocation();
     let p = owner.snapshot().unwrap();
@@ -192,361 +435,48 @@ async fn missing_executor_prevents_even_valid_reviewer_from_starting() {
     ));
     assert_eq!(probe.calls.load(Ordering::SeqCst), 0);
 }
-struct Durable {
-    writes: Mutex<Vec<(String, PolicySnapshot)>>,
-    entered: tokio::sync::Notify,
-    release: tokio::sync::Notify,
-    block: bool,
-    uncertain: bool,
-}
-#[async_trait]
-impl FutureGrantPersistence for Durable {
-    async fn persist(
-        &self,
-        session: &str,
-        _: u64,
-        expected: &PolicySnapshot,
-        next: &PolicySnapshot,
-    ) -> Result<(), PermissionError> {
-        assert_eq!(next.revision, expected.revision + 1);
-        self.entered.notify_one();
-        if self.block {
-            self.release.notified().await;
-        }
-        if self.uncertain {
-            return Err(PermissionError::PersistenceUncertain(
-                "fixture storage acknowledgement lost".into(),
-            ));
-        }
-        self.writes
-            .lock()
-            .unwrap()
-            .push((session.into(), next.clone()));
-        Ok(())
-    }
-}
-fn grant_fixture(
-    parent: bool,
-    block: bool,
-    uncertain: bool,
-) -> (Arc<super::super::grants::StagedGrant>, Arc<Durable>) {
-    let root = Arc::new(PermissionController::new(Arc::new(WaitingAsk)));
-    root.bind_session_id("root").unwrap();
-    let owner = if parent {
-        let owner = Arc::new(PermissionController::new(Arc::new(WaitingAsk)));
-        owner.bind_session_id("ancestor").unwrap();
-        root.set_parent(owner.clone()).unwrap();
-        owner
-    } else {
-        root.clone()
-    };
-    owner
-        .configure_tools(
-            vec![("job".into(), crate::runtime::tool::ToolOrigin::Builtin)],
-            vec![],
-        )
-        .unwrap();
-    let durable = Arc::new(Durable {
-        writes: Mutex::new(vec![]),
-        entered: tokio::sync::Notify::new(),
-        release: tokio::sync::Notify::new(),
-        block,
-        uncertain,
-    });
-    let existing = owner.snapshot().unwrap();
-    let mut config = existing.config;
-    config.overrides.push(Permission {
-        agent: None,
-        mode: None,
-        tool: Some(Matcher::Exact("unrelated".into())),
-        args: vec![],
-        action: Action::Deny,
-    });
-    owner.replace(existing.revision, config).unwrap();
-    owner.set_future_grant_persistence(durable.clone()).unwrap();
-    let context = invocation();
-    let mut request = request(&owner, &context, json!({"path":"src/main.rs"}));
-    request.session_id = "root".into();
-    let expected = owner.snapshot().unwrap();
-    let lineage = root.lineage().unwrap();
-    let grant = super::super::grants::StagedGrant {
-        owner,
-        expected,
-        request,
-        grant: FutureGrant {
-            args: vec![ArgumentPredicate {
-                pointer: "/path".into(),
-                matcher: Matcher::Exact("src/main.rs".into()),
-            }],
-        },
-        root: root.clone(),
-        root_revision: root.snapshot().unwrap().revision,
-        lineage,
-        cancellation: context.cancellation.clone(),
-        terminal: context
-            .state
-            .executions()
-            .observe_terminal(context.execution_id.unwrap())
-            .unwrap(),
-    };
-    (Arc::new(grant), durable)
-}
-#[tokio::test]
-async fn future_grant_persists_exact_ask_owner_without_clobbering_overrides() {
-    let (grant, durable) = grant_fixture(true, false, false);
-    let root_before = grant.root.snapshot().unwrap();
-    let next = grant.adopt().await.unwrap();
-    assert_eq!(grant.root.snapshot().unwrap(), root_before);
-    assert_eq!(durable.writes.lock().unwrap()[0].0, "ancestor");
-    assert_eq!(grant.owner.snapshot().unwrap(), next);
-    assert_eq!(
-        &next.config.overrides[..next.config.overrides.len() - 1],
-        grant.expected.config.overrides.as_slice()
-    );
-    let rule = next.config.overrides.last().unwrap();
-    assert_eq!(rule.tool, Some(Matcher::Exact("job".into())));
-    assert_eq!(rule.args, grant.grant.args);
-    assert!(matches!(
-        grant.adopt().await,
-        Err(PermissionError::StalePolicy)
-    ));
-    assert_eq!(durable.writes.lock().unwrap().len(), 1);
-}
-#[tokio::test]
-async fn durable_adoption_reserves_ancestors_and_survives_waiter_cancellation() {
-    let (grant, durable) = grant_fixture(true, true, false);
-    let cloned = grant.clone();
-    let waiter = tokio::spawn(async move { cloned.adopt().await });
-    durable.entered.notified().await;
-    for owner in [&grant.root, &grant.owner] {
-        let p = owner.snapshot().unwrap();
-        assert!(matches!(
-            owner.replace(p.revision, p.config),
-            Err(PermissionError::StalePolicy)
-        ));
-    }
-    waiter.abort();
-    let _ = waiter.await;
-    durable.release.notify_one();
-    tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            if grant.owner.snapshot().unwrap().revision > grant.expected.revision {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    assert_eq!(durable.writes.lock().unwrap().len(), 1);
-}
-#[tokio::test]
-async fn uncertain_persistence_keeps_live_policy_and_fences_new_writes() {
-    let (grant, durable) = grant_fixture(false, false, true);
-    assert!(matches!(
-        grant.adopt().await,
-        Err(PermissionError::PersistenceUncertain(_))
-    ));
-    assert_eq!(grant.owner.snapshot().unwrap(), grant.expected);
-    assert!(durable.writes.lock().unwrap().is_empty());
-    assert!(matches!(
-        grant
-            .owner
-            .replace(grant.expected.revision, grant.expected.config.clone()),
-        Err(PermissionError::StalePolicy)
-    ));
-}
-#[tokio::test]
-async fn stale_ancestor_discards_proposal_without_storage_write() {
-    let (grant, durable) = grant_fixture(true, false, false);
-    let before = grant.root.snapshot().unwrap();
-    grant.root.replace(before.revision, before.config).unwrap();
-    assert!(matches!(
-        grant.adopt().await,
-        Err(PermissionError::StalePolicy)
-    ));
-    assert!(durable.writes.lock().unwrap().is_empty());
-}
 
 #[tokio::test]
-async fn successful_terminal_outcome_survives_release_and_history_replacement() {
-    use crate::runtime::execution::{ExecutionStatus, FinalOutput};
-    let context = invocation();
-    let registry = context.state.executions();
-    let id = context.execution_id.unwrap();
-    let observed = registry.observe_terminal(id).unwrap();
-    registry
-        .complete_detached(
-            id,
-            FinalOutput {
-                content: "done".into(),
-                failure: None,
-                attachments: Vec::new(),
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(*observed.borrow(), Some(ExecutionStatus::Succeeded));
-    registry.restore(&[]).unwrap();
-    assert!(registry.get(id).is_err());
-    assert_eq!(*observed.borrow(), Some(ExecutionStatus::Succeeded));
-    let (grant, durable) = grant_fixture(false, false, false);
-    let mut retained = (*grant).clone();
-    retained.terminal = observed;
-    retained.cancellation.cancel();
-    retained.adopt().await.unwrap();
-    assert_eq!(durable.writes.lock().unwrap().len(), 1);
-}
-#[tokio::test]
-async fn lineage_revision_watches_wake_without_periodic_polling() {
-    let (grant, _) = grant_fixture(true, false, false);
-    let changed = grant
-        .root
-        .lineage_changed(grant.root_revision, &grant.lineage);
-    tokio::pin!(changed);
-    tokio::select! {biased; _=&mut changed=>panic!("unchanged lineage must wait"),_=tokio::task::yield_now()=>{}}
-    let before = grant.owner.snapshot().unwrap();
-    grant.owner.replace(before.revision, before.config).unwrap();
-    changed.await.unwrap();
-    assert!(matches!(
-        grant
-            .root
-            .ensure_witness(grant.root_revision, &grant.lineage),
-        Err(PermissionError::StalePolicy)
-    ));
-}
-#[tokio::test]
-async fn closed_proposal_lifetime_rejects_confirmations_without_writing() {
-    let (grant, durable) = grant_fixture(false, false, false);
-    grant.root.close_interactions();
-    assert!(matches!(
-        grant.adopt().await,
-        Err(PermissionError::Cancelled)
-    ));
-    assert!(durable.writes.lock().unwrap().is_empty());
-}
-
-struct ProposalAdapter {
-    port: Arc<TimedInteraction>,
-    proposals: Mutex<Vec<FutureGrantProposal>>,
-}
-#[async_trait]
-impl SessionPermission for ProposalAdapter {
-    async fn evaluate(
-        &self,
-        p: &PolicySnapshot,
-        r: &PermissionRequest,
-    ) -> Result<Decision, PermissionError> {
-        evaluate(p, r).map_err(|e| PermissionError::InvalidConfiguration(e.to_string()))
-    }
-    fn features(&self) -> PermissionFeatures {
-        PermissionFeatures {
-            interactive_ask: true,
-            remembered_grants: true,
-            live_edit: true,
+async fn cancellation_during_review_cancels_cleanly_without_settlement() {
+    struct HangingEvaluator;
+    #[async_trait]
+    impl crate::runtime::subagents::ActionReviewEvaluator for HangingEvaluator {
+        async fn evaluate(
+            &self,
+            _: &microcrab_decision_transport::DecisionRequest,
+            cancellation: &CancellationToken,
+        ) -> Result<microcrab_decision_transport::DecisionResponse, crate::Error> {
+            cancellation.cancelled().await;
+            Err(crate::Error::Cancelled)
         }
     }
-    async fn open_interaction(
-        &self,
-        _: &PermissionRequest,
-        _: &AskAttribution,
-    ) -> Result<Option<Arc<dyn PermissionInteraction>>, PermissionError> {
-        Ok(Some(self.port.clone()))
-    }
-    async fn propose_future_grant(
-        &self,
-        proposal: FutureGrantProposal,
-        _: Arc<dyn FutureGrantAdoption>,
-    ) -> Result<(), PermissionError> {
-        self.proposals.lock().unwrap().push(proposal);
-        Ok(())
-    }
-}
-struct GrantReviewer;
-#[async_trait]
-impl crate::Client for GrantReviewer {
-    async fn complete(
-        &self,
-        _: &crate::context::Content,
-        _: &dyn crate::Auditor,
-        _: &dyn microcrab_auditor::VariableView,
-        _: CancellationToken,
-    ) -> Result<microcrab_protocol::Response, microcrab_generate_transport::Error> {
-        Ok(microcrab_protocol::Response {
-            content: serde_json::to_string(&ReviewResult {
-                action: Action::Allow,
-                reason: "Read exact source".into(),
-                future_grant: Some(FutureGrant {
-                    args: vec![ArgumentPredicate {
-                        pointer: "/path".into(),
-                        matcher: Matcher::Exact("src/main.rs".into()),
-                    }],
-                }),
-            })
-            .unwrap(),
-            tool_calls: vec![],
-            usage: Default::default(),
-            provider_metadata: None,
-        })
-    }
-}
-#[tokio::test(start_paused = true)]
-async fn current_admission_never_publishes_proposal_until_exact_dispatch_ack() {
-    let adapter = Arc::new(ProposalAdapter {
-        port: timed(100, Action::Deny, 0),
-        proposals: Mutex::new(vec![]),
-    });
-    let owner = Arc::new(PermissionController::new(adapter.clone()));
-    owner.bind_session_id("owning-session").unwrap();
+    let port = timed(200, Action::Allow, 0);
+    let owner = PermissionController::new(Arc::new(TimedAdapter(Some(port.clone()))));
     owner
-        .configure_tools(
-            vec![("job".into(), crate::runtime::tool::ToolOrigin::Builtin)],
-            vec![],
+        .bind_decision_evaluator(
+            Arc::new(HangingEvaluator),
+            crate::context::system::PromptConfig::default(),
         )
-        .unwrap();
-    owner
-        .bind(Arc::new(GrantReviewer), Arc::new(crate::NoopAuditor))
-        .unwrap();
-    owner
-        .bind_one_shot_executor(crate::Session::one_shot_executor())
         .unwrap();
     let policy = owner.snapshot().unwrap();
-    let mut config = policy.config;
-    config.overrides = vec![batch_rule(Action::Ask)];
-    owner.replace(policy.revision, config).unwrap();
-    let durable = Arc::new(Durable {
-        writes: Mutex::new(vec![]),
-        entered: tokio::sync::Notify::new(),
-        release: tokio::sync::Notify::new(),
-        block: false,
-        uncertain: false,
-    });
-    owner.set_future_grant_persistence(durable.clone()).unwrap();
     let context = invocation();
-    let proof = owner
-        .admit(
-            &request(&owner, &context, json!({"path":"src/main.rs"})),
-            &context,
-            &issuer(),
-            None,
-        )
-        .await
-        .unwrap();
-    assert!(adapter.proposals.lock().unwrap().is_empty());
-    assert!(durable.writes.lock().unwrap().is_empty());
-    proof.begin_dispatch(&context, None).unwrap();
-    tokio::task::yield_now().await;
-    assert_eq!(adapter.proposals.lock().unwrap().len(), 1);
-    assert_eq!(
-        adapter.proposals.lock().unwrap()[0].session_id,
-        "owning-session"
-    );
-    assert!(durable.writes.lock().unwrap().is_empty());
+    context.cancellation.cancel();
     assert!(matches!(
-        proof.begin_dispatch(&context, None),
-        Err(PermissionError::AlreadyDispatched)
+        owner
+            .resolve_ask(
+                &policy,
+                &request(&owner, &context, json!({})),
+                None,
+                &context.state,
+                &issuer(),
+                &context.cancellation,
+            )
+            .await,
+        Err(PermissionError::Cancelled)
     ));
+    assert!(!port.settled.load(Ordering::SeqCst));
 }
+
 #[tokio::test]
 async fn revoke_after_once_acceptance_before_dispatch_denies_old_proof() {
     let owner = Arc::new(PermissionController::new(Arc::new(

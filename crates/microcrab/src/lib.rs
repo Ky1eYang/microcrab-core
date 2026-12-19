@@ -71,12 +71,13 @@ pub use microcrab_host_api::{
 pub use microcrab_host_native::{NativeHost, ResourceLimits};
 
 // --- Transport (Generate & Decision) ---
+pub use microcrab_session::{DecisionModel, Model, ModelIdentity, ModelProtocol, ModelRoles, SessionModels};
 #[cfg(feature = "creator")]
 pub use microcrab_creator::{RetryPolicy, RetryingClient};
 pub use microcrab_decision_transport::{
-    DecisionAnswer, DecisionClient, DecisionConfig, DecisionError, DecisionInput, DecisionProtocol,
-    DecisionQuestion, DecisionRequest, DecisionResponse, DecisionTransportClient,
-    create_decision_client,
+    DecisionAnswer, DecisionBackendKind, DecisionClient, DecisionConfig, DecisionError,
+    DecisionInput, DecisionProtocol, DecisionQuestion, DecisionRequest, DecisionResponse,
+    DecisionTransportClient, create_decision_client,
 };
 pub use microcrab_generate_transport::{
     AuthMode, Client, Protocol, TransportClient, TransportConfig, create_client,

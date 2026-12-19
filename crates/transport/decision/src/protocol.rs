@@ -17,8 +17,8 @@ pub enum DecisionProtocol {
 impl DecisionProtocol {
     pub const fn as_str(&self) -> &'static str {
         match self {
-            Self::Openai => "openai",
-            Self::Google => "google",
+            Self::Openai => "openai-decision",
+            Self::Google => "google-decision",
             Self::SystemOne => "systemone",
         }
     }
@@ -35,11 +35,13 @@ impl FromStr for DecisionProtocol {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "openai" | "openai-decisions" => Ok(Self::Openai),
-            "google" | "gemini" | "google-decisions" => Ok(Self::Google),
-            "systemone" | "system-one" => Ok(Self::SystemOne),
+            "openai-decision" | "openai-decisions" => Ok(Self::Openai),
+            "google-decision" | "google-decisions" => Ok(Self::Google),
+            "systemone" | "system-one" | "typesafe-decision" | "typesafe-decisions" => {
+                Ok(Self::SystemOne)
+            }
             other => Err(DecisionError::config_with_private(
-                "unknown decision protocol; choose openai, google or systemone",
+                "unknown decision protocol; choose systemone, openai-decision or google-decision",
                 format!("unknown decision protocol: {other}"),
             )),
         }

@@ -74,7 +74,7 @@ impl Client for Model {
         cancel: CancellationToken,
     ) -> Result<Response, microcrab_generate_transport::Error> {
         self.requests.lock().unwrap().push(content.clone());
-        if content.subagent.as_deref() == Some("action_review") {
+        if content.subagent.as_deref() == Some("control_plane") {
             if self.pause {
                 self.entered.notify_one();
                 tokio::select! { _=cancel.cancelled()=>return Err(microcrab_generate_transport::Error::Cancelled),_=self.release.notified()=>{} }
@@ -239,7 +239,7 @@ fn parent_session(adapter: Arc<dyn SessionPermission>, config: PermissionConfig)
 #[tokio::test(start_paused = true)]
 async fn review_allow_is_once_per_tool_invocation_and_never_enters_conversation() {
     let (session, _, model, adapter, count) = setup(
-        r#"{"action":"allow","reason":"bounded fixture"}"#,
+        r#"{"answers":{"action_review":{"type":"choice","selected":"allow_once"}}}"#,
         false,
         None,
         false,
@@ -252,25 +252,26 @@ async fn review_allow_is_once_per_tool_invocation_and_never_enters_conversation(
     let requests = model.requests.lock().unwrap();
     let reviews = requests
         .iter()
-        .filter(|r| r.subagent.as_deref() == Some("action_review"))
+        .filter(|r| r.subagent.as_deref() == Some("control_plane"))
         .collect::<Vec<_>>();
     assert_eq!(reviews.len(), 1);
     let review = reviews[0];
     assert!(review.tools.is_empty());
     assert_eq!((review.turn_id, review.round), (None, None));
     assert_eq!(review.items.len(), 1);
-    assert!(
-        review
-            .system
-            .contains("<untrusted_user_input>\nprivate issuer history\n</untrusted_user_input>")
-    );
-    assert!(matches!(&review.items[0], ContentItem::User { parts, .. }
-        if matches!(parts.as_slice(), [microcrab_protocol::InputPart::Text { text }]
-            if text == "begin")));
+    assert!(review.system.contains("microcrab-decision-generated/v1"));
+    let ContentItem::User { parts, .. } = &review.items[0] else {
+        panic!("expected user message");
+    };
+    let [microcrab_protocol::InputPart::Text { text }] = parts.as_slice() else {
+        panic!("expected text payload");
+    };
+    let payload: serde_json::Value = serde_json::from_str(text).unwrap();
+    assert_eq!(payload["input"]["latest_direct_user_text"], "private issuer history");
     assert!(
         !serde_json::to_string(&session.messages())
             .unwrap()
-            .contains("bounded fixture")
+            .contains("allow_once")
     );
     assert_eq!(session.state().turn_id, None);
 }
@@ -282,7 +283,7 @@ async fn conditional_review_runs_only_after_failed_predicates_with_ask_fallback(
         ("other", false, 0, 0, 1),
     ] {
         let (session, _, model, adapter, count) = setup(
-            r#"{"action":"allow","reason":"exact conditional fallback"}"#,
+            r#"{"answers":{"action_review":{"type":"choice","selected":"allow_once"}}}"#,
             false,
             if review_enabled {
                 None
@@ -306,7 +307,7 @@ async fn conditional_review_runs_only_after_failed_predicates_with_ask_fallback(
         let requests = model.requests.lock().unwrap();
         let actual = requests
             .iter()
-            .filter(|request| request.subagent.as_deref() == Some("action_review"))
+            .filter(|request| request.subagent.as_deref() == Some("control_plane"))
             .collect::<Vec<_>>();
         assert_eq!(actual.len(), reviews);
         if let Some(review) = actual.first() {
@@ -316,27 +317,23 @@ async fn conditional_review_runs_only_after_failed_predicates_with_ask_fallback(
             let [microcrab_protocol::InputPart::Text { text }] = parts.as_slice() else {
                 panic!("review request must be text");
             };
-            assert_eq!(text, "begin");
-            assert!(review.system.contains(
-                "<untrusted_user_input>\nrun conditional operation\n</untrusted_user_input>"
-            ));
             let rendered = microcrab_generate_transport::render_ast(review).unwrap();
             assert_eq!(rendered.messages.len(), 2);
             assert!(
                 matches!(&rendered.messages[1], microcrab_protocol::Message::User { parts } if parts.as_slice() == [microcrab_protocol::InputPart::Text { text: text.clone() }])
             );
-            assert!(review.system.contains("Operation kind: tool"));
-            assert!(review.system.contains("<untrusted_tool_name>\nwrite\n"));
-            let (_, args) = review
-                .system
-                .split_once("<untrusted_tool_arguments>\n")
-                .unwrap();
-            let (args, _) = args.split_once("\n</untrusted_tool_arguments>").unwrap();
+            let payload: serde_json::Value = serde_json::from_str(text).unwrap();
+            assert_eq!(payload["input"]["operation_kind"], "tool");
+            assert_eq!(payload["input"]["tool_name"], "write");
             assert_eq!(
-                serde_json::from_str::<serde_json::Value>(args).unwrap(),
+                payload["input"]["tool_arguments"],
                 json!({"path":"/root/a","content":"new"})
             );
-            assert!(!review.system.contains("operation-1"));
+            assert_eq!(
+                payload["input"]["latest_direct_user_text"],
+                "run conditional operation"
+            );
+            assert!(!text.contains("operation-1"));
             assert!(review.tools.is_empty());
         }
     }
@@ -345,22 +342,27 @@ async fn conditional_review_runs_only_after_failed_predicates_with_ask_fallback(
 #[tokio::test(start_paused = true)]
 async fn deny_ask_malformed_and_disabled_review_fail_closed_or_use_explicit_adapter() {
     for (review, reply, allowed, asks) in [
-        (r#"{"action":"deny","reason":"fixture"}"#, None, false, 1),
         (
-            r#"{"action":"ask","reason":"fixture"}"#,
+            r#"{"answers":{"action_review":{"type":"choice","selected":"deny_unexpected_mutation"}}}"#,
+            None,
+            false,
+            1,
+        ),
+        (
+            r#"{"answers":{"action_review":{"type":"choice","selected":"ask_uncertain"}}}"#,
             Some(Action::Deny),
             false,
             1,
         ),
         (
-            r#"{"action":"conditional","reason":"fixture"}"#,
+            r#"{"answers":{"action_review":{"type":"choice","selected":"conditional"}}}"#,
             Some(Action::Deny),
             false,
             1,
         ),
         ("not JSON", Some(Action::Deny), false, 1),
         (
-            r#"{"action":"allow","reason":"fixture","extra":true}"#,
+            r#"{"answers":{"action_review":{"type":"choice","selected":"allow_once"}},"extra":true}"#,
             Some(Action::Deny),
             false,
             1,
@@ -377,7 +379,7 @@ async fn deny_ask_malformed_and_disabled_review_fail_closed_or_use_explicit_adap
                 .lock()
                 .unwrap()
                 .iter()
-                .filter(|request| request.subagent.as_deref() == Some("action_review"))
+                .filter(|request| request.subagent.as_deref() == Some("control_plane"))
                 .count(),
             1
         );
@@ -404,7 +406,7 @@ async fn deny_ask_malformed_and_disabled_review_fail_closed_or_use_explicit_adap
 #[tokio::test(start_paused = true)]
 async fn policy_revoke_during_review_cannot_execute_under_old_allow() {
     let (session, controller, model, _, count) = setup(
-        r#"{"action":"allow","reason":"fixture"}"#,
+        r#"{"answers":{"action_review":{"type":"choice","selected":"allow_once"}}}"#,
         true,
         None,
         false,
@@ -430,7 +432,7 @@ async fn policy_revoke_during_review_cannot_execute_under_old_allow() {
 #[tokio::test(start_paused = true)]
 async fn cancellation_during_review_stays_cancelled_without_dispatch() {
     let (session, _, model, _, count) = setup(
-        r#"{"action":"allow","reason":"fixture"}"#,
+        r#"{"answers":{"action_review":{"type":"choice","selected":"allow_once"}}}"#,
         true,
         None,
         false,
@@ -454,7 +456,7 @@ async fn cancellation_during_review_stays_cancelled_without_dispatch() {
 #[tokio::test(start_paused = true)]
 async fn explicit_user_deny_has_priority_over_an_automatic_reviewer_allow() {
     let (session, _, model, adapter, count) = setup(
-        r#"{"action":"allow","reason":"must lose to explicit user"}"#,
+        r#"{"answers":{"action_review":{"type":"choice","selected":"allow_once"}}}"#,
         false,
         Some(Action::Deny),
         false,
@@ -476,7 +478,7 @@ async fn explicit_user_deny_has_priority_over_an_automatic_reviewer_allow() {
 #[tokio::test(start_paused = true)]
 async fn unavailable_executor_denies_even_when_action_review_is_enabled() {
     let (session, _, model, adapter, count) = setup(
-        r#"{"action":"allow","reason":"no executor cannot be bypassed"}"#,
+        r#"{"answers":{"action_review":{"type":"choice","selected":"allow_once"}}}"#,
         false,
         None,
         false,
@@ -514,7 +516,7 @@ async fn parent_ask_ceiling_requires_its_own_single_call_approval() {
     );
     let (session, _child, _, _, count) = setup_with_parent(
         Some(parent.permission_controller()),
-        r#"{"action":"allow","reason":"fixture"}"#,
+        r#"{"answers":{"action_review":{"type":"choice","selected":"allow_once"}}}"#,
         false,
         None,
         false,
@@ -540,7 +542,7 @@ async fn child_uses_live_parent_ceiling_and_cannot_keep_revoked_approval() {
     );
     let (session, _child, model, _, count) = setup_with_parent(
         Some(parent.permission_controller()),
-        r#"{"action":"allow","reason":"fixture"}"#,
+        r#"{"answers":{"action_review":{"type":"choice","selected":"allow_once"}}}"#,
         true,
         None,
         false,
@@ -728,7 +730,7 @@ async fn child_review_allow_cannot_resolve_a_parent_owned_ask() {
     );
     let (session, _, model, _, effects) = setup_with_parent(
         Some(parent.permission_controller()),
-        r#"{"action":"allow","reason":"child only"}"#,
+        r#"{"answers":{"action_review":{"type":"choice","selected":"allow_once"}}}"#,
         false,
         None,
         false,
@@ -742,7 +744,7 @@ async fn child_review_allow_cannot_resolve_a_parent_owned_ask() {
             .lock()
             .unwrap()
             .iter()
-            .filter(|r| r.subagent.as_deref() == Some("action_review"))
+            .filter(|r| r.subagent.as_deref() == Some("control_plane"))
             .count(),
         1
     );

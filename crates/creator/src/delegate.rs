@@ -75,13 +75,24 @@ pub trait ChildDisplayFactory: Send + Sync {
         &self,
         epoch: u64,
         model_id: Option<&str>,
+        delegate: Option<Arc<dyn Client>>,
     ) -> Result<Option<Arc<dyn ChildDisplayFactory>>, Error> {
+        if delegate.is_some() && model_id.is_none() {
+            return Err(Error::tool("child routing cannot bind an explicit delegate model"));
+        }
         if model_id.is_some() {
             return Err(Error::tool(
                 "child display factory does not support model_id selection",
             ));
         }
         Ok(self.for_epoch(epoch))
+    }
+    /// Pre-resolve persisted child model selection during restore before opening DisplayRecorder.
+    async fn for_restore(
+        &self,
+        _journal: &CreatorJournal,
+    ) -> Result<Option<Arc<dyn ChildDisplayFactory>>, Error> {
+        Ok(None)
     }
     /// Observe the actual child's acknowledged close. Factory-owned exact Journal,
     /// auditor and recorder references captured during create supply provenance.
@@ -146,6 +157,7 @@ pub trait ChildConfiguration: Send + Sync {
 
 #[derive(Clone)]
 pub struct NativeChildFactory {
+    roles: Arc<std::sync::RwLock<microcrab_session::ModelRoles>>,
     config: NativeDelegateConfig,
     prompt_config: Option<microcrab_session::context::system::PromptConfig>,
     external_source: Option<Arc<dyn ExternalToolSource>>,
@@ -220,6 +232,7 @@ impl NativeChildFactory {
     pub fn new(config: NativeDelegateConfig) -> Self {
         Self {
             config,
+            roles: Arc::new(std::sync::RwLock::new(Default::default())),
             prompt_config: None,
             external_source: None,
             display_factory: None,
@@ -228,6 +241,19 @@ impl NativeChildFactory {
             round_limit_callback: None,
             attachment_resolver: None,
         }
+    }
+
+    pub fn with_model_roles(self, roles: microcrab_session::ModelRoles) -> Self {
+        self.replace_model_roles(roles);
+        self
+    }
+
+    pub fn replace_model_roles(&self, roles: microcrab_session::ModelRoles) {
+        *self.roles.write().unwrap_or_else(|e| e.into_inner()) = roles;
+    }
+
+    pub(super) fn current_model_roles(&self) -> microcrab_session::ModelRoles {
+        self.roles.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn with_child_configuration(mut self, configuration: Arc<dyn ChildConfiguration>) -> Self {
@@ -277,6 +303,7 @@ impl NativeChildFactory {
             children,
             Arc::new(Self {
                 config,
+                roles: Default::default(),
                 prompt_config: None,
                 external_source: Some(source),
                 display_factory: None,
@@ -310,11 +337,27 @@ impl ChildFactory for NativeChildFactory {
         model_id: Option<&str>,
         parent_processes: Arc<dyn ProcessControl>,
         issuer_epoch: u64,
+        issuer_models: Option<(Option<microcrab_session::Model<dyn Client>>, microcrab_session::ModelRoles)>,
     ) -> Result<ChildSession, Error> {
         let mut captured = self.clone();
+        if let Some((routed_main, roles)) = issuer_models {
+            if let Some(main) = routed_main {
+                captured.config.client = main.client();
+            }
+            captured.roles = Arc::new(std::sync::RwLock::new(roles));
+        }
         match &self.display_factory {
             Some(factory) => {
-                if let Some(scoped) = factory.for_request(issuer_epoch, model_id).await? {
+                let delegate_client = captured
+                    .current_model_roles()
+                    .delegate_generate
+                    .as_ref()
+                    .map(microcrab_session::Model::client);
+                if let Some(scoped) = factory.for_request(
+                    issuer_epoch,
+                    model_id,
+                    delegate_client,
+                ).await? {
                     captured.display_factory = Some(scoped);
                 }
             }
@@ -436,16 +479,17 @@ impl ChildFactory for NativeChildFactory {
             config.aggregate.clone(),
             sink,
         ));
+        let live_roles = self.current_model_roles();
         let client = match &self.display_factory {
             Some(factory) => {
                 factory
                     .create(&directory, &id, &journal, native_auditor)
                     .await?
             }
-            None => config.client.clone(),
+            None => live_roles.delegate(|| config.client.clone()),
         };
         let mut builder =
-            inherit_policy(Session::builder_arc(client, runtime), &config.permissions)?
+            inherit_policy(Session::builder_arc(client, runtime).model_roles(live_roles), &config.permissions)?
                 .session_id(id.clone())
                 .processes_parent(parent_processes)
                 .catalog(Vec::new())
@@ -484,14 +528,9 @@ pub fn inherit_policy(
     builder: microcrab_session::SessionBuilder,
     parent: &Arc<PermissionController>,
 ) -> Result<microcrab_session::SessionBuilder, Error> {
-    let (policy, review_client) = parent
-        .review_binding()
+    let policy = parent
+        .snapshot()
         .map_err(|error| Error::config_with_private(error.public_reason(), error.to_string()))?;
-    let builder = if let Some(client) = review_client {
-        builder.review_client(client)
-    } else {
-        builder
-    };
     Ok(builder
         .permissions(policy.config)
         .permission_parent(parent.clone()))

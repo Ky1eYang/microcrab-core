@@ -475,7 +475,7 @@ async fn wake_pre_cancelled_stream_preserves_unclaimed_and_early_execute_error_c
     // and does not overwrite inbox.paused.
     {
         let mut inbox = session.inner.inbox.state.lock().unwrap();
-        inbox
+        let outcome = inbox
             .enqueue_agent_wake(AgentWakeEntry {
                 id: 0,
                 operation_id: "agent-wake:0:1".into(),
@@ -489,6 +489,22 @@ async fn wake_pre_cancelled_stream_preserves_unclaimed_and_early_execute_error_c
                 span_anchor: None,
             })
             .unwrap();
+        assert_eq!(outcome, crate::admission::inbox::EnqueueWakeOutcome::Enqueued);
+        let duplicate = inbox
+            .enqueue_agent_wake(AgentWakeEntry {
+                id: 0,
+                operation_id: "agent-wake:0:1".into(),
+                agent_id: "agent".into(),
+                source_agent_id: "agent-id".into(),
+                binding_identity: "comp".into(),
+                origin_epoch_id: 0,
+                origin_turn_id: 1,
+                prompt: "continue".into(),
+                claimed: false,
+                span_anchor: None,
+            })
+            .unwrap();
+        assert_eq!(duplicate, crate::admission::inbox::EnqueueWakeOutcome::Duplicate);
         inbox.paused = true;
     }
     let cancelled = CancellationToken::new();
@@ -529,5 +545,76 @@ async fn wake_pre_cancelled_stream_preserves_unclaimed_and_early_execute_error_c
         assert!(!inbox.ready(), "early pre-worker error must clear claimed AgentWake");
         inbox.retiring = false;
     }
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn wake_enqueue_error_and_cancelled_veto_never_map_to_inbox_preempted() {
+    use crate::admission::inbox::AgentWakeEntry;
+    use crate::runtime::lifecycle::{TurnCompletionFacts, WakeVetoReason};
+
+    let client: Arc<dyn Client> = Arc::new(Notices {
+        state: Mutex::new(None),
+        seen: Mutex::new(Vec::new()),
+    });
+    let session = Session::builder_arc(
+        client,
+        Runtime::new(vec![], Arc::new(DenyAll)).unwrap(),
+    )
+    .build()
+    .unwrap();
+
+    // Cancelled (turn_cancelled == true) vetoes with Cancelled, even if inbox has preempting work.
+    {
+        let mut inbox = session.inner.inbox.state.lock().unwrap();
+        inbox.enqueue("preempting user".into(), false).unwrap();
+    }
+    let facts = TurnCompletionFacts {
+        epoch_id: 0,
+        turn_id: 1,
+        rounds: 1,
+        tool_calls_executed: 0,
+        last_assistant_text: "done".into(),
+        consecutive_agent_wakes: 0,
+        max_consecutive_agent_wakes: 3,
+        leading_origin: "user".into(),
+        ..Default::default()
+    };
+    session.inner.record_wake_evaluation(
+        &facts,
+        true,
+        false,
+        Some(WakeVetoReason::Cancelled),
+        Some("reason".into()),
+        Some("agent-wake:0:1"),
+    );
+    let eval = session.last_wake_evaluation().unwrap();
+    assert_eq!(eval.veto, Some(WakeVetoReason::Cancelled));
+
+    // Retiring inbox maps to Preempted, leaving Cancelled/Preempted/Duplicate distinct from Err.
+    {
+        let mut inbox = session.inner.inbox.state.lock().unwrap();
+        inbox.retiring = true;
+    }
+    let outcome = session
+        .inner
+        .inbox
+        .state
+        .lock()
+        .unwrap()
+        .enqueue_agent_wake(AgentWakeEntry {
+            id: 0,
+            operation_id: "agent-wake:0:2".into(),
+            agent_id: "agent".into(),
+            source_agent_id: "agent-id".into(),
+            binding_identity: "comp".into(),
+            origin_epoch_id: 0,
+            origin_turn_id: 2,
+            prompt: "next".into(),
+            claimed: false,
+            span_anchor: None,
+        })
+        .unwrap();
+    assert_eq!(outcome, crate::admission::inbox::EnqueueWakeOutcome::Preempted);
     session.close().await.unwrap();
 }

@@ -73,7 +73,7 @@ impl From<Response> for ResponseOutcome {
 
 /// Object-safe model calls preserve the caller's auditor, variables and cancellation.
 #[async_trait]
-pub trait Client: Send + Sync + 'static {
+pub trait Client: Send + Sync + std::any::Any {
     /// Session calls this only for items already admitted to Context, before the
     /// next provider request or immediately after an actual response/result append.
     /// The producer is the successful transport attempt, never a body/round guess.

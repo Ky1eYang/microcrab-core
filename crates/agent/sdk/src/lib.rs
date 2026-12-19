@@ -8,8 +8,9 @@ mod types;
 mod tests;
 
 pub use agent::{
-    AgentCollaborationHooks, AgentRoundHooks, AgentTools, MicroCrabAgent, dispatch_collaboration,
-    dispatch_invoke, dispatch_resolve, dispatch_round,
+    AgentCollaborationHooks, AgentRoundHooks, AgentSlashCommands, AgentTools, MicroCrabAgent,
+    dispatch_collaboration, dispatch_execute_slash, dispatch_invoke, dispatch_list_commands,
+    dispatch_resolve, dispatch_round,
 };
 #[cfg(target_arch = "wasm32")]
 pub use bindings::CreationOrigin;
@@ -30,7 +31,8 @@ pub use types::{
     AgentRole, AgentRoundError, AgentToolError, AgentToolOutput, ArgumentPredicate, AttachmentType,
     ChildTurnOutcome, CollaborationEvent, CollaborationEventKind, Hint, HostFeatures, HostInfo,
     HostResources, LifecycleEventKind, Matcher, OsFamily, Permission, PythonInfo, RoundEdge,
-    RoundEvent, Rule, ToolCallContext, ToolDefinition, Value, Variable, VirtualShellInfo, json,
+    RoundEvent, Rule, SlashArgSpec, SlashCommandSpec, SlashExecution, SlashRequest,
+    SlashVisibility, ToolCallContext, ToolDefinition, Value, Variable, VirtualShellInfo, json,
 };
 
 #[cfg(target_arch = "wasm32")]
@@ -116,6 +118,7 @@ macro_rules! export_agent {
 
         $crate::__microcrab_round_hooks!($agent_ty);
         $crate::__microcrab_collaboration_hooks!($agent_ty);
+        $crate::__microcrab_slash_commands!($agent_ty);
 
         $crate::bindings::__export_sdk_guest!(__MicroCrabSdkComponent with_types_in $crate::bindings);
     };
@@ -241,6 +244,99 @@ macro_rules! __microcrab_collaboration_hooks {
                     .map_err(|error| wit::Failure {
                         code: error.code,
                         message: error.message,
+                    })
+            }
+        }
+    };
+}
+
+#[cfg(all(target_arch = "wasm32", not(feature = "slash-commands")))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __microcrab_slash_commands {
+    ($agent_ty:ty) => {};
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "slash-commands"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __microcrab_slash_commands {
+    ($agent_ty:ty) => {
+        impl $crate::bindings::exports::microcrab::agent::slash::Guest
+            for __MicroCrabSdkComponent
+        {
+            async fn list_commands() -> ::std::result::Result<
+                ::std::vec::Vec<
+                    $crate::bindings::exports::microcrab::agent::slash::SlashCommandSpec,
+                >,
+                ::std::string::String,
+            > {
+                use $crate::bindings::exports::microcrab::agent::slash as wit;
+                $crate::dispatch_list_commands(__microcrab_sdk_instance())
+                    .await
+                    .map(|items| {
+                        items
+                            .into_iter()
+                            .map(|spec| wit::SlashCommandSpec {
+                                name: spec.name,
+                                description: spec.description,
+                                usage: spec.usage,
+                                args: spec
+                                    .args
+                                    .into_iter()
+                                    .map(|arg| wit::SlashArgSpec {
+                                        name: arg.name,
+                                        description: arg.description,
+                                        required: arg.required,
+                                    })
+                                    .collect(),
+                                allow_while_busy: spec.allow_while_busy,
+                            })
+                            .collect()
+                    })
+            }
+
+            async fn execute_slash(
+                req: $crate::bindings::exports::microcrab::agent::slash::SlashRequest,
+            ) -> ::std::result::Result<
+                $crate::bindings::exports::microcrab::agent::slash::SlashExecution,
+                ::std::string::String,
+            > {
+                use $crate::bindings::exports::microcrab::agent::slash as wit;
+                let mapped = $crate::SlashRequest {
+                    name: req.name,
+                    raw_args: req.raw_args,
+                    epoch_id: req.epoch_id,
+                    turn_id: req.turn_id,
+                    session_busy: req.session_busy,
+                    has_user_input: req.has_user_input,
+                    batch_index: req.batch_index,
+                    batch_len: req.batch_len,
+                };
+                $crate::dispatch_execute_slash(__microcrab_sdk_instance(), mapped)
+                    .await
+                    .map(|exec| match exec {
+                        $crate::SlashExecution::DirectOutput {
+                            content,
+                            visibility,
+                        } => wit::SlashExecution::DirectOutput(wit::SlashDirectOutput {
+                            content,
+                            visibility: match visibility {
+                                $crate::SlashVisibility::Ephemeral => {
+                                    wit::SlashVisibility::Ephemeral
+                                }
+                                $crate::SlashVisibility::Recorded => wit::SlashVisibility::Recorded,
+                            },
+                        }),
+                        $crate::SlashExecution::ContinueWithLlm { prompt, preamble } => {
+                            wit::SlashExecution::ContinueWithLlm(wit::SlashContinueLlm {
+                                prompt,
+                                preamble,
+                            })
+                        }
+                        $crate::SlashExecution::Rejected(reason) => {
+                            wit::SlashExecution::Rejected(reason)
+                        }
                     })
             }
         }

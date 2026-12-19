@@ -21,6 +21,7 @@ pub(crate) enum Phase {
     Lifecycle,
     Round,
     Travel,
+    Slash,
 }
 impl Phase {
     pub(crate) fn label(self) -> &'static str {
@@ -34,6 +35,7 @@ impl Phase {
             Self::Lifecycle => "lifecycle",
             Self::Round => "round",
             Self::Travel => "travel",
+            Self::Slash => "slash",
         }
     }
 }

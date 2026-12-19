@@ -216,18 +216,6 @@ impl SessionInner {
         })
     }
 
-    pub(crate) fn replace_permissions_with_review(
-        &self,
-        expected_revision: u64,
-        config: PermissionConfig,
-        review_client: Option<Arc<dyn Client>>,
-    ) -> Result<PolicySnapshot, PermissionError> {
-        self.ensure_open()
-            .map_err(|error| PermissionError::InvalidConfiguration(error.to_string()))?;
-        self.runtime
-            .permission_controller()
-            .replace_user_with_review(expected_revision, config, review_client)
-    }
     pub(crate) fn replace_permissions(
         &self,
         expected_revision: u64,

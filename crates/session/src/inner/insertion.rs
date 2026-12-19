@@ -480,9 +480,30 @@ impl SessionInner {
             }
         }
         let candidate = committed.ok_or(Error::StateObservationConflict)?;
+        let baseline_generation = candidate.baseline_generation();
         let (epoch, items) = candidate.admitted_items();
         // stage_step appends one user item per claimed entry after its State suffix.
         let first = items.len() - snapshot.users.len();
+        let direct_steers: Vec<(usize, Option<String>)> = snapshot
+            .users
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.source.is_none())
+            .map(|(index, entry)| (first + index, entry.submission_operation_id.clone()))
+            .collect();
+        if !direct_steers.is_empty() {
+            let current_turn_id = self.state().turn_id;
+            self.admitted_inputs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_mid_turn_steers(
+                    epoch,
+                    baseline_generation,
+                    current_turn_id,
+                    items,
+                    &direct_steers,
+                );
+        }
         let submissions: Vec<_> = snapshot
             .users
             .iter()

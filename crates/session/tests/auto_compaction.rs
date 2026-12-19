@@ -196,6 +196,27 @@ async fn final_round_applies_turn_policy_once_and_preserves_prefix_and_usage() {
 }
 
 #[tokio::test]
+async fn slash_turn_cursor_rebases_after_compaction_with_existing_history() {
+    let model = Model::new(vec![
+        Ok(response("earlier")),
+        Ok(call()),
+        Ok(response(SUMMARY)),
+        Ok(response("done")),
+    ]);
+    let log = Arc::new(Log::default());
+    let session = builder(model, log.clone(), true, true).build().unwrap();
+    session.submit("prior turn").await.unwrap();
+    session.submit("start").await.unwrap();
+    let checkpoint = log.rows.lock().unwrap().iter()
+        .find(|r| r.context.baseline_generation == 1 && r.continuation.is_some())
+        .unwrap().clone();
+    checkpoint.validate().unwrap();
+    assert_eq!(checkpoint.continuation.unwrap().turn_start_item_index,
+        Some(checkpoint.context.items.len()));
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn round_compaction_follows_tool_checkpoint_and_keeps_turn_round_and_calls() {
     let model = Model::new(vec![
         Ok(call()),

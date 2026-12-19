@@ -71,6 +71,9 @@ fn session(
         kind: crate::SessionKind::Interactive,
         communication: None,
         client,
+        main_identity: None,
+        main_max_output_tokens: None,
+        roles: Default::default(),
         route: None,
         auto_compaction: None,
         round_limit_callback: None,
@@ -91,7 +94,6 @@ fn session(
         catalog: vec![],
         is_main: true,
         permissions: None,
-        review_client: None,
         permission_parent: None,
     })
     .unwrap()
@@ -335,6 +337,7 @@ impl Client for CoherentInputModel {
     }
 }
 struct ModePublicationGap {
+    cancel: Option<CancellationToken>,
     controller: Arc<crate::policy::PermissionController>,
     armed: Arc<AtomicBool>,
 }
@@ -354,6 +357,13 @@ impl crate::Reference for ModePublicationGap {
     }
     fn projections(&self) -> Result<crate::ReferenceProjection, crate::ReferenceError> {
         if self.armed.swap(false, Ordering::SeqCst) {
+            if let Some(token) = &self.cancel {
+                token.cancel();
+                return Ok(crate::ReferenceProjection {
+                    exact: Some(serde_json::json!([])),
+                    short_model: None,
+                });
+            }
             // Pause a real mode publication after policy commit but before its
             // State name commit, exactly while candidate reference refresh runs.
             self.controller
@@ -463,6 +473,7 @@ async fn stale_post_hook_input_candidate_neither_faults_nor_allocates_a_turn_and
         .agent(agent)
         .references(vec![
             crate::DynReference::new(ModePublicationGap {
+                cancel: None,
                 controller,
                 armed: armed.clone(),
             })
@@ -594,7 +605,7 @@ async fn admitted_state_conflict_persists_exact_retry_boundary_without_replaying
     let session = crate::Session::builder_arc(model.clone(), runtime)
         .agent(agent)
         .references(vec![
-            crate::DynReference::new(ModePublicationGap { controller, armed }).unwrap(),
+            crate::DynReference::new(ModePublicationGap { controller, armed, cancel: None }).unwrap(),
         ])
         .journal(journal.clone())
         .build()
@@ -646,5 +657,269 @@ async fn admitted_state_conflict_persists_exact_retry_boundary_without_replaying
         );
         assert_eq!(requests[1].items.iter().filter(|item| matches!(item,crate::context::ContentItem::Tool{call_id,..} if call_id == "settled-once")).count(),1);
     }
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn slash_candidate_isolates_writes_detects_conflicts_and_advances_epoch() {
+    use microcrab_protocol::{VariableRole, VariablesChange};
+    use std::sync::atomic::AtomicBool;
+
+    let limits = Limits::default();
+    let (live, _ep) = State::new(limits).bind_writer(
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (original, candidate, cand_ep) = live.lifecycle_candidate(
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+
+    // Candidate writes must stay invisible to live state before commit.
+    candidate
+        .apply_change_batch(
+            vec![VariablesChange {
+                set: serde_json::Map::from_iter([("staged_key".into(), serde_json::json!("v1"))]),
+                ..Default::default()
+            }],
+            VariableRole::Agent,
+        )
+        .unwrap();
+    drop(cand_ep);
+
+    assert!(live.extract("staged_key").is_none());
+
+    // Concurrent live edit must cause conflict instead of overwriting live state.
+    live.apply_change_batch(
+        vec![VariablesChange {
+            set: serde_json::Map::from_iter([("concurrent".into(), serde_json::json!(true))]),
+            ..Default::default()
+        }],
+        VariableRole::Client,
+    )
+    .unwrap();
+    assert!(matches!(
+        live.commit_control_state(&original, &candidate),
+        Err(Error::StateObservationConflict)
+    ));
+    assert_eq!(live.extract("concurrent"), Some(serde_json::json!(true)));
+    assert!(live.extract("staged_key").is_none());
+
+    // Fresh candidate without conflict commits atomically.
+    let (orig2, cand2, cand2_ep) = live.lifecycle_candidate(
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    cand2
+        .apply_change_batch(
+            vec![crate::VariablesChange {
+                set: serde_json::Map::from_iter([("staged_key".into(), serde_json::json!("v1"))]),
+                ..Default::default()
+            }],
+            microcrab_protocol::VariableRole::Agent,
+        )
+        .unwrap();
+    drop(cand2_ep);
+    live.commit_control_state(&orig2, &cand2).unwrap();
+    assert_eq!(live.extract("staged_key"), Some(serde_json::json!("v1")));
+
+    // Witness check allows epoch advance only when allow_epoch_advance is true.
+    let (orig3, _cand3, cand3_ep) = live.lifecycle_candidate(
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    drop(cand3_ep);
+    live.update(|s| s.enter_epoch(orig3.snapshot().epoch_id + 1));
+    assert!(matches!(
+        live.validate_control_witness(&orig3, false),
+        Err(Error::StateObservationConflict)
+    ));
+    live.validate_control_witness(&orig3, true).unwrap();
+}
+
+#[tokio::test]
+async fn slash_composed_resolver_commits_only_on_admitted_model_turn() {
+    struct OkModel;
+    #[async_trait::async_trait]
+    impl Client for OkModel {
+        async fn complete(
+            &self,
+            _: &Content,
+            _: &dyn crate::Auditor,
+            _: &dyn VariableView,
+            _: CancellationToken,
+        ) -> Result<Response, microcrab_generate_transport::Error> {
+            Ok(Response {
+                provider_metadata: None,
+                content: "ok".into(),
+                tool_calls: vec![],
+                usage: microcrab_protocol::Usage::default(),
+            })
+        }
+    }
+    struct ProbeResolver {
+        prepared: Arc<AtomicUsize>,
+        committed: Arc<AtomicUsize>,
+        fail_prepare: bool,
+    }
+    #[async_trait::async_trait]
+    impl crate::InputAdmissionResolver for ProbeResolver {
+        async fn prepare(
+            &self,
+            _: crate::InputAdmissionBoundary,
+            _: &crate::SessionInput,
+            _: CancellationToken,
+        ) -> Result<crate::PreparedInputAdmission, Error> {
+            self.prepared.fetch_add(1, Ordering::SeqCst);
+            if self.fail_prepare {
+                return Err(Error::config("resolver aborted"));
+            }
+            let committed = self.committed.clone();
+            Ok(crate::PreparedInputAdmission::new(Default::default(), None).with_commit(
+                move || {
+                    committed.fetch_add(1, Ordering::SeqCst);
+                },
+            ))
+        }
+    }
+
+    let prepared = Arc::new(AtomicUsize::new(0));
+    let committed = Arc::new(AtomicUsize::new(0));
+    let model: Arc<dyn Client> = Arc::new(OkModel);
+    let runtime = Runtime::new(vec![], Arc::new(DenyAll)).unwrap();
+    let session = crate::Session::builder_arc(model, runtime).build().unwrap();
+
+    // 1. Failing resolver discards staged control state cleanly without committing.
+    let (original, candidate, ep) = session.inner.state.lifecycle_candidate(
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    );
+    candidate
+        .apply_change_batch(
+            vec![crate::VariablesChange {
+                set: serde_json::Map::from_iter([("staged_key".into(), serde_json::json!("v1"))]),
+                ..Default::default()
+            }],
+            microcrab_protocol::VariableRole::Agent,
+        )
+        .unwrap();
+    drop(ep);
+    let reservation = session.inner.reserve_model().await.unwrap();
+    let (mut stream, guard) = session.stream_composed_with_reservation(
+        crate::ComposedSlashBatch::ContinueWithLlm {
+            input: crate::SessionInput::text("hi"),
+            invocations: vec![crate::SlashInvocation {
+                command: "cmd".into(),
+                raw_args: String::new(),
+            }],
+            control_outputs: vec![],
+            generated_part_count: 0,
+        },
+        Some(crate::inner::StagedSlashControl {
+            original,
+            candidate,
+        }),
+        Some(Arc::new(ProbeResolver {
+            prepared: prepared.clone(),
+            committed: committed.clone(),
+            fail_prepare: true,
+        })),
+        reservation,
+        CancellationToken::new(),
+    );
+    while let Some(item) = stream.recv().await {
+        if item.is_err() {
+            break;
+        }
+    }
+    drop(guard);
+    assert_eq!(prepared.load(Ordering::SeqCst), 1);
+    assert_eq!(committed.load(Ordering::SeqCst), 0);
+    assert!(session.inner.state.extract("staged_key").is_none());
+
+    // 2. Admitted resolver commits both staged variables and resolver commit callback.
+    let (original, candidate, ep) = session.inner.state.lifecycle_candidate(
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    );
+    candidate
+        .apply_change_batch(
+            vec![crate::VariablesChange {
+                set: serde_json::Map::from_iter([("staged_key".into(), serde_json::json!("v1"))]),
+                ..Default::default()
+            }],
+            microcrab_protocol::VariableRole::Agent,
+        )
+        .unwrap();
+    drop(ep);
+    let reservation = session.inner.reserve_model().await.unwrap();
+    let (mut stream, guard) = session.stream_composed_with_reservation(
+        crate::ComposedSlashBatch::ContinueWithLlm {
+            input: crate::SessionInput::text("hi"),
+            invocations: vec![crate::SlashInvocation {
+                command: "cmd".into(),
+                raw_args: String::new(),
+            }],
+            control_outputs: vec![],
+            generated_part_count: 0,
+        },
+        Some(crate::inner::StagedSlashControl {
+            original,
+            candidate,
+        }),
+        Some(Arc::new(ProbeResolver {
+            prepared: prepared.clone(),
+            committed: committed.clone(),
+            fail_prepare: false,
+        })),
+        reservation,
+        CancellationToken::new(),
+    );
+    while let Some(ev) = stream.recv().await {
+        if matches!(ev, Ok(crate::SessionEvent::Finished { .. })) {
+            break;
+        }
+    }
+    drop(guard);
+    assert_eq!(prepared.load(Ordering::SeqCst), 2);
+    assert_eq!(committed.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        session.inner.state.extract("staged_key"),
+        Some(serde_json::json!("v1"))
+    );
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn slash_projection_cancellation_cannot_publish_recorded_input() {
+    let runtime = Runtime::new(vec![], Arc::new(DenyAll)).unwrap();
+    let cancel = CancellationToken::new();
+    let armed = Arc::new(AtomicBool::new(false));
+    let reference = ModePublicationGap {
+        controller: runtime.permission_controller(),
+        armed: armed.clone(),
+        cancel: Some(cancel.clone()),
+    };
+    let session = crate::Session::builder_arc(Arc::new(CoherentInputModel::default()), runtime)
+        .references(vec![crate::DynReference::new(reference).unwrap()])
+        .build()
+        .unwrap();
+    session.start().await.unwrap();
+    let before = session.state().last_turn_id;
+    armed.store(true, Ordering::SeqCst);
+    let result = session.execute_slash_directive(
+        "record",
+        "",
+        crate::SlashTurnDirective::SettleDirect {
+            output: "discard".into(),
+            visibility: crate::TurnContextVisibility::Recorded,
+            rejected: false,
+        },
+        cancel.clone(),
+    ).await;
+    assert!(cancel.is_cancelled());
+    assert!(matches!(result, Err(Error::Cancelled)));
+    assert_eq!(session.state().last_turn_id, before);
+    assert!(session.messages().is_empty());
     session.close().await.unwrap();
 }

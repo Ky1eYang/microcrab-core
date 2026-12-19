@@ -1,9 +1,28 @@
 use microcrab_protocol::{HookPayload, Moment, Usage};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+
+/// Issued by the Decision dispatcher. Never derived from provider text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionBackend {
+    Native,
+    Generated,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecisionAudit {
+    pub backend: DecisionBackend,
+    pub model: Option<String>,
+    pub question_ids: Vec<String>,
+    /// A successful provider response can still fail Decision decoding.
+    pub transport_outcome: Option<AuditOutcome>,
+}
 
 /// Record sent at a lifecycle point. Start and end records share a provider call id.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct AuditRecord {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decision: Option<DecisionAudit>,
     pub sequence: u64,
     pub event: Moment,
     pub epoch: u64,
@@ -49,7 +68,7 @@ pub struct AuditRecord {
 }
 
 /// Provider-call result names aligned with the existing model-audit outcomes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AuditOutcome {
     Accepted,
@@ -65,7 +84,6 @@ pub enum AuditOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ToolPresentation {
-    CodingFile,
     MessageReceipt,
     Reference,
 }
@@ -73,6 +91,7 @@ pub enum ToolPresentation {
 /// Content supplied by the producer. The auditor adds sequence and the request diff.
 #[derive(Debug, Clone, Default)]
 pub struct AuditBody {
+    pub decision: Option<DecisionAudit>,
     pub epoch: u64,
     pub subagent: Option<String>,
     pub turn_id: Option<u64>,

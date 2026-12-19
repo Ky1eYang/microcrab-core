@@ -73,6 +73,9 @@ pub(super) async fn start(
 ) -> Result<ToolOutput, Error> {
     // Capture authority before child registration or assembly can yield.
     let issuer_epoch = invocation.state.snapshot().epoch_id;
+    let issuer_models = executor.parent.read().unwrap_or_else(|e| e.into_inner())
+        .as_ref().and_then(std::sync::Weak::upgrade)
+        .and_then(|parent| parent.issuer_models(issuer_epoch));
     let deadline = timeout_ms
         .map(|ms| {
             tokio::time::Instant::now()
@@ -136,6 +139,7 @@ pub(super) async fn start(
                         options.model_id.as_deref(),
                         invocation.processes.clone(),
                         issuer_epoch,
+                        issuer_models,
                     )
                     .await?,
             );

@@ -110,21 +110,64 @@ impl Context {
 
     /// Project only the latest genuine direct input for a clean permission review.
     /// This also works while an admitted assistant still has pending tool calls.
-    pub(crate) fn review_issuer(&self, max_output_tokens: u32) -> Content {
+    pub(crate) fn review_issuer(
+        &self,
+        max_output_tokens: u32,
+        prefixes: &[crate::state::SlashItemPrefix],
+    ) -> Content {
         // A retained compaction summary renders as a user message, but is not intent.
-        let items = if self.compaction.is_some() {
+        let start = if self.compaction.is_some() {
             self.items
                 .iter()
                 .position(|item| matches!(item, ContentItem::User { .. }))
-                .map_or(&[][..], |index| &self.items[index + 1..])
+                .map_or(self.items.len(), |index| index + 1)
         } else {
-            &self.items[..]
+            0
         };
+        let latest = self
+            .items
+            .iter()
+            .enumerate()
+            .skip(start)
+            .rev()
+            .find_map(|(index, item)| {
+                let ContentItem::User {
+                    source: None,
+                    parts,
+                    envelope,
+                } = item
+                else {
+                    return None;
+                };
+                let Some(prefix) = prefixes.iter().rev().find(|p| {
+                    p.epoch_id == self.epoch
+                        && p.baseline_generation == self.baseline_generation
+                        && p.item_index == index as u64
+                }) else {
+                    return Some(item.clone());
+                };
+                // Project from admitted coordinates only. Never parse Guest prose
+                // or fall back to an earlier user if command metadata is absent.
+                let mut direct = Vec::new();
+                if !prefix.review_commands.is_empty() {
+                    direct.push(InputPart::Text {
+                        text: prefix.review_commands.clone(),
+                    });
+                }
+                direct.extend_from_slice(
+                    parts.get(prefix.generated_part_count..).unwrap_or_default(),
+                );
+                Some(ContentItem::User {
+                    source: None,
+                    parts: direct,
+                    envelope: envelope.clone(),
+                })
+            });
         Content {
             epoch: self.epoch,
             subagent: None,
             system: "Permission review".into(),
-            items: latest_direct_user(items).cloned().into_iter().collect(),
+            items: latest.into_iter().collect(),
             tools: vec![],
             max_output_tokens,
             max_bytes: self.max_bytes,

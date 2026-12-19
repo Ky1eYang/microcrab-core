@@ -68,8 +68,8 @@ impl OpenAiCompatibleRequestOptions {
 #[derive(Clone)]
 pub struct OpenAiCompatible {
     auth: crate::AuthMode,
-    headers: Vec<(reqwest::header::HeaderName, reqwest::header::HeaderValue)>,
-    config: OpenAiCompatibleConfig,
+    headers: std::sync::Arc<[(reqwest::header::HeaderName, reqwest::header::HeaderValue)]>,
+    config: std::sync::Arc<OpenAiCompatibleConfig>,
     options: OpenAiCompatibleRequestOptions,
     http: reqwest::Client,
     observer: Option<std::sync::Arc<dyn crate::ModelObserver>>,
@@ -101,8 +101,8 @@ impl OpenAiCompatible {
         }
         Ok(Self {
             auth: crate::AuthMode::default(),
-            headers: Vec::new(),
-            config,
+            headers: Default::default(),
+            config: std::sync::Arc::new(config),
             options: OpenAiCompatibleRequestOptions::default(),
             http,
             observer: None,
@@ -128,7 +128,7 @@ impl OpenAiCompatible {
         mut self,
         headers: std::collections::BTreeMap<String, String>,
     ) -> Result<Self, Error> {
-        self.headers = crate::config::parse_custom_headers(&headers)?;
+        self.headers = crate::config::parse_custom_headers(&headers)?.into();
         Ok(self)
     }
 

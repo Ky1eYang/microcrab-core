@@ -633,6 +633,270 @@ fn concurrent_start_and_finished_turn_slot_release() {
 }
 
 #[test]
+fn finished_embed_turn_releases_settlement_for_submit_checkpoint_and_close() {
+    run_deadlock_test_async(
+        "finished_embed_turn_releases_settlement_for_submit_checkpoint_and_close",
+        || async {
+            let dir = tempfile::tempdir().unwrap();
+            let engine = engine_with_current_runtime();
+            let model = Arc::new(ScriptedModel::new(vec![
+                vec![
+                    ModelEvent::TextDelta {
+                        text: "turn-1".into(),
+                    },
+                    ModelEvent::Finished {
+                        usage: Usage::default(),
+                    },
+                ],
+                vec![
+                    ModelEvent::TextDelta {
+                        text: "turn-2".into(),
+                    },
+                    ModelEvent::Finished {
+                        usage: Usage::default(),
+                    },
+                ],
+            ]));
+            let cfg =
+                engine.session_config(dir.path().to_path_buf(), EmbedModelSource::Custom(model));
+            let session = await_within(
+                "open_session",
+                DEFAULT_DEADLOCK_TIMEOUT,
+                engine.open_session(cfg),
+            )
+            .await
+            .unwrap();
+            await_within("start", DEFAULT_DEADLOCK_TIMEOUT, session.start())
+                .await
+                .unwrap();
+
+            // Observe Finished, then keep `t1` alive past submit, checkpoint, and close.
+            let mut t1 = await_within(
+                "submit one",
+                DEFAULT_DEADLOCK_TIMEOUT,
+                session.submit_text("one".into()),
+            )
+            .await
+            .unwrap();
+            while let Some(ev) = await_within("t1.next", DEFAULT_DEADLOCK_TIMEOUT, t1.next()).await
+            {
+                if matches!(ev.unwrap(), EmbedEvent::Finished { .. }) {
+                    break;
+                }
+            }
+            // End-of-stream None also leaves ownership released.
+            assert!(await_within("t1.eof", DEFAULT_DEADLOCK_TIMEOUT, t1.next()).await.is_none());
+
+            // Checkpoint, next submit, and bounded close must all succeed while `t1` stays alive.
+            await_within("checkpoint", DEFAULT_DEADLOCK_TIMEOUT, session.checkpoint())
+                .await
+                .unwrap();
+            let mut t2 = await_within(
+                "submit two",
+                DEFAULT_DEADLOCK_TIMEOUT,
+                session.submit_text("two".into()),
+            )
+            .await
+            .unwrap();
+            while let Some(ev) = await_within("t2.next", DEFAULT_DEADLOCK_TIMEOUT, t2.next()).await
+            {
+                if matches!(ev.unwrap(), EmbedEvent::Finished { .. }) {
+                    break;
+                }
+            }
+            await_within("session.close", DEFAULT_DEADLOCK_TIMEOUT, session.close())
+                .await
+                .unwrap();
+            drop(t2);
+            drop(t1);
+        },
+    );
+}
+
+#[test]
+fn error_or_dropped_embed_turn_releases_ownership_and_allows_recovery() {
+    struct FailOnceModel {
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl EmbedModelClient for FailOnceModel {
+        fn stream(
+            &self,
+            _request: EmbedModelRequest,
+            _cancel: CancellationToken,
+        ) -> BoxFuture<Result<BoxStream<Result<ModelEvent, EmbedError>>, EmbedError>> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            Box::pin(async move {
+                if n == 1 {
+                    let items: Vec<Result<ModelEvent, EmbedError>> =
+                        vec![Err(EmbedError::Transport("simulated stream failure".into()))];
+                    Ok(Box::pin(stream::iter(items)) as BoxStream<Result<ModelEvent, EmbedError>>)
+                } else {
+                    let items: Vec<Result<ModelEvent, EmbedError>> = vec![
+                        Ok(ModelEvent::TextDelta {
+                            text: format!("ok-{n}"),
+                        }),
+                        Ok(ModelEvent::Finished {
+                            usage: Usage::default(),
+                        }),
+                    ];
+                    Ok(Box::pin(stream::iter(items)) as BoxStream<Result<ModelEvent, EmbedError>>)
+                }
+            })
+        }
+    }
+
+    run_deadlock_test_async(
+        "error_or_dropped_embed_turn_releases_ownership_and_allows_recovery",
+        || async {
+            let dir = tempfile::tempdir().unwrap();
+            let engine = engine_with_current_runtime();
+            let model = Arc::new(FailOnceModel {
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            });
+            let cfg =
+                engine.session_config(dir.path().to_path_buf(), EmbedModelSource::Custom(model));
+            let session = await_within("open_session", DEFAULT_DEADLOCK_TIMEOUT, engine.open_session(cfg))
+                .await
+                .unwrap();
+            await_within("start", DEFAULT_DEADLOCK_TIMEOUT, session.start())
+                .await
+                .unwrap();
+
+            // 1. Stream yields Err; handle stays alive past checkpoint and next submit.
+            let mut t_err = await_within(
+                "submit err",
+                DEFAULT_DEADLOCK_TIMEOUT,
+                session.submit_text("fail-turn".into()),
+            )
+            .await
+            .unwrap();
+            let first = await_within("t_err.next", DEFAULT_DEADLOCK_TIMEOUT, t_err.next()).await;
+            assert!(matches!(first, Some(Err(_))), "{first:?}");
+            await_within("checkpoint after err", DEFAULT_DEADLOCK_TIMEOUT, session.checkpoint())
+                .await
+                .unwrap();
+
+            // 2. Drop handle early without draining to Finished.
+            let t_drop = await_within(
+                "submit drop",
+                DEFAULT_DEADLOCK_TIMEOUT,
+                session.submit_text("drop-turn".into()),
+            )
+            .await
+            .unwrap();
+            drop(t_drop);
+
+            let mut t_ok = await_within("submit recover", DEFAULT_DEADLOCK_TIMEOUT, async {
+                loop {
+                    match session.submit_text("ok-turn".into()).await {
+                        Ok(turn) => break turn,
+                        Err(EmbedError::Session(msg)) if msg.contains("busy") => {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                        Err(other) => panic!("unexpected submit error after dropping turn: {other:?}"),
+                    }
+                }
+            })
+            .await;
+            while let Some(ev) = await_within("t_ok.next", DEFAULT_DEADLOCK_TIMEOUT, t_ok.next()).await {
+                if matches!(ev.unwrap(), EmbedEvent::Finished { .. }) {
+                    break;
+                }
+            }
+            drop(t_err);
+            await_within("session.close", DEFAULT_DEADLOCK_TIMEOUT, session.close())
+                .await
+                .unwrap();
+            drop(t_ok);
+        },
+    );
+}
+
+#[test]
+fn busy_slash_read_preserves_active_turn_cancellation_owner() {
+    struct BlockingModel {
+        entered: Arc<tokio::sync::Notify>,
+    }
+
+    impl EmbedModelClient for BlockingModel {
+        fn stream(
+            &self,
+            _request: EmbedModelRequest,
+            cancel: CancellationToken,
+        ) -> BoxFuture<Result<BoxStream<Result<ModelEvent, EmbedError>>, EmbedError>> {
+            let entered = Arc::clone(&self.entered);
+            Box::pin(async move {
+                entered.notify_one();
+                cancel.cancelled().await;
+                Err(EmbedError::Cancelled)
+            })
+        }
+    }
+
+    run_deadlock_test_async(
+        "busy_slash_read_preserves_active_turn_cancellation_owner",
+        || async {
+            let dir = tempfile::tempdir().unwrap();
+            let engine = engine_with_current_runtime();
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let model = Arc::new(BlockingModel {
+                entered: Arc::clone(&entered),
+            });
+            let cfg =
+                engine.session_config(dir.path().to_path_buf(), EmbedModelSource::Custom(model));
+            let session = await_within("open_session", DEFAULT_DEADLOCK_TIMEOUT, engine.open_session(cfg))
+                .await
+                .unwrap();
+            await_within("start", DEFAULT_DEADLOCK_TIMEOUT, session.start())
+                .await
+                .unwrap();
+
+            let mut active = await_within(
+                "submit active",
+                DEFAULT_DEADLOCK_TIMEOUT,
+                session.submit_text("hold-busy".into()),
+            )
+            .await
+            .unwrap();
+            await_within("provider entered", DEFAULT_DEADLOCK_TIMEOUT, entered.notified()).await;
+
+            // Busy slash query must fail cleanly without clobbering active_turn's cancellation token.
+            let slash_err = await_within(
+                "busy slash",
+                DEFAULT_DEADLOCK_TIMEOUT,
+                session.execute_slash_batch(
+                    vec![microcrab_embed::SlashInvocation {
+                        command: "missing".into(),
+                        raw_args: String::new(),
+                    }],
+                    None,
+                    CancellationToken::new(),
+                ),
+            )
+            .await
+            .err()
+            .expect("slash query without WASM agent should fail");
+            assert!(!slash_err.to_string().is_empty());
+
+            assert!(
+                session.cancel_turn(),
+                "active turn cancellation owner must remain intact after busy slash query"
+            );
+            let cancelled = await_within("active.next", DEFAULT_DEADLOCK_TIMEOUT, active.next()).await;
+            assert!(
+                matches!(cancelled, Some(Err(EmbedError::Cancelled))),
+                "expected cancelled active turn, got {cancelled:?}"
+            );
+            drop(active);
+            await_within("session.close", DEFAULT_DEADLOCK_TIMEOUT, session.close())
+                .await
+                .unwrap();
+        },
+    );
+}
+
+#[test]
 #[should_panic(expected = "deadlock timeout (async)")]
 fn deadlock_watchdog_panics_on_async_hang() {
     run_deadlock_test_async_with_grace(

@@ -9,7 +9,7 @@ use crate::types::{
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use microcrab_auditor::{Auditor, HookContext, VariableView};
-use microcrab_decision_transport::{DecisionClient, create_decision_client};
+use microcrab_decision_transport::DecisionClient;
 use microcrab_generate_transport::{
     Client, Content, Error as TransportError, ProtocolError, validate_request_rewrite,
 };
@@ -434,9 +434,16 @@ pub struct EmbedDecisionClient {
 }
 
 impl EmbedDecisionClient {
+    pub fn from_model(model: microcrab_session::Model<dyn DecisionClient>) -> Self {
+        Self { inner: model.client() }
+    }
+
     pub fn new(config: DecisionConfig) -> Result<Self, EmbedError> {
-        let inner = create_decision_client(config)?;
-        Ok(Self { inner })
+        Ok(Self::from_model(microcrab_session::Model::decision(config)?))
+    }
+
+    pub(crate) fn inner_arc(&self) -> Arc<dyn DecisionClient> {
+        Arc::clone(&self.inner)
     }
 
     pub fn decide(

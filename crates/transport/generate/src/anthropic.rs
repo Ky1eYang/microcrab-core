@@ -39,8 +39,8 @@ impl std::fmt::Debug for AnthropicConfig {
 #[derive(Clone)]
 pub struct Anthropic {
     auth: crate::AuthMode,
-    headers: Vec<(reqwest::header::HeaderName, reqwest::header::HeaderValue)>,
-    config: AnthropicConfig,
+    headers: std::sync::Arc<[(reqwest::header::HeaderName, reqwest::header::HeaderValue)]>,
+    config: std::sync::Arc<AnthropicConfig>,
     resolved_endpoint: String,
     http: reqwest::Client,
     observer: Option<std::sync::Arc<dyn crate::ModelObserver>>,
@@ -73,8 +73,8 @@ impl Anthropic {
         )?;
         Ok(Self {
             auth: crate::AuthMode::default(),
-            headers: Vec::new(),
-            config,
+            headers: Default::default(),
+            config: std::sync::Arc::new(config),
             resolved_endpoint: endpoint,
             http,
             observer: None,
@@ -91,7 +91,7 @@ impl Anthropic {
         mut self,
         headers: std::collections::BTreeMap<String, String>,
     ) -> Result<Self, Error> {
-        self.headers = crate::config::parse_custom_headers(&headers)?;
+        self.headers = crate::config::parse_custom_headers(&headers)?.into();
         Ok(self)
     }
 

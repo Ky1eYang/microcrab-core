@@ -1266,7 +1266,7 @@ dependencies = [
 
 [[package]]
 name = "microcrab"
-version = "0.6.19"
+version = "0.7.0"
 dependencies = [
  "async-trait",
  "microcrab-agent-types",
@@ -1291,7 +1291,7 @@ dependencies = [
 
 [[package]]
 name = "microcrab-agent-sdk"
-version = "0.6.19"
+version = "0.7.0"
 dependencies = [
  "microcrab-agent-types",
  "microcrab-agent-wit",
@@ -1328,11 +1328,11 @@ dependencies = [
 
 [[package]]
 name = "microcrab-agent-wit"
-version = "0.6.19"
+version = "0.7.0"
 
 [[package]]
 name = "microcrab-auditor"
-version = "0.6.19"
+version = "0.7.0"
 dependencies = [
  "microcrab-protocol",
  "serde",
@@ -1343,7 +1343,7 @@ dependencies = [
 
 [[package]]
 name = "microcrab-creator"
-version = "0.6.19"
+version = "0.7.0"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -1368,7 +1368,7 @@ dependencies = [
 
 [[package]]
 name = "microcrab-decision-transport"
-version = "0.6.19"
+version = "0.7.0"
 dependencies = [
  "async-trait",
  "microcrab-protocol",
@@ -1384,7 +1384,7 @@ dependencies = [
 
 [[package]]
 name = "microcrab-embed"
-version = "0.6.19"
+version = "0.7.0"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -1413,7 +1413,7 @@ dependencies = [
 
 [[package]]
 name = "microcrab-generate-transport"
-version = "0.6.19"
+version = "0.7.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1474,7 +1474,7 @@ dependencies = [
 
 [[package]]
 name = "microcrab-permission"
-version = "0.6.19"
+version = "0.7.0"
 dependencies = [
  "regex",
  "serde",
@@ -1492,7 +1492,7 @@ dependencies = [
 
 [[package]]
 name = "microcrab-session"
-version = "0.6.19"
+version = "0.7.0"
 dependencies = [
  "aho-corasick",
  "async-trait",
@@ -1503,6 +1503,7 @@ dependencies = [
  "microcrab-agent-types",
  "microcrab-agent-wit",
  "microcrab-auditor",
+ "microcrab-decision-transport",
  "microcrab-generate-transport",
  "microcrab-host-api",
  "microcrab-host-native",
@@ -1529,7 +1530,7 @@ dependencies = [
 
 [[package]]
 name = "microcrab-storage"
-version = "0.6.19"
+version = "0.7.0"
 dependencies = [
  "async-trait",
  "microcrab-permission",

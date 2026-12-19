@@ -39,6 +39,17 @@ impl SessionInner {
 
 #[async_trait::async_trait]
 impl DelegateParent for SessionInner {
+    fn issuer_models(
+        &self,
+        epoch: u64,
+    ) -> Option<(Option<crate::Model<dyn crate::Client>>, crate::ModelRoles)> {
+        let routed_main = self
+            .route
+            .as_ref()
+            .map(|route| crate::Model::from_client(route.client(epoch)));
+        Some((routed_main, self.model_roles()))
+    }
+
     async fn capture_focus(
         &self,
         selections: Vec<crate::state::reference::focus::FocusSelection>,

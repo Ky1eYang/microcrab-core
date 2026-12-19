@@ -60,6 +60,7 @@ impl SessionInner {
                     .await?;
                 self.state.update(|state| {
                     state.epoch_id = next_epoch;
+                    state.slash_item_prefixes.clear();
                     // The old certificate belongs to the settled historical
                     // epoch and cannot validate under the new coordinates.
                     state.dialogue_turn = None;
@@ -76,7 +77,11 @@ impl SessionInner {
                 self.sync_context_usage(&replacement)?;
                 self.boundary(Boundary::EpochStarted, cancellation)
                     .await?;
-                self.persist(&replacement, continuation).await?;
+                self.persist_compacted(&replacement, continuation).await?;
+                self.admitted_inputs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .on_baseline_compacted(replacement.epoch(), replacement.baseline_generation());
                 *self
                     .navigation
                     .epoch
@@ -119,7 +124,7 @@ impl SessionInner {
         // Stage 1: Functional OneShot summarization inheriting the exact settled Round context.
         let response = subagents::compact::run(
             self.one_shots.as_ref(),
-            self.client.clone(),
+            self.main_at(helper_issuer.epoch),
             self.auditor.inner.clone(),
             Arc::new(self.state.clone()),
             &helper_issuer,

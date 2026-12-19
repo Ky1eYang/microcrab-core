@@ -48,6 +48,9 @@ async fn memory_clones_share_latest_and_return_independent_snapshots() {
         usage: Usage::default(),
         request_prepared: false,
         state_observation_pending: false,
+        pending_slash: None,
+        turn_tool_calls_executed: 0,
+        turn_start_item_index: None,
     });
     expected.workspace = Some(WorkspaceSnapshot {
         files: vec![WorkspaceFile {
@@ -99,6 +102,9 @@ fn recover_validates_context_continuation_and_rejects_creator_metadata() {
         usage: Usage::default(),
         request_prepared: false,
         state_observation_pending: false,
+        pending_slash: None,
+        turn_tool_calls_executed: 0,
+        turn_start_item_index: None,
     });
     assert!(invalid.validate().is_err());
     invalid.state.turn_id = Some(1);
@@ -125,6 +131,9 @@ fn state_pending_continuation_preserves_legacy_absence_and_rejects_prepared_over
         usage: Usage::default(),
         request_prepared: false,
         state_observation_pending: true,
+        pending_slash: None,
+        turn_tool_calls_executed: 0,
+        turn_start_item_index: None,
     });
     checkpoint.validate().unwrap();
     let bytes = serde_json::to_value(&checkpoint).unwrap();
@@ -139,4 +148,50 @@ fn state_pending_continuation_preserves_legacy_absence_and_rejects_prepared_over
             .to_string()
             .contains("both a prepared request and pending State observation")
     );
+}
+
+#[test]
+fn recover_roundtrips_continuation_slash_and_turn_facts() {
+    use microcrab_session::TurnContextVisibility;
+    use microcrab_session::runtime::journal::RoundContinuation;
+    use microcrab_session::runtime::slash::{
+        PendingSlashSettlement, SlashControlOutput, SlashInvocation,
+    };
+
+    let mut valid = recover(0, "with continuation");
+    valid.state.turn_id = Some(3);
+    valid.state.round_id = Some(2);
+    valid.continuation = Some(RoundContinuation {
+        next_round: 2,
+        unattended_rounds: 0,
+        usage: Usage::default(),
+        request_prepared: true,
+        state_observation_pending: false,
+        pending_slash: Some(PendingSlashSettlement {
+            invocations: vec![SlashInvocation {
+                command: "plan".into(),
+                raw_args: "check".into(),
+            }],
+            control_outputs: vec![SlashControlOutput {
+                command: "plan".into(),
+                raw_args: "check".into(),
+                output: "staged".into(),
+                visibility: TurnContextVisibility::Recorded,
+                rejected: false,
+            }],
+            generated_part_count: 1,
+            submission_operation_id: Some("op-plan-1".into()),
+        }),
+        turn_tool_calls_executed: 3,
+        turn_start_item_index: Some(1),
+    });
+    valid.validate().unwrap();
+    let encoded = serde_json::to_value(&valid).unwrap();
+    let decoded: Recover = serde_json::from_value(encoded.clone()).unwrap();
+    assert_eq!(serde_json::to_value(decoded).unwrap(), encoded);
+
+    // Invalid turn_start_item_index exceeds recovered context length.
+    let mut bad_idx = valid.clone();
+    bad_idx.continuation.as_mut().unwrap().turn_start_item_index = Some(valid.context.items.len() + 1);
+    assert!(bad_idx.validate().is_err());
 }

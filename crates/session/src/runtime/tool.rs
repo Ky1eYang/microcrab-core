@@ -51,7 +51,6 @@ pub struct ToolContext {
     resolved_arguments: Option<Arc<secret::ResolvedArguments>>,
     pub(crate) literal_mask: injection::LiteralMask,
     pub(crate) redirect_destination: Option<crate::state::reference::ReferenceRedirectDestination>,
-    pub(crate) file_version_policy_arguments: Option<Arc<Value>>,
     redaction: super::execution::InvocationRedaction,
     cache_scope: Option<super::cache::Scope>,
     cache_collector: Arc<super::cache::Collector>,
@@ -88,23 +87,6 @@ pub trait Tool: Send + Sync {
     /// Registered component identity binds admission to the actual implementation.
     fn component_identity(&self) -> Option<&str> {
         None
-    }
-    /// Actual negotiated component/Host capability; never inferred from tool text.
-    #[cfg(feature = "wasm")]
-    fn file_version_host(&self) -> Option<&dyn microcrab_host_api::Host> {
-        None
-    }
-    #[cfg(feature = "wasm")]
-    fn presents_file_hashes(&self) -> bool {
-        false
-    }
-    #[cfg(feature = "wasm")]
-    async fn bind_file_version_arguments(
-        &self,
-        _invocation: &ToolContext,
-        _authored: &Value,
-    ) -> Result<Option<Value>, Error> {
-        Ok(None)
     }
     /// Component lifecycle identity is independent of any advertised tool name.
     #[cfg(feature = "wasm")]

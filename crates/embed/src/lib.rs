@@ -12,6 +12,7 @@ mod tool;
 mod types;
 
 pub use auditor::{EmbedAuditor, EmbedAuditorBridge, EmbedAuditorConfig, EmbedHookContext};
+pub use microcrab_session::{DecisionModel, Model, ModelIdentity, ModelProtocol, ModelRoles, SessionModels};
 pub use client::{EmbedDecisionClient, EmbedModelClient, EmbedModelRequest};
 pub use engine::{EmbedEngine, EngineConfig};
 pub use error::EmbedError;
@@ -24,10 +25,14 @@ pub use tool::{EmbedExternalTool, EmbedToolCall, EmbedToolFailure, EmbedToolOutp
 pub use types::{
     Action, AgentInfo, AgentMode, AgentRole, ArgumentPredicate, AttachmentType, AuditBody,
     AuditOutcome, AuditRecord, AuditorError, AuthMode, BoxFuture, BoxStream, CancellationToken,
-    ContentItem, DecisionAnswer, DecisionConfig, DecisionInput, DecisionProtocol, DecisionQuestion,
-    DecisionRequest, DecisionResponse, EmbedEvent, EmbedStorageConfig, HookPayload, HostInfo,
-    Injection, InputPart, Limits, Matcher, ModelEvent, Moment, OsFamily, Permission,
-    PermissionConfig, PermissionRequest, PolicySnapshot, Protocol, ResourceLimits, Response,
-    SessionEvent, SessionInput, ToolCall, ToolDefinition, TransportConfig, Travel, TurnOutcome,
-    Usage, VariablesChange, WasmAgentConfig, WasmLimits, WasmProbeReport,
+    ChoiceOption, ContentItem, ControlGenerateRequest, ControlGenerateResponse, DecisionAnswer,
+    DecisionBackendKind, DecisionClient, DecisionConfig, DecisionError, DecisionInput,
+    DecisionProtocol, DecisionQuestion, DecisionRequest, DecisionResponse, DecisionUsage,
+    EmbedEvent, EmbedStorageConfig, HookPayload, HostInfo, Injection, InputPart, Limits, Matcher,
+    ModelEvent, Moment, OsFamily, Permission, PermissionConfig, PermissionRequest, PolicySnapshot,
+    Protocol, ResolvedSlashDirective, ResourceLimits, Response, ScoreLevel, SessionEvent,
+    SessionInput, SlashArgSpec, SlashCommandSpec, SlashControlOutput, SlashInvocation,
+    SlashTurnDirective, SlashTurnSettlement, ToolCall, ToolDefinition, TransportConfig, Travel,
+    TurnContextVisibility, TurnOutcome, Usage, VariablesChange, WasmAgentConfig, WasmLimits,
+    WasmProbeReport, create_decision_client,
 };

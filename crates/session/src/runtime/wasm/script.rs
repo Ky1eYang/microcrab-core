@@ -38,6 +38,7 @@ pub(super) enum ScriptProfile {
     Standard,
     Creation,
     TurnCompletion,
+    Slash,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,6 +49,7 @@ pub(super) enum CapabilityGroup {
     RefsReadAndMount,
     RefsSharedWrite,
     StateRead,
+    TurnCompletionFacts,
     RoundSnapshot,
     SessionControlBuiltin,
     AgentWake,
@@ -55,6 +57,8 @@ pub(super) enum CapabilityGroup {
     SessionRename,
     ModeSwitch,
     ConditionalConfirmation,
+    ControlModel,
+    SlashDirective,
     MutationSeedInit,
     MutationProof,
 }
@@ -71,8 +75,10 @@ pub(super) struct ScriptRuntimeContext {
     pub(super) round_snapshot: Option<crate::runtime::round_snapshot::RoundSnapshotHandle>,
     pub(super) staged_round_vars:
         Option<Arc<Mutex<crate::runtime::round_snapshot::StagedRoundVars>>>,
-    pub(super) staged_wake:
-        Option<Arc<Mutex<Option<crate::runtime::lifecycle::StagedWakeIntent>>>>,
+    pub(super) staged_wake: Option<Arc<Mutex<Option<crate::runtime::lifecycle::StagedWakeIntent>>>>,
+    pub(super) turn_completion_facts: Option<crate::runtime::lifecycle::TurnCompletionFacts>,
+    pub(super) slash_batch_facts: Option<crate::runtime::slash::SlashBatchFacts>,
+    pub(super) slash_read_only: bool,
     pub(super) host: Option<Arc<dyn microcrab_host_api::Host>>,
     pub(super) runtime: Option<tokio::runtime::Handle>,
     pub(super) cancellation: CancellationToken,
@@ -152,6 +158,16 @@ impl ScriptFault {
             Error::Denied(reason) => {
                 Self::denied(reason.public_reason().unwrap_or("permission denied"))
             }
+            Error::Closed
+            | Error::Busy
+            | Error::ProviderTimeout
+            | Error::ProviderIdleTimeout(_)
+            | Error::Transport
+            | Error::TransportFailure(_)
+            | Error::ProviderStatus { .. }
+            | Error::Provider(_)
+            | Error::Protocol(_)
+            | Error::Io(_) => Self::unavailable(err.to_string()),
             other => Self::invalid(other.to_string()),
         }
     }
@@ -211,6 +227,18 @@ fn check_capability(
     profile: ScriptProfile,
     group: CapabilityGroup,
 ) -> Result<(), ScriptFault> {
+    if phase == Phase::Slash || profile == ScriptProfile::Slash {
+        return match group {
+            CapabilityGroup::VarsReadWrite
+            | CapabilityGroup::StateRead
+            | CapabilityGroup::RefsRead
+            | CapabilityGroup::ControlModel
+            | CapabilityGroup::SlashDirective => Ok(()),
+            _ => Err(ScriptFault::denied(
+                "Session script access during slash is restricted to control-plane primitives",
+            )),
+        };
+    }
     if phase == Phase::Travel {
         return match group {
             CapabilityGroup::MutationProof => Ok(()),
@@ -259,6 +287,27 @@ fn check_capability(
             } else {
                 Err(ScriptFault::denied(
                     "session::request_wake is only allowed during before-turn-complete",
+                ))
+            }
+        }
+        CapabilityGroup::ControlModel => {
+            if phase == Phase::Lifecycle && profile == ScriptProfile::TurnCompletion {
+                Ok(())
+            } else {
+                Err(ScriptFault::denied(
+                    "session::decision and session::generate are only allowed during slash or before-turn-complete",
+                ))
+            }
+        }
+        CapabilityGroup::SlashDirective => Err(ScriptFault::denied(
+            "slash::batch_facts is only allowed during the slash phase",
+        )),
+        CapabilityGroup::TurnCompletionFacts => {
+            if phase == Phase::Lifecycle && profile == ScriptProfile::TurnCompletion {
+                Ok(())
+            } else {
+                Err(ScriptFault::denied(
+                    "state::turn_facts is only allowed during before-turn-complete",
                 ))
             }
         }
@@ -324,13 +373,14 @@ fn classify_call(ns: &str, name: &str) -> Result<CapabilityGroup, ScriptFault> {
         ("refs", "refresh" | "mount_host" | "mount_inline") => {
             Ok(CapabilityGroup::RefsReadAndMount)
         }
-        ("refs", "create" | "create_base64" | "remove") => {
-            Ok(CapabilityGroup::RefsSharedWrite)
-        }
+        ("refs", "create" | "create_base64" | "remove") => Ok(CapabilityGroup::RefsSharedWrite),
         ("round", "fields" | "grep" | "text" | "patch") => Ok(CapabilityGroup::RoundSnapshot),
         ("state", "mode" | "session_id") => Ok(CapabilityGroup::StateRead),
+        ("state", "turn_facts") => Ok(CapabilityGroup::TurnCompletionFacts),
         ("session", "random_bytes" | "now_unix_ms") => Ok(CapabilityGroup::VarsReadWrite),
         ("session", "confirm_conditional") => Ok(CapabilityGroup::ConditionalConfirmation),
+        ("session", "decision" | "generate") => Ok(CapabilityGroup::ControlModel),
+        ("slash", "batch_facts") => Ok(CapabilityGroup::SlashDirective),
         ("session", "request_wake") => Ok(CapabilityGroup::AgentWake),
         ("session", "request_compact") => Ok(CapabilityGroup::SelfCompact),
         ("session", "rename") => Ok(CapabilityGroup::SessionRename),
@@ -342,15 +392,8 @@ fn classify_call(ns: &str, name: &str) -> Result<CapabilityGroup, ScriptFault> {
         ("mutation", "init_seed") => Ok(CapabilityGroup::MutationSeedInit),
         (
             "mutation",
-            "seed"
-            | "controlled_state"
-            | "observe_path"
-            | "reserve_evidence"
-            | "capture_evidence"
-            | "put_evidence"
-            | "read_evidence"
-            | "register_intent"
-            | "submit_checkpoint",
+            "seed" | "controlled_state" | "observe_path" | "reserve_evidence" | "capture_evidence"
+            | "put_evidence" | "read_evidence" | "register_intent" | "submit_checkpoint",
         ) => Ok(CapabilityGroup::MutationProof),
         _ => Err(ScriptFault::denied(format!(
             "unknown or disallowed Session script call `{ns}::{name}`"
@@ -405,6 +448,38 @@ static SHARED_ENGINE: LazyLock<Arc<Engine>> = LazyLock::new(|| {
     engine.on_print(|_| {});
     engine.on_debug(|_, _, _| {});
 
+    engine.register_fn("utf8_byte_len", |text: &str| -> i64 {
+        i64::try_from(text.len()).unwrap_or(i64::MAX)
+    });
+    engine.register_fn("utf8_truncate_prefix", |text: &str, max_bytes: i64| -> String {
+        if max_bytes <= 0 {
+            return String::new();
+        }
+        let max = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+        if text.len() <= max {
+            return text.to_owned();
+        }
+        let mut end = max;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text[..end].to_owned()
+    });
+    engine.register_fn("utf8_truncate_tail", |text: &str, max_bytes: i64| -> String {
+        if max_bytes <= 0 {
+            return String::new();
+        }
+        let max = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+        if text.len() <= max {
+            return text.to_owned();
+        }
+        let mut start = text.len().saturating_sub(max);
+        while start < text.len() && !text.is_char_boundary(start) {
+            start += 1;
+        }
+        text[start..].to_owned()
+    });
+
     let mut vars = Module::new();
     builtins::register_vars(&mut vars);
     engine.register_static_module("vars", vars.into());
@@ -429,6 +504,10 @@ static SHARED_ENGINE: LazyLock<Arc<Engine>> = LazyLock::new(|| {
     builtins::register_round(&mut round);
     engine.register_static_module("round", round.into());
 
+    let mut slash = Module::new();
+    builtins::register_slash(&mut slash);
+    engine.register_static_module("slash", slash.into());
+
     Arc::new(engine)
 });
 
@@ -440,7 +519,9 @@ pub(super) fn valid_import(name: &str, item: &ComponentItem, engine: &WasmEngine
     let mut eval_func = None;
     for (export_name, export) in interface.exports(engine) {
         match (export_name, export.ty) {
-            (n, ComponentItem::ComponentFunc(func)) if n == expected_func && eval_func.is_none() => {
+            (n, ComponentItem::ComponentFunc(func))
+                if n == expected_func && eval_func.is_none() =>
+            {
                 eval_func = Some(func);
             }
             ("error-code" | "session-error", ComponentItem::Type(_)) => {}
@@ -495,6 +576,8 @@ fn eval_call(
         Phase::Travel
     } else if caller.data().round_snapshot.is_some() {
         Phase::Round
+    } else if caller.data().script_profile == ScriptProfile::Slash {
+        Phase::Slash
     } else {
         caller
             .data()
@@ -534,6 +617,9 @@ fn eval_call(
         round_snapshot: caller.data().round_snapshot.clone(),
         staged_round_vars: caller.data().staged_round_vars.clone(),
         staged_wake: caller.data().staged_wake.clone(),
+        turn_completion_facts: caller.data().turn_completion_facts.clone(),
+        slash_batch_facts: caller.data().slash_batch_facts.clone(),
+        slash_read_only: caller.data().slash_read_only,
         host: caller.data().host.clone(),
         runtime: caller.data().runtime.clone(),
         cancellation: caller.data().cancellation.clone(),
@@ -554,14 +640,18 @@ pub(super) fn link(linker: &mut Linker<RuntimeState>, interface: &str) -> wasmti
     let mut instance = linker.instance(interface)?;
     instance.func_wrap(
         "eval-rhai",
-        |caller: StoreContextMut<'_, RuntimeState>, (script, args_json): (String, Option<String>)| {
+        |caller: StoreContextMut<'_, RuntimeState>,
+         (script, args_json): (String, Option<String>)| {
             Ok((eval_call(caller, script, args_json),))
         },
     )?;
     Ok(())
 }
 
-fn bound_result(result: Result<String, SessionError>, limit: usize) -> Result<String, SessionError> {
+fn bound_result(
+    result: Result<String, SessionError>,
+    limit: usize,
+) -> Result<String, SessionError> {
     let result = match result {
         Ok(value) => {
             if crate::budget::check(crate::LimitKind::WasmBytes, value.len(), limit).is_err() {
@@ -589,22 +679,24 @@ fn evaluate_script(
     args_json: Option<&str>,
 ) -> Result<(String, u64), (SessionError, u64)> {
     let phase = ctx.phase;
-    if phase == Phase::Init
-        || (phase == Phase::Lifecycle
+    if ctx.profile != ScriptProfile::Slash {
+        if phase == Phase::Init
+            || (phase == Phase::Lifecycle
+                && ctx.tool_context.as_ref().is_some_and(|tc| {
+                    matches!(&tc.subject, crate::policy::InvocationSubject::AgentLifecycle { event, .. }
+                        if event == microcrab_agent_types::LifecycleEventKind::BeforeEnterEpoch.as_str())
+                        && tc.state.agent_initialization_pending()
+                }))
+        {
+            ctx.profile = ScriptProfile::Creation;
+        } else if phase == Phase::Lifecycle
             && ctx.tool_context.as_ref().is_some_and(|tc| {
                 matches!(&tc.subject, crate::policy::InvocationSubject::AgentLifecycle { event, .. }
-                    if event == microcrab_agent_types::LifecycleEventKind::BeforeEnterEpoch.as_str())
-                    && tc.state.agent_initialization_pending()
-            }))
-    {
-        ctx.profile = ScriptProfile::Creation;
-    } else if phase == Phase::Lifecycle
-        && ctx.tool_context.as_ref().is_some_and(|tc| {
-            matches!(&tc.subject, crate::policy::InvocationSubject::AgentLifecycle { event, .. }
-                if event == microcrab_agent_types::LifecycleEventKind::BeforeTurnComplete.as_str())
-        })
-    {
-        ctx.profile = ScriptProfile::TurnCompletion;
+                    if event == microcrab_agent_types::LifecycleEventKind::BeforeTurnComplete.as_str())
+            })
+        {
+            ctx.profile = ScriptProfile::TurnCompletion;
+        }
     }
     let profile = ctx.profile;
     if ctx.cancellation.is_cancelled() || ctx.epoch_cancellation.is_cancelled() {
@@ -661,9 +753,8 @@ fn evaluate_script(
 
     let _guard = ContextGuard::enter(ctx);
     let eval_result = engine.eval_ast_with_scope::<Dynamic>(&mut scope, &ast);
-    let waited = ACTIVE_SCRIPT_CTX.with(|slot| {
-        slot.borrow().as_ref().map_or(0, |active| active.waited_ns)
-    });
+    let waited =
+        ACTIVE_SCRIPT_CTX.with(|slot| slot.borrow().as_ref().map_or(0, |active| active.waited_ns));
     let output = eval_result.map_err(|e| (ScriptFault::from_rhai(*e), waited))?;
     let json_val: Value = from_dynamic(&output).map_err(|e| {
         (
@@ -695,9 +786,10 @@ where
     F: FnOnce(CancellationToken) -> Fut,
     Fut: std::future::Future<Output = Result<T, Error>> + Send,
 {
-    let runtime = ctx.runtime.clone().ok_or_else(|| {
-        ScriptFault::unavailable("Session operations require a Tokio runtime")
-    })?;
+    let runtime = ctx
+        .runtime
+        .clone()
+        .ok_or_else(|| ScriptFault::unavailable("Session operations require a Tokio runtime"))?;
     let cancel = ctx.cancellation.child_token();
     let _drop_guard = CancelOnDrop(cancel.clone());
     let epoch = ctx.epoch_cancellation.clone();

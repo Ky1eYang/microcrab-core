@@ -54,6 +54,17 @@ impl SessionBinding {
                 .references
                 .owns(key)
     }
+    pub(crate) fn session_id(&self) -> String {
+        self.state.processes().session_id().to_owned()
+    }
+    pub(crate) fn selected_mode(&self) -> Option<String> {
+        self.state.selected_mode()
+    }
+    pub(crate) fn builtin_control(
+        &self,
+    ) -> Option<std::sync::Arc<dyn crate::runtime::tool::switch_mode::SessionControl>> {
+        self.state.builtin_control()
+    }
 }
 
 #[cfg(test)]

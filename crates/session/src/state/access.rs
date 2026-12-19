@@ -3,10 +3,10 @@ mod local_time;
 mod projection;
 mod references;
 mod secrets;
-pub(crate) use projection::projection_error;
 use projection::authorized_delegatable_agents;
 #[cfg(test)]
 use projection::current_view;
+pub(crate) use projection::projection_error;
 use references::{capture_reference_projections, reject_owned_keys};
 pub use secrets::PreparedSecretWrite;
 #[cfg(test)]
@@ -121,7 +121,8 @@ pub(super) struct LiveState {
     pub(super) builtins: Map<String, Value>,
     pub(super) references: ReferenceState,
     pub(super) capabilities: AgentCapabilities,
-    pub(super) active_correspondents: std::collections::BTreeSet<crate::state::communication::AgentId>,
+    pub(super) active_correspondents:
+        std::collections::BTreeSet<crate::state::communication::AgentId>,
     cache_points: Arc<crate::runtime::cache::Collector>,
     /// Live epoch resources: shared by handles of this Session, never serialized.
     #[cfg(feature = "wasm")]
@@ -315,7 +316,9 @@ impl State {
 
     #[cfg(feature = "wasm")]
     pub(crate) fn agent_initialization_pending(&self) -> bool {
-        lock_unpoisoned(&self.inner).snapshot.agent_initialization_pending
+        lock_unpoisoned(&self.inner)
+            .snapshot
+            .agent_initialization_pending
     }
 
     pub(crate) fn validate_preparation(&self, original: &State) -> Result<(), Error> {
@@ -351,7 +354,11 @@ impl State {
         Self::publish_lifecycle_writes(&mut live, &staged);
     }
 
-    pub(crate) fn commit_epoch_hook(&self, original: &State, candidate: &State) -> Result<(), Error> {
+    pub(crate) fn commit_epoch_hook(
+        &self,
+        original: &State,
+        candidate: &State,
+    ) -> Result<(), Error> {
         let before = lock_unpoisoned(&original.inner);
         let staged = lock_unpoisoned(&candidate.inner);
         let mut live = lock_unpoisoned(&self.inner);
@@ -506,6 +513,7 @@ impl State {
         state.references.projection.clear();
         state.references.loaded = false;
         state.references.dynamic_mounts_applied = false;
+        drop(state);
     }
     /// Only numeric facts are read here: do not clone payloads or invoke
     /// execution-source capability callbacks under the observation fence.
@@ -515,14 +523,6 @@ impl State {
             epoch: live.snapshot.epoch_id,
             turn: live.snapshot.turn_id,
             round: live.snapshot.round_id,
-        }
-    }
-    pub(crate) fn completion_position(&self) -> crate::observation::Position {
-        let live = self.inner.lock().unwrap_or_else(|error| error.into_inner());
-        crate::observation::Position {
-            epoch: live.snapshot.epoch_id,
-            turn: Some(live.snapshot.last_turn_id),
-            round: None,
         }
     }
     pub(crate) fn selected_mode(&self) -> Option<String> {
@@ -972,7 +972,8 @@ impl State {
             || live.snapshot.communication != original.snapshot.communication
             || live.snapshot.dialogue_turn != original.snapshot.dialogue_turn
             || live.snapshot.dialogue_turn_live != original.snapshot.dialogue_turn_live
-            || live.snapshot.active_external_dialogues != original.snapshot.active_external_dialogues
+            || live.snapshot.active_external_dialogues
+                != original.snapshot.active_external_dialogues
             || live.snapshot.selected_mode != original.snapshot.selected_mode
             || live.snapshot.epoch_id != original.snapshot.epoch_id
             || live.snapshot.last_turn_id != original.snapshot.last_turn_id
@@ -1049,6 +1050,55 @@ impl State {
         Ok(())
     }
 
+    pub(crate) fn variables_revision(&self) -> u64 {
+        lock_unpoisoned(&self.inner).variables_revision
+    }
+    pub(crate) fn validate_control_witness(
+        &self,
+        original: &State,
+        allow_epoch_advance: bool,
+    ) -> Result<(), Error> {
+        let before = lock_unpoisoned(&original.inner);
+        let live = lock_unpoisoned(&self.inner);
+        Self::check_control_witness(&before, &live, allow_epoch_advance)
+    }
+    fn check_control_witness(
+        before: &LiveState,
+        live: &LiveState,
+        allow_epoch_advance: bool,
+    ) -> Result<(), Error> {
+        if before.runtime_instance_id != live.runtime_instance_id
+            || before.variables_revision != live.variables_revision
+            || before.references.revision != live.references.revision
+            || before.references.projection != live.references.projection
+            || before.snapshot.selected_mode != live.snapshot.selected_mode
+            || (!allow_epoch_advance
+                && (before.snapshot.epoch_id != live.snapshot.epoch_id
+                    || before.snapshot.last_turn_id != live.snapshot.last_turn_id))
+        {
+            return Err(Error::StateObservationConflict);
+        }
+        Ok(())
+    }
+    pub(crate) fn apply_staged_control(&self, candidate: &State) {
+        let staged = lock_unpoisoned(&candidate.inner);
+        let mut preview = lock_unpoisoned(&self.inner);
+        preview.snapshot.variables = staged.snapshot.variables.clone();
+        preview.variables_revision = staged.variables_revision.max(preview.variables_revision);
+    }
+    pub(crate) fn commit_control_state(
+        &self,
+        original: &State,
+        candidate: &State,
+    ) -> Result<(), Error> {
+        let before = lock_unpoisoned(&original.inner);
+        let staged = lock_unpoisoned(&candidate.inner);
+        let mut live = lock_unpoisoned(&self.inner);
+        Self::check_control_witness(&before, &live, false)?;
+        live.snapshot.variables = staged.snapshot.variables.clone();
+        live.variables_revision = staged.variables_revision.max(live.variables_revision);
+        Ok(())
+    }
     pub(crate) fn reject_reference_keys(&self, change: &VariablesChange) -> Result<(), Error> {
         let state = lock_unpoisoned(&self.inner);
         reject_owned_keys(&state.snapshot.references, change)

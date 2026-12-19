@@ -2,7 +2,7 @@ package microcrab:runtime@0.12.0;
 
 /// Runtime's complete binding surface; guests select their own smaller worlds.
 world runtime {
-  include microcrab:agent/essential@0.13.2;
+  include microcrab:agent/essential@0.13.3;
   use microcrab:session/types@0.6.0.{tool-output, tool-failure};
   import microcrab:host/process@0.2.0;
   import microcrab:host/fs@0.2.0;
@@ -12,5 +12,5 @@ world runtime {
 
 /// Bound only when a Guest exports the creation callback.
 world creation {
-  include microcrab:agent/creation@0.13.2;
+  include microcrab:agent/creation@0.13.3;
 }

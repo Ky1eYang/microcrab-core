@@ -140,8 +140,8 @@ pub(crate) fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn 
     let mut publish_queue = Vec::new();
     if !emit_names {
         println!(
-            "{:<6} {:<30} {:<10} {:<34} {}",
-            "STAGE", "CRATE", "VERSION", "BASELINE", "STATUS"
+            "{:<6} {:<30} {:<10} {:<34} STATUS",
+            "STAGE", "CRATE", "VERSION", "BASELINE"
         );
     }
     for (idx, stage) in stages.iter().enumerate() {

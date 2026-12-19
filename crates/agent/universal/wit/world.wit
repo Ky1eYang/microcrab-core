@@ -1,17 +1,17 @@
 package microcrab:universal@0.2.0;
 
 world universal {
-  include microcrab:agent/essential@0.13.2;
-  include microcrab:agent/tools@0.13.2;
-  import microcrab:agent/tool-content@0.13.2;
-  export microcrab:agent/framed-invoke@0.13.2;
+  include microcrab:agent/essential@0.13.3;
+  include microcrab:agent/tools@0.13.3;
+  import microcrab:agent/tool-content@0.13.3;
+  export microcrab:agent/framed-invoke@0.13.3;
   import microcrab:auxiliary/process@0.12.0;
 }
 
 world universal-outer {
-  include microcrab:agent/essential@0.13.2;
-  include microcrab:agent/tools@0.13.2;
-  import microcrab:agent/tool-content@0.13.2;
-  export microcrab:agent/framed-invoke@0.13.2;
+  include microcrab:agent/essential@0.13.3;
+  include microcrab:agent/tools@0.13.3;
+  import microcrab:agent/tool-content@0.13.3;
+  export microcrab:agent/framed-invoke@0.13.3;
   import microcrab:host/process@0.2.0;
 }

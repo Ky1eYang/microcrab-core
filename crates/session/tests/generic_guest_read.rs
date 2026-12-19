@@ -430,11 +430,12 @@ async fn maintained_coding_large_read_preserves_escaped_unicode_through_closed_b
         "a nonprocess read does not acquire process ownership"
     );
     let rows = session.executions().snapshot();
-    assert_eq!(rows.len(), 2);
+    // Init + read + Coding lifecycle@0.13.3 hooks (`before_turn_complete`, `on_turn_ended`).
+    assert_eq!(rows.len(), 4, "{rows:?}");
     assert!(rows.iter().all(|row| {
         row.status == ExecutionStatus::Succeeded && row.output.is_none()
     }));
-    assert!(rows.iter().any(|row| row.tool == "read"));
+    assert_eq!(rows.iter().filter(|row| row.tool == "read").count(), 1);
     assert!(!session.executions().has_pending());
     let decoded: Value = serde_json::from_str(&result_text).unwrap();
     assert_eq!(decoded["content"], numbered);

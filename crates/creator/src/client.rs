@@ -48,9 +48,14 @@ impl RetryingClient {
         )
     }
     pub fn new_transport(config: TransportConfig, policy: RetryPolicy) -> Result<Self, Error> {
+        Self::from_model(microcrab_session::Model::generate(config, Default::default())?, policy)
+    }
+    pub fn from_model(
+        model: microcrab_session::Model<TransportClient>,
+        policy: RetryPolicy,
+    ) -> Result<Self, Error> {
         if policy.attempts == 0
             || policy.attempts > 10
-            || config.timeout_ms == 0
             || policy.backoff_ms > 60_000
         {
             return Err(Error::config(
@@ -58,7 +63,7 @@ impl RetryingClient {
             ));
         }
         Ok(Self {
-            inner: Arc::new(TransportClient::new(config)?),
+            inner: model.client(),
             policy,
             media_projection: None,
         })

@@ -66,6 +66,8 @@ pub enum TurnStopReason {
     ModelCompleted,
     RoundLimit,
     RepeatedInvalidToolArguments,
+    DirectSlash,
+    DirectSlashRejected,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -75,6 +77,8 @@ pub struct TurnOutcome {
     pub usage: Usage,
     #[serde(default)]
     pub stop_reason: TurnStopReason,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slash: Option<crate::runtime::slash::SlashTurnSettlement>,
 }
 
 /// Executes admitted work; Session owns admission and the bound auditor port.
@@ -151,14 +155,20 @@ impl Runtime {
     }
     /// Bind the loaded Guest independently of the current tool projection.
     #[cfg(feature = "wasm")]
-    pub fn with_agent_binding(mut self, binding: super::wasm::AgentLifecycle) -> Result<Self, Error> {
+    pub fn with_agent_binding(
+        mut self,
+        binding: super::wasm::AgentLifecycle,
+    ) -> Result<Self, Error> {
         if self.agent_binding.is_some() {
             return Err(Error::config("Runtime already has an Agent binding"));
         }
         if self.provisioned_wasm.iter().any(|tool| {
-            tool.wasm_lifecycle().is_none_or(|owner| owner.identity() != binding.identity())
+            tool.wasm_lifecycle()
+                .is_none_or(|owner| owner.identity() != binding.identity())
         }) {
-            return Err(Error::config("WASM tool does not belong to the bound Agent instance"));
+            return Err(Error::config(
+                "WASM tool does not belong to the bound Agent instance",
+            ));
         }
         self.agent_binding = Some(binding);
         Ok(self)
@@ -250,11 +260,6 @@ impl Runtime {
                 "direct admission execution identity mismatch".into(),
             ));
         }
-        #[cfg(feature = "wasm")]
-        registry
-            .bind_file_versions(call, invocation)
-            .await
-            .map_err(|e| PermissionError::InvalidConfiguration(e.diagnostic_reason()))?;
         let snapshot = self.permission.snapshot()?;
         invocation.tool_description = registry.tool_description(&call.name).map(str::to_owned);
         let request = PermissionRequest {
@@ -292,13 +297,21 @@ impl Runtime {
         invocation: &mut ToolContext,
     ) -> Result<(), crate::policy::PermissionError> {
         use crate::policy::{InvocationSubject, PermissionError};
-        let InvocationSubject::AgentInit { generation, attempt, .. } = &invocation.subject else {
+        let InvocationSubject::AgentInit {
+            generation,
+            attempt,
+            ..
+        } = &invocation.subject
+        else {
             return Err(PermissionError::InvalidConfiguration(
                 "initialization requires an AgentInit subject".into(),
             ));
         };
-        if *attempt == 0 || *generation != lifecycle.generation(&invocation.state)
-            .map_err(|error| PermissionError::InvalidConfiguration(error.to_string()))?
+        if *attempt == 0
+            || *generation
+                != lifecycle
+                    .generation(&invocation.state)
+                    .map_err(|error| PermissionError::InvalidConfiguration(error.to_string()))?
         {
             return Err(PermissionError::InvalidConfiguration(
                 "initialization generation or attempt does not match registered lifecycle".into(),
@@ -323,7 +336,11 @@ impl Runtime {
                     "lifecycle component is not registered in this Runtime".into(),
                 )
             })?;
-        self.admit_guest_execution(registered.component(), registered.admission_identity(), invocation)
+        self.admit_guest_execution(
+            registered.component(),
+            registered.admission_identity(),
+            invocation,
+        )
     }
 
     #[cfg(feature = "wasm")]
@@ -336,7 +353,8 @@ impl Runtime {
         use crate::policy::{InvocationSubject, PermissionError};
         let registry = self.registry();
         let (InvocationSubject::AgentLifecycle { component, .. }
-            | InvocationSubject::AgentInit { component, .. }) = &invocation.subject else {
+        | InvocationSubject::AgentInit { component, .. }) = &invocation.subject
+        else {
             return Err(PermissionError::InvalidConfiguration(
                 "lifecycle admission requires a registered non-tool subject".into(),
             ));
@@ -492,10 +510,19 @@ impl Runtime {
     /// complete registration follows newly available environment tools.
     #[cfg(feature = "wasm")]
     pub(crate) fn retain_provisioned_tools(&self, tools: &mut Vec<Arc<dyn super::tool::Tool>>) {
-        let Some(binding) = &self.agent_binding else { return };
-        let original = binding.agents().iter().map(|agent| agent.tools.len()).sum::<usize>();
+        let Some(binding) = &self.agent_binding else {
+            return;
+        };
+        let original = binding
+            .agents()
+            .iter()
+            .map(|agent| agent.tools.len())
+            .sum::<usize>();
         if self.provisioned_wasm.len() < original {
-            let names = self.provisioned_wasm.iter().map(|tool| tool.definition().name)
+            let names = self
+                .provisioned_wasm
+                .iter()
+                .map(|tool| tool.definition().name)
                 .collect::<std::collections::HashSet<_>>();
             tools.retain(|tool| names.contains(&tool.definition().name));
         }
@@ -518,8 +545,14 @@ impl Runtime {
                 }
                 _ => {}
             }
-        } else if self.provisioned_wasm.iter().any(|tool| tool.wasm_lifecycle().is_some()) {
-            return Err(Error::config("WASM Agent tools require an explicit Runtime Agent binding"));
+        } else if self
+            .provisioned_wasm
+            .iter()
+            .any(|tool| tool.wasm_lifecycle().is_some())
+        {
+            return Err(Error::config(
+                "WASM Agent tools require an explicit Runtime Agent binding",
+            ));
         }
         Ok(selected)
     }
@@ -636,13 +669,13 @@ impl Runtime {
                     recorder
                         .record(
                             context,
-                            Some(RoundContinuation {
-                                next_round: round,
-                                unattended_rounds: unattended,
-                                usage: usage.clone(),
-                                request_prepared: true,
-                                state_observation_pending: false,
-                            }),
+                            Some(recorder.build_continuation(
+                                round,
+                                unattended,
+                                usage.clone(),
+                                true,
+                                false,
+                            )),
                         )
                         .await?;
                     recorder.set_model_retry_ready(true);
@@ -680,13 +713,13 @@ impl Runtime {
                         recorder
                             .record(
                                 context,
-                                Some(RoundContinuation {
-                                    next_round: round,
-                                    unattended_rounds: unattended,
-                                    usage: usage.clone(),
-                                    request_prepared: false,
-                                    state_observation_pending: true,
-                                }),
+                                Some(recorder.build_continuation(
+                                    round,
+                                    unattended,
+                                    usage.clone(),
+                                    false,
+                                    true,
+                                )),
                             )
                             .await?;
                         recorder.set_model_retry_ready(true);
@@ -706,13 +739,13 @@ impl Runtime {
                 recorder
                     .record(
                         context,
-                        Some(RoundContinuation {
-                            next_round: round,
-                            unattended_rounds: unattended,
-                            usage: usage.clone(),
-                            request_prepared: false,
-                            state_observation_pending: false,
-                        }),
+                        Some(recorder.build_continuation(
+                            round,
+                            unattended,
+                            usage.clone(),
+                            false,
+                            false,
+                        )),
                     )
                     .await?;
                 let request = self.confirmation_request(
@@ -742,6 +775,7 @@ impl Runtime {
                     rounds: round - 1,
                     usage,
                     stop_reason,
+                    slash: None,
                 });
             }
             unattended = unattended.checked_add(1).ok_or_else(|| {
@@ -781,10 +815,8 @@ impl Runtime {
                     &agent_name,
                     microcrab_agent_types::RoundEdge::BeforeRound,
                 );
-                let after = binding.subscribes_to_round(
-                    &agent_name,
-                    microcrab_agent_types::RoundEdge::AfterRound,
-                );
+                let after = binding
+                    .subscribes_to_round(&agent_name, microcrab_agent_types::RoundEdge::AfterRound);
                 (Some(binding.clone()), agent_name, mode, before, after)
             } else {
                 (None, String::new(), None, false, false)
@@ -821,13 +853,13 @@ impl Runtime {
                         recorder
                             .record(
                                 context,
-                                Some(RoundContinuation {
-                                    next_round: round,
-                                    unattended_rounds: unattended - 1,
-                                    usage: usage.clone(),
-                                    request_prepared: true,
-                                    state_observation_pending: false,
-                                }),
+                                Some(recorder.build_continuation(
+                                    round,
+                                    unattended - 1,
+                                    usage.clone(),
+                                    true,
+                                    false,
+                                )),
                             )
                             .await?;
                         recorder.set_model_retry_ready(true);
@@ -856,7 +888,11 @@ impl Runtime {
                 #[cfg(not(feature = "wasm"))]
                 let attempt_vars: &dyn microcrab_auditor::VariableView = state;
                 #[cfg(feature = "wasm")]
-                let attempt_events = if after_subscribed { None } else { events.clone() };
+                let attempt_events = if after_subscribed {
+                    None
+                } else {
+                    events.clone()
+                };
                 #[cfg(not(feature = "wasm"))]
                 let attempt_events = events.clone();
                 let mut attempt_guard = crate::observation::lifecycle::LifecycleSpanGuard::start(
@@ -927,13 +963,13 @@ impl Runtime {
                             recorder
                                 .record(
                                     context,
-                                    Some(RoundContinuation {
-                                        next_round: round,
-                                        unattended_rounds: unattended - 1,
-                                        usage: usage.clone(),
-                                        request_prepared: true,
-                                        state_observation_pending: false,
-                                    }),
+                                    Some(recorder.build_continuation(
+                                        round,
+                                        unattended - 1,
+                                        usage.clone(),
+                                        true,
+                                        false,
+                                    )),
                                 )
                                 .await?;
                             recorder.set_model_retry_ready(true);
@@ -946,13 +982,13 @@ impl Runtime {
                 recorder
                     .record(
                         context,
-                        Some(RoundContinuation {
-                            next_round: round,
-                            unattended_rounds: unattended - 1,
-                            usage: usage.clone(),
-                            request_prepared: true,
-                            state_observation_pending: false,
-                        }),
+                        Some(recorder.build_continuation(
+                            round,
+                            unattended - 1,
+                            usage.clone(),
+                            true,
+                            false,
+                        )),
                     )
                     .await?;
                 recorder.set_model_retry_ready(true);
@@ -991,13 +1027,13 @@ impl Runtime {
                         recorder
                             .record(
                                 context,
-                                Some(RoundContinuation {
-                                    next_round: round,
-                                    unattended_rounds: unattended - 1,
-                                    usage: usage.clone(),
-                                    request_prepared: true,
-                                    state_observation_pending: false,
-                                }),
+                                Some(recorder.build_continuation(
+                                    round,
+                                    unattended - 1,
+                                    usage.clone(),
+                                    true,
+                                    false,
+                                )),
                             )
                             .await?;
                         recorder.set_model_retry_ready(true);
@@ -1043,17 +1079,18 @@ impl Runtime {
             }
             #[cfg(feature = "wasm")]
             if let Some(staged) = staged_vars.take() {
-                let changes = staged.lock().unwrap_or_else(|e| e.into_inner()).take_changes();
+                let changes = staged
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take_changes();
                 if !changes.is_empty() {
                     if state.is_attached() {
                         crate::state::wasm::SessionBinding::from_state(state.clone())
                             .change_batch(changes, cancellation.clone())
                             .await?;
                     } else {
-                        state.apply_change_batch(
-                            changes,
-                            microcrab_protocol::VariableRole::Agent,
-                        )?;
+                        state
+                            .apply_change_batch(changes, microcrab_protocol::VariableRole::Agent)?;
                     }
                 }
             }
@@ -1162,13 +1199,13 @@ impl Runtime {
                 recorder
                     .record(
                         context,
-                        Some(RoundContinuation {
+                        Some(recorder.build_continuation(
                             next_round,
-                            unattended_rounds: unattended,
-                            usage: usage.clone(),
-                            request_prepared: false,
-                            state_observation_pending: false,
-                        }),
+                            unattended,
+                            usage.clone(),
+                            false,
+                            false,
+                        )),
                     )
                     .await?;
             }
@@ -1182,12 +1219,14 @@ impl Runtime {
             recorder
                 .compact_boundary(
                     context,
-                    sending.then(|| RoundContinuation {
-                        next_round,
-                        unattended_rounds: unattended,
-                        usage: usage.clone(),
-                        request_prepared: false,
-                        state_observation_pending: false,
+                    sending.then(|| {
+                        recorder.build_continuation(
+                            next_round,
+                            unattended,
+                            usage.clone(),
+                            false,
+                            false,
+                        )
                     }),
                     !sending,
                     boundary_output_tokens,
@@ -1289,8 +1328,9 @@ impl Runtime {
             round_id,
             edge: microcrab_agent_types::RoundEdge::AfterRound,
         };
-        let snapshot_limits =
-            super::round_snapshot::RoundSnapshotLimits::for_context_budget(limits.max_context_bytes);
+        let snapshot_limits = super::round_snapshot::RoundSnapshotLimits::for_context_budget(
+            limits.max_context_bytes,
+        );
         let handle = super::round_snapshot::RoundSnapshotHandle::from_response(
             identity,
             response,
@@ -1455,7 +1495,11 @@ impl Runtime {
         recorder: &impl RoundRecorder,
         client: &dyn Client,
     ) -> Result<(), Error> {
-        let limits = state.snapshot().limits;
+        let crate::SessionState {
+            limits,
+            slash_item_prefixes,
+            ..
+        } = state.snapshot();
         let tool_registry = self.registry();
         // The assistant was appended before entering this batch; execution order
         // can differ from the canonical order when pending-work waits are deferred.
@@ -1715,16 +1759,8 @@ impl Runtime {
             executions.mark(reserved, super::execution::ExecutionStatus::Waiting);
             recorder.record_task_admission(context).await?;
             let invocation_cancellation = invocation.cancellation.clone();
-            let issuer = context.review_issuer(1024);
+            let issuer = context.review_issuer(1024, &slash_item_prefixes);
             let dispatch_call = call;
-            #[cfg(feature = "wasm")]
-            let action_error = match action_error {
-                Some(error) => Some(error),
-                None => tool_registry
-                    .bind_file_versions(dispatch_call, &mut invocation)
-                    .await
-                    .err(),
-            };
             let mut admission_error = None;
             let mut invocation_cancelled = false;
             if action_error.is_none() {
@@ -1732,8 +1768,9 @@ impl Runtime {
                     .permission
                     .snapshot()
                     .map_err(|e| Error::config_with_private(e.public_reason(), e.to_string()))?;
-                invocation.tool_description =
-                    tool_registry.tool_description(&call.name).map(str::to_owned);
+                invocation.tool_description = tool_registry
+                    .tool_description(&call.name)
+                    .map(str::to_owned);
                 let request = PermissionRequest {
                     subject: invocation.subject.clone(),
                     session_id: invocation.session_id.clone(),
@@ -1828,6 +1865,7 @@ impl Runtime {
                             Err(error) => Err(error),
                             Ok(mut execution) => {
                                 execution.activate()?;
+                                recorder.record_tool_executed();
                                 // Tools own observation/yield and self-reported timeouts. Waiting
                                 // for a question or a long tool is not Runtime timeout evidence.
                                 let redirect = call.name == "job"
@@ -1883,7 +1921,9 @@ impl Runtime {
                                 execution.detach();
                                 worker_cleanup_unacknowledged = cleanup_unacknowledged;
                                 match result {
-                                    Err(Error::Closed | Error::ExecutionInterrupted) if redirect => {
+                                    Err(Error::Closed | Error::ExecutionInterrupted)
+                                        if redirect =>
+                                    {
                                         Err(super::execution::job::uncertain_redirect(reserved))
                                     }
                                     result => result,
@@ -2169,6 +2209,26 @@ pub(crate) trait RoundRecorder: Send + Sync {
         _: &Context,
     ) -> impl std::future::Future<Output = Result<(), Error>> + Send {
         async { Ok(()) }
+    }
+    fn record_tool_executed(&self) {}
+    fn build_continuation(
+        &self,
+        next_round: usize,
+        unattended_rounds: usize,
+        usage: Usage,
+        request_prepared: bool,
+        state_observation_pending: bool,
+    ) -> RoundContinuation {
+        RoundContinuation {
+            next_round,
+            unattended_rounds,
+            usage,
+            request_prepared,
+            state_observation_pending,
+            pending_slash: None,
+            turn_tool_calls_executed: 0,
+            turn_start_item_index: None,
+        }
     }
     fn record(
         &self,

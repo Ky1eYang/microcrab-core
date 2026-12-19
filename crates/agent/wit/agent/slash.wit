@@ -1,0 +1,64 @@
+package microcrab:agent@0.13.3;
+
+/// Optional pure control-plane Slash command discovery and execution export.
+@since(version = 0.13.3)
+interface slash {
+  @since(version = 0.13.3)
+  enum slash-visibility {
+    ephemeral,
+    recorded,
+  }
+
+  @since(version = 0.13.3)
+  record slash-arg-spec {
+    name: string,
+    description: string,
+    required: bool,
+  }
+
+  @since(version = 0.13.3)
+  record slash-command-spec {
+    name: string,
+    description: string,
+    usage: string,
+    args: list<slash-arg-spec>,
+    allow-while-busy: bool,
+  }
+
+  @since(version = 0.13.3)
+  record slash-request {
+    name: string,
+    raw-args: string,
+    epoch-id: u64,
+    turn-id: u64,
+    session-busy: bool,
+    has-user-input: bool,
+    batch-index: u32,
+    batch-len: u32,
+  }
+
+  @since(version = 0.13.3)
+  record slash-direct-output {
+    content: string,
+    visibility: slash-visibility,
+  }
+
+  @since(version = 0.13.3)
+  record slash-continue-llm {
+    prompt: string,
+    preamble: option<string>,
+  }
+
+  @since(version = 0.13.3)
+  variant slash-execution {
+    direct-output(slash-direct-output),
+    continue-with-llm(slash-continue-llm),
+    rejected(string),
+  }
+
+  @since(version = 0.13.3)
+  list-commands: async func() -> result<list<slash-command-spec>, string>;
+
+  @since(version = 0.13.3)
+  execute-slash: async func(req: slash-request) -> result<slash-execution, string>;
+}

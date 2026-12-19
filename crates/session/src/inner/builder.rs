@@ -156,12 +156,6 @@ impl SessionInner {
             .map_err(|e| Error::config_with_private(e.public_reason(), e.to_string()))?;
         state.install_permission(parts.runtime.permission_observation());
         state.set_model_permission_names(context.frozen_tools());
-        controller
-            .bind(parts.client.clone(), auditor.clone())
-            .map_err(|e| Error::config_with_private(e.public_reason(), e.to_string()))?;
-        controller
-            .bind_one_shot_auditor(auditor.inner.clone())
-            .map_err(|e| Error::config_with_private(e.public_reason(), e.to_string()))?;
         if let Some(agent) = &parts.agent {
             let snapshot = controller
                 .snapshot()
@@ -208,9 +202,8 @@ impl SessionInner {
             let mut config = current.config;
             config.overrides = user.overrides;
             config.review = user.review;
-            config.review_model = user.review_model;
             controller
-                .replace_user_with_review(current.revision, config, parts.review_client)
+                .replace_user(current.revision, config)
                 .map_err(|error| {
                     Error::config_with_private(error.public_reason(), error.to_string())
                 })?;
@@ -219,9 +212,6 @@ impl SessionInner {
             prompt_config: prompt_config.clone(),
             ..Default::default()
         });
-        controller
-            .bind_one_shot_executor(one_shots.clone())
-            .map_err(|e| Error::config_with_private(e.public_reason(), e.to_string()))?;
         state.refresh_preview(Boundary::SessionCreated)?;
         let inbox = Arc::new(crate::admission::inbox::Inbox::default());
         if let Some(communication) = state.snapshot().communication {
@@ -247,6 +237,21 @@ impl SessionInner {
         controller
             .bind_lifetime(task_persistence_cancel.clone())
             .map_err(|e| Error::config_with_private(e.public_reason(), e.to_string()))?;
+        struct SessionDecisionEvaluator(std::sync::Weak<SessionInner>);
+        #[async_trait::async_trait]
+        impl crate::runtime::subagents::ActionReviewEvaluator for SessionDecisionEvaluator {
+            async fn evaluate(
+                &self,
+                request: &microcrab_decision_transport::DecisionRequest,
+                cancellation: &CancellationToken,
+            ) -> Result<microcrab_decision_transport::DecisionResponse, Error> {
+                let Some(inner) = self.0.upgrade() else {
+                    return Err(Error::Closed);
+                };
+                inner.control_decision(request, cancellation.clone()).await
+            }
+        }
+        let review_prompts = prompt_config.clone();
         let inner = Arc::new_cyclic(|weak: &std::sync::Weak<Self>| {
             let control: std::sync::Weak<dyn crate::runtime::tool::switch_mode::SessionControl> =
                 weak.clone();
@@ -305,6 +310,9 @@ impl SessionInner {
                 route: parts.route,
                 model_admission: parts.model_admission,
                 client: parts.client,
+                main_identity: parts.main_identity,
+                main_max_output_tokens: parts.main_max_output_tokens,
+                roles: std::sync::RwLock::new(parts.roles),
                 auto_compaction: Mutex::new(parts.auto_compaction),
                 auto_compaction_interrupted: AtomicBool::new(false),
                 round_limit_callback: parts.round_limit_callback,
@@ -351,8 +359,20 @@ impl SessionInner {
                 compact_boundary_aborted: AtomicBool::new(false),
                 pending_rename_requested: AtomicBool::new(false),
                 rename_requested_this_turn: AtomicBool::new(false),
+                active_pending_slash: Mutex::new(None),
+                turn_tool_calls_executed: std::sync::atomic::AtomicU32::new(0),
+                turn_context_cursor: Mutex::new((0, 0)),
+                wake_stuck_tracker: Mutex::new(Default::default()),
+                last_wake_evaluation: tokio::sync::watch::channel(None).0,
+                admitted_inputs: Mutex::new(Default::default()),
             }
         });
+        controller
+            .bind_decision_evaluator(
+                Arc::new(SessionDecisionEvaluator(Arc::downgrade(&inner))),
+                review_prompts,
+            )
+            .map_err(|e| Error::config_with_private(e.public_reason(), e.to_string()))?;
         inner.register_communication_self()?;
         Ok(inner)
     }

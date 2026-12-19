@@ -1150,7 +1150,7 @@ async fn after_only_final_round_stages_var_for_turn_ended_and_failure_rolls_back
         let mut stream = session.stream("hello").await.unwrap();
         let mut streamed_text = String::new();
         let mut finished = None;
-        while let Some(ev) = stream.recv().await {
+        while let Some(ev) = tokio::time::timeout(std::time::Duration::from_secs(10), stream.recv()).await.expect("timed out waiting for stream event") {
             match ev.unwrap() {
                 SessionEvent::Model {
                     event: ModelEvent::TextDelta { text },
@@ -1205,7 +1205,7 @@ async fn after_only_final_round_stages_var_for_turn_ended_and_failure_rolls_back
         let mut stream = session.stream("hello").await.unwrap();
         let mut model_events = Vec::new();
         let mut errs = Vec::new();
-        while let Some(ev) = stream.recv().await {
+        while let Some(ev) = tokio::time::timeout(std::time::Duration::from_secs(10), stream.recv()).await.expect("timed out waiting for stream event") {
             match ev {
                 Ok(SessionEvent::Model { event }) => model_events.push(event),
                 Ok(SessionEvent::Finished { .. }) => panic!("failed hook must not finish turn"),
@@ -1386,7 +1386,9 @@ async fn round_hook_rejection_matrix_and_midstream_cancel() {
 
     // Turn 2 mid-stream cancel leaves no partial response admitted in Context and frees resources.
     let cancel_err = tokio::join!(session.submit("interrupt me"), async {
-        client.blocked.notified().await;
+        tokio::time::timeout(std::time::Duration::from_secs(10), client.blocked.notified())
+            .await
+            .expect("timed out waiting for client blocked notification");
         session.interrupt();
     })
     .0

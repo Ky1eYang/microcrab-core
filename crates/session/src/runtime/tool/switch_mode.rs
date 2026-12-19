@@ -26,6 +26,20 @@ pub(crate) trait SessionControl: Send + Sync {
     fn request_session_rename(&self, _invocation: &ToolContext) -> Result<Value, Error> {
         Err(Error::denied("session rename requires an owning Session"))
     }
+    async fn control_decision(
+        &self,
+        _request: &microcrab_decision_transport::DecisionRequest,
+        _cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<microcrab_decision_transport::DecisionResponse, Error> {
+        Err(Error::denied("control decision requires an owning Session"))
+    }
+    async fn control_generate(
+        &self,
+        _request: crate::runtime::control_model::ControlGenerateRequest,
+        _cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<crate::runtime::control_model::ControlGenerateResponse, Error> {
+        Err(Error::denied("control generate requires an owning Session"))
+    }
 }
 
 pub struct SwitchMode;

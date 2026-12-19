@@ -64,6 +64,7 @@ impl ChannelAuditor {
         });
         state.sequence += 1;
         let record = AuditRecord {
+            decision: body.decision,
             sequence: state.sequence,
             event,
             epoch: body.epoch,

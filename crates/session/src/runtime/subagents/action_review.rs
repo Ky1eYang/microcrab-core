@@ -1,11 +1,29 @@
-//! Internal clean-context review; never allocates a Session command or mutates Context.
+//! Internal clean-context permission review via Functional Decision; never mutates Context.
+use super::prompt;
 use super::{Builtin, ContextMode, Source};
 use crate::context::{Content, ContentItem};
-use crate::policy::{InvocationSubject, PermissionError, PermissionRequest, ReviewResult};
-use crate::{Client, Error, State};
-use microcrab_auditor::Auditor;
+use crate::policy::{
+    ACTION_REVIEW_CODES, InvocationSubject, PermissionError, PermissionRequest, ReviewResult,
+    action_review_choice, validate_review_result,
+};
+use crate::{Error, State};
+use microcrab_decision_transport::{
+    ChoiceOption, DecisionAnswer, DecisionInput, DecisionQuestion, DecisionRequest,
+    DecisionResponse,
+};
 use microcrab_protocol::InputPart;
+use microcrab_protocol::diagnostic::sanitize;
+use std::collections::BTreeMap;
 use tokio_util::sync::CancellationToken;
+
+#[async_trait::async_trait]
+pub(crate) trait ActionReviewEvaluator: Send + Sync {
+    async fn evaluate(
+        &self,
+        request: &DecisionRequest,
+        cancellation: &CancellationToken,
+    ) -> Result<DecisionResponse, Error>;
+}
 
 pub(super) const BUILTIN: Builtin = Builtin {
     name: "action_review",
@@ -25,12 +43,22 @@ pub(crate) const BINDINGS: &[&str] = &[
     "mode_prompt",
 ];
 
-// Exact previously shipped default bytes only. Keep compatibility without carrying
-// the retired prompt assets or rewriting any saved custom configuration.
+// Exact previously shipped legacy prompts must be rejected alongside explicit
+// legacy JSON-output/grant instructions instead of running against Decision.
 const LEGACY_DEFAULT_SHA256: [&str; 3] = [
     "29d89e6b445812fdbbc43ce6a5fecc53238c1d6ff26987108cfab7f5b05a0abc",
     "8d11b97ef87ff2db01f622ba5504b72903be0af97cc909514067c72c5df11cd3",
     "360ab615c5daf31468adb9537151d16c400cb8a7a5b5a285705e698b5466082a",
+];
+
+const INCOMPATIBLE_MARKERS: &[&str] = &[
+    "future_grant",
+    "return only one strict json object",
+    "fields outside action/reason",
+    "retired conditional action encodings",
+    "- action: allow",
+    "\"selected\":",
+    "\"answers\":",
 ];
 
 fn is_legacy_default(markdown: &str) -> bool {
@@ -38,7 +66,25 @@ fn is_legacy_default(markdown: &str) -> bool {
     LEGACY_DEFAULT_SHA256.contains(&format!("{:x}", Sha256::digest(markdown)).as_str())
 }
 
-fn latest_user_text(issuer: &Content) -> String {
+pub(crate) fn validate_criteria_template(template: &str) -> Result<(), Error> {
+    if is_legacy_default(template) {
+        return Err(Error::config(
+            "legacy action_review template output/grant instructions are incompatible with Functional Decision",
+        ));
+    }
+    let lowered = template.to_ascii_lowercase();
+    if INCOMPATIBLE_MARKERS
+        .iter()
+        .any(|marker| lowered.contains(marker))
+    {
+        return Err(Error::config(
+            "action_review criteria template cannot specify JSON output schemas or future grants",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn latest_user_text(issuer: &Content) -> String {
     let Some(ContentItem::User { parts, .. }) = crate::context::latest_direct_user(&issuer.items)
     else {
         return String::new();
@@ -53,45 +99,30 @@ fn latest_user_text(issuer: &Content) -> String {
         .join("\n")
 }
 
-pub(super) fn prepare_review(
-    issuer: &Content,
-    markdown: &str,
-    bindings: &[(&str, &str)],
-) -> Result<Content, Error> {
-    // Saved defaults use the current authored asset; custom templates stay literal.
-    if !markdown.is_empty() && markdown != BUILTIN.prompt && !is_legacy_default(markdown) {
-        return BUILTIN
-            .definition()
-            .prepare_markdown(markdown, issuer, bindings);
+fn criteria_lines(rendered: &str) -> Result<Vec<String>, Error> {
+    let lines = rendered
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    if lines.is_empty() {
+        return Err(Error::config("action_review criteria must be nonempty"));
     }
-    let escaped = bindings
-        .iter()
-        .map(|(name, value)| {
-            matches!(*name, "user_input" | "mode_prompt" | "tool_description")
-                .then(|| escape_review_data(value))
-        })
-        .collect::<Vec<_>>();
-    let bindings = bindings
-        .iter()
-        .zip(&escaped)
-        .map(|(&(name, value), escaped)| (name, escaped.as_deref().unwrap_or(value)))
-        .collect::<Vec<_>>();
-    BUILTIN
-        .definition()
-        .prepare_markdown(BUILTIN.prompt, issuer, &bindings)
+    Ok(lines)
 }
 
-fn escape_review_data(value: &str) -> String {
-    let mut escaped = String::new();
-    for ch in value.chars() {
-        match ch {
-            '&' => escaped.push_str("&amp;"),
-            '<' => escaped.push_str("&lt;"),
-            '>' => escaped.push_str("&gt;"),
-            _ => escaped.push(ch),
-        }
+pub(crate) fn render_criteria(
+    template: &str,
+    bindings: &[(&str, &str)],
+    maximum: usize,
+) -> Result<Vec<String>, Error> {
+    if template.is_empty() || template == BUILTIN.prompt {
+        return criteria_lines(BUILTIN.prompt);
     }
-    escaped
+    validate_criteria_template(template)?;
+    let rendered = prompt::interpolate(template, bindings, maximum)?;
+    criteria_lines(&rendered)
 }
 
 #[derive(serde::Serialize)]
@@ -101,15 +132,14 @@ struct InitReviewArguments<'a> {
     trust: &'a str,
 }
 
-fn review_arguments(
+fn review_arguments_value(
     permission: &PermissionRequest,
     preview: Option<&serde_json::Value>,
     short_model: bool,
-) -> Result<String, PermissionError> {
-    let encoded = match &permission.subject {
+) -> Result<serde_json::Value, PermissionError> {
+    match &permission.subject {
         InvocationSubject::AgentInit { component, .. } if short_model => {
-            // Read scope from the exact typed initialization request, not the
-            // ordinary tool argument preview or an unrelated field named component.
+            // Read scope from the exact typed initialization request, not an unrelated preview field.
             let arguments = &permission.arguments;
             let imports = arguments
                 .get("imports")
@@ -139,26 +169,160 @@ fn review_arguments(
             } else {
                 component.clone()
             };
-            serde_json::to_string(&InitReviewArguments {
+            serde_json::to_value(&InitReviewArguments {
                 component,
                 imports,
                 trust,
             })
+            .map_err(|_| PermissionError::Review)
         }
-        _ => serde_json::to_string(preview.unwrap_or(&permission.arguments)),
+        _ => Ok(preview.unwrap_or(&permission.arguments).clone()),
     }
-    .map_err(|_| PermissionError::Review)?;
-    Ok(encoded.replace('<', "\\u003c").replace('>', "\\u003e"))
+}
+
+pub(crate) const QUESTION_ID: &str = "action_review";
+
+pub(crate) fn build_decision_request(
+    prompt_config: &crate::context::system::PromptConfig,
+    state: &State,
+    issuer: &Content,
+    permission: &PermissionRequest,
+    tool_description: Option<&str>,
+    preview: Option<&serde_json::Value>,
+) -> Result<DecisionRequest, PermissionError> {
+    let tool_arguments = review_arguments_value(permission, preview, state.short_model_refs())?;
+    let tool_args_json = serde_json::to_string(&tool_arguments).map_err(|_| PermissionError::Review)?;
+    let user_input = latest_user_text(issuer);
+    let (mode, mode_prompt) = state.selected_mode_instructions();
+    let operation_kind = match &permission.subject {
+        InvocationSubject::Tool => "tool",
+        InvocationSubject::AgentInit { .. } => "agent_init",
+        InvocationSubject::AgentLifecycle { .. } => "agent_lifecycle",
+    };
+    let description = tool_description.unwrap_or(match &permission.subject {
+        InvocationSubject::Tool => "",
+        InvocationSubject::AgentInit { .. } => {
+            "Initialize the registered WASM agent component within its declared host import scope."
+        }
+        InvocationSubject::AgentLifecycle { .. } => {
+            "Run the registered WASM agent component lifecycle hook within its declared host import scope."
+        }
+    });
+    let criteria = render_criteria(
+        &prompt_config.action_review_template,
+        &[
+            ("user_input", &user_input),
+            ("tool", &permission.tool),
+            ("tool_name", &permission.tool),
+            ("tool_description", description),
+            ("tool_args", &tool_args_json),
+            ("operation_kind", operation_kind),
+            ("mode", &mode),
+            ("mode_prompt", &mode_prompt),
+        ],
+        crate::context::system::MAX_PROMPT_CONFIG_BYTES,
+    )
+    .map_err(|error| PermissionError::InvalidConfiguration(error.diagnostic_reason()))?;
+    let subject_label = if permission.tool.is_empty() {
+        operation_kind
+    } else {
+        permission.tool.as_str()
+    };
+    let options = ACTION_REVIEW_CODES
+        .iter()
+        .map(|(label, _, desc)| ChoiceOption {
+            label: (*label).to_owned(),
+            description: Some((*desc).to_owned()),
+        })
+        .collect();
+    let questions = BTreeMap::from([(
+        QUESTION_ID.to_owned(),
+        DecisionQuestion::Choice {
+            prompt: format!(
+                "Review this single {operation_kind} permission request ({subject_label}) and select one closed disposition code."
+            ),
+            options,
+            criteria: Some(criteria),
+        },
+    )]);
+    let input = DecisionInput::Json(serde_json::json!({
+        "operation_kind": operation_kind,
+        "mode": mode,
+        "mode_prompt": mode_prompt,
+        "tool_name": permission.tool,
+        "tool_description": description,
+        "tool_arguments": tool_arguments,
+        "latest_direct_user_text": user_input,
+    }));
+    Ok(DecisionRequest {
+        input,
+        questions,
+        safety_identifier: None,
+        metadata: None,
+    })
+}
+
+pub(crate) fn interpret_decision_response(
+    response: DecisionResponse,
+    permission: &PermissionRequest,
+) -> Result<ReviewResult, PermissionError> {
+    if response.answers.len() != 1 {
+        return Err(PermissionError::InvalidConfiguration(
+            "action review decision response must contain only action_review".into(),
+        ));
+    }
+    let answer = response.answers.get(QUESTION_ID).ok_or_else(|| {
+        PermissionError::InvalidConfiguration(
+            "action review decision response omitted action_review".into(),
+        )
+    })?;
+    let selected = match answer {
+        DecisionAnswer::Choice { selected, .. } => selected,
+        DecisionAnswer::Refused { reason } => {
+            return Err(PermissionError::InvalidConfiguration(format!(
+                "action review refused: {}",
+                sanitize(reason, 256)
+            )));
+        }
+        DecisionAnswer::Error { code, message } => {
+            let tag = code
+                .as_deref()
+                .map(|code| format!(" ({})", sanitize(code, 64)))
+                .unwrap_or_default();
+            return Err(PermissionError::InvalidConfiguration(format!(
+                "action review provider error{tag}: {}",
+                sanitize(message, 256)
+            )));
+        }
+        DecisionAnswer::Predicate { .. } | DecisionAnswer::Score { .. } => {
+            return Err(PermissionError::InvalidConfiguration(
+                "action review expected a choice answer".into(),
+            ));
+        }
+    };
+    let Some((action, summary)) = action_review_choice(selected) else {
+        return Err(PermissionError::InvalidConfiguration(format!(
+            "invalid action review choice label: {}",
+            sanitize(selected, 128)
+        )));
+    };
+    let result = ReviewResult {
+        action,
+        code: Some(selected.clone()),
+        reason: summary.to_owned(),
+    };
+    validate_review_result(&result, permission)
+        .map_err(|error| PermissionError::InvalidConfiguration(error.to_string()))?;
+    Ok(result)
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Model preview, tool description, and grant-validation evidence are separate"
+    reason = "Decision evaluator, prompt criteria, preview, and cancellation are separate"
 )]
 pub(crate) async fn run(
-    executor: &dyn super::OneShotExecutor,
-    client: std::sync::Arc<dyn Client>,
-    auditor: std::sync::Arc<dyn Auditor>,
+    evaluator: &dyn ActionReviewEvaluator,
+    prompt_config: &crate::context::system::PromptConfig,
     state: &State,
     issuer: &Content,
     permission: &PermissionRequest,
@@ -166,150 +330,142 @@ pub(crate) async fn run(
     preview: Option<&serde_json::Value>,
     cancellation: &CancellationToken,
 ) -> Result<ReviewResult, PermissionError> {
-    let tool_args = review_arguments(permission, preview, state.short_model_refs())?;
-    let user_input = latest_user_text(issuer);
-    let (mode, mode_prompt) = state.selected_mode_instructions();
-    let operation_kind = if permission.subject.is_tool() {
-        "tool"
-    } else {
-        "agent_init"
-    };
-    let description = tool_description.unwrap_or(if permission.subject.is_tool() {
-        ""
-    } else {
-        "Initialize the registered WASM agent component within its declared host import scope."
-    });
-    let request = prepare_review(
+    let request = build_decision_request(
+        prompt_config,
+        state,
         issuer,
-        &executor.prompt_config().action_review_template,
-        &[
-            ("user_input", &user_input),
-            ("tool", &permission.tool),
-            ("tool_name", &permission.tool),
-            ("tool_description", description),
-            ("tool_args", &tool_args),
-            ("operation_kind", operation_kind),
-            ("mode", &mode),
-            ("mode_prompt", &mode_prompt),
-        ],
-    )
-    .map_err(|_| PermissionError::Review)?;
-    let response = executor
-        .execute(
-            client,
-            auditor.clone(),
-            std::sync::Arc::new(state.clone()),
-            &request,
-            cancellation,
-        )
+        permission,
+        tool_description,
+        preview,
+    )?;
+    let response = evaluator
+        .evaluate(&request, cancellation)
         .await
         .map_err(|error| match error {
             Error::Cancelled => PermissionError::Cancelled,
-            _ => PermissionError::Review,
+            Error::ProviderTimeout => PermissionError::Deadline,
+            Error::Config(_) => PermissionError::InvalidConfiguration(format!(
+                "action review configuration failed: {}",
+                error.diagnostic_reason()
+            )),
+            other => {
+                tracing::warn!(
+                    reason = %other.diagnostic_reason(),
+                    "action review evaluation failed"
+                );
+                PermissionError::Review
+            }
         })?;
     if cancellation.is_cancelled() {
         return Err(PermissionError::Cancelled);
     }
-    // The one-shot executor owns RoundCompleted, usage acceptance and hook
-    // injection exactly once in its isolated child State. The parent never
-    // synthesizes another completion for equal request bytes.
-    if !response.tool_calls.is_empty() {
-        return Err(PermissionError::Review);
-    }
-    let reply: ReviewResult = serde_json::from_str(&response.content).map_err(|error| {
-        PermissionError::InvalidConfiguration(format!("invalid action review JSON: {error}"))
-    })?;
-    crate::policy::validate_review_result(&reply, permission).map_err(|error| {
-        PermissionError::InvalidConfiguration(format!("invalid action review result: {error}"))
-    })?;
-    Ok(reply)
+    interpret_decision_response(response, permission)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
 
-    struct LargeReview {
-        arguments: serde_json::Value,
-        escaped_intent: String,
-    }
+    struct ChoiceEvaluator(DecisionAnswer);
 
     #[async_trait::async_trait]
-    impl Client for LargeReview {
-        async fn complete(
+    impl ActionReviewEvaluator for ChoiceEvaluator {
+        async fn evaluate(
             &self,
-            request: &Content,
-            _: &dyn Auditor,
-            _: &dyn microcrab_auditor::VariableView,
-            _: CancellationToken,
-        ) -> Result<microcrab_protocol::Response, microcrab_generate_transport::Error> {
-            assert_eq!(request.subagent.as_deref(), Some("action_review"));
-            assert_eq!(request.max_output_tokens, 128);
-            assert!(request.tools.is_empty());
-            assert_eq!((request.turn_id, request.round), (None, None));
-            let (_, arguments) = request
-                .system
-                .split_once("<untrusted_tool_arguments>\n")
-                .unwrap();
-            let (arguments, _) = arguments
-                .split_once("\n</untrusted_tool_arguments>")
-                .unwrap();
-            assert!(!arguments.contains('<'));
-            assert_eq!(
-                serde_json::from_str::<serde_json::Value>(arguments).unwrap(),
-                self.arguments
-            );
-            assert!(request.system.contains(&format!(
-                "<untrusted_user_input>\n{}\n</untrusted_user_input>",
-                self.escaped_intent
-            )));
-            assert!(!request.system.contains("private invocation identity"));
-            Ok(microcrab_protocol::Response {
-                content: format!(
-                    "{}{}",
-                    " \n\t".repeat(8192),
-                    r#"{"action":"allow","reason":"Matches the exact requested operation"}"#
-                ),
-                tool_calls: Vec::new(),
-                usage: Default::default(),
-                provider_metadata: None,
+            request: &DecisionRequest,
+            _: &CancellationToken,
+        ) -> Result<DecisionResponse, Error> {
+            request
+                .validate()
+                .map_err(|e| Error::config_with_private("invalid decision request", e.to_string()))?;
+            let encoded = serde_json::to_string(request).unwrap();
+            assert!(!encoded.contains("private invocation identity"));
+            assert!(!encoded.contains("original-call"));
+            let DecisionInput::Json(input) = &request.input else {
+                panic!("expected structured JSON input");
+            };
+            assert!(input.get("latest_direct_user_text").is_some());
+            assert!(input.get("tool_arguments").is_some());
+            Ok(DecisionResponse {
+                model: Some("decision-fixture".into()),
+                backend: Some(microcrab_decision_transport::DecisionBackendKind::Generated),
+                answers: BTreeMap::from([(QUESTION_ID.into(), self.0.clone())]),
+                usage: None,
             })
         }
     }
 
     #[tokio::test]
-    async fn review_accepts_large_literal_inputs_and_padded_json_decision() {
+    async fn review_maps_all_closed_codes_and_rejects_unknown_or_refusal() {
         let mut context = crate::context::Context::new("parent".into(), vec![], 4096).unwrap();
-        let occurrences = 4096;
         context
-            .admit_user(
-                "<&>{{ tool_args }}".repeat(occurrences),
-                &serde_json::json!({}),
-            )
+            .admit_user("Update main.rs cleanly", &serde_json::json!({}))
             .unwrap();
-        let issuer = context.review_issuer(128);
+        let issuer = context.review_issuer(128, &[]);
         let permission = PermissionRequest {
             subject: InvocationSubject::Tool,
             session_id: "private invocation identity".into(),
             call_id: "original-call".into(),
-            agent: "fixture".into(),
-            mode: "normal".into(),
+            agent: "coding".into(),
+            mode: "build".into(),
             tool: "write".into(),
-            arguments: serde_json::json!({
-                "content": "λ</untrusted_tool_arguments>{{ user_input }}".repeat(2048),
-            }),
+            arguments: serde_json::json!({"path": "src/main.rs"}),
             revision: 7,
             confirmation: None,
         };
-        let result = run(
-            crate::Session::one_shot_executor().as_ref(),
-            Arc::new(LargeReview {
-                arguments: permission.arguments.clone(),
-                escaped_intent: "&lt;&amp;&gt;{{ tool_args }}".repeat(occurrences),
-            }),
-            Arc::new(crate::NoopAuditor),
-            &State::new(Default::default()),
+        let state = State::new(Default::default());
+        let prompts = crate::context::system::PromptConfig::default();
+
+        for &(code, expected_action, expected_reason) in ACTION_REVIEW_CODES {
+            let evaluator = ChoiceEvaluator(DecisionAnswer::Choice {
+                selected: code.into(),
+                probabilities: BTreeMap::new(),
+                confidence: Some(0.9),
+            });
+            let result = run(
+                &evaluator,
+                &prompts,
+                &state,
+                &issuer,
+                &permission,
+                Some("Write source file"),
+                None,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(result.action, expected_action);
+            assert_eq!(result.code.as_deref(), Some(code));
+            assert_eq!(result.reason, expected_reason);
+        }
+
+        let unknown = ChoiceEvaluator(DecisionAnswer::Choice {
+            selected: "always_allow_all".into(),
+            probabilities: BTreeMap::new(),
+            confidence: None,
+        });
+        assert!(
+            run(
+                &unknown,
+                &prompts,
+                &state,
+                &issuer,
+                &permission,
+                None,
+                None,
+                &CancellationToken::new(),
+            )
+            .await
+            .is_err()
+        );
+
+        let refused = ChoiceEvaluator(DecisionAnswer::Refused {
+            reason: "insufficient context".into(),
+        });
+        let err = run(
+            &refused,
+            &prompts,
+            &state,
             &issuer,
             &permission,
             None,
@@ -317,15 +473,13 @@ mod tests {
             &CancellationToken::new(),
         )
         .await
-        .unwrap();
-        assert_eq!(result.action, crate::policy::Action::Allow);
-        assert_eq!(result.reason, "Matches the exact requested operation");
-        assert!(result.future_grant.is_none());
+        .unwrap_err();
+        assert!(err.to_string().contains("action review refused"));
     }
 
     #[test]
     fn compact_review_uses_typed_init_identity_without_rewriting_scope_or_tool_arguments() {
-        use serde_json::{Value, json};
+        use serde_json::json;
         let digest = "a1".repeat(32);
         let exact = json!({"component": digest, "imports": ["write-text", "custom<scope>"], "trust": "exact trust statement"});
         let mut request = PermissionRequest {
@@ -343,26 +497,17 @@ mod tests {
             revision: 7,
             confirmation: None,
         };
-        let encoded = review_arguments(&request, None, true).unwrap();
+        let short = review_arguments_value(&request, None, true).unwrap();
+        let encoded = serde_json::to_string(&short).unwrap();
         assert!(!encoded.contains(&digest));
-        assert!(!encoded.contains("<scope>"));
-        let short: Value = serde_json::from_str(&encoded).unwrap();
         assert_eq!(
             short,
             json!({"component": "a1a1a1a1a1a1a1a1…", "imports": exact["imports"], "trust": exact["trust"]})
         );
         assert_eq!(request.arguments, exact);
-        assert_eq!(
-            serde_json::from_str::<Value>(&review_arguments(&request, None, false).unwrap())
-                .unwrap(),
-            exact
-        );
+        assert_eq!(review_arguments_value(&request, None, false).unwrap(), exact);
         request.subject = InvocationSubject::Tool;
-        assert_eq!(
-            serde_json::from_str::<Value>(&review_arguments(&request, None, true).unwrap())
-                .unwrap(),
-            exact
-        );
+        assert_eq!(review_arguments_value(&request, None, true).unwrap(), exact);
     }
 
     #[test]
@@ -400,53 +545,121 @@ mod tests {
         let mut context = crate::context::Context::new("parent".into(), vec![], 65_536).unwrap();
         let state = serde_json::json!({});
         context.compact("summary".into(), &state).unwrap();
-        assert_eq!(latest_user_text(&context.review_issuer(128)), "");
+        assert_eq!(latest_user_text(&context.review_issuer(128, &[])), "");
         context.admit_user("direct intent", &state).unwrap();
         context.admit_framework("framework notice".into(), &state).unwrap();
-        assert_eq!(latest_user_text(&context.review_issuer(128)), "direct intent");
+        assert_eq!(latest_user_text(&context.review_issuer(128, &[])), "direct intent");
     }
 
     #[test]
-    fn default_embeds_intent_but_custom_bindings_remain_literal() {
-        let issuer = crate::context::Context::new("parent".into(), vec![], 65_536)
+    fn review_restores_only_admitted_slash_intent_without_mutating_the_issuer() {
+        use crate::runtime::slash::{
+            ResolvedSlashDirective, SlashInvocation, SlashTurnDirective, TurnContextVisibility,
+            review_commands,
+        };
+        let command = |name: &str, directive| ResolvedSlashDirective {
+            invocation: SlashInvocation {
+                command: name.into(),
+                raw_args: "item".into(),
+            },
+            directive,
+        };
+        let direct = |visibility| SlashTurnDirective::SettleDirect {
+            output: "Guest output".into(),
+            visibility,
+            rejected: false,
+        };
+        let resolved = vec![
+            command("private", direct(TurnContextVisibility::Ephemeral)),
+            command("record", direct(TurnContextVisibility::Recorded)),
+            command(
+                "run",
+                SlashTurnDirective::ContinueWithLlm {
+                    prompt: "Guest instructions".into(),
+                    preamble: Some("Guest preamble".into()),
+                },
+            ),
+        ];
+        let commands = review_commands(&resolved);
+        let crate::ComposedSlashBatch::ContinueWithLlm {
+            input,
+            generated_part_count,
+            ..
+        } = crate::compose_slash_batch(resolved, None).unwrap()
+        else {
+            panic!("expected model turn")
+        };
+        let mut context = crate::context::Context::new("parent".into(), vec![], 65536).unwrap();
+        let state = serde_json::json!({});
+        context.compact_baseline("summary".into(), &state).unwrap();
+        context.admit_user("older user request", &state).unwrap();
+        context.admit_user(input, &state).unwrap();
+        let prefix = crate::state::SlashItemPrefix {
+            epoch_id: context.epoch(),
+            baseline_generation: context.baseline_generation(),
+            item_index: context.items().len() as u64 - 1,
+            generated_part_count,
+            review_commands: commands,
+            turn_id: Some(2),
+        };
+        let saved = serde_json::to_value(&prefix).unwrap();
+        let mut restored = [serde_json::from_value(saved).unwrap()];
+        context.admit_framework("framework".into(), &state).unwrap();
+        let frozen = context.items().to_vec();
+        assert_eq!(
+            latest_user_text(&context.review_issuer(128, &restored)),
+            "/record item\n/run item"
+        );
+        assert_eq!(context.items(), frozen.as_slice());
+        restored[0].review_commands.clear();
+        assert_eq!(latest_user_text(&context.review_issuer(128, &restored)), "");
+        context.admit_user("newer user request", &state).unwrap();
+        assert_eq!(
+            latest_user_text(&context.review_issuer(128, &restored)),
+            "newer user request"
+        );
+    }
+
+    #[test]
+    fn criteria_validation_rejects_legacy_output_and_future_grant_instructions() {
+        let mut issuer = crate::context::Context::new("parent".into(), vec![], 65_536)
             .unwrap()
             .content(128)
             .unwrap();
-        let bindings = [
-            ("user_input", "intent {{ mode }}"),
-            ("tool_name", "write"),
-            ("tool_description", "Write <safe> UTF-8 file."),
-            ("tool_args", "{}"),
-            ("operation_kind", "tool"),
-            ("mode", "plan"),
-            ("mode_prompt", "Read {{ literally }}"),
-        ];
-        let current = prepare_review(&issuer, BUILTIN.prompt, &bindings).unwrap();
-        assert!(current.system.contains("Read {{ literally }}"));
-        assert!(
-            current
-                .system
-                .contains("<untrusted_tool_description>\nWrite &lt;safe&gt; UTF-8 file.\n</untrusted_tool_description>")
-        );
-        assert!(
-            current
-                .system
-                .contains("<untrusted_user_input>\nintent {{ mode }}\n</untrusted_user_input>")
-        );
-        assert!(
-            matches!(&current.items[..], [ContentItem::User { parts, .. }]
-            if matches!(&parts[..], [InputPart::Text { text }] if text == "begin"))
-        );
-        let custom = prepare_review(
+        issuer.items.clear();
+        let state = State::new(Default::default());
+        let permission = PermissionRequest {
+            subject: InvocationSubject::Tool,
+            session_id: "s".into(),
+            call_id: "c".into(),
+            agent: "coding".into(),
+            mode: "plan".into(),
+            tool: "write".into(),
+            arguments: serde_json::json!({"path": "a.txt"}),
+            revision: 1,
+            confirmation: None,
+        };
+        let default_req = build_decision_request(
+            &Default::default(),
+            &state,
             &issuer,
-            "{{ user_input }} | {{ mode }} | {{ mode_prompt }}",
-            &bindings,
+            &permission,
+            Some("Write file"),
+            None,
         )
         .unwrap();
-        assert_eq!(
-            custom.system,
-            "intent {{ mode }} | plan | Read {{ literally }}"
-        );
-        assert!(prepare_review(&issuer, "{{ permission_request }}", &bindings).is_err());
+        default_req.validate().unwrap();
+        let prompts = crate::context::system::PromptConfig {
+            action_review_template: "Prefer allow_once only for {{ tool }} edits.".into(),
+            ..Default::default()
+        };
+        prompts.validate().unwrap();
+        for bad in [
+            "Return only one strict JSON object for {{ tool }}.",
+            "Propose a future_grant when safe.",
+            "Return {\"selected\": \"allow_once\"}",
+        ] {
+            assert!(validate_criteria_template(bad).is_err(), "{bad}");
+        }
     }
 }

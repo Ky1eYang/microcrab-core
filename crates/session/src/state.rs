@@ -19,4 +19,5 @@ pub use reference::{
     ReferenceWrite,
 };
 pub use session::{AgentStartup, AgentWakeReceipt, SessionState};
+pub(crate) use session::SlashItemPrefix;
 pub use variables::Variables;
