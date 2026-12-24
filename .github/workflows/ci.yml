@@ -80,13 +80,13 @@ jobs:
         run: |
           cargo test -p microcrab --no-default-features --locked --offline -- --test-threads=1
           cargo test -p microcrab --locked --offline -- --test-threads=1
-          cargo test -p microcrab --no-default-features --features "storage-sqlite-bundled,tls-rustls" --locked --offline -- --test-threads=1
+          cargo test -p microcrab --no-default-features --features "embed,tls-rustls" --locked --offline -- --test-threads=1
           cargo test -p microcrab --all-features --locked --offline -- --test-threads=1
       - name: Check core library suites (--all-features)
         run: |
           cargo test -p microcrab-transport-common -p microcrab-generate-transport -p microcrab-decision-transport --all-features --locked --offline -- --test-threads=1
           cargo test -p microcrab-agent-sdk --locked --offline -- --test-threads=1
-          cargo test -p microcrab-embed --all-features --locked --offline -- --test-threads=1
+          cargo test -p microcrab-embed -p microcrab-storage --all-features --locked --offline -- --test-threads=1
           cargo test -p microcrab-session --lib --all-features --locked --offline -- --test-threads=1
           cargo test -p microcrab-creator --all-features --locked --offline -- --test-threads=1
           cargo test -p microcrab-xtask --locked --offline -- --test-threads=1

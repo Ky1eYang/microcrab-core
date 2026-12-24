@@ -5,13 +5,13 @@ use crate::client::{EmbedDecisionClient, EmbedModelClient, EmbedModelClientAdapt
 use crate::error::EmbedError;
 use crate::permission::{EmbedPermissionAdapter, EmbedPermissionReviewer};
 use crate::tool::{EmbedExternalTool, EmbedToolAdapter};
+#[cfg(feature = "native-host")]
+use crate::types::ResourceLimits;
 use crate::types::{
     BoxStream, CancellationToken, ContentItem, ControlGenerateRequest, ControlGenerateResponse,
     DecisionRequest, DecisionResponse, EmbedEvent, EmbedHostConfig, EmbedStorageConfig, Limits,
     PermissionConfig, SessionInput, TransportConfig, Travel, WasmAgentConfig, WasmAgentSource,
 };
-#[cfg(feature = "native-host")]
-use crate::types::ResourceLimits;
 use futures_util::stream;
 use microcrab_generate_transport::Client;
 #[cfg(feature = "native-host")]
@@ -53,7 +53,11 @@ pub struct EmbedSessionConfig {
     pub storage: EmbedStorageConfig,
     /// When supplied, use this scoped async storage port instead of the ephemeral default.
     /// Tuple is `(port, owner, restore)`.
-    pub storage_port: Option<(Arc<dyn microcrab_storage::ir::RuntimeStoragePort>, String, bool)>,
+    pub storage_port: Option<(
+        Arc<dyn microcrab_storage::ir::RuntimeStoragePort>,
+        String,
+        bool,
+    )>,
     pub wasm_agent: Option<WasmAgentConfig>,
     pub initial_mode: Option<String>,
     pub permissions: PermissionConfig,
@@ -237,8 +241,11 @@ impl EmbedSession {
         };
 
         let (journal, recover) = match config.storage_port {
-            Some((port, owner, restore)) => CreatorJournal::open(port, owner, session_id.clone(), restore)
-                .await.map_err(EmbedError::from)?,
+            Some((port, owner, restore)) => {
+                CreatorJournal::open(port, owner, session_id.clone(), restore)
+                    .await
+                    .map_err(EmbedError::from)?
+            }
             None => open_journal(&config.storage, &session_id).await?,
         };
         let journal = Arc::new(journal);

@@ -13,7 +13,10 @@ use std::sync::Arc;
 
 /// Load a WASM Agent component from in-memory bytes against `host` using [`WasmLimits::default()`]
 /// and return its full lowercase SHA-256 digest.
-pub fn load_wasm_agent_bytes(bytes: &[u8], host: Arc<dyn Host>) -> Result<(WasmAgent, String), Error> {
+pub fn load_wasm_agent_bytes(
+    bytes: &[u8],
+    host: Arc<dyn Host>,
+) -> Result<(WasmAgent, String), Error> {
     load_wasm_agent_bytes_with_limits(bytes, WasmLimits::default(), host)
 }
 

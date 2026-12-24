@@ -24,6 +24,8 @@ pub use microcrab_session::{
 pub use permission::{EmbedPermissionReviewer, PermissionDecision, PermissionReviewRequest};
 pub use session::{EmbedModelSource, EmbedSession, EmbedSessionConfig, EmbedTurn};
 pub use tool::{EmbedExternalTool, EmbedToolCall, EmbedToolFailure, EmbedToolOutput};
+#[cfg(feature = "native-host")]
+pub use types::ResourceLimits;
 pub use types::{
     Action, AgentInfo, AgentMode, AgentRole, ArgumentPredicate, AttachmentType, AuditBody,
     AuditOutcome, AuditRecord, AuditorError, AuthMode, BoxFuture, BoxStream, CancellationToken,
@@ -38,5 +40,3 @@ pub use types::{
     TurnContextVisibility, TurnOutcome, Usage, VariablesChange, WasmAgentConfig, WasmAgentSource,
     WasmLimits, WasmProbeReport, create_decision_client,
 };
-#[cfg(feature = "native-host")]
-pub use types::ResourceLimits;

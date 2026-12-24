@@ -4,9 +4,9 @@ use crate::client::EmbedDecisionClient;
 use crate::error::EmbedError;
 use crate::log::{EmbedLogBridge, EmbedLogFilter, EmbedLogSink};
 use crate::session::{EmbedModelSource, EmbedSession, EmbedSessionConfig};
-use crate::types::{DecisionConfig, EmbedStorageConfig, WasmLimits, WasmProbeReport};
 #[cfg(feature = "native-host")]
 use crate::types::ResourceLimits;
+use crate::types::{DecisionConfig, EmbedStorageConfig, WasmLimits, WasmProbeReport};
 #[cfg(feature = "native-host")]
 use microcrab_host_native::NativeHost;
 use microcrab_session::runtime::wasm::WasmAgent;

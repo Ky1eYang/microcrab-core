@@ -1225,7 +1225,7 @@ dependencies = [
 
 [[package]]
 name = "microcrab"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "async-trait",
  "microcrab-agent-types",
@@ -1343,7 +1343,7 @@ dependencies = [
 
 [[package]]
 name = "microcrab-embed"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "async-trait",
  "futures-util",

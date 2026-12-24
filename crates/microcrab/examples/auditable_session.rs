@@ -7,8 +7,8 @@ use microcrab::auditor::{
 use microcrab::protocol::{Response, Usage, VariablesChange};
 use microcrab::transport::{Content, Error as TransportError};
 use microcrab::{
-    Client, CreatorJournal, DeclarativePermission, NativeHost, ResourceLimits,
-    Runtime, Session, SessionEvent, assemble, builtin_tools,
+    Client, CreatorJournal, DeclarativePermission, NativeHost, ResourceLimits, Runtime, Session,
+    SessionEvent, assemble, builtin_tools,
 };
 use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
@@ -108,9 +108,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )
     .await?;
 
-    let mut stream = session
-        .stream("Verify journal and auditor hooks.")
-        .await?;
+    let mut stream = session.stream("Verify journal and auditor hooks.").await?;
     while let Some(event) = stream.recv().await {
         if let SessionEvent::Finished { outcome } = event? {
             println!("Finished: {:?}", outcome.stop_reason);
