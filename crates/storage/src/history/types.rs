@@ -5,6 +5,16 @@ use sha2::{Digest, Sha256};
 
 pub const HISTORY_VERSION: u32 = 4;
 
+/// Public provider catalog identity; connection settings remain creator configuration.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ModelSelection {
+    pub provider_id: String,
+    pub model: String,
+    #[serde(default)]
+    pub variant: Option<String>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct HistoryAvailable {
     pub undo: bool,
@@ -27,7 +37,7 @@ pub struct CreatorEnvelope {
     pub request_head: Option<String>,
     /// Creator routing is immutable with this new node; legacy None serializes identically.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model_selection: Option<crate::directory::ModelSelection>,
+    pub model_selection: Option<ModelSelection>,
     /// Hash of nonsecret effective wire routing; absent history is not route evidence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_witness: Option<String>,
@@ -151,27 +161,6 @@ pub enum RestoreTarget {
     Head,
     Checkpoint { checkpoint_id: String },
 }
-#[derive(Clone, Copy, Debug)]
-pub struct JournalOptions {
-    /// Maximum encoded bytes in one newly written physical Journal frame.
-    pub max_frame_bytes: usize,
-}
-impl JournalOptions {
-    pub(super) fn validate(&self) -> Result<(), Error> {
-        if self.max_frame_bytes < 1024 {
-            return Err(Error::config("journal max_frame_bytes must be at least 1024"));
-        }
-        Ok(())
-    }
-}
-impl Default for JournalOptions {
-    fn default() -> Self {
-        Self {
-            max_frame_bytes: microcrab_protocol::application::MAX_FRAME_BYTES,
-        }
-    }
-}
-
 /// The sole checkpoint authority. Its identifier hashes every field, including
 /// the causal parent; navigation metadata never changes this immutable payload.
 #[derive(Clone)]

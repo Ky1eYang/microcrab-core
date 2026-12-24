@@ -1,5 +1,7 @@
 //! Lifecycle of one native wire attempt. Only a dispatched request gets a terminal.
-use super::{DecisionError, DecisionRequest, DecisionResponse, protocol_usage_from_decision};
+use super::{
+    DecisionError, DecisionRequest, DecisionResponse, TrackedTerminal, protocol_usage_from_decision,
+};
 use microcrab_auditor::{
     AuditBody, AuditOutcome, Auditor, DecisionAudit, DecisionBackend, EmptyVariableView,
     HookContext, HookPayload, Moment, wall_unix_ms,
@@ -25,7 +27,7 @@ pub(super) struct NativeAttempt<'a> {
     epoch: u64,
     request: &'a DecisionRequest,
     call_id: String,
-    pending: Option<(Instant, AuditBody)>,
+    pending: Option<(Instant, TrackedTerminal)>,
     bytes: Vec<u8>,
 }
 
@@ -42,9 +44,10 @@ impl<'a> NativeAttempt<'a> {
     }
 
     pub(super) fn finish(&mut self, result: &Result<DecisionResponse, DecisionError>) -> bool {
-        let Some((started, mut body)) = self.pending.take() else {
+        let Some((started, mut terminal)) = self.pending.take() else {
             return false;
         };
+        let body = &mut terminal.body;
         let outcome = match result {
             Ok(_) => AuditOutcome::Accepted,
             Err(DecisionError::Cancelled) => AuditOutcome::Cancelled,
@@ -85,7 +88,7 @@ impl<'a> NativeAttempt<'a> {
             status: body.response_status,
             usage: body.usage.clone(),
         };
-        self.auditor.publish(Moment::RoundCompleted, body);
+        terminal.publish(self.auditor);
         true
     }
 }
@@ -139,7 +142,7 @@ impl DecisionObserver for NativeAttempt<'_> {
             decision: Some(metadata(DecisionBackend::Native, Some(model), self.request)),
             ..Default::default()
         };
-        self.pending = Some((Instant::now(), body.clone()));
+        self.pending = Some((Instant::now(), TrackedTerminal::new(body.clone())));
         self.auditor.publish(
             Moment::RequestPrepared,
             AuditBody {
@@ -150,7 +153,8 @@ impl DecisionObserver for NativeAttempt<'_> {
     }
 
     fn headers(&mut self, status: u16, content_type: Option<&str>) {
-        if let Some((_, body)) = &mut self.pending {
+        if let Some((_, terminal)) = &mut self.pending {
+            let body = &mut terminal.body;
             body.response_status = Some(status);
             body.response_content_type = content_type.map(str::to_owned);
             body.response_complete = Some(false);
@@ -159,8 +163,8 @@ impl DecisionObserver for NativeAttempt<'_> {
 
     fn received(&mut self, chunk: &[u8], complete: bool) {
         self.bytes.extend_from_slice(chunk);
-        if let Some((_, body)) = &mut self.pending {
-            body.response_complete = Some(complete);
+        if let Some((_, terminal)) = &mut self.pending {
+            terminal.body.response_complete = Some(complete);
         }
     }
 }

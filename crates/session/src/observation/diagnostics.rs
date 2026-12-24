@@ -39,6 +39,13 @@ pub(crate) fn project_error(error: &crate::Error) -> ToolDiagnostic {
             diagnostic.reason = Some(SafeDiagnosticReason::new(&error.diagnostic_reason()));
             return diagnostic;
         }
+        Error::ExpiredResult(_) => {
+            let mut diagnostic = ToolDiagnostic::new(C::NotFound, L::Runtime, P::Validation);
+            diagnostic.effects = EffectKnowledge::NotStarted;
+            diagnostic.retryable = Some(false);
+            diagnostic.reason = error.public_reason().map(SafeDiagnosticReason::new);
+            return diagnostic;
+        }
         Error::StateObservationConflict => {
             let mut diagnostic = ToolDiagnostic::new(C::Conflict, L::Runtime, P::Validation);
             diagnostic.effects = EffectKnowledge::NotStarted;

@@ -152,7 +152,7 @@ impl OneShotExecutor for SessionOneShot {
             .catch_unwind()
             .await
             .unwrap_or_else(|_| Err(Error::lifecycle("one-shot model worker panicked")));
-            let cleanup = session.close().await;
+            let cleanup = session.inner.close_ephemeral().await;
             completion.finish(
                 cleanup
                     .as_ref()

@@ -334,7 +334,16 @@ async fn intervene_view(
     let result = tokio::select! {
         biased;
         _ = cancellation.cancelled() => Err(Error::Cancelled),
-        result = auditor.intervene(moment, context) => result.map_err(|error| Error::Lifecycle(format!("auditor intervention failed: {}",microcrab_protocol::diagnostic::describe(&error,1800)).into())),
+        result = auditor.intervene(moment, context) => result.map_err(|error| {
+            if error.0 == crate::SESSION_RETIRED_AUDIT_SENTINEL {
+                Error::audit_with_private("audit storage is retired", error.0)
+            } else {
+                Error::Lifecycle(format!(
+                    "auditor intervention failed: {}",
+                    microcrab_protocol::diagnostic::describe(&error, 1800)
+                ).into())
+            }
+        }),
     };
     let injection = result.inspect_err(|error| {
         Observation {

@@ -355,6 +355,7 @@ pub(crate) fn outcome_from_error(error: &Error) -> (LifecycleSpanOutcome, &'stat
         Error::Audit(_) => (LifecycleSpanOutcome::Error, "audit"),
         Error::Wasm(_) => (LifecycleSpanOutcome::Error, "wasm"),
         Error::Reference(_) => (LifecycleSpanOutcome::Error, "reference"),
+        Error::ExpiredResult(_) => (LifecycleSpanOutcome::Error, "result_expired"),
         Error::Io(_) => (LifecycleSpanOutcome::Error, "io"),
         Error::Json(_) => (LifecycleSpanOutcome::Error, "json"),
     }

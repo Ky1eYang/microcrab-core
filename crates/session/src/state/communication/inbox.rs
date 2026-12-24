@@ -6,8 +6,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 mod dialogue;
+mod ordered;
 use dialogue::DialogueAdmission;
 pub use dialogue::{ExternalCredentialIncarnation, ExternalDialogueReceipt};
+pub(crate) use ordered::DurableConsumption;
+pub use ordered::{InboxRows, OrderedInboxWitness, extend_admission_digest};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -32,13 +35,13 @@ pub struct OperationReceipt {
 }
 impl OperationReceipt {
     pub(crate) fn new(
-        inbox: &DurableInbox,
+        index: &ReceiptIndex,
         carrier: &AcceptedCarrier,
         digest: String,
         incarnation: Option<&ExternalCredentialIncarnation>,
     ) -> Result<Self, Error> {
         let dialogue = incarnation
-            .map(|proof| DialogueAdmission::allocate(inbox, carrier, proof, uuid::Uuid::new_v4))
+            .map(|proof| DialogueAdmission::allocate(index, carrier, proof, uuid::Uuid::new_v4))
             .transpose()?;
         Ok(Self {
             receipt: QueuedReceipt {
@@ -146,8 +149,232 @@ pub struct AcceptedCarrier {
 pub struct DurableInbox {
     pub revision: u64,
     pub next_ordinal: u64,
-    pub pending: Vec<AcceptedCarrier>,
-    pub receipts: Vec<OperationReceipt>,
+    pub pending: InboxRows<AcceptedCarrier>,
+    pub receipts: InboxRows<OperationReceipt>,
+}
+
+/// Receipt positions and aliases remain stable across consumption. The Session
+/// rebuilds this derived index whenever a different inbox is restored.
+#[derive(Default)]
+pub(crate) struct ReceiptIndex {
+    positions: std::collections::HashMap<String, usize>,
+    aliases: std::collections::HashSet<u32>,
+    #[cfg(test)]
+    pub(crate) rebuilds: usize,
+}
+
+impl ReceiptIndex {
+    pub(crate) fn rebuild(&mut self, inbox: &DurableInbox) {
+        self.positions.clear();
+        self.aliases.clear();
+        self.positions.reserve(inbox.receipts.len());
+        for (position, row) in inbox.receipts.iter().enumerate() {
+            self.record(row, position);
+        }
+        #[cfg(test)]
+        {
+            self.rebuilds += 1;
+        }
+    }
+
+    pub(crate) fn sync(&mut self, inbox: &DurableInbox) {
+        if self.positions.len() != inbox.receipts.len() {
+            self.rebuild(inbox);
+        }
+    }
+
+    pub(crate) fn record(&mut self, row: &OperationReceipt, position: usize) {
+        self.positions.insert(row.receipt.operation_id.clone(), position);
+        if let Some(dialogue) = &row.dialogue {
+            self.aliases.insert(dialogue.canonical_id.as_fields().0);
+        }
+    }
+
+    pub(crate) fn get(&self, op: &str) -> Option<&usize> {
+        self.positions.get(op)
+    }
+}
+
+/// One immutable admission or queued->consumed transition in an incremental batch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InboxChange {
+    pub receipt: OperationReceipt,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub carrier: Option<AcceptedCarrier>,
+}
+
+/// Strict O(batch) incremental communication update without retained queue bodies.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InboxDelta {
+    pub expected_revision: u64,
+    pub next_revision: u64,
+    pub next_ordinal: u64,
+    pub changes: Vec<InboxChange>,
+}
+
+impl InboxDelta {
+    /// Validate only the touched entries in O(changes.len()) time.
+    pub fn validate(&self) -> Result<(), Error> {
+        let expected_next = self
+            .expected_revision
+            .checked_add(1)
+            .ok_or_else(|| Error::config("communication revision overflow"))?;
+        if self.next_revision != expected_next {
+            return Err(Error::StateObservationConflict);
+        }
+        let mut seen_ops = std::collections::HashSet::with_capacity(self.changes.len());
+        let mut seen_ords = std::collections::HashSet::with_capacity(self.changes.len());
+        for change in &self.changes {
+            let receipt = &change.receipt;
+            validate_operation(&receipt.receipt.operation_id)?;
+            if let Some(dialogue) = &receipt.dialogue {
+                dialogue.validate(&receipt.receipt.operation_id)?;
+            }
+            if receipt.receipt.ordinal == 0
+                || receipt.receipt.ordinal > self.next_ordinal
+                || !seen_ops.insert(receipt.receipt.operation_id.as_str())
+                || !seen_ords.insert(receipt.receipt.ordinal)
+                || receipt.digest.len() != 64
+                || !receipt.digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+            {
+                return Err(Error::config("invalid durable inbox receipt"));
+            }
+            match receipt.receipt.status {
+                DeliveryStatus::Queued => {
+                    let carrier = change
+                        .carrier
+                        .as_ref()
+                        .ok_or_else(|| Error::config("queued receipt has no retained carrier"))?;
+                    validate_body(&carrier.body)?;
+                    if carrier.operation_id != receipt.receipt.operation_id
+                        || carrier.ordinal != receipt.receipt.ordinal
+                        || receipt.digest != DurableInbox::digest(carrier)?
+                    {
+                        return Err(Error::config("carrier receipt witness mismatch"));
+                    }
+                    if receipt.dialogue.as_ref().is_some_and(|dialogue| {
+                        !matches!(&carrier.source, UserSource::External { identity } if identity == &dialogue.identity)
+                    }) {
+                        return Err(Error::config("carrier receipt witness mismatch"));
+                    }
+                    match &carrier.source {
+                        UserSource::Agent { agent_id, .. } => {
+                            if carrier
+                                .correspondent
+                                .as_ref()
+                                .is_none_or(|row| row.agent_id.as_str() != agent_id)
+                                || carrier.speaker.is_some()
+                            {
+                                return Err(Error::config(
+                                    "agent carrier lacks authenticated correspondent witness",
+                                ));
+                            }
+                        }
+                        UserSource::External { identity } => {
+                            let speaker = carrier.speaker.as_ref().ok_or_else(|| {
+                                Error::config("external carrier lacks authenticated speaker witness")
+                            })?;
+                            speaker.validate()?;
+                            if &speaker.identity != identity || carrier.correspondent.is_some() {
+                                return Err(Error::config(
+                                    "external carrier speaker witness mismatch",
+                                ));
+                            }
+                        }
+                        UserSource::Framework => {
+                            return Err(Error::config(
+                                "framework notices retain their execution owner",
+                            ));
+                        }
+                    }
+                }
+                DeliveryStatus::Consumed => {
+                    if change.carrier.is_some() {
+                        return Err(Error::config(
+                            "consumed receipt must not carry a queued payload",
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate and apply this delta atomically against an optional predecessor.
+    ///
+    /// Returns `(next_inbox, changed)`. When every change already matches the
+    /// predecessor verbatim, `changed` is `false` and `revision` is preserved.
+    /// Rejects partial mutations, binding changes, consumed-to-queued reversions,
+    /// and incremental consumption of messages that were never admitted.
+    pub fn apply_to(&self, current: Option<&DurableInbox>) -> Result<(DurableInbox, bool), Error> {
+        self.validate()?;
+        let mut next = current.cloned().unwrap_or_default();
+        if next.revision != self.expected_revision {
+            return Err(Error::StateObservationConflict);
+        }
+        let prior_high_water = next.next_ordinal;
+        if self.next_ordinal < prior_high_water {
+            return Err(Error::config("communication ordinal cannot regress"));
+        }
+        let mut changed = false;
+        let mut inserted = false;
+        for change in &self.changes {
+            let op = change.receipt.receipt.operation_id.as_str();
+            if let Some(pos) = next
+                .receipts
+                .iter()
+                .position(|r| r.receipt.operation_id == op)
+            {
+                let prior = &next.receipts[pos];
+                if !prior.same_admission(&change.receipt)
+                    || (prior.receipt.status == DeliveryStatus::Consumed
+                        && change.receipt.receipt.status != DeliveryStatus::Consumed)
+                {
+                    return Err(Error::config(
+                        "communication receipt cannot be replaced or replayed",
+                    ));
+                }
+                if prior.receipt.status == DeliveryStatus::Queued
+                    && change.receipt.receipt.status == DeliveryStatus::Consumed
+                {
+                    next.receipts[pos].receipt.status = DeliveryStatus::Consumed;
+                    next.pending.retain(|c| c.operation_id != op);
+                    changed = true;
+                }
+            } else {
+                if change.receipt.receipt.status != DeliveryStatus::Queued {
+                    return Err(Error::config(
+                        "cannot consume missing communication receipt",
+                    ));
+                }
+                if change.receipt.receipt.ordinal <= prior_high_water {
+                    return Err(Error::config(
+                        "new communication receipt must advance the arrival ordinal",
+                    ));
+                }
+                let carrier = change
+                    .carrier
+                    .clone()
+                    .ok_or_else(|| Error::config("queued receipt has no retained carrier"))?;
+                next.receipts.push(change.receipt.clone());
+                next.pending.push(carrier);
+                changed = true;
+                inserted = true;
+            }
+        }
+        if !inserted && self.next_ordinal > prior_high_water {
+            return Err(Error::config(
+                "communication ordinal cannot advance without a new receipt",
+            ));
+        }
+        if changed {
+            next.revision = self.next_revision;
+            next.next_ordinal = self.next_ordinal;
+        }
+        Ok((next, changed))
+    }
 }
 impl AcceptedCarrier {
     pub(crate) fn external(
@@ -309,6 +536,9 @@ impl DurableInbox {
         ))
     }
     pub fn validate(&self) -> Result<(), Error> {
+        if self.has_ordered_certificate() {
+            return Ok(());
+        }
         let pending_ops: std::collections::HashSet<&str> = self
             .pending
             .iter()

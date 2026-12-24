@@ -3,45 +3,177 @@ use microcrab_auditor::{
     AuditBody, Auditor, AuditorError, BoxFuture, HookContext, Injection, Moment,
 };
 use microcrab_session::{Error, protocol::Usage};
+use microcrab_storage::usage::{UsageMetadataCapture, UsageStreamHandle};
 use std::{
-    path::Path,
-    sync::{Arc, Mutex, mpsc},
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+    time::Duration,
 };
-use tokio::sync::{oneshot, watch};
-enum Persistence {
-    #[cfg(feature = "storage-file")]
-    File(microcrab_storage::usage::FileUsageStore),
-    #[cfg(feature = "storage-sqlite")]
-    Sqlite(microcrab_storage::usage::SqliteUsageStore),
+use tokio::sync::{mpsc, oneshot, watch};
+
+const PERSISTENCE_WRITE_ATTEMPTS: usize = 3;
+const PERSISTENCE_RETRY_DELAY: Duration = Duration::from_millis(10);
+
+#[async_trait::async_trait]
+trait UsageBackend: Send + 'static {
+    fn metadata_source(&self) -> Option<UsageMetadataCapture> {
+        None
+    }
+
+    async fn append_captured(
+        &mut self,
+        origin: &str,
+        bytes: &[u8],
+        metadata: Option<Vec<u8>>,
+    ) -> Result<(u64, bool), Error>;
+
+    async fn save_checkpoint(&mut self, cursor: u64, payload: &[u8]) -> Result<(), Error>;
+
+    async fn recover_entries(&mut self) -> Result<(Option<(u64, Vec<u8>)>, Vec<(u64, Vec<u8>)>), Error>;
 }
-impl Persistence {
-    fn save_checkpoint(&self, consumption: &Consumption, cursor: u64) {
-        let Ok(payload) = serde_json::to_vec(consumption) else {
-            return;
-        };
-        match self {
-            #[cfg(feature = "storage-file")]
-            Self::File(store) => {
-                let _ = store.write_summary(&microcrab_storage::usage::UsageCheckpoint {
-                    offset: cursor,
-                    payload,
-                });
-            }
-            #[cfg(feature = "storage-sqlite")]
-            Self::Sqlite(store) => {
-                if let Ok(last_id) = i64::try_from(cursor) {
-                    let _ = store.save_checkpoint(last_id, &payload);
-                }
-            }
-            #[cfg(not(any(feature = "storage-file", feature = "storage-sqlite")))]
-            _ => {
-                let _ = (payload, cursor);
-            }
-        }
+
+#[async_trait::async_trait]
+impl UsageBackend for UsageStreamHandle {
+    fn metadata_source(&self) -> Option<UsageMetadataCapture> {
+        UsageStreamHandle::metadata_source(self)
+    }
+
+    async fn append_captured(
+        &mut self,
+        origin: &str,
+        bytes: &[u8],
+        metadata: Option<Vec<u8>>,
+    ) -> Result<(u64, bool), Error> {
+        UsageStreamHandle::append_captured(self, origin, bytes, metadata).await
+    }
+
+    async fn save_checkpoint(&mut self, cursor: u64, payload: &[u8]) -> Result<(), Error> {
+        UsageStreamHandle::save_checkpoint(self, cursor, payload).await
+    }
+
+    async fn recover_entries(&mut self) -> Result<(Option<(u64, Vec<u8>)>, Vec<(u64, Vec<u8>)>), Error> {
+        UsageStreamHandle::recover_entries(self).await
     }
 }
+
+struct Persistence(Box<dyn UsageBackend>);
+impl Persistence {
+    async fn save_checkpoint(&mut self, consumption: &Consumption, cursor: u64) -> Result<(), Error> {
+        let payload = serde_json::to_vec(consumption)?;
+        let store = &mut *self.0;
+        let mut last_error = None;
+        for attempt in 0..PERSISTENCE_WRITE_ATTEMPTS {
+            match store.save_checkpoint(cursor, &payload).await {
+                Ok(()) => return Ok(()),
+                Err(error) => last_error = Some(error),
+            }
+            if attempt + 1 < PERSISTENCE_WRITE_ATTEMPTS {
+                tokio::time::sleep(PERSISTENCE_RETRY_DELAY * (attempt as u32 + 1)).await;
+            }
+        }
+        Err(last_error.unwrap_or_else(|| Error::audit("usage persistence retry did not run")))
+    }
+
+    async fn append_captured(
+        &mut self,
+        origin: &str,
+        bytes: &[u8],
+        metadata: Option<Vec<u8>>,
+    ) -> Result<(u64, bool), Error> {
+        let store = &mut *self.0;
+        let mut last_error = None;
+        for attempt in 0..PERSISTENCE_WRITE_ATTEMPTS {
+            match store.append_captured(origin, bytes, metadata.clone()).await {
+                Ok(val) => return Ok(val),
+                Err(error) => last_error = Some(error),
+            }
+            if attempt + 1 < PERSISTENCE_WRITE_ATTEMPTS {
+                tokio::time::sleep(PERSISTENCE_RETRY_DELAY * (attempt as u32 + 1)).await;
+            }
+        }
+        Err(last_error.unwrap_or_else(|| Error::audit("usage persistence retry did not run")))
+    }
+}
+
+async fn drain_pending_usage(
+    file: &mut Option<Persistence>,
+    pending: &mut VecDeque<Sample>,
+    worker_consumption: &mut Consumption,
+    visible: &Mutex<Consumption>,
+    since_checkpoint: &mut usize,
+    last_cursor: &mut u64,
+) -> Result<(), Error> {
+    while let Some(sample) = pending.front() {
+        let Some(file) = file else {
+            return Err(Error::audit(
+                "usage write was queued without durable storage",
+            ));
+        };
+        let mut bytes = serde_json::to_vec(&sample.usage)?;
+        bytes.push(b'\n');
+        let (cursor, replayed) = file
+            .append_captured(&sample.origin, &bytes, sample.metadata.clone())
+            .await?;
+        // A replay can acknowledge either a lost COMMIT reply or an old
+        // duplicate. Only the exact event position disambiguates the two.
+        if cursor == 0 || (!replayed && cursor <= *last_cursor) {
+            return Err(Error::audit("usage append returned an invalid sequence"));
+        }
+        if cursor <= *last_cursor {
+            pending.pop_front();
+            continue;
+        }
+        if last_cursor.checked_add(1) != Some(cursor) {
+            return Err(Error::audit("usage append skipped an unaccounted event"));
+        }
+        worker_consumption.add(&sample.usage);
+        {
+            let mut committed = visible.lock().unwrap_or_else(|error| error.into_inner());
+            if let Some(group) = &sample.group {
+                group
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .add(&sample.usage);
+            }
+            committed.clone_from(worker_consumption);
+        }
+        pending.pop_front();
+        *last_cursor = cursor;
+        *since_checkpoint += 1;
+        if *since_checkpoint >= 16 {
+            file.save_checkpoint(worker_consumption, *last_cursor).await?;
+            *since_checkpoint = 0;
+        }
+    }
+    Ok(())
+}
+
+async fn checkpoint_pending_usage(
+    file: &mut Option<Persistence>,
+    worker_consumption: &Consumption,
+    since_checkpoint: &mut usize,
+    last_cursor: u64,
+) -> Result<(), Error> {
+    if *since_checkpoint == 0 {
+        return Ok(());
+    }
+    if let Some(file) = file {
+        file.save_checkpoint(worker_consumption, last_cursor).await?;
+        *since_checkpoint = 0;
+    }
+    Ok(())
+}
+
+struct Sample {
+    origin: String,
+    usage: Usage,
+    metadata: Option<Vec<u8>>,
+    // The shared, volatile group view consumes only newly accounted events.
+    group: Option<Arc<Mutex<Consumption>>>,
+}
+
 enum Command {
-    Add(Usage),
+    Add(Sample),
     Flush(oneshot::Sender<Result<(), String>>),
 }
 /// Cache measurements cover only attempts with a known, valid input/cache pair.
@@ -71,19 +203,32 @@ struct CacheAccumulator {
     cache_read_tokens: u64,
     overflowed: bool,
 }
+fn checked_sum(total: &mut u64, value: u64, overflowed: &mut bool) {
+    match total.checked_add(value) {
+        Some(sum) => *total = sum,
+        None => {
+            *total = u64::MAX;
+            *overflowed = true;
+        }
+    }
+}
+
 impl CacheAccumulator {
+    fn merge(&mut self, other: &Self) {
+        self.overflowed |= other.overflowed;
+        for (target, value) in [
+            (&mut self.attempted_samples, other.attempted_samples),
+            (&mut self.paired_samples, other.paired_samples),
+            (&mut self.input_tokens, other.input_tokens),
+            (&mut self.cache_read_tokens, other.cache_read_tokens),
+        ] {
+            checked_sum(target, value, &mut self.overflowed);
+        }
+    }
+
     fn add(&mut self, usage: &Usage) {
         if usage.samples == 0 {
             return;
-        }
-        fn checked_sum(total: &mut u64, value: u64, overflowed: &mut bool) {
-            match total.checked_add(value) {
-                Some(sum) => *total = sum,
-                None => {
-                    *total = u64::MAX;
-                    *overflowed = true;
-                }
-            }
         }
         checked_sum(
             &mut self.attempted_samples,
@@ -127,6 +272,9 @@ struct Consumption {
 impl Consumption {
     fn add(&mut self, usage: &Usage) {
         self.total.accumulate(usage);
+        // Opaque provider data belongs to the immutable attempt. Copying every
+        // prior attempt into the checkpoint would make the next flush grow with H.
+        self.total.provider_details.clear();
         self.cache.add(usage);
     }
 
@@ -138,233 +286,262 @@ impl Consumption {
     }
 }
 
-#[cfg(any(feature = "storage-file", feature = "storage-sqlite"))]
 fn decode_consumption(bytes: &[u8]) -> Option<Consumption> {
     serde_json::from_slice(bytes).ok()
 }
 
-#[cfg(any(feature = "storage-file", feature = "storage-sqlite"))]
 fn accumulate_row(consumption: &mut Consumption, bytes: &[u8]) -> Result<(), Error> {
     consumption.add(&serde_json::from_slice::<Usage>(bytes)?);
     Ok(())
 }
 
 struct LedgerState {
-    sender: Option<mpsc::Sender<Command>>,
-    consumption: Consumption,
+    metadata: Option<UsageMetadataCapture>,
+    sender: Option<mpsc::UnboundedSender<Command>>,
+    consumption: Arc<Mutex<Consumption>>,
+    durable: bool,
+    closed: bool,
 }
 
 struct Inner {
     state: Mutex<LedgerState>,
-    worker: Option<std::thread::JoinHandle<()>>,
     closed: watch::Receiver<Option<Result<(), String>>>,
 }
 impl Drop for Inner {
     fn drop(&mut self) {
-        self.state
-            .get_mut()
-            .unwrap_or_else(|e| e.into_inner())
-            .sender
-            .take();
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
+        let state = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
+        state.closed = true;
+        state.sender.take();
     }
 }
 #[derive(Clone)]
 pub struct UsageLedger(Arc<Inner>);
 impl UsageLedger {
-    pub fn open(directory: Option<&Path>) -> Result<Self, Error> {
-        Self::open_named(directory, "usage.jsonl")
+    /// Start an empty, process-local ledger with no persistent side effects or background task.
+    pub fn memory() -> Result<Self, Error> {
+        Ok(Self::start_memory(Consumption::default()))
     }
-    /// Read persisted totals without creating a ledger or reopening a writer.
-    pub fn read_total_named(directory: &Path, filename: &str) -> Result<Usage, Error> {
-        Ok(Self::read_snapshot_named(directory, filename)?.total)
+
+    fn start_memory(consumption: Consumption) -> Self {
+        let (_finished, closed) = watch::channel(Some(Ok(())));
+        Self(Arc::new(Inner {
+            state: Mutex::new(LedgerState {
+                metadata: None,
+                sender: None,
+                consumption: Arc::new(Mutex::new(consumption)),
+                durable: false,
+                closed: false,
+            }),
+            closed,
+        }))
     }
-    /// Replay existing consumption rows without creating or changing their file.
-    pub fn read_snapshot_named(directory: &Path, filename: &str) -> Result<UsageSnapshot, Error> {
-        Ok(Self::read_consumption_named(directory, filename)?.snapshot())
-    }
-    fn read_consumption_named(directory: &Path, filename: &str) -> Result<Consumption, Error> {
-        #[cfg(feature = "storage-file")]
-        {
-            microcrab_storage::usage::FileUsageStore::inspect(
-                directory,
-                filename,
-                decode_consumption,
-                accumulate_row,
-            )
-        }
-        #[cfg(not(feature = "storage-file"))]
-        {
-            let _ = (directory, filename);
-            Err(Error::config("file usage storage is unavailable"))
-        }
-    }
-    pub fn open_named(directory: Option<&Path>, filename: &str) -> Result<Self, Error> {
-        Self::open_named_with_frame_bytes(
-            directory,
-            filename,
-            microcrab_protocol::application::MAX_FRAME_BYTES,
-        )
-    }
-    pub fn open_named_with_frame_bytes(
-        directory: Option<&Path>,
-        filename: &str,
-        max_frame_bytes: usize,
-    ) -> Result<Self, Error> {
-        let Some(directory) = directory else {
-            return Self::start(Consumption::default(), None);
+
+    async fn recover(store: &mut dyn UsageBackend) -> Result<(Consumption, u64), Error> {
+        let (checkpoint, suffix) = store.recover_entries().await?;
+        let (mut consumption, mut through) = match checkpoint {
+            Some((cursor, bytes)) => (
+                decode_consumption(&bytes)
+                    .ok_or_else(|| Error::audit("invalid usage checkpoint"))?,
+                cursor,
+            ),
+            None => (Consumption::default(), 0),
         };
-        #[cfg(feature = "storage-file")]
-        {
-            let mut store = microcrab_storage::usage::FileUsageStore::open_with_frame_bytes(
-                directory,
-                filename,
-                max_frame_bytes,
-            )?;
-            let consumption = store.recover(decode_consumption, accumulate_row)?;
-            Self::start(consumption, Some(Persistence::File(store)))
+        for (cursor, bytes) in suffix {
+            if through.checked_add(1) != Some(cursor) {
+                return Err(Error::audit("usage recovery found a non-contiguous suffix"));
+            }
+            accumulate_row(&mut consumption, &bytes)?;
+            through = cursor;
         }
-        #[cfg(not(feature = "storage-file"))]
-        {
-            let _ = (directory, filename, max_frame_bytes);
-            Err(Error::config("file usage storage is unavailable"))
+        Ok((consumption, through))
+    }
+
+    pub async fn open(handle: UsageStreamHandle) -> Result<Self, Error> {
+        Box::pin(async move {
+            let mut handle = handle;
+            let (consumption, through) = Self::recover(&mut handle).await?;
+            Ok(Self::start_durable(consumption, through, Box::new(handle)))
+        })
+        .await
+    }
+
+    pub async fn read_snapshot(handle: &mut UsageStreamHandle) -> Result<UsageSnapshot, Error> {
+        Box::pin(async move { Ok(Self::recover(handle).await?.0.snapshot()) }).await
+    }
+
+    async fn recover_group<S: UsageBackend>(
+        root: &mut dyn UsageBackend,
+        members: impl IntoIterator<Item = S>,
+    ) -> Result<(Consumption, u64, Consumption), Error> {
+        let (main, through) = Self::recover(root).await?;
+        let mut group = main.clone();
+        for mut member in members {
+            let (counts, _) = Self::recover(&mut member).await?;
+            group.total.accumulate(&counts.total);
+            group.cache.merge(&counts.cache);
         }
+        Ok((main, through, group))
     }
-    #[cfg(feature = "storage-sqlite")]
-    pub fn open_sqlite(
-        path: &Path,
-        scope: microcrab_storage::audit::AuditScope,
-        name: &str,
-    ) -> Result<Self, Error> {
-        Self::open_sqlite_with_frame_bytes(
-            path,
-            scope,
-            name,
-            microcrab_protocol::application::MAX_FRAME_BYTES,
-        )
+
+    /// Restore the root once, then fold each distinct, authorized descendant
+    /// into the in-memory group used by the root and child UsageAuditors.
+    pub async fn open_group(root: UsageStreamHandle) -> Result<(Self, Self), Error> {
+        Box::pin(async move {
+            let mut root = root;
+            let members = root.descendant_handles().await?;
+            let (main, through, group) = Self::recover_group(&mut root, members).await?;
+            Ok((
+                Self::start_durable(main, through, Box::new(root)),
+                Self::start_memory(group),
+            ))
+        })
+        .await
     }
-    #[cfg(feature = "storage-sqlite")]
-    pub fn open_sqlite_with_frame_bytes(
-        path: &Path,
-        scope: microcrab_storage::audit::AuditScope,
-        name: &str,
-        max_frame_bytes: usize,
-    ) -> Result<Self, Error> {
-        let mut store = microcrab_storage::usage::SqliteUsageStore::open_with_frame_bytes(
-            path,
-            scope,
-            name,
-            max_frame_bytes,
-        )?;
-        let consumption = store.recover(decode_consumption, accumulate_row)?;
-        Self::start(consumption, Some(Persistence::Sqlite(store)))
+
+    /// Detached statistics use the same fold without starting writers.
+    pub async fn read_group(
+        root: &mut UsageStreamHandle,
+    ) -> Result<(UsageSnapshot, UsageSnapshot), Error> {
+        Box::pin(async move {
+            let members = root.descendant_handles().await?;
+            let (main, _, group) = Self::recover_group(root, members).await?;
+            Ok((main.snapshot(), group.snapshot()))
+        })
+        .await
     }
-    #[cfg(feature = "storage-sqlite")]
-    pub fn read_snapshot_sqlite(
-        path: &Path,
-        scope: &microcrab_storage::audit::AuditScope,
-        name: &str,
-    ) -> Result<UsageSnapshot, Error> {
-        let consumption = microcrab_storage::usage::SqliteUsageStore::inspect_replay(
-            path,
-            scope,
-            name,
-            decode_consumption,
-            accumulate_row,
-        )?;
-        Ok(consumption.snapshot())
-    }
-    fn start(consumption: Consumption, mut file: Option<Persistence>) -> Result<Self, Error> {
+
+    fn start_durable(
+        consumption: Consumption,
+        mut last_cursor: u64,
+        store: Box<dyn UsageBackend>,
+    ) -> Self {
+        let metadata = store.metadata_source();
+        let mut file = Some(Persistence(store));
         let mut worker_consumption = consumption.clone();
-        let (sender, receiver) = mpsc::channel();
+        let consumption = Arc::new(Mutex::new(consumption));
+        let visible = consumption.clone();
+        let (sender, mut receiver) = mpsc::unbounded_channel();
         let (finished, closed) = watch::channel(None);
-        let worker = std::thread::Builder::new()
-            .name("microcrab-usage".into())
-            .spawn(move || {
-                let mut failure = None;
-                let mut since_checkpoint = 0usize;
-                let mut last_cursor = 0u64;
-                for command in receiver {
-                    match command {
-                        Command::Add(usage) => {
-                            worker_consumption.add(&usage);
-                            if failure.is_none()
-                                && let Some(file) = &mut file
-                            {
-                                since_checkpoint += 1;
-                                let checkpoint_now = since_checkpoint >= 16;
-                                let mut bytes = match serde_json::to_vec(&usage) {
-                                    Ok(b) => b,
-                                    Err(e) => {
-                                        failure = Some(e.to_string());
-                                        continue;
-                                    }
-                                };
-                                bytes.push(b'\n');
-                                let written: Result<u64, Error> = match file {
-                                    #[cfg(feature = "storage-file")]
-                                    Persistence::File(s) => s.append(&bytes),
-                                    #[cfg(feature = "storage-sqlite")]
-                                    Persistence::Sqlite(s) => s.append(&bytes).map(|id| id as u64),
-                                    #[cfg(not(any(
-                                        feature = "storage-file",
-                                        feature = "storage-sqlite"
-                                    )))]
-                                    _ => Err(Error::config("usage storage is unavailable")),
-                                };
-                                match written {
-                                    Ok(cursor) => {
-                                        last_cursor = cursor;
-                                        if checkpoint_now {
-                                            file.save_checkpoint(&worker_consumption, last_cursor);
-                                            since_checkpoint = 0;
-                                        }
-                                    }
-                                    Err(error) => failure = Some(error.to_string()),
-                                }
-                            }
-                        }
-                        Command::Flush(reply) => {
-                            if failure.is_none()
-                                && since_checkpoint > 0
-                                && let Some(file) = &file
-                            {
-                                file.save_checkpoint(&worker_consumption, last_cursor);
-                                since_checkpoint = 0;
-                            }
-                            let _ = reply
-                                .send(failure.as_ref().map_or(Ok(()), |error| Err(error.clone())));
+        tokio::spawn(async move {
+            let mut pending = VecDeque::new();
+            let mut since_checkpoint = 0usize;
+            while let Some(command) = receiver.recv().await {
+                match command {
+                    Command::Add(sample) => {
+                        if file.is_some() {
+                            pending.push_back(sample);
+                            let _ = drain_pending_usage(
+                                &mut file,
+                                &mut pending,
+                                &mut worker_consumption,
+                                &visible,
+                                &mut since_checkpoint,
+                                &mut last_cursor,
+                            )
+                            .await;
                         }
                     }
+                    Command::Flush(reply) => {
+                        let result = match drain_pending_usage(
+                            &mut file,
+                            &mut pending,
+                            &mut worker_consumption,
+                            &visible,
+                            &mut since_checkpoint,
+                            &mut last_cursor,
+                        )
+                        .await
+                        {
+                            Ok(()) => {
+                                checkpoint_pending_usage(
+                                    &mut file,
+                                    &worker_consumption,
+                                    &mut since_checkpoint,
+                                    last_cursor,
+                                )
+                                .await
+                            }
+                            Err(err) => Err(err),
+                        };
+                        let _ = reply.send(result.map_err(|error| error.to_string()));
+                    }
                 }
-                if failure.is_none()
-                    && since_checkpoint > 0
-                    && let Some(file) = &file
-                {
-                    file.save_checkpoint(&worker_consumption, last_cursor);
+            }
+            let final_result = match drain_pending_usage(
+                &mut file,
+                &mut pending,
+                &mut worker_consumption,
+                &visible,
+                &mut since_checkpoint,
+                &mut last_cursor,
+            )
+            .await
+            {
+                Ok(()) => {
+                    checkpoint_pending_usage(
+                        &mut file,
+                        &worker_consumption,
+                        &mut since_checkpoint,
+                        last_cursor,
+                    )
+                    .await
                 }
-                drop(file);
-                finished.send_replace(Some(failure.map_or(Ok(()), Err)));
-            })?;
-        Ok(Self(Arc::new(Inner {
+                Err(err) => Err(err),
+            };
+            drop(file);
+            finished.send_replace(Some(final_result.map_err(|error| error.to_string())));
+        });
+        Self(Arc::new(Inner {
             state: Mutex::new(LedgerState {
                 sender: Some(sender),
+                metadata,
                 consumption,
+                durable: true,
+                closed: false,
             }),
-            worker: Some(worker),
             closed,
-        })))
+        }))
     }
     pub fn publish(&self, usage: Usage) {
-        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(sender) = &state.sender
-            && sender.send(Command::Add(usage.clone())).is_ok()
-        {
-            state.consumption.add(&usage);
-        }
+        self.publish_origin(uuid::Uuid::new_v4().to_string(), usage);
     }
+    pub fn publish_origin(&self, origin: String, usage: Usage) {
+        self.publish_sample(origin, usage, None);
+    }
+
+    fn publish_sample(&self, origin: String, usage: Usage, group: Option<Arc<Mutex<Consumption>>>) {
+        let state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed {
+            return;
+        }
+        if state.durable {
+            let Some(sender) = &state.sender else {
+                return;
+            };
+            let metadata = state.metadata.as_ref().and_then(|capture| capture(&origin));
+            let _ = sender.send(Command::Add(Sample {
+                origin,
+                usage,
+                metadata,
+                group,
+            }));
+            return;
+        }
+        if let Some(group) = group {
+            group.lock().unwrap_or_else(|e| e.into_inner()).add(&usage);
+        }
+        state
+            .consumption
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .add(&usage);
+    }
+
+    fn memory_target(&self) -> Option<Arc<Mutex<Consumption>>> {
+        let state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        (!state.durable && !state.closed).then(|| state.consumption.clone())
+    }
+
     pub fn total(&self) -> Usage {
         self.snapshot().total
     }
@@ -375,11 +552,16 @@ impl UsageLedger {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .consumption
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .snapshot()
     }
     pub async fn flush(&self) -> Result<(), Error> {
         let response = {
             let state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !state.durable {
+                return Ok(());
+            }
             if let Some(sender) = &state.sender {
                 let (reply, response) = oneshot::channel();
                 sender
@@ -402,12 +584,15 @@ impl UsageLedger {
     /// Stop accepting samples, drain accepted records and release the store.
     /// Retained clones can read the final totals and await the same result.
     pub async fn close(&self) -> Result<(), Error> {
-        self.0
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .sender
-            .take();
+        let durable = {
+            let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.closed = true;
+            state.sender.take();
+            state.durable
+        };
+        if !durable {
+            return Ok(());
+        }
         self.wait_closed().await
     }
 
@@ -471,8 +656,28 @@ impl Auditor for UsageAuditor {
                 samples: 1,
                 ..Default::default()
             });
-            self.ledger.publish(usage.clone());
-            self.aggregate.publish(usage);
+            use sha2::{Digest, Sha256};
+            let origin = format!(
+                "{:x}",
+                Sha256::digest(
+                    serde_json::to_vec(&(
+                        body.subagent.as_deref(),
+                        body.epoch,
+                        body.turn_id,
+                        body.round,
+                        body.call_id.as_deref(),
+                        body.started_at_unix_ms
+                    ))
+                    .expect("serializing a tuple of scalar audit coordinates cannot fail")
+                )
+            );
+            if let Some(group) = self.aggregate.memory_target() {
+                self.ledger.publish_sample(origin, usage, Some(group));
+            } else {
+                // Independent injected sinks are still available to embedders.
+                self.ledger.publish_origin(origin.clone(), usage.clone());
+                self.aggregate.publish_origin(origin, usage);
+            }
         }
         self.inner.publish(event, body);
     }
@@ -539,6 +744,118 @@ impl microcrab_session::DelegateUsage for UsageLedger {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct FaultState {
+        append_attempts: usize,
+        checkpoint_attempts: usize,
+        rows: Vec<(String, Vec<u8>, Option<Vec<u8>>)>,
+        checkpoint: Option<(u64, Vec<u8>)>,
+    }
+
+    struct TransientFaultStore {
+        state: Arc<Mutex<FaultState>>,
+        append_failures: AtomicUsize,
+        append_committed_then_failures: AtomicUsize,
+        append_existing_failures: AtomicUsize,
+        checkpoint_failures: AtomicUsize,
+    }
+
+    fn consume_failure(counter: &AtomicUsize) -> bool {
+        let mut remaining = counter.load(Ordering::SeqCst);
+        loop {
+            if remaining == 0 {
+                return false;
+            }
+            match counter.compare_exchange_weak(
+                remaining,
+                remaining - 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => remaining = actual,
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl UsageBackend for TransientFaultStore {
+        fn metadata_source(&self) -> Option<UsageMetadataCapture> {
+            Some(Arc::new(|origin| {
+                Some(format!("metrics:{origin}").into_bytes())
+            }))
+        }
+
+        async fn append_captured(
+            &mut self,
+            origin: &str,
+            bytes: &[u8],
+            metadata: Option<Vec<u8>>,
+        ) -> Result<(u64, bool), Error> {
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            state.append_attempts += 1;
+            if consume_failure(&self.append_failures) {
+                return Err(Error::audit("injected transient append failure"));
+            }
+            if let Some((index, (_, existing, existing_metadata))) = state
+                .rows
+                .iter()
+                .enumerate()
+                .find(|(_, (existing_origin, _, _))| existing_origin == origin)
+            {
+                if existing != bytes || existing_metadata != &metadata {
+                    return Err(Error::audit("injected origin binding conflict"));
+                }
+                if consume_failure(&self.append_existing_failures) {
+                    return Err(Error::audit("injected transient replay failure"));
+                }
+                return Ok((index as u64 + 1, true));
+            }
+            let sequence = state.rows.len() as u64 + 1;
+            state
+                .rows
+                .push((origin.to_owned(), bytes.to_vec(), metadata));
+            if consume_failure(&self.append_committed_then_failures) {
+                return Err(Error::audit("injected ambiguous append acknowledgement"));
+            }
+            Ok((sequence, false))
+        }
+
+        async fn save_checkpoint(&mut self, cursor: u64, payload: &[u8]) -> Result<(), Error> {
+            let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            state.checkpoint_attempts += 1;
+            if consume_failure(&self.checkpoint_failures) {
+                return Err(Error::audit("injected transient checkpoint failure"));
+            }
+            state.checkpoint = Some((cursor, payload.to_vec()));
+            Ok(())
+        }
+
+        async fn recover_entries(
+            &mut self,
+        ) -> Result<(Option<(u64, Vec<u8>)>, Vec<(u64, Vec<u8>)>), Error> {
+            let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            let checkpoint = state.checkpoint.clone();
+            let checkpoint_cursor = checkpoint.as_ref().map_or(0, |(cursor, _)| *cursor);
+            let suffix = state
+                .rows
+                .iter()
+                .enumerate()
+                .filter_map(|(index, (_, bytes, _))| {
+                    let sequence = index as u64 + 1;
+                    (sequence > checkpoint_cursor).then(|| (sequence, bytes.clone()))
+                })
+                .collect();
+            Ok((checkpoint, suffix))
+        }
+    }
+
+    async fn open_test_ledger(mut store: TransientFaultStore) -> UsageLedger {
+        let (consumption, through) = UsageLedger::recover(&mut store).await.unwrap();
+        UsageLedger::start_durable(consumption, through, Box::new(store))
+    }
 
     fn usage(input: Option<u64>, cached: Option<u64>) -> Usage {
         Usage {
@@ -547,6 +864,179 @@ mod tests {
             samples: 1,
             ..Default::default()
         }
+    }
+
+    #[tokio::test]
+    async fn r18_usage_retry_transient_writes_preserve_one_record() {
+        let state = Arc::new(Mutex::new(FaultState::default()));
+        let store = TransientFaultStore {
+            state: state.clone(),
+            append_failures: AtomicUsize::new(PERSISTENCE_WRITE_ATTEMPTS * 2),
+            append_committed_then_failures: AtomicUsize::new(0),
+            append_existing_failures: AtomicUsize::new(0),
+            checkpoint_failures: AtomicUsize::new(1),
+        };
+        let ledger = open_test_ledger(store).await;
+        let reported = usage(Some(100), Some(25));
+
+        ledger.publish_origin("stable-origin".into(), reported.clone());
+        assert!(ledger.flush().await.is_err());
+        assert_eq!(ledger.total().samples, 0);
+        ledger.flush().await.unwrap();
+        assert_eq!(ledger.total().samples, 1);
+        ledger.publish_origin("stable-origin".into(), reported);
+        ledger.flush().await.unwrap();
+        assert_eq!(ledger.total().samples, 1);
+        ledger.close().await.unwrap();
+
+        let state = state.lock().unwrap_or_else(|error| error.into_inner());
+        assert_eq!(state.append_attempts, PERSISTENCE_WRITE_ATTEMPTS * 2 + 2);
+        assert_eq!(state.checkpoint_attempts, 2);
+        assert_eq!(state.rows.len(), 1);
+        assert_eq!(state.rows[0].0, "stable-origin");
+        assert_eq!(
+            state.rows[0].2.as_deref(),
+            Some(b"metrics:stable-origin".as_slice())
+        );
+        assert_eq!(
+            state.checkpoint.as_ref().map(|(cursor, _)| *cursor),
+            Some(1)
+        );
+    }
+
+    #[tokio::test]
+    async fn r18_usage_retry_committed_append_lost_acknowledgement_counts_once() {
+        let state = Arc::new(Mutex::new(FaultState::default()));
+        let mut store = TransientFaultStore {
+            state: state.clone(),
+            append_failures: AtomicUsize::new(0),
+            append_committed_then_failures: AtomicUsize::new(1),
+            append_existing_failures: AtomicUsize::new(PERSISTENCE_WRITE_ATTEMPTS * 2 - 1),
+            checkpoint_failures: AtomicUsize::new(0),
+        };
+        let (main, through, group_data) =
+            UsageLedger::recover_group(&mut store, std::iter::empty::<TransientFaultStore>())
+                .await
+                .unwrap();
+        let ledger = UsageLedger::start_durable(main, through, Box::new(store));
+        let group = UsageLedger::start_memory(group_data);
+        let enqueue = || {
+            ledger.publish_sample(
+                "ambiguous-origin".into(),
+                usage(Some(40), Some(10)),
+                group.memory_target(),
+            )
+        };
+        enqueue();
+        assert!(ledger.flush().await.is_err());
+        assert_eq!(ledger.total().samples, 0);
+        assert_eq!(group.total().samples, 0);
+        ledger.flush().await.unwrap();
+        assert_eq!(ledger.total().samples, 1);
+        assert_eq!(group.snapshot(), ledger.snapshot());
+        enqueue();
+        ledger.close().await.unwrap();
+        group.close().await.unwrap();
+        assert_eq!(group.total().samples, 1);
+        assert_eq!(group.snapshot(), ledger.snapshot());
+
+        let state = state.lock().unwrap_or_else(|error| error.into_inner());
+        assert_eq!(state.append_attempts, PERSISTENCE_WRITE_ATTEMPTS * 2 + 2);
+        assert_eq!(state.rows.len(), 1);
+        assert_eq!(state.rows[0].0, "ambiguous-origin");
+        assert_eq!(
+            state.checkpoint.as_ref().map(|(cursor, _)| *cursor),
+            Some(1)
+        );
+    }
+
+    #[tokio::test]
+    async fn retries_of_accounted_origins_never_inflate_live_or_recovered_totals() {
+        let state = Arc::new(Mutex::new(FaultState::default()));
+        let store = |pre_write, on_replay| TransientFaultStore {
+            state: state.clone(),
+            append_failures: AtomicUsize::new(pre_write),
+            append_committed_then_failures: AtomicUsize::new(0),
+            append_existing_failures: AtomicUsize::new(on_replay),
+            checkpoint_failures: AtomicUsize::new(0),
+        };
+        let first = usage(Some(40), Some(10));
+        let second = usage(Some(80), Some(20));
+        let ledger = open_test_ledger(store(0, 1)).await;
+        ledger.publish_origin("a".into(), first.clone());
+        ledger.flush().await.unwrap();
+        ledger.publish_origin("a".into(), first.clone());
+        ledger.publish_origin("b".into(), second.clone());
+        ledger.close().await.unwrap();
+        let snapshot = ledger.snapshot();
+        assert_eq!(snapshot.total.samples, 2);
+        assert_eq!(snapshot.total.input_tokens, Some(120));
+        assert_eq!(snapshot.cache.cache_read_tokens, Some(30));
+
+        // Recover both a checkpoint and its following, uncheckpointed row.
+        let mut durable = store(0, 0);
+        let third = usage(Some(10), Some(5));
+        let mut body = serde_json::to_vec(&third).unwrap();
+        body.push(b'\n');
+        durable
+            .append_captured("c", &body, Some(b"metrics:c".to_vec()))
+            .await
+            .unwrap();
+        let ledger = open_test_ledger(store(PERSISTENCE_WRITE_ATTEMPTS * 2, 1)).await;
+        ledger.publish_origin("a".into(), first);
+        assert!(ledger.flush().await.is_err());
+        ledger.publish_origin("b".into(), second);
+        ledger.publish_origin("c".into(), third);
+        ledger.publish_origin("d".into(), usage(Some(20), Some(2)));
+        ledger.close().await.unwrap();
+        let snapshot = ledger.snapshot();
+        assert_eq!(snapshot.total.samples, 4);
+        assert_eq!(snapshot.total.input_tokens, Some(150));
+        assert_eq!(snapshot.cache.cache_read_tokens, Some(37));
+        assert_eq!(
+            UsageLedger::recover(&mut durable).await.unwrap().0.snapshot(),
+            snapshot
+        );
+        let state = state.lock().unwrap();
+        assert_eq!(state.rows.len(), 4);
+        assert_eq!(state.checkpoint.as_ref().unwrap().0, 4);
+    }
+
+    #[tokio::test]
+    async fn opaque_details_stay_on_attempts_and_never_grow_summary_bytes() {
+        let state = Arc::new(Mutex::new(FaultState::default()));
+        let mut store = TransientFaultStore {
+            state: state.clone(),
+            append_failures: AtomicUsize::new(0),
+            append_committed_then_failures: AtomicUsize::new(0),
+            append_existing_failures: AtomicUsize::new(0),
+            checkpoint_failures: AtomicUsize::new(0),
+        };
+        let mut attempt = usage(Some(10), Some(1));
+        attempt
+            .provider_details
+            .push(serde_json::json!({"detail": "x".repeat(4096)}));
+        let mut bytes = serde_json::to_vec(&attempt).unwrap();
+        bytes.push(10);
+        // Recover one raw event as a suffix, then cross multiple checkpoint boundaries.
+        store.append_captured("first", &bytes, None).await.unwrap();
+        let ledger = open_test_ledger(store).await;
+        assert!(ledger.total().provider_details.is_empty());
+        for i in 1..=64 {
+            ledger.publish_origin(i.to_string(), attempt.clone());
+        }
+        ledger.close().await.unwrap();
+        let durable = state.lock().unwrap();
+        assert_eq!(durable.rows.len(), 65);
+        assert!(durable.rows.iter().all(|(_, body, _)| *body == bytes));
+        let (through, data) = durable.checkpoint.as_ref().unwrap();
+        assert_eq!(*through, 65);
+        assert!(data.len() < 1024);
+        let summary = decode_consumption(data).unwrap();
+        assert_eq!(summary.total.samples, 65);
+        assert_eq!(summary.total.input_tokens, Some(650));
+        assert!(summary.total.provider_details.is_empty());
+        assert_eq!(summary.snapshot(), ledger.snapshot());
     }
 
     #[test]
@@ -607,41 +1097,10 @@ mod tests {
         assert_eq!(cache.cache_hit_rate, None);
     }
 
-    #[cfg(feature = "storage-file")]
-    #[tokio::test]
-    async fn close_releases_the_writer_before_ack_with_retained_clones() {
-        let directory = tempfile::tempdir().unwrap();
-        let ledger = UsageLedger::open(Some(directory.path())).unwrap();
-        let retained = ledger.clone();
-        for _ in 0..128 {
-            ledger.publish(usage(Some(7), Some(2)));
-        }
-        let expected = ledger.snapshot();
-        assert!(UsageLedger::open(Some(directory.path())).is_err());
-        {
-            use std::future::Future;
-            let mut close = std::pin::pin!(ledger.close());
-            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-            // The first caller can disappear immediately after initiating close.
-            let _ = close.as_mut().poll(&mut context);
-        }
-        let (first, second) = tokio::join!(ledger.close(), retained.close());
-        first.unwrap();
-        second.unwrap();
-        retained.flush().await.unwrap();
-        retained.publish(usage(Some(999), Some(999)));
-        assert_eq!(retained.snapshot(), expected);
-        let reopened = UsageLedger::open(Some(directory.path())).unwrap();
-        assert_eq!(reopened.snapshot(), expected);
-        reopened.publish(usage(Some(1), Some(0)));
-        reopened.close().await.unwrap();
-        assert_eq!(retained.snapshot(), expected);
-    }
-
     #[tokio::test]
     async fn child_terminal_auditor_closes_only_the_child_ledger() {
-        let ledger = UsageLedger::open(None).unwrap();
-        let aggregate = UsageLedger::open(None).unwrap();
+        let ledger = UsageLedger::memory().unwrap();
+        let aggregate = UsageLedger::memory().unwrap();
         let auditor = UsageAuditor::new_child(
             ledger.clone(),
             aggregate.clone(),
@@ -657,156 +1116,10 @@ mod tests {
         aggregate.close().await.unwrap();
     }
 
-    #[cfg(feature = "storage-file")]
-    #[test]
-    fn invalid_file_checkpoints_rebuild_totals_from_the_verified_prefix() {
-        let directory = tempfile::tempdir().unwrap();
-        let filename = "usage.jsonl";
-        let path = directory.path().join(filename);
-        let mut bytes = serde_json::to_vec(&usage(Some(100), Some(50))).unwrap();
-        bytes.push(b'\n');
-        let first = bytes.len() as u64;
-        bytes.extend(serde_json::to_vec(&usage(Some(50), Some(0))).unwrap());
-        bytes.push(b'\n');
-        std::fs::write(&path, &bytes).unwrap();
-        let expected = UsageLedger::read_snapshot_named(directory.path(), filename).unwrap();
-        let mut wrong = Consumption::default();
-        wrong.add(&usage(Some(999), Some(999)));
-        let wrong = serde_json::to_vec(&wrong).unwrap();
-        let summary_path = directory.path().join("usage.jsonl.summary.json");
-        for (offset, payload) in [
-            (first + 1, wrong.clone()),
-            (bytes.len() as u64 + 1, wrong),
-            (first, b"malformed".to_vec()),
-        ] {
-            let checkpoint = microcrab_storage::usage::UsageCheckpoint { offset, payload };
-            std::fs::write(&summary_path, serde_json::to_vec(&checkpoint).unwrap()).unwrap();
-            assert_eq!(
-                UsageLedger::read_snapshot_named(directory.path(), filename).unwrap(),
-                expected
-            );
-            let writer =
-                UsageLedger::open_named_with_frame_bytes(Some(directory.path()), filename, 1024)
-                    .unwrap();
-            assert_eq!(writer.snapshot(), expected);
-            assert_eq!(std::fs::read(&path).unwrap(), bytes);
-        }
-    }
-
-    #[cfg(feature = "storage-file")]
-    #[tokio::test]
-    async fn reported_cache_replays_frozen_rows_without_rewriting_them() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("usage.jsonl");
-        let rows = [
-            usage(Some(100), Some(50)),
-            usage(Some(900), None),
-            usage(None, None),
-        ];
-        let mut original = Vec::new();
-        for row in &rows {
-            original.extend(serde_json::to_vec(row).unwrap());
-            original.push(b'\n');
-        }
-        std::fs::write(&path, &original).unwrap();
-        let detached = UsageLedger::read_snapshot_named(directory.path(), "usage.jsonl").unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), original);
-        let ledger = UsageLedger::open(Some(directory.path())).unwrap();
-        assert_eq!(ledger.snapshot(), detached);
-        ledger.publish(usage(Some(100), Some(0)));
-        ledger.flush().await.unwrap();
-        let live = ledger.snapshot();
-        drop(ledger);
-        let bytes = std::fs::read(&path).unwrap();
-        assert!(bytes.starts_with(&original));
-        let mut expected = original;
-        expected.extend(serde_json::to_vec(&usage(Some(100), Some(0))).unwrap());
-        expected.push(b'\n');
-        assert_eq!(bytes, expected);
-        assert_eq!(
-            UsageLedger::read_snapshot_named(directory.path(), "usage.jsonl").unwrap(),
-            live,
-        );
-        assert_eq!(live.total.input_tokens, None);
-        assert_eq!(live.cache.attempted_samples, 4);
-        assert_eq!(live.cache.paired_samples, 2);
-        assert_eq!(live.cache.cache_hit_rate, Some(0.25));
-        let reopened = UsageLedger::open(Some(directory.path())).unwrap();
-        assert_eq!(reopened.snapshot(), live);
-    }
-
-    #[cfg(feature = "storage-file")]
-    #[tokio::test]
-    async fn usage_flush_reopens_append_only_totals() {
-        let directory = tempfile::tempdir().unwrap();
-        let ledger = UsageLedger::open(Some(directory.path())).unwrap();
-        ledger.publish(Usage {
-            input_tokens: Some(7),
-            output_tokens: Some(2),
-            samples: 1,
-            ..Default::default()
-        });
-        ledger.flush().await.unwrap();
-        let checkpoint_total = ledger.total();
-        ledger.publish(Usage {
-            input_tokens: Some(3),
-            output_tokens: Some(1),
-            samples: 1,
-            ..Default::default()
-        });
-        ledger.flush().await.unwrap();
-        assert_eq!(checkpoint_total.input_tokens, Some(7));
-        assert_eq!(ledger.total().input_tokens, Some(10));
-        drop(ledger);
-        let reopened = UsageLedger::open(Some(directory.path())).unwrap();
-        assert_eq!(reopened.total().samples, 2);
-        assert_eq!(reopened.total().input_tokens, Some(10));
-        assert_eq!(reopened.total().output_tokens, Some(3));
-    }
-    #[cfg(feature = "storage-sqlite")]
-    #[tokio::test]
-    async fn sqlite_consumption_reopens_with_identical_unknown_and_reported_cache_semantics() {
-        let directory = tempfile::tempdir().unwrap();
-        let database = directory.path().join("storage.sqlite");
-        let scope = microcrab_storage::audit::AuditScope::new("owner", "root", "root");
-        let ledger = UsageLedger::open_sqlite(&database, scope.clone(), "usage.jsonl").unwrap();
-        for row in [
-            usage(Some(100), Some(50)),
-            usage(Some(900), None),
-            usage(None, None),
-        ] {
-            ledger.publish(row);
-        }
-        ledger.flush().await.unwrap();
-        let live = ledger.snapshot();
-        assert_eq!(live.total.input_tokens, None);
-        assert_eq!(live.cache.paired_samples, 1);
-        assert_eq!(
-            UsageLedger::read_snapshot_sqlite(&database, &scope, "usage.jsonl").unwrap(),
-            live
-        );
-        assert_eq!(
-            UsageLedger::read_snapshot_sqlite(
-                &database,
-                &microcrab_storage::audit::AuditScope::new("other", "root", "root"),
-                "usage.jsonl"
-            )
-            .unwrap()
-            .total
-            .samples,
-            0
-        );
-        drop(ledger);
-        let reopened = UsageLedger::open_sqlite(&database, scope, "usage.jsonl").unwrap();
-        assert_eq!(reopened.snapshot(), live);
-        assert!(!directory.path().join("usage.jsonl").exists());
-        assert!(!directory.path().join("aggregate_usage.jsonl").exists());
-    }
-
     #[test]
     fn usage_auditor_forwards_lifecycle_observation_when_enabled() {
-        let aggregate = UsageLedger::open(None).unwrap();
-        let child = UsageLedger::open(None).unwrap();
+        let aggregate = UsageLedger::memory().unwrap();
+        let child = UsageLedger::memory().unwrap();
 
         let disabled = UsageAuditor::new(
             child.clone(),

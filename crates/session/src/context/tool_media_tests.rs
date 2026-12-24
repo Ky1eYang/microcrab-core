@@ -118,17 +118,24 @@ fn mixed_tool_attachments_preserve_exact_payloads_through_reopen() {
     use microcrab_protocol::AttachmentType;
     let mut context = pending();
     let mut parts = vec![image(); 17];
-    parts.extend([
-        (AttachmentType::Audio, "audio/mpeg"),
-        (AttachmentType::Video, "video/mp4"),
-        (AttachmentType::Binary, "application/octet-stream"),
-    ].map(|(attachment_type, media_type)| InputPart::Attachment {
-        attachment_type,
-        media_type: media_type.into(),
-        data: vec![0, 1, 255],
-    }));
-    context.append_tool_result_with_parts("call".into(), "caption".into(), parts.clone()).unwrap();
+    parts.extend(
+        [
+            (AttachmentType::Audio, "audio/mpeg"),
+            (AttachmentType::Video, "video/mp4"),
+            (AttachmentType::Binary, "application/octet-stream"),
+        ]
+        .map(|(attachment_type, media_type)| InputPart::Attachment {
+            attachment_type,
+            media_type: media_type.into(),
+            data: vec![0, 1, 255],
+        }),
+    );
+    context
+        .append_tool_result_with_parts("call".into(), "caption".into(), parts.clone())
+        .unwrap();
     let encoded = serde_json::to_vec(&context.snapshot().unwrap()).unwrap();
     let restored = Context::from_snapshot(serde_json::from_slice(&encoded).unwrap()).unwrap();
-    assert!(matches!(restored.items().last(), Some(ContentItem::Tool { parts: actual, .. }) if actual == &parts));
+    assert!(
+        matches!(restored.items().last(), Some(ContentItem::Tool { parts: actual, .. }) if actual == &parts)
+    );
 }

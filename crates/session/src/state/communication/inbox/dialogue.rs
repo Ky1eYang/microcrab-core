@@ -1,5 +1,5 @@
 //! Exact external admission identity, kept beside the canonical operation receipt.
-use super::{AcceptedCarrier, DurableInbox, QueuedReceipt};
+use super::{AcceptedCarrier, QueuedReceipt, ReceiptIndex};
 use crate::Error;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -54,7 +54,7 @@ impl std::fmt::Debug for DialogueAdmission {
 
 impl DialogueAdmission {
     pub(super) fn allocate(
-        inbox: &DurableInbox,
+        index: &ReceiptIndex,
         carrier: &AcceptedCarrier,
         incarnation: &ExternalCredentialIncarnation,
         mut next_id: impl FnMut() -> Uuid,
@@ -68,16 +68,15 @@ impl DialogueAdmission {
         // including consumed ones; neither identity nor alias may be recycled.
         for _ in 0..32 {
             let canonical_id = next_id();
-            let alias = format!("{:08x}", canonical_id.as_fields().0);
-            if !inbox.receipts.iter().any(|row| {
-                row.dialogue
-                    .as_ref()
-                    .is_some_and(|entry| entry.canonical_id == canonical_id || entry.alias == alias)
-            }) && carrier.operation_id.parse::<Uuid>().ok() != Some(canonical_id)
+            // Valid aliases are exactly the UUID's first field. An unused alias
+            // therefore also implies an unused canonical identity.
+            let prefix = canonical_id.as_fields().0;
+            if !index.aliases.contains(&prefix)
+                && carrier.operation_id.parse::<Uuid>().ok() != Some(canonical_id)
             {
                 return Ok(Self {
                     canonical_id,
-                    alias,
+                    alias: format!("{prefix:08x}"),
                     identity: speaker.identity.clone(),
                     incarnation_witness: incarnation.witness(canonical_id),
                 });

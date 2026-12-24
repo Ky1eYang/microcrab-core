@@ -101,6 +101,7 @@ pub(crate) fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn 
         "Session architecture check passed ({} Rust source files).",
         sources.len()
     );
+    crate::check_sans_fs::run(&crate::workspace::root()?)?;
     Ok(())
 }
 
@@ -443,7 +444,7 @@ fn has_disallowed_include(source: &str) -> bool {
 
 // Keep identifiers/punctuation and opaque literal markers, discard literal contents
 // and comments. Rust lifetimes remain tokens; raw strings cannot create edges.
-fn tokens(source: &str) -> Vec<String> {
+pub(crate) fn tokens(source: &str) -> Vec<String> {
     let bytes = source.as_bytes();
     let mut result = Vec::new();
     let mut at = 0;

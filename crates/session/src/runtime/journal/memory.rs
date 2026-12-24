@@ -8,7 +8,8 @@ use super::{
 use crate::Error;
 use sha2::{Digest, Sha256};
 
-type EvidenceStore = std::collections::BTreeMap<String, std::collections::BTreeMap<String, Vec<u8>>>;
+type EvidenceStore =
+    std::collections::BTreeMap<String, std::collections::BTreeMap<String, Vec<u8>>>;
 
 #[derive(Clone, Default)]
 pub struct MemoryJournal {
@@ -92,6 +93,36 @@ impl Journal for MemoryJournal {
         inboxes.insert(agent_id.clone(), inbox);
         Ok(())
     }
+    fn supports_communication_delta(&self) -> bool {
+        true
+    }
+    async fn commit_communication_delta(
+        &self,
+        agent_id: &crate::state::communication::AgentId,
+        delta: crate::state::communication::inbox::InboxDelta,
+    ) -> Result<(), Error> {
+        let mut inboxes = self
+            .inboxes
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let (next, changed) = delta.apply_to(inboxes.get(agent_id))?;
+        if changed {
+            inboxes.insert(agent_id.clone(), next);
+        }
+        Ok(())
+    }
+    async fn load_communication_op(
+        &self,
+        agent_id: &crate::state::communication::AgentId,
+        operation_id: &str,
+    ) -> Result<Option<crate::state::communication::inbox::OperationReceipt>, Error> {
+        Ok(self
+            .inboxes
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(agent_id)
+            .and_then(|inbox| inbox.operation(operation_id).cloned()))
+    }
     async fn load_communication(
         &self,
         agent_id: &crate::state::communication::AgentId,
@@ -143,12 +174,15 @@ impl Journal for MemoryJournal {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let current = reserved.get(session).copied().unwrap_or(0);
-        let _ = used.saturating_add(current).checked_add(bytes).ok_or_else(|| {
-            crate::budget::reject(
-                crate::budget::LimitKind::CacheBytes,
-                "mutation evidence quota exceeded",
-            )
-        })?;
+        let _ = used
+            .saturating_add(current)
+            .checked_add(bytes)
+            .ok_or_else(|| {
+                crate::budget::reject(
+                    crate::budget::LimitKind::CacheBytes,
+                    "mutation evidence quota exceeded",
+                )
+            })?;
         reserved.insert(session.to_owned(), current.saturating_add(bytes));
         Ok(())
     }
@@ -166,7 +200,10 @@ impl Journal for MemoryJournal {
             if existing != &data {
                 return Err(Error::protocol("immutable mutation evidence collision"));
             }
-            return Ok(EvidenceRef { sha256: digest, length });
+            return Ok(EvidenceRef {
+                sha256: digest,
+                length,
+            });
         }
         session_map.insert(digest.clone(), data);
         let mut reserved = self
@@ -176,7 +213,10 @@ impl Journal for MemoryJournal {
         if let Some(slot) = reserved.get_mut(session) {
             *slot = slot.saturating_sub(length);
         }
-        Ok(EvidenceRef { sha256: digest, length })
+        Ok(EvidenceRef {
+            sha256: digest,
+            length,
+        })
     }
     async fn get_evidence(&self, session: &str, sha256: &str) -> Result<Vec<u8>, Error> {
         if !valid_sha256(sha256) {

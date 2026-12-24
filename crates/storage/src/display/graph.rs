@@ -1,5 +1,6 @@
 //! Reconstructed display identities. The append log remains the only authority.
 use super::*;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 mod import;
 
@@ -52,7 +53,7 @@ pub struct DisplayGraph {
     active: Option<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(super) struct GraphMeta {
+pub struct GraphMeta {
     pub sequence: u64,
     pub hash: String,
     pub selected_head: Option<String>,
@@ -66,7 +67,7 @@ pub(super) struct GraphMeta {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(super) struct GraphDelta {
+pub struct GraphDelta {
     pub meta: GraphMeta,
     pub upserted_blocks: Vec<(String, DisplayBlock, u64, Option<DisplayScope>)>,
     pub upserted_checkpoints: Vec<(String, Option<String>)>,
@@ -75,28 +76,43 @@ pub(super) struct GraphDelta {
     pub removed_selection_intents: Vec<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(super) struct DisplayGraphCheckpoint {
-    pub sequence: u64,
-    pub hash: String,
-    pub blocks: BTreeMap<String, DisplayBlock>,
-    pub selected_head: Option<String>,
-    pub selection_known: bool,
-    pub legacy_content_records: u64,
-    pub projection_incomplete: bool,
-    pub high_water: u64,
-    pub checkpoints: BTreeMap<String, Option<String>>,
-    pub attempt_parents: BTreeMap<String, Option<String>>,
-    pub pending_selection: Option<serde_json::Value>,
-    pub origins: BTreeMap<String, DisplayScope>,
-    pub selection_intents: BTreeMap<String, serde_json::Value>,
-    pub unresolved_selection: bool,
-    pub scope: DisplayScope,
-    pub lengths: BTreeMap<String, u64>,
-    pub active: Option<String>,
-}
-
 impl DisplayGraph {
+    pub fn from_persisted(
+        meta: GraphMeta,
+        blocks: BTreeMap<String, DisplayBlock>,
+        lengths: BTreeMap<String, u64>,
+        origins: BTreeMap<String, DisplayScope>,
+        checkpoints: BTreeMap<String, Option<String>>,
+        attempt_parents: BTreeMap<String, Option<String>>,
+        selection_intents: BTreeMap<String, serde_json::Value>,
+    ) -> Self {
+        let pending_selection = if meta.unresolved_selection || !selection_intents.is_empty() {
+            Some(serde_json::json!({
+                "intents": selection_intents,
+                "unresolved": meta.unresolved_selection,
+            }))
+        } else {
+            None
+        };
+        Self {
+            blocks,
+            selected_head: meta.selected_head,
+            selection_known: meta.selection_known,
+            legacy_content_records: meta.legacy_content_records,
+            projection_incomplete: meta.projection_incomplete,
+            high_water: meta.high_water,
+            checkpoints,
+            attempt_parents,
+            pending_selection,
+            origins,
+            selection_intents,
+            unresolved_selection: meta.unresolved_selection,
+            scope: meta.scope,
+            lengths,
+            active: meta.active,
+        }
+    }
+
     pub fn empty(scope: DisplayScope) -> Self {
         Self {
             blocks: BTreeMap::new(),
@@ -336,7 +352,7 @@ impl DisplayGraph {
         }
         Ok(())
     }
-    pub(super) fn plan_delta(
+    pub fn plan_delta(
         &self,
         record: &ArchiveRecord,
         hash: String,
@@ -448,7 +464,7 @@ impl DisplayGraph {
         })
     }
 
-    pub(super) fn apply_delta(&mut self, delta: &GraphDelta) {
+    pub fn apply_delta(&mut self, delta: &GraphDelta) {
         for (id, block, length, origin) in &delta.upserted_blocks {
             self.lengths.insert(id.clone(), *length);
             if let Some(scope) = origin {
@@ -489,62 +505,6 @@ impl DisplayGraph {
         let delta = self.plan_delta(record, String::new())?;
         self.apply_delta(&delta);
         Ok(())
-    }
-
-    #[cfg(feature = "storage-sqlite")]
-    pub(super) fn from_parts(
-        meta: GraphMeta,
-        blocks: Vec<(String, DisplayBlock, u64, Option<DisplayScope>)>,
-        checkpoints: BTreeMap<String, Option<String>>,
-        attempt_parents: BTreeMap<String, Option<String>>,
-        selection_intents: BTreeMap<String, serde_json::Value>,
-    ) -> Self {
-        let mut graph = Self::empty(meta.scope);
-        for (id, block, length, origin) in blocks {
-            graph.lengths.insert(id.clone(), length);
-            if let Some(scope) = origin {
-                graph.origins.insert(id.clone(), scope);
-            }
-            graph.blocks.insert(id, block);
-        }
-        graph.checkpoints = checkpoints;
-        graph.attempt_parents = attempt_parents;
-        graph.selection_intents = selection_intents;
-        graph.selected_head = meta.selected_head;
-        graph.selection_known = meta.selection_known;
-        graph.legacy_content_records = meta.legacy_content_records;
-        graph.projection_incomplete = meta.projection_incomplete;
-        graph.high_water = meta.high_water;
-        graph.unresolved_selection = meta.unresolved_selection;
-        graph.active = meta.active;
-        graph.pending_selection =
-            if graph.unresolved_selection || !graph.selection_intents.is_empty() {
-                Some(
-                    serde_json::json!({"intents":graph.selection_intents,"unresolved":graph.unresolved_selection}),
-                )
-            } else {
-                None
-            };
-        graph
-    }
-    pub(super) fn from_checkpoint(cp: DisplayGraphCheckpoint) -> Self {
-        Self {
-            blocks: cp.blocks,
-            selected_head: cp.selected_head,
-            selection_known: cp.selection_known,
-            legacy_content_records: cp.legacy_content_records,
-            projection_incomplete: cp.projection_incomplete,
-            high_water: cp.high_water,
-            checkpoints: cp.checkpoints,
-            attempt_parents: cp.attempt_parents,
-            pending_selection: cp.pending_selection,
-            origins: cp.origins,
-            selection_intents: cp.selection_intents,
-            unresolved_selection: cp.unresolved_selection,
-            scope: cp.scope,
-            lengths: cp.lengths,
-            active: cp.active,
-        }
     }
 }
 fn content(event: &serde_json::Value) -> Result<Option<(String, String, u64)>, Error> {

@@ -267,7 +267,7 @@ mod tests {
             .unwrap()
             .snapshot()
             .unwrap();
-        snapshot.items = items;
+        snapshot.items = items.into();
         snapshot
     }
 

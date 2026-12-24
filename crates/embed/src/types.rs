@@ -2,8 +2,10 @@
 
 use serde::{Deserialize, Serialize};
 use std::future::Future;
+#[cfg(any(feature = "native-host", feature = "fs"))]
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::Arc;
 
 pub use futures_util::Stream;
 pub use microcrab_agent_types::{AgentInfo, AgentMode, AgentRole, HostInfo, OsFamily};
@@ -18,6 +20,7 @@ pub use microcrab_decision_transport::{
 pub use microcrab_generate_transport::{
     AuthMode, ContentItem, ModelEvent, Protocol, TransportConfig,
 };
+#[cfg(feature = "native-host")]
 pub use microcrab_host_native::ResourceLimits;
 pub use microcrab_permission::{
     Action, ArgumentPredicate, Matcher, Permission, PermissionConfig, PermissionRequest,
@@ -60,33 +63,43 @@ impl From<SessionEvent> for EmbedEvent {
     }
 }
 
-/// Durable storage backend selection for an embedded session.
+/// Storage backend selection for an embedded session.
+/// Durable backends belong to Apps/embedders via `CreatorJournal::open`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "backend", rename_all = "snake_case")]
 pub enum EmbedStorageConfig {
     /// Ephemeral in-memory journal (zero filesystem persistence).
     #[default]
     Memory,
-    /// File-backed journal stored in `directory`.
-    #[cfg(feature = "storage-file")]
-    File {
-        directory: PathBuf,
-        #[serde(default)]
-        restore: bool,
+}
+
+/// Host backend configuration for an embedded session.
+#[derive(Clone)]
+pub enum EmbedHostConfig {
+    /// Caller-injected diskless or remote [`microcrab_host_api::Host`].
+    Injected(Arc<dyn microcrab_host_api::Host>),
+    /// Local OS carrier backed by `microcrab-host-native`.
+    #[cfg(feature = "native-host")]
+    Native {
+        workspace_root: PathBuf,
+        limits: ResourceLimits,
     },
-    /// SQLite journal stored at `database`.
-    #[cfg(any(feature = "storage-sqlite-bundled", feature = "storage-sqlite-system"))]
-    Sqlite {
-        database: PathBuf,
-        #[serde(default)]
-        restore: bool,
-    },
+}
+
+/// Source bytes or path for loading a Component Model WASM agent.
+#[derive(Debug, Clone)]
+pub enum WasmAgentSource {
+    /// Pre-loaded component bytes (zero filesystem access).
+    Bytes(Arc<[u8]>),
+    /// Filesystem path read once into a bounded byte snapshot.
+    #[cfg(feature = "fs")]
+    Path(PathBuf),
 }
 
 /// Configuration for loading a Component Model WASM agent with optional SHA-256 verification.
 #[derive(Debug, Clone)]
 pub struct WasmAgentConfig {
-    pub path: PathBuf,
+    pub source: WasmAgentSource,
     pub expected_sha256: Option<String>,
     pub limits: WasmLimits,
 }

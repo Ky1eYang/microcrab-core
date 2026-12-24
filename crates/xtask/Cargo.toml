@@ -1,6 +1,6 @@
 [package]
 name = "microcrab-xtask"
-version = "0.6.19"
+version = "0.6.20"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true

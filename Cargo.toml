@@ -51,7 +51,7 @@ serde_json = { version = "1", features = ["preserve_order"] }
 pulldown-cmark = { version = "0.13", default-features = false }
 serde_yaml_ng = "0.10"
 thiserror = "2"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "io-util", "net"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "net"] }
 tokio-util = "0.7"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream"] }
 futures-util = "0.3"
@@ -64,15 +64,15 @@ microcrab-protocol = { version = "0.6.19", path = "crates/shared/protocol" }
 microcrab-permission = { version = "0.7.0", path = "crates/shared/permission" }
 microcrab-auditor = { version = "0.7.0", path = "crates/auditor" }
 microcrab-transport-common = { version = "0.6.19", path = "crates/transport/common" }
-microcrab-generate-transport = { version = "0.7.0", path = "crates/transport/generate" }
+microcrab-generate-transport = { version = "0.7.1", path = "crates/transport/generate" }
 microcrab-decision-transport = { version = "0.7.0", path = "crates/transport/decision" }
 microcrab-host-api = { version = "0.6.19", path = "crates/host/api" }
 microcrab-host-native = { version = "0.6.19", path = "crates/host/native" }
 microcrab-agent-wit = { version = "0.7.0", path = "crates/agent/wit" }
 microcrab-agent-types = { version = "0.7.0", path = "crates/agent/types" }
-microcrab-session = { version = "0.7.0", path = "crates/session", default-features = false }
-microcrab-storage = { version = "0.7.0", path = "crates/storage", default-features = false }
-microcrab-creator = { version = "0.7.0", path = "crates/creator", default-features = false }
-microcrab-embed = { version = "0.7.0", path = "crates/embed", default-features = false }
+microcrab-session = { version = "0.7.1", path = "crates/session", default-features = false }
+microcrab-storage = { version = "0.7.2", path = "crates/storage", default-features = false }
+microcrab-creator = { version = "0.7.2", path = "crates/creator", default-features = false }
+microcrab-embed = { version = "0.7.2", path = "crates/embed", default-features = false }
 tera = { version = "2.4.0", default-features = false, features = ["preserve_order"] }
 rhai = { version = "1.27.0", features = ["sync", "serde", "internals"] }

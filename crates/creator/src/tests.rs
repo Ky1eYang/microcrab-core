@@ -33,6 +33,38 @@ impl Client for Answer {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct TestJournals(
+    std::sync::Mutex<
+        std::collections::HashMap<String, Arc<microcrab_storage::ir::MemoryStorageInstance>>,
+    >,
+);
+
+impl TestJournals {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.lock().unwrap().is_empty()
+    }
+
+    pub(crate) async fn reopen(&self, id: &str) -> microcrab_storage::CreatorJournal {
+        let memory = self.0.lock().unwrap()[id].clone();
+        microcrab_storage::CreatorJournal::open_memory(memory, id.to_owned(), true).await.unwrap().0
+    }
+}
+#[async_trait]
+impl crate::delegate::ChildJournalFactory for TestJournals {
+    async fn open(
+        &self,
+        scope: &crate::delegate::ChildLineageScope,
+    ) -> Result<microcrab_storage::CreatorJournal, Error> {
+        let id = scope.child_session.as_str();
+        let memory = Arc::new(microcrab_storage::ir::MemoryStorageInstance::with_default_frame_cap(
+            "ephemeral",
+        ));
+        self.0.lock().unwrap().insert(id.to_owned(), memory.clone());
+        Ok(microcrab_storage::CreatorJournal::open_memory(memory, id.to_owned(), false).await?.0)
+    }
+}
+
 fn child_config(
     root: &std::path::Path,
     client: Arc<dyn Client>,
@@ -42,7 +74,7 @@ fn child_config(
     let host = Arc::new(NativeHost::new(root, ResourceLimits::default()).unwrap());
     NativeDelegateConfig {
         children,
-        aggregate: UsageLedger::open(None).unwrap(),
+        aggregate: UsageLedger::memory().unwrap(),
         client,
         host,
         agent_binding: None,
@@ -66,8 +98,7 @@ fn child_config(
         }],
         permissions: parent.permission_controller(),
         limits: Limits::default(),
-        directory: root.join("sessions"),
-        disk: true,
+        lineage: crate::delegate::ParentLineageScope::new("", "root-owner", "root-owner"),
         system: None,
         auditors: None,
         journals: None,
@@ -142,12 +173,10 @@ async fn native_delegate_assembles_without_python_and_settles_before_close() {
     assert_eq!(receipt["outcome"]["content"], "native child answer");
     assert_eq!(receipt["subagent"], "reviewer");
     let id = receipt["child_id"].as_str().unwrap();
-    let metadata = directory
-        .path()
-        .join("sessions/subsessions")
-        .join(id)
-        .join("creator.json");
-    assert!(metadata.is_file());
+    assert_eq!(id.len(), 16);
+    assert!(id.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)));
+    assert!(!directory.path().join("sessions/subsessions").exists(),
+        "memory-only child allocation must not persist private state");
     children.close().await.unwrap();
     let context = ToolContext::detached(
         SessionState::new(Limits::default()),
@@ -355,7 +384,7 @@ impl crate::delegate::ChildFactory for PendingAssembly {
 impl crate::delegate::ChildAuditorFactory for PendingAssembly {
     async fn create(
         &self,
-        _: &std::path::Path,
+        _: &crate::delegate::ChildLineageScope,
         _: &microcrab_storage::CreatorJournal,
     ) -> Result<Arc<dyn Auditor>, Error> {
         let _resource = AssemblyResource(self.released.clone());
@@ -372,6 +401,8 @@ async fn native_assembly_cancellation_releases_the_open_child_journal() {
         let entered = Arc::new(tokio::sync::Notify::new());
         let released = Arc::new(AtomicUsize::new(0));
         let mut config = child_config(directory.path(), Arc::new(Answer), children.clone());
+        let journals = Arc::new(TestJournals::default());
+        config.journals = Some(journals.clone());
         config.auditors = Some(Arc::new(PendingAssembly {
             entered: entered.clone(),
             released: released.clone(),
@@ -390,20 +421,10 @@ async fn native_assembly_cancellation_releases_the_open_child_journal() {
         assert!(matches!(running.await.unwrap(), Err(Error::Cancelled)));
         children.close().await.unwrap();
         assert_eq!(released.load(Ordering::SeqCst), 1);
-        let child_path = std::fs::read_dir(directory.path().join("sessions/subsessions"))
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap()
-            .path();
-        let id = child_path.file_name().unwrap().to_str().unwrap().to_owned();
-        // FileJournal::open requires an exclusive lock. A reopened journal proves
-        // cancelling the later auditor factory released the partial child owner.
-        let (journal, _) =
-            microcrab_storage::CreatorJournal::open(child_path.to_str().unwrap(), id, true, false)
-                .await
-                .unwrap();
-        microcrab_session::Journal::close(&journal).await.unwrap();
+        let handles = journals.0.lock().unwrap();
+        assert_eq!(handles.len(), 1);
+        // The cancelled child must release its handle before acknowledging cleanup.
+        assert_eq!(Arc::strong_count(handles.values().next().unwrap()), 1);
     })
     .await
     .expect("native partial assembly must release its journal before acknowledging cleanup");
@@ -532,7 +553,7 @@ impl crate::delegate::ChildFactory for PendingStart {
             id: "pending-start".into(),
             session,
             mode: "review".into(),
-            ledger: Arc::new(UsageLedger::open(None)?),
+            ledger: Arc::new(UsageLedger::memory()?),
             auditor,
         })
     }
@@ -719,6 +740,8 @@ async fn delegate_retains_blocking_and_deferred_child_tasks_until_real_results_s
             .unwrap();
             let client = Arc::new(ChildAsking(AtomicUsize::new(0)));
             let mut config = child_config(directory.path(), client.clone(), children.clone());
+            let journals = Arc::new(TestJournals::default());
+            config.journals = Some(journals.clone());
             config.permissions = parent.permission_controller();
             config.external = vec![question];
             let executor = native_test_delegate(config);
@@ -756,15 +779,7 @@ async fn delegate_retains_blocking_and_deferred_child_tasks_until_real_results_s
             } else {
                 assert!(row.get("output").is_none());
             }
-            let child_directory = directory.path().join("sessions/subsessions").join(child_id);
-            let (journal, _) = microcrab_storage::CreatorJournal::open(
-                child_directory.to_str().unwrap(),
-                child_id.into(),
-                true,
-                true,
-            )
-            .await
-            .unwrap();
+            let journal = journals.reopen(child_id).await;
             let recovered = journal.head_recover().await.unwrap().unwrap();
             assert_eq!(
                 recovered_text(&recovered.state.executions[0]),
@@ -810,6 +825,8 @@ async fn delegate_large_child_result_stays_durable_with_metadata_only_bounded_re
         Arc::new(ChildAsking(AtomicUsize::new(0))),
         children.clone(),
     );
+    let journals = Arc::new(TestJournals::default());
+    config.journals = Some(journals.clone());
     config.permissions = parent.permission_controller();
     config.external = vec![question];
     let context = ToolContext::detached(
@@ -845,15 +862,7 @@ async fn delegate_large_child_result_stays_durable_with_metadata_only_bounded_re
     );
     assert!(row["output"].get("truncated").is_none());
     assert_eq!(row["output"]["closed"], true);
-    let child_directory = directory.path().join("sessions/subsessions").join(child_id);
-    let (journal, _) = microcrab_storage::CreatorJournal::open(
-        child_directory.to_str().unwrap(),
-        child_id.into(),
-        true,
-        true,
-    )
-    .await
-    .unwrap();
+    let journal = journals.reopen(child_id).await;
     let recovered = journal.head_recover().await.unwrap().unwrap();
     assert_eq!(
         recovered.state.executions[0].arguments.as_deref(),
@@ -869,20 +878,14 @@ async fn delegate_large_child_result_stays_durable_with_metadata_only_bounded_re
 }
 
 #[tokio::test]
-async fn file_journal_checkpoint_after_travel_preserves_identity_redo_and_live_task_facts() {
+async fn memory_journal_checkpoint_after_travel_preserves_identity_redo_and_live_task_facts() {
     use microcrab_storage::{CreatorJournal, Travel};
     for deferred in [false, true] {
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            let directory = tempfile::tempdir().unwrap();
             let session_id = "0123456789abcdef";
-            let (journal, _) = CreatorJournal::open(
-                directory.path().to_str().unwrap(),
-                session_id.into(),
-                true,
-                false,
-            )
-            .await
-            .unwrap();
+            let (journal, _) = CreatorJournal::ephemeral(session_id)
+                .await
+                .unwrap();
             let released = Arc::new(tokio::sync::Semaphore::new(if deferred { 0 } else { 1 }));
             let cleanup_ack = Arc::new(QuestionCleanupAck {
                 entered:tokio::sync::Notify::new(), acknowledged:tokio::sync::Semaphore::new(0),
@@ -1085,26 +1088,22 @@ fn recovered_text(row: &microcrab_session::runtime::execution::ExecutionSnapshot
 }
 
 struct ExactChildDisplayFactory {
-    seen: Arc<std::sync::Mutex<Vec<(String, std::path::PathBuf)>>>,
+    seen: Arc<std::sync::Mutex<Vec<crate::delegate::ChildLineageScope>>>,
 }
 #[async_trait]
 impl crate::delegate::ChildDisplayFactory for ExactChildDisplayFactory {
     async fn create(
         &self,
-        directory: &std::path::Path,
-        session_id: &str,
+        scope: &crate::delegate::ChildLineageScope,
         journal: &microcrab_storage::CreatorJournal,
         auditor: Option<Arc<crate::audit::NativeAuditor>>,
     ) -> Result<Arc<dyn Client>, Error> {
         assert!(auditor.is_some());
-        assert_eq!(directory.file_name().unwrap().to_str().unwrap(), session_id);
+        assert_eq!(scope.parent_session, "root-owner");
         // Factory receives the already-created exact child's Journal; no parent
         // client identity or body hash is used to select the archive namespace.
         let _ = journal.cursor().await;
-        self.seen
-            .lock()
-            .unwrap()
-            .push((session_id.into(), directory.into()));
+        self.seen.lock().unwrap().push(scope.clone());
         Ok(Arc::new(Answer))
     }
 }
@@ -1113,13 +1112,16 @@ struct ExactChildNativeAuditorFactory;
 impl crate::delegate::ChildAuditorFactory for ExactChildNativeAuditorFactory {
     async fn create_native(
         &self,
-        directory: &std::path::Path,
+        scope: &crate::delegate::ChildLineageScope,
         journal: &microcrab_storage::CreatorJournal,
     ) -> Result<Option<Arc<crate::audit::NativeAuditor>>, Error> {
-        crate::audit::NativeAuditor::open(
-            directory,
+        assert_eq!(scope.parent_session, "root-owner");
+        assert!(!scope.child_session.is_empty());
+        crate::audit::NativeAuditor::open_with_observer(
+            crate::audit::test_source(),
             journal.history_anchor(),
             crate::audit::RecorderOptions::default(),
+            None,
         )
         .await
         .map(Some)
@@ -1127,7 +1129,7 @@ impl crate::delegate::ChildAuditorFactory for ExactChildNativeAuditorFactory {
     }
     async fn create(
         &self,
-        _: &std::path::Path,
+        _: &crate::delegate::ChildLineageScope,
         _: &microcrab_storage::CreatorJournal,
     ) -> Result<Arc<dyn Auditor>, Error> {
         panic!("typed child auditor must bypass erased factory creation");
@@ -1173,184 +1175,14 @@ async fn child_display_factory_uses_actual_child_identity_and_scoped_client() {
     let child_id = receipt["child_id"].as_str().unwrap();
     assert_eq!(
         seen.lock().unwrap().as_slice(),
-        &[(
-            child_id.to_owned(),
-            directory
-                .path()
-                .join("sessions/subsessions")
-                .join(child_id)
-                .canonicalize()
-                .unwrap()
-        )]
+        &[crate::delegate::ChildLineageScope {
+            owner: String::new(),
+            root_session: "root-owner".into(),
+            parent_session: "root-owner".into(),
+            child_session: child_id.to_owned(),
+        }]
     );
     children.close().await.unwrap();
-}
-
-#[cfg(feature = "storage-file")]
-struct FailedChildDisplayState {
-    id: String,
-    directory: std::path::PathBuf,
-    journal: microcrab_storage::CreatorJournal,
-    source: microcrab_storage::display::DisplaySource,
-    recorder: Arc<crate::display::DisplayRecorder>,
-    call_id: String,
-    finalized: bool,
-}
-#[cfg(feature = "storage-file")]
-struct FailedChildDisplayFactory(Arc<tokio::sync::Mutex<Option<FailedChildDisplayState>>>);
-#[cfg(feature = "storage-file")]
-struct FailedChildRecordedClient {
-    recorder: Arc<crate::display::DisplayRecorder>,
-    call_id: String,
-}
-#[cfg(feature = "storage-file")]
-#[async_trait]
-impl Client for FailedChildRecordedClient {
-    async fn complete(
-        &self,
-        content: &Content,
-        _: &dyn Auditor,
-        _: &dyn VariableView,
-        _: CancellationToken,
-    ) -> Result<Response, microcrab_generate_transport::Error> {
-        use microcrab_generate_transport::{ModelObservation, ModelRecording, ObservationState};
-        assert!(
-            content.subagent.is_none(),
-            "actual child is not an internal helper"
-        );
-        for state in [
-            ObservationState::Started,
-            ObservationState::ReasoningDelta {
-                text: "failed child display survives restart".into(),
-            },
-            ObservationState::Invalidated {
-                reason: "provider_call_failed".into(),
-            },
-        ] {
-            self.recorder
-                .record(ModelObservation {
-                    call_id: self.call_id.clone(),
-                    epoch: content.epoch,
-                    turn: content.turn_id,
-                    round: content.round,
-                    subagent: None,
-                    state,
-                })
-                .await
-                .unwrap();
-        }
-        Err(microcrab_generate_transport::Error::Transport)
-    }
-}
-#[cfg(feature = "storage-file")]
-#[async_trait]
-impl crate::delegate::ChildDisplayFactory for FailedChildDisplayFactory {
-    async fn create(
-        &self,
-        directory: &std::path::Path,
-        id: &str,
-        journal: &microcrab_storage::CreatorJournal,
-        _: Option<Arc<crate::audit::NativeAuditor>>,
-    ) -> Result<Arc<dyn Client>, Error> {
-        use microcrab_storage::display::{DisplayScope, DisplaySource};
-        let source = DisplaySource::File {
-            directory: directory.join("display"),
-            scope: DisplayScope::new("test-owner", "test-root", id),
-        };
-        let actual_child = id.to_owned();
-        let recorder = crate::display::DisplayRecorder::open(
-            source.clone(),
-            Arc::new(move |_| serde_json::json!({"child_session_id": actual_child})),
-            Arc::new(|_| {}),
-            Arc::new(|error| panic!("{error}")),
-        )
-        .await?;
-        let call_id = uuid::Uuid::new_v4().to_string();
-        *self.0.lock().await = Some(FailedChildDisplayState {
-            id: id.into(),
-            directory: directory.into(),
-            journal: journal.clone(),
-            source,
-            recorder: recorder.clone(),
-            call_id: call_id.clone(),
-            finalized: false,
-        });
-        Ok(Arc::new(FailedChildRecordedClient { recorder, call_id }))
-    }
-    async fn finalize(&self, id: &str, _: &Session, close_succeeded: bool) -> Result<(), Error> {
-        let mut slot = self.0.lock().await;
-        let state = slot.as_mut().unwrap();
-        assert_eq!(id, state.id);
-        assert!(
-            close_succeeded,
-            "failed model request still has an acknowledged close"
-        );
-        let cursor = state.journal.cursor().await.unwrap();
-        state.recorder.append(state.call_id.clone(), serde_json::json!({"phase":"admission_binding","child_session_id":id,"selected_checkpoint":cursor,"admitted":false})).await.map_err(|error| Error::Audit(error.into()))?;
-        state.recorder.close().await?;
-        state.finalized = true;
-        Ok(())
-    }
-}
-#[cfg(feature = "storage-file")]
-#[tokio::test]
-async fn failed_child_finalization_preserves_exact_attempt_and_checkpoint_on_restart() {
-    let directory = tempfile::tempdir().unwrap();
-    let children = Children::default();
-    let state = Arc::new(tokio::sync::Mutex::new(None));
-    let executor = native_test_delegate_with(
-        child_config(
-            directory.path(),
-            Arc::new(ParentClientMustNotBeUsed),
-            children.clone(),
-        ),
-        |factory| factory.with_display_factory(Arc::new(FailedChildDisplayFactory(state.clone()))),
-    );
-    let context = ToolContext::detached(
-        SessionState::new(Limits::default()),
-        CancellationToken::new(),
-    );
-    assert!(
-        executor
-            .execute("review", "inspect", None, "clean", None, context)
-            .await
-            .is_err()
-    );
-    children.close().await.unwrap();
-    let state = state.lock().await.take().unwrap();
-    assert!(state.finalized);
-    let final_cursor = state.journal.cursor().await.unwrap();
-    let (reopened, recover) = microcrab_storage::CreatorJournal::open(
-        state.directory.to_str().unwrap(),
-        state.id.clone(),
-        true,
-        true,
-    )
-    .await
-    .unwrap();
-    assert!(recover.is_some());
-    assert_eq!(reopened.cursor().await.unwrap(), final_cursor);
-    let page = tokio::task::spawn_blocking(move || state.source.query(0, None, 32))
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert_eq!(page.records.len(), 4);
-    assert!(
-        page.records
-            .iter()
-            .all(|record| record.attempt_id == state.call_id)
-    );
-    assert_eq!(
-        page.records[1].event["text"],
-        "failed child display survives restart"
-    );
-    assert_eq!(
-        page.records[3].event["selected_checkpoint"],
-        serde_json::to_value(final_cursor).unwrap()
-    );
-    assert_eq!(page.records[3].event["child_session_id"], state.id);
-    assert_eq!(page.records[3].event["admitted"], false);
 }
 
 // Migration fixture drives the real parent Session and its Buffered output. It

@@ -44,7 +44,9 @@ impl AgentPeer for SessionInner {
             .merge_focused_references(focus.snapshots, focus.shared_refs)
     }
     fn communication_identity(&self) -> Option<ConversationIdentity> {
-        self.state().communication.map(|value| value.identity)
+        self.state.with_snapshot(|snapshot| {
+            snapshot.communication.as_ref().map(|owner| owner.identity.clone())
+        })
     }
     fn session_id(&self) -> String {
         self.state.processes().session_id().to_owned()

@@ -75,7 +75,9 @@ impl SessionInner {
             clear: false,
         };
         let _cancel = CancelOnDrop(token.clone());
-        self.initialize(&token).await
+        // Keep the checkpoint-bearing startup future out of every caller's
+        // async state, including the deferred Server open path.
+        Box::pin(self.initialize(&token)).await
     }
 
     pub(crate) async fn refresh_references(self: &Arc<Self>) -> Result<(), Error> {
@@ -141,6 +143,9 @@ impl SessionInner {
             ));
         }
         self.start_task_persistence();
+        // All three branches share one constructor so polling initialization
+        // does not reserve a separate large startup temporary for each branch.
+        let finish_startup = |retry, restored| Box::pin(self.finish_startup(token, retry, restored));
         if self.started.load(Ordering::SeqCst) {
             // Cancellation can land after startup boundaries but before Intent.
             // A restored snapshot without proof of a fresh owner is never enough.
@@ -149,13 +154,13 @@ impl SessionInner {
                 let restored = self.navigation.restored.load(Ordering::SeqCst);
                 let startup = state.agent_startup();
                 if (!restored && startup == AgentStartup::PendingCreate) || startup == AgentStartup::PendingFork {
-                    return self.finish_startup(token, false, restored).await;
+                    return finish_startup(false, restored).await;
                 }
             }
             return if retry && self.navigation.restored.load(Ordering::SeqCst)
                 && !self.agent_initialization_complete()
             {
-                self.finish_startup(token, true, true).await
+                finish_startup(true, true).await
             } else if retry {
                 self.ensure_agent_ready_impl(token, true).await?;
                 self.dispatch_pending_mode_changed(token).await
@@ -194,7 +199,7 @@ impl SessionInner {
         }
         self.started.store(true, Ordering::SeqCst);
         transition.armed = false;
-        self.finish_startup(token, retry, restored).await
+        finish_startup(retry, restored).await
     }
 
     async fn finish_startup(
@@ -575,7 +580,7 @@ impl SessionInner {
             clear: false,
         };
         let _cancel = CancelOnDrop(token.clone());
-        self.initialize_with_retry(&token, true).await
+        Box::pin(self.initialize_with_retry(&token, true)).await
     }
 
     pub(crate) fn interrupt(&self) {
@@ -703,6 +708,9 @@ impl SessionInner {
     }
     pub(crate) async fn settle_for_delete(self: &Arc<Self>, reconcile: bool) -> Result<(), Error> {
         self.close_owned(reconcile, true).await
+    }
+    pub(crate) async fn close_ephemeral(self: &Arc<Self>) -> Result<(), Error> {
+        self.close_owned(false, true).await
     }
     fn close_owned(
         self: &Arc<Self>,
@@ -834,6 +842,16 @@ impl SessionInner {
                                     &CancellationToken::new(),
                                 )
                                 .await;
+                            let boundary = match boundary {
+                                Err(Error::Audit(reason))
+                                    if discard_snapshot
+                                        && reason.as_str()
+                                            == crate::SESSION_RETIRED_AUDIT_SENTINEL =>
+                                {
+                                    Ok(())
+                                }
+                                result => result,
+                            };
                             // A destructive owner removes the Journal right after this
                             // close, so it skips the full terminal checkpoint instead of
                             // writing bytes that are deleted immediately. Hooks, audit
@@ -849,18 +867,27 @@ impl SessionInner {
                                 } else {
                                     false
                                 };
-                            let audit = inner.auditor.settle_terminal().await.map_err(|error| {
-                                Error::Audit(
-                                    format!(
-                                        "auditor close failed: {}",
-                                        microcrab_protocol::diagnostic::describe(&error, 1800)
-                                    )
-                                    .into(),
-                                )
-                            });
+                            let audit = match inner.auditor.settle_terminal().await {
+                                Ok(()) => Ok(()),
+                                Err(error)
+                                    if discard_snapshot
+                                        && error.0 == crate::SESSION_RETIRED_AUDIT_SENTINEL =>
+                                {
+                                    // Exact typed retired-session write rejection during destructive delete.
+                                    Ok(())
+                                }
+                                Err(error) => {
+                                    let desc =
+                                        microcrab_protocol::diagnostic::describe(&error, 1800);
+                                    Err(Error::Audit(
+                                        format!("auditor close failed: {desc}").into(),
+                                    ))
+                                }
+                            };
+                            let terminal_failed = boundary.is_err() || audit.is_err() || reply_settlement.is_err();
                             super::SessionCloseOutcome {
                                 cleanup_pending,
-                                terminal_failed: boundary.and(audit).and(reply_settlement).is_err(),
+                                terminal_failed,
                                 persistence_failed,
                             }
                         })

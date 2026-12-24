@@ -503,6 +503,27 @@ async fn final_source_and_producer_elapsed_are_visible_before_slow_cleanup_ack()
 }
 
 #[tokio::test]
+async fn replacement_notifies_for_interruption_but_not_for_unchanged_rows() {
+    let registry = ExecutionRegistry::new(Limits::default());
+    let empty = registry.generation();
+    registry.quiesce_for_restore().await.unwrap();
+    assert_eq!(registry.generation(), empty);
+
+    let id = registry
+        .admit_detached(row(), CancellationToken::new())
+        .unwrap();
+    let admitted = registry.generation();
+    registry.quiesce_for_restore().await.unwrap();
+    assert_eq!(registry.get(id).unwrap().status, ExecutionStatus::Interrupted);
+    let interrupted = registry.generation();
+    assert!(interrupted > admitted);
+
+    registry.quiesce_for_restore().await.unwrap();
+    assert_eq!(registry.generation(), interrupted);
+    registry.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn dropped_replacement_waiter_retains_cleanup_and_output_without_sealing_registry() {
     let gate = CleanupGate::new(false);
     let (registry, id, _writer) = buffered(gate.clone(), "retained replacement bytes", false).await;

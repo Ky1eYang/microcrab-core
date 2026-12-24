@@ -171,21 +171,10 @@ impl Anthropic {
                                         "attachments must be resolved before provider rendering",
                                     ));
                                 }
-                                ImageSource::Path { path } => {
-                                    let (media_type, bytes) =
-                                        crate::content::read_local_image(path)?;
-                                    push_role_block(
-                                        &mut messages,
-                                        "user",
-                                        json!({
-                                            "type": "image",
-                                            "source": {
-                                                "type": "base64",
-                                                "media_type": media_type,
-                                                "data": STANDARD.encode(bytes)
-                                            }
-                                        }),
-                                    );
+                                ImageSource::Path { .. } => {
+                                    return Err(Error::config(
+                                        "image paths must be resolved before provider rendering",
+                                    ));
                                 }
                             },
                         }

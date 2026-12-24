@@ -1,13 +1,12 @@
 //! Read-only projections of the verified durable audit chain.
 use super::recorder::{
-    FORMAT, canonical, error, hash, io_error, json_error, storage_error, valid_hash,
+    FORMAT, canonical, error, hash, json_error, storage_error, valid_hash,
 };
 use microcrab_auditor::AuditorError;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
-    io::{BufRead, BufReader, ErrorKind},
     sync::Arc,
 };
 
@@ -344,15 +343,15 @@ fn request_contains_result(
 }
 /// Read a stable byte-length prefix; never opens a writer or derives views.
 /// Incomplete concurrent final appends are excluded explicitly.
-pub fn query(
-    directory: impl Into<microcrab_storage::audit::AuditSource>,
+pub async fn query(
+    directory: impl Into<microcrab_storage::audit::AuditHandle>,
     selector: &AuditQuery,
 ) -> Result<AuditQueryResult, AuditorError> {
-    query_mode(&directory.into(), selector, false, false, None)
+    query_mode(&directory.into(), selector, false, false, None).await
 }
 /// Selected-branch ordinary evidence with the established checkpoint fences.
-pub fn query_selected(
-    directory: impl Into<microcrab_storage::audit::AuditSource>,
+pub async fn query_selected(
+    directory: impl Into<microcrab_storage::audit::AuditHandle>,
     selector: &AuditQuery,
     request_head: Option<&str>,
     history_head: Option<&str>,
@@ -371,11 +370,12 @@ pub fn query_selected(
             request_heads: None,
         }),
     )
+    .await
 }
 
 /// Selected evidence with storage-verified immutable parents, selected head first.
-pub fn query_selected_with_ancestry(
-    directory: impl Into<microcrab_storage::audit::AuditSource>,
+pub async fn query_selected_with_ancestry(
+    directory: impl Into<microcrab_storage::audit::AuditHandle>,
     selector: &AuditQuery,
     request_head: Option<&str>,
     history_head: Option<&str>,
@@ -395,17 +395,18 @@ pub fn query_selected_with_ancestry(
             request_heads: None,
         }),
     )
+    .await
 }
 /// Bounded internal assistant summaries; immutable selectors retain their fences.
-pub fn query_internal(
-    directory: impl Into<microcrab_storage::audit::AuditSource>,
+pub async fn query_internal(
+    directory: impl Into<microcrab_storage::audit::AuditHandle>,
     selector: &AuditQuery,
 ) -> Result<AuditQueryResult, AuditorError> {
-    query_mode(&directory.into(), selector, true, false, None)
+    query_mode(&directory.into(), selector, true, false, None).await
 }
 /// Selected summaries with the established conservative checkpoint fences.
-pub fn query_internal_selected(
-    directory: impl Into<microcrab_storage::audit::AuditSource>,
+pub async fn query_internal_selected(
+    directory: impl Into<microcrab_storage::audit::AuditHandle>,
     selector: &AuditQuery,
     request_head: Option<&str>,
     history_head: Option<&str>,
@@ -424,13 +425,14 @@ pub fn query_internal_selected(
             request_heads: None,
         }),
     )
+    .await
 }
 
 /// Server-supplied Journal authority limits branch-sensitive trajectory evidence.
 /// `history_ancestry` must be verified by storage and start at `history_head`.
 /// An absent selected request is an empty main branch, never latest-append fallback.
-pub fn query_internal_selected_with_ancestry(
-    directory: impl Into<microcrab_storage::audit::AuditSource>,
+pub async fn query_internal_selected_with_ancestry(
+    directory: impl Into<microcrab_storage::audit::AuditHandle>,
     selector: &AuditQuery,
     request_head: Option<&str>,
     history_head: Option<&str>,
@@ -450,22 +452,23 @@ pub fn query_internal_selected_with_ancestry(
             request_heads: None,
         }),
     )
+    .await
 }
 /// Verified immutable-attempt facts without provider bodies, diffs or timelines.
 /// Intended for cached statistics; the durable chain is checked by the same reader.
-pub fn query_attempt_metadata(
-    directory: impl Into<microcrab_storage::audit::AuditSource>,
+pub async fn query_attempt_metadata(
+    directory: impl Into<microcrab_storage::audit::AuditHandle>,
     selector: &AuditQuery,
 ) -> Result<AuditQueryResult, AuditorError> {
     if selector.request_hash.is_none() {
         return Err(error("statistics require an immutable request selector"));
     }
-    query_mode(&directory.into(), selector, false, true, None)
+    query_mode(&directory.into(), selector, false, true, None).await
 }
 /// Main-attempt metadata from the immutable selected request ancestry only.
 /// This projection retains its selection and ancestry budgets and omits provider bodies.
-pub fn query_selected_attempt_metadata(
-    directory: impl Into<microcrab_storage::audit::AuditSource>,
+pub async fn query_selected_attempt_metadata(
+    directory: impl Into<microcrab_storage::audit::AuditHandle>,
     request_head: &str,
     positions: &[(u64, u64, u64)],
 ) -> Result<AuditQueryResult, AuditorError> {
@@ -496,21 +499,22 @@ pub fn query_selected_attempt_metadata(
             request_heads: None,
         }),
     )
+    .await
 }
 /// Whole requested-Turn metadata, including failed and pending main invocations.
 /// Bounds apply to Turns and the complete ancestry, never to a page of rounds.
 /// Callers must reconcile every accepted position against canonical display history.
-pub fn query_selected_turn_metadata(
-    directory: impl Into<microcrab_storage::audit::AuditSource>,
+pub async fn query_selected_turn_metadata(
+    directory: impl Into<microcrab_storage::audit::AuditHandle>,
     request_head: &str,
     turns: &[(u64, u64)],
 ) -> Result<AuditQueryResult, AuditorError> {
-    query_selected_turn_metadata_with_heads(directory, &[request_head.to_owned()], turns)
+    query_selected_turn_metadata_with_heads(directory, &[request_head.to_owned()], turns).await
 }
 /// Selected current and historical display anchors, supplied only by Journal.
 /// Their verified ancestry union shares one scan and one total ancestry budget.
-pub fn query_selected_turn_metadata_with_heads(
-    directory: impl Into<microcrab_storage::audit::AuditSource>,
+pub async fn query_selected_turn_metadata_with_heads(
+    directory: impl Into<microcrab_storage::audit::AuditHandle>,
     request_heads: &[String],
     turns: &[(u64, u64)],
 ) -> Result<AuditQueryResult, AuditorError> {
@@ -545,6 +549,7 @@ pub fn query_selected_turn_metadata_with_heads(
             request_heads: Some(request_heads),
         }),
     )
+    .await
 }
 #[derive(Clone, Copy)]
 struct SelectedBranch<'a> {
@@ -556,8 +561,25 @@ struct SelectedBranch<'a> {
     request_heads: Option<&'a [String]>,
 }
 
-fn query_mode(
-    directory: &microcrab_storage::audit::AuditSource,
+async fn query_mode(
+    directory: &microcrab_storage::audit::AuditHandle,
+    selector: &AuditQuery,
+    internal: bool,
+    metadata_only: bool,
+    selected_branch: Option<SelectedBranch<'_>>,
+) -> Result<AuditQueryResult, AuditorError> {
+    Box::pin(query_mode_inner(
+        directory,
+        selector,
+        internal,
+        metadata_only,
+        selected_branch,
+    ))
+    .await
+}
+
+async fn query_mode_inner(
+    directory: &microcrab_storage::audit::AuditHandle,
     selector: &AuditQuery,
     internal: bool,
     metadata_only: bool,
@@ -612,8 +634,11 @@ fn query_mode(
             && selector.history_head.is_none()
             && selector.tool_call_id.is_none()
     });
-    let file = directory.reader().map_err(storage_error)?;
-    let Some(file) = file else {
+    let first_page = directory
+        .read_events_page(0, 256)
+        .await
+        .map_err(storage_error)?;
+    let Some(first_page) = first_page else {
         return Ok(AuditQueryResult {
             status: AuditStatus::Missing,
             committed_sequence: 0,
@@ -628,7 +653,6 @@ fn query_mode(
             legacy_unlinked_attempt: None,
         });
     };
-    let mut reader = BufReader::new(file);
     let mut previous: Option<String> = None;
     let mut sequence = 0u64;
     let mut incomplete_tail = false;
@@ -649,23 +673,31 @@ fn query_mode(
     let mut stage_index = HashMap::new();
     let mut authored_candidates = Vec::new();
     let mut legacy = LegacyLifecycle::default();
-    loop {
-        let mut bytes = vec![];
-        match reader.read_until(b'\n', &mut bytes) {
-            Ok(0) => break,
-            Ok(_) if bytes.ends_with(b"\n") => {}
-            Ok(_) => {
-                incomplete_tail = true;
-                break;
-            }
-            Err(source) if source.kind() == ErrorKind::UnexpectedEof => {
-                incomplete_tail = true;
-                break;
-            }
-            Err(source) => return Err(io_error(source)),
+    let mut pending_page = Some(first_page);
+    let mut after = 0u64;
+    'pages: loop {
+        let page = match pending_page.take() {
+            Some(page) => page,
+            None => match directory
+                .read_events_page(after, 256)
+                .await
+                .map_err(storage_error)?
+            {
+                Some(page) => page,
+                None => break,
+            },
+        };
+        if page.is_empty() {
+            break;
         }
-        let mut row: Value =
-            serde_json::from_slice(&bytes).map_err(|_| error("invalid audit JSON"))?;
+        for (ev_seq, bytes) in page {
+            after = ev_seq;
+            if !bytes.ends_with(b"\n") {
+                incomplete_tail = true;
+                break 'pages;
+            }
+            let mut row: Value =
+                serde_json::from_slice(&bytes).map_err(|_| error("invalid audit JSON"))?;
         let digest = row
             .as_object_mut()
             .and_then(|row| row.remove("sha256"))
@@ -809,6 +841,7 @@ fn query_mode(
                 }
             }
             _ => {}
+        }
         }
     }
     if sequence == 0 && !incomplete_tail {

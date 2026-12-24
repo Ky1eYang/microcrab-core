@@ -379,7 +379,7 @@ mod maintained_guests {
     }
 
     #[tokio::test]
-    #[ignore = "parent gate sets current MICROCRAB_UNIVERSAL_WASM component path"]
+    #[ignore = "parent gate sets current MICROCRAB_CODING_WASM component path"]
     async fn maintained_coding_guest_preserves_retained_terminal_receipt_fields() {
         retained_terminal_guest_receipt("MICROCRAB_CODING_WASM").await;
     }
@@ -493,11 +493,24 @@ mod maintained_guests {
             let session = &session;
             let cid = call.id.clone();
             async move {
-                queue.0.lock().unwrap().push_back(call);
-                tokio::time::timeout(Duration::from_secs(15), session.submit(prompt))
-                    .await
-                    .expect("tool call must settle")
-                    .unwrap();
+                // Terminal and lifecycle notices can start an autonomous turn
+                // after a job write or cancel. Let it finish before exposing
+                // the next scripted tool call to this current-thread runtime.
+                tokio::time::timeout(Duration::from_secs(15), async {
+                    let mut activity = session.subscribe_activity();
+                    {
+                        let idle = activity
+                            .wait_for(|state| state.paused || (!state.active && !state.inbox_ready))
+                            .await
+                            .expect("session activity must remain available");
+                        assert!(!idle.paused, "unexpected pause before {cid}: {idle:?}");
+                    }
+                    queue.0.lock().unwrap().push_back(call);
+                    session.submit(prompt).await
+                })
+                .await
+                .unwrap_or_else(|_| panic!("tool call {cid} must settle"))
+                .unwrap_or_else(|error| panic!("tool call {cid} failed: {error}"));
                 session
                     .messages()
                     .into_iter()

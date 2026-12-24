@@ -279,6 +279,7 @@ impl SessionInner {
                     dialogue_reply_store: tokio::sync::Mutex::new(parts.dialogue_reply_store),
                     durable_carrier_consumption: Mutex::new(Default::default()),
                     recovered_child_reservations: Mutex::new(Default::default()),
+                    receipt_index: Mutex::default(),
                 },
                 one_shot_claimed: AtomicBool::new(false),
                 delegation: super::DelegationState {

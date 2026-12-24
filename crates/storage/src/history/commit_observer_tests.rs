@@ -30,9 +30,7 @@ fn checkpoint(text: &str) -> Recover {
 }
 #[tokio::test]
 async fn secondary_projection_observes_acknowledged_new_commits_in_order() {
-    let (journal, _) = CreatorJournal::open("unused", "projection".into(), false, false)
-        .await
-        .unwrap();
+    let (journal, _) = CreatorJournal::ephemeral("projection").await.unwrap();
     let observer = Arc::new(Projection {
         observed: Default::default(),
         entered: Default::default(),

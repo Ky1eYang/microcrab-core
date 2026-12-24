@@ -196,14 +196,10 @@ impl OpenAiResponse {
                                         "image_url": format!("data:{media_type};base64,{b64}"),
                                     }));
                                 }
-                                ImageSource::Path { path } => {
-                                    let (media_type, bytes) =
-                                        crate::content::read_local_image(path)?;
-                                    let b64 = STANDARD.encode(bytes);
-                                    content_parts.push(json!({
-                                        "type": "input_image",
-                                        "image_url": format!("data:{media_type};base64,{b64}"),
-                                    }));
+                                ImageSource::Path { .. } => {
+                                    return Err(Error::config(
+                                        "image paths must be resolved before provider rendering",
+                                    ));
                                 }
                             },
                         }

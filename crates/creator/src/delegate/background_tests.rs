@@ -135,7 +135,7 @@ impl ChildFactory for Factory {
             id: "child-fixture".into(),
             session,
             mode: "review".into(),
-            ledger: Arc::new(UsageLedger::open(None)?),
+            ledger: Arc::new(UsageLedger::memory()?),
             auditor: Arc::new(NoopAuditor),
         })
     }

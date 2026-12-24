@@ -1,9 +1,9 @@
 //! Creator-owned complete display recording. This is never model Context or audit injection.
+use microcrab_generate_transport::{ModelObservation, ModelRecording, ObservationState};
 use microcrab_session::Error;
 use microcrab_storage::display::{
-    ArchiveRecord, DisplayGraph, DisplayHeadTransition, DisplaySource, DisplayStore,
+    ArchiveRecord, DisplayArchive, DisplayGraph, DisplayHeadTransition, DisplayWriter,
 };
-use microcrab_generate_transport::{ModelObservation, ModelRecording, ObservationState};
 use serde_json::Value;
 use std::{
     collections::HashMap,
@@ -11,6 +11,28 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot};
 mod graph;
+
+#[async_trait::async_trait]
+trait WriterSink: Send {
+    async fn append(&mut self, expected_sequence: u64, record: &ArchiveRecord)
+        -> Result<(), Error>;
+    async fn flush(&mut self) -> Result<(), Error>;
+}
+
+#[async_trait::async_trait]
+impl WriterSink for DisplayWriter {
+    async fn append(
+        &mut self,
+        expected_sequence: u64,
+        record: &ArchiveRecord,
+    ) -> Result<(), Error> {
+        DisplayWriter::append(self, expected_sequence, record).await
+    }
+
+    async fn flush(&mut self) -> Result<(), Error> {
+        DisplayWriter::flush(self).await
+    }
+}
 
 pub type DisplayMetadata = Arc<dyn Fn(&ModelObservation) -> Value + Send + Sync>;
 pub type DisplayCommitted = Arc<dyn Fn(ArchiveRecord) + Send + Sync>;
@@ -47,13 +69,13 @@ pub struct DisplayRecorder {
 }
 impl DisplayRecorder {
     pub async fn open(
-        source: DisplaySource,
+        archive: DisplayArchive,
         metadata: DisplayMetadata,
         committed: DisplayCommitted,
         failed: DisplayFailed,
     ) -> Result<Arc<Self>, Error> {
         Self::open_with_frame_bytes(
-            source,
+            archive,
             metadata,
             committed,
             failed,
@@ -63,51 +85,60 @@ impl DisplayRecorder {
     }
 
     pub async fn open_with_frame_bytes(
-        source: DisplaySource,
+        archive: DisplayArchive,
         metadata: DisplayMetadata,
         committed: DisplayCommitted,
         failed: DisplayFailed,
         max_frame_bytes: usize,
     ) -> Result<Arc<Self>, Error> {
+        Box::pin(Self::open_with_frame_bytes_inner(
+            archive,
+            metadata,
+            committed,
+            failed,
+            max_frame_bytes,
+        ))
+        .await
+    }
+
+    async fn open_with_frame_bytes_inner(
+        archive: DisplayArchive,
+        metadata: DisplayMetadata,
+        committed: DisplayCommitted,
+        failed: DisplayFailed,
+        max_frame_bytes: usize,
+    ) -> Result<Arc<Self>, Error> {
+        let store = archive
+            .open_with_frame_bytes(max_frame_bytes)
+            .await
+            .map_err(|error| {
+                Error::audit_with_private("display archive open failed", error.to_string())
+            })?;
+        let sequence = store.revision().await?;
+        let (graph, offsets) = match archive.graph_at(Some(sequence)).await? {
+            Some(graph) => (graph, graph::offsets(&archive, sequence).await?),
+            None if sequence == 0 => (
+                microcrab_storage::display::DisplayGraph::empty(archive.scope().clone()),
+                HashMap::new(),
+            ),
+            None => {
+                return Err(Error::audit(
+                    "display archive disappeared during reopen",
+                ));
+            }
+        };
         let (sender, receiver) = mpsc::channel(16);
         let state = Arc::new(Mutex::new(State::default()));
-        let writer_state = state.clone();
-        let (opened, ready) = oneshot::channel();
-        tokio::task::spawn_blocking(move || {
-            let opened_store =
-                source
-                    .open_with_frame_bytes(max_frame_bytes)
-                    .and_then(|mut store| {
-                        let sequence = store.revision()?;
-                        let graph = source.graph_at(Some(sequence))?.ok_or_else(|| {
-                            Error::audit("display archive disappeared during reopen")
-                        })?;
-                        let offsets = graph::offsets(&source, sequence)?;
-                        Ok((store, sequence, graph, offsets))
-                    });
-            match opened_store {
-                Ok((store, sequence, graph, offsets)) => {
-                    let _ = opened.send(Ok(()));
-                    Writer {
-                        store,
-                        sequence,
-                        graph,
-                        offsets,
-                        state: writer_state,
-                        committed,
-                        failed,
-                    }
-                    .run(receiver);
-                }
-                Err(error) => {
-                    let _ = opened.send(Err(error.to_string()));
-                }
-            }
-        });
-        ready
-            .await
-            .map_err(|_| Error::audit("display writer startup abandoned"))?
-            .map_err(|error| Error::audit_with_private("display archive open failed", error))?;
+        let writer = Writer {
+            store: Box::new(store),
+            sequence,
+            graph,
+            offsets,
+            state: state.clone(),
+            committed,
+            failed,
+        };
+        tokio::spawn(writer.run(receiver));
         Ok(Arc::new(Self {
             sender,
             state,
@@ -330,7 +361,7 @@ impl ModelRecording for DisplayRecorder {
     }
 }
 struct Writer {
-    store: Box<dyn DisplayStore>,
+    store: Box<dyn WriterSink>,
     sequence: u64,
     graph: DisplayGraph,
     offsets: HashMap<(String, String), u64>,
@@ -355,7 +386,7 @@ impl Writer {
         }
         error
     }
-    fn append(&mut self, attempt: String, mut event: Value) -> Result<u64, String> {
+    async fn append(&mut self, attempt: String, mut event: Value) -> Result<u64, String> {
         if !event.is_object() {
             return Err("display event must be an object".into());
         }
@@ -464,6 +495,7 @@ impl Writer {
         self.graph.validate(&record).map_err(|e| e.to_string())?;
         self.store
             .append(self.sequence, &record)
+            .await
             .map_err(|e| self.failure(e.to_string()))?;
         self.sequence = sequence;
         self.graph
@@ -488,7 +520,7 @@ impl Writer {
         }
         Ok(sequence)
     }
-    fn drain_dropped(&mut self) {
+    async fn drain_dropped(&mut self) {
         let terminals: Vec<_> = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             state
@@ -505,7 +537,7 @@ impl Writer {
         for (observation, metadata) in terminals {
             match decorate(&observation, &metadata) {
                 Ok(event) => {
-                    let _ = self.append(observation.call_id, event);
+                    let _ = self.append(observation.call_id, event).await;
                 }
                 Err(error) => {
                     self.failure(error);
@@ -513,8 +545,8 @@ impl Writer {
             }
         }
     }
-    fn flush(&mut self) -> Result<(), String> {
-        self.drain_dropped();
+    async fn flush(&mut self) -> Result<(), String> {
+        self.drain_dropped().await;
         if let Some(error) = self
             .state
             .lock()
@@ -524,26 +556,26 @@ impl Writer {
         {
             return Err(error);
         }
-        self.store.flush().map_err(|e| self.failure(e.to_string()))
+        self.store.flush().await.map_err(|e| self.failure(e.to_string()))
     }
-    fn run(mut self, mut receiver: mpsc::Receiver<Command>) {
-        while let Some(command) = receiver.blocking_recv() {
+    async fn run(mut self, mut receiver: mpsc::Receiver<Command>) {
+        while let Some(command) = receiver.recv().await {
             match command {
                 Command::Record {
                     attempt,
                     event,
                     reply,
                 } => {
-                    let result = self.append(attempt, event);
+                    let result = self.append(attempt, event).await;
                     let _ = reply.send(result);
                 }
                 Command::Wake => {}
                 Command::Flush(reply) => {
-                    let result = self.flush();
+                    let result = self.flush().await;
                     let _ = reply.send(result);
                 }
                 Command::Close(reply) => {
-                    let result = self.flush();
+                    let result = self.flush().await;
                     // Close acknowledges release of the writer lease as well as
                     // the flush. A caller may open the same archive immediately.
                     drop(self);
@@ -552,10 +584,10 @@ impl Writer {
                 }
             }
             if receiver.is_empty() {
-                self.drain_dropped();
+                self.drain_dropped().await;
             }
         }
-        let _ = self.flush();
+        let _ = self.flush().await;
     }
 }
 #[cfg(test)]

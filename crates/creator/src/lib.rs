@@ -7,10 +7,7 @@ pub mod client;
 pub mod delegate;
 pub mod display;
 pub mod naming;
-pub mod paths;
 pub mod permission;
-#[cfg(all(test, feature = "storage-file", feature = "storage-sqlite"))]
-mod recovery_matrix_tests;
 #[cfg(test)]
 mod tests;
 pub mod usage;

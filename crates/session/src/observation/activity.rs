@@ -320,7 +320,10 @@ fn inbox_failure(error: &Error) -> InboxFailureKind {
             message: microcrab_protocol::diagnostic::sanitize(&failure.message, 4096),
         },
         Error::PendingInput(cause) => InboxFailureKind::PendingInput(*cause),
-        Error::StateObservationConflict | Error::VariableConflict | Error::VariableForbidden(_) => {
+        Error::StateObservationConflict
+        | Error::ExpiredResult(_)
+        | Error::VariableConflict
+        | Error::VariableForbidden(_) => {
             InboxFailureKind::Diagnostic(error.tool_diagnostic())
         }
         Error::Busy => InboxFailureKind::Busy,

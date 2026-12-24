@@ -252,7 +252,7 @@ async fn round_compaction_follows_tool_checkpoint_and_keeps_turn_round_and_calls
             .unwrap();
         assert_eq!(
             &seen[1].items[..seen[1].items.len() - 1],
-            &settled.context.items
+            settled.context.items.as_slice()
         );
         let compacted = rows
             .iter()

@@ -5,20 +5,20 @@ mod tests;
 impl NativeChildFactory {
     /// Restore one selected persistent child and explicitly attach a new live
     /// endpoint to its recorded parent. The supplied Journal already belongs to
-    /// the embedding's verified child directory and selected storage backend.
+    /// the embedding's scoped Journal and logical child path.
     /// No directory allocation, original delegate Job, or exchange is restored.
     pub async fn restore_child(
         &self,
         parent: &Session,
-        directory: &Path,
+        scope: &ChildLineageScope,
         journal: CreatorJournal,
     ) -> Result<ChildSession, Error> {
         let factory = self.clone();
         let parent = parent.clone();
-        let directory = directory.to_owned();
+        let scope = scope.clone();
         tokio::spawn(async move {
             factory
-                .restore_child_owned(parent, directory, journal)
+                .restore_child_owned(parent, scope, journal)
                 .await
         })
         .await
@@ -27,7 +27,7 @@ impl NativeChildFactory {
     async fn restore_child_owned(
         &self,
         parent: Session,
-        directory: PathBuf,
+        scope: ChildLineageScope,
         journal: CreatorJournal,
     ) -> Result<ChildSession, Error> {
         let cursor = journal
@@ -94,77 +94,30 @@ impl NativeChildFactory {
         }
         let limits = recover.state.limits.clone();
         limits.ensure_within_parent(&parent.state().limits)?;
-        let root = self.config.directory.clone();
-        let child_directory = directory.clone();
-        let child_id = id.clone();
-        tokio::task::spawn_blocking(move || {
-            let owner = root.canonicalize()?;
-            let root = owner.join("subsessions").canonicalize()?;
-            if root.parent() != Some(owner.as_path()) {
-                return Err(Error::denied(
-                    "recovered children root escapes its current parent directory",
-                ));
-            }
-            let child = child_directory.canonicalize()?;
-            if child != root.join(&child_id) || child.parent() != Some(root.as_path()) {
-                return Err(Error::denied(
-                    "recovered child directory escapes the current parent ownership root",
-                ));
-            }
-            use std::io::Read;
-            let path = child.join("creator.json");
-            let metadata = std::fs::symlink_metadata(&path)?;
-            if !metadata.is_file() || metadata.file_type().is_symlink() {
-                return Err(Error::denied(
-                    "recovered child metadata is not an ordinary file",
-                ));
-            }
-            let metadata = std::fs::File::open(path)?;
-            let mut bytes = Vec::new();
-            metadata.take(16385).read_to_end(&mut bytes)?;
-            if bytes.len() > 16384 {
-                return Err(Error::config(
-                    "recovered child metadata byte budget exceeded",
-                ));
-            }
-            let metadata: serde_json::Value = serde_json::from_slice(&bytes)?;
-            if metadata
-                .get("session_id")
-                .and_then(serde_json::Value::as_str)
-                != Some(child_id.as_str())
-            {
-                return Err(Error::denied(
-                    "recovered child directory metadata identity mismatch",
-                ));
-            }
-            Ok::<(), Error>(())
-        })
-        .await
-        .map_err(|_| Error::tool("recovered child directory verification worker failed"))??;
+        // The embedding checks the owner/root/parent before opening its Journal.
+        // This path is an identity hint for providers, never a storage authority.
+        if scope != self.config.lineage.child(&id) {
+            return Err(Error::denied(
+                "recovered child lineage scope differs from the selected parent and Journal",
+            ));
+        }
         let (agent, runtime) = self.child_runtime(agent, &mode, Some(&recover)).await?;
         let selected_ledger = match &self.config.journals {
-            Some(factory) => factory.usage(&directory, &id).await?,
+            Some(factory) => factory.usage(&scope).await?,
             None => None,
         };
-        let ledger = if let Some(ledger) = selected_ledger {
-            ledger
-        } else {
-            let path = directory.clone();
-            let disk = self.config.disk;
-            tokio::task::spawn_blocking(move || {
-                UsageLedger::open(if disk { Some(path.as_path()) } else { None })
-            })
-            .await
-            .map_err(|_| Error::tool("recovered child usage worker failed"))??
+        let ledger = match selected_ledger {
+            Some(ledger) => ledger,
+            None => UsageLedger::memory()?,
         };
         let native = match &self.config.auditors {
-            Some(factory) => factory.create_native(&directory, &journal).await?,
+            Some(factory) => factory.create_native(&scope, &journal).await?,
             None => None,
         };
         let sink: Arc<dyn Auditor> = match &native {
             Some(auditor) => auditor.clone(),
             None => match &self.config.auditors {
-                Some(factory) => factory.create(&directory, &journal).await?,
+                Some(factory) => factory.create(&scope, &journal).await?,
                 None => Arc::new(NoopAuditor),
             },
         };
@@ -192,7 +145,7 @@ impl NativeChildFactory {
             configured_roles
         };
         let client = match &display_factory {
-            Some(factory) => factory.create(&directory, &id, &journal, native).await?,
+            Some(factory) => factory.create(&scope, &journal, native).await?,
             None => child_roles.delegate(|| self.config.client.clone()),
         };
         let mut builder = inherit_policy(

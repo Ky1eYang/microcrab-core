@@ -1,4 +1,4 @@
-//! Auditable session with nonblocking observation, bounded intervention, and FileJournal durability.
+//! Auditable session with nonblocking observation and bounded intervention.
 
 use async_trait::async_trait;
 use microcrab::auditor::{
@@ -7,7 +7,7 @@ use microcrab::auditor::{
 use microcrab::protocol::{Response, Usage, VariablesChange};
 use microcrab::transport::{Content, Error as TransportError};
 use microcrab::{
-    Client, CreatorJournal, DeclarativePermission, FileJournal, NativeHost, ResourceLimits,
+    Client, CreatorJournal, DeclarativePermission, NativeHost, ResourceLimits,
     Runtime, Session, SessionEvent, assemble, builtin_tools,
 };
 use std::sync::{Arc, Mutex};
@@ -86,12 +86,11 @@ impl Client for EchoClient {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
-    let journal_dir = dir.path().to_string_lossy().into_owned();
     let session_id = "auditable-example".to_owned();
 
     let host = Arc::new(NativeHost::new(dir.path(), ResourceLimits::default())?);
-    let (journal, recover) =
-        CreatorJournal::open(&journal_dir, session_id.clone(), true, false).await?;
+    let (journal, recover) = CreatorJournal::ephemeral(session_id.clone()).await?;
+    let cursor_journal = journal.clone();
     let auditor = Arc::new(RecordingAuditor::new());
 
     let runtime = Runtime::new(
@@ -110,7 +109,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .await?;
 
     let mut stream = session
-        .stream("Verify durable journal and auditor hooks.")
+        .stream("Verify journal and auditor hooks.")
         .await?;
     while let Some(event) = stream.recv().await {
         if let SessionEvent::Finished { outcome } = event? {
@@ -119,8 +118,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     session.close().await?;
 
-    let cursor = FileJournal::inspect_cursor(dir.path()).await?;
+    let cursor = cursor_journal.cursor().await;
     println!("Observed audit moments: {:?}", auditor.snapshot());
-    println!("Durable FileJournal cursor present: {}", cursor.is_some());
+    println!("In-memory Journal cursor present: {}", cursor.is_some());
     Ok(())
 }

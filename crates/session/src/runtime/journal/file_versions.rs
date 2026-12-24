@@ -149,7 +149,9 @@ impl FileVersions {
             return Ok(Some(Vec::new()));
         }
         self.check_successor(session, Some(prior))?;
-        let changed = self.entries.iter()
+        let changed = self
+            .entries
+            .iter()
             .filter(|(key, entry)| prior.entries.get(*key) != Some(*entry))
             .map(|(key, entry)| (key.clone(), entry.clone()))
             .collect();
@@ -173,9 +175,7 @@ impl FileVersions {
                     || entry.generation > self.generation
             })
         {
-            return Err(Error::config(
-                "invalid file version sidecar",
-            ));
+            return Err(Error::config("invalid file version sidecar"));
         }
         Ok(())
     }
@@ -259,7 +259,10 @@ mod tests {
             revision: 1,
             generation: 1,
             salt: uuid::Uuid::new_v4(),
-            authority: Some(Authority { host: "host".into(), epoch: 1 }),
+            authority: Some(Authority {
+                host: "host".into(),
+                epoch: 1,
+            }),
         };
         let entry = Entry {
             generation: 1,
@@ -269,7 +272,10 @@ mod tests {
         };
         let alias = "fv_aaaaaaaaaaaaaaaa";
         for key in [alias.to_owned(), hash_key(alias, "file", 1)] {
-            let prior = FileVersions::from_parts(header.clone(), BTreeMap::from([(key.clone(), entry.clone())]));
+            let prior = FileVersions::from_parts(
+                header.clone(),
+                BTreeMap::from([(key.clone(), entry.clone())]),
+            );
             assert!(prior.check_successor("session", None).unwrap());
             let encoded = serde_json::to_vec(&prior).unwrap();
             let mut reopened: FileVersions = serde_json::from_slice(&encoded).unwrap();
@@ -279,7 +285,10 @@ mod tests {
             assert!(!reopened.matches("host", 1));
             assert!(reopened.check_successor("session", Some(&prior)).unwrap());
             assert_eq!(reopened.entries()[&key], entry);
-            Arc::make_mut(&mut reopened.entries).get_mut(&key).unwrap().version = "b".repeat(64);
+            Arc::make_mut(&mut reopened.entries)
+                .get_mut(&key)
+                .unwrap()
+                .version = "b".repeat(64);
             assert!(reopened.check_successor("session", Some(&prior)).is_err());
         }
     }

@@ -73,6 +73,8 @@ pub enum Error {
     Audit(ErrorReason),
     #[error("WASM error: {0}")]
     Wasm(ErrorReason),
+    #[error("operation result expired: {0}")]
+    ExpiredResult(ErrorReason),
     #[error("reference failed: {0}")]
     Reference(ErrorReason),
     #[error(transparent)]
@@ -112,6 +114,7 @@ impl Error {
             | Self::Lifecycle(_)
             | Self::Audit(_)
             | Self::Wasm(_)
+            | Self::ExpiredResult(_)
             | Self::Reference(_)
             | Self::Provider(_)
             | Self::Protocol(_)
@@ -142,6 +145,7 @@ impl Error {
             | Self::Lifecycle(cause)
             | Self::Audit(cause)
             | Self::Wasm(cause)
+            | Self::ExpiredResult(cause)
             | Self::Reference(cause) => cause.public_reason(),
             Self::Provider(cause) => cause.public_reason(),
             _ => self.public_protocol_reason(),
@@ -192,6 +196,9 @@ impl Error {
     }
     pub fn wasm_with_private(reason: &'static str, private: impl Into<String>) -> Self {
         Self::Wasm(ErrorReason::with_private(reason, private))
+    }
+    pub fn expired_result(reason: &'static str) -> Self {
+        Self::ExpiredResult(ErrorReason::known(reason))
     }
     pub fn reference(reason: &'static str) -> Self {
         Self::Reference(ErrorReason::known(reason))

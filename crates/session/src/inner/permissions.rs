@@ -424,7 +424,15 @@ impl SessionInner {
                     return;
                 };
                 let operation = inner.operation.clone();
+                let journal = inner.journal.clone();
                 drop(inner);
+                // A prepared selection needs the Session operation lock to settle.
+                // Wait outside it and leave the generation unconsumed until then.
+                let _checkpoint = tokio::select! {
+                    biased;
+                    _ = cancellation.cancelled() => return,
+                    reservation = journal.reserve_task_checkpoint() => reservation,
+                };
                 let _operation = tokio::select! { biased; _ = cancellation.cancelled() => return, operation = operation.lock_owned() => operation };
                 let Some(inner) = weak.upgrade() else {
                     return;

@@ -1,16 +1,10 @@
 use microcrab_auditor::AuditorError;
 use microcrab_protocol::ToolDefinition;
-use microcrab_storage::audit::{
-    AuditSource, AuditStore, DEFAULT_MAX_FRAME_BYTES, MIN_MAX_FRAME_BYTES,
-};
+use microcrab_storage::audit::{AuditHandle, DEFAULT_MAX_FRAME_BYTES, MIN_MAX_FRAME_BYTES};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{
-    collections::HashMap,
-    io::{BufRead, BufReader},
-    path::Path,
-};
+use std::collections::HashMap;
 
 pub(crate) const FORMAT: &str = "microcrab-audit-v1";
 
@@ -81,9 +75,7 @@ pub(super) struct ProtectedRequest {
 /// Owned by one blocking operation at a time. The lock guards one authoritative writer,
 /// including reopen; an async waiter dropping does not release publication ownership.
 pub struct Recorder {
-    #[cfg(test)]
-    source: AuditSource,
-    store: Box<dyn AuditStore>,
+    handle: AuditHandle,
     options: RecorderOptions,
     sequence: u64,
     previous: Option<String>,
@@ -101,8 +93,12 @@ pub(crate) fn error(message: impl Into<String>) -> AuditorError {
     ))
 }
 pub(super) fn storage_error(error: microcrab_session::Error) -> AuditorError {
+    if matches!(error, microcrab_session::Error::Closed) {
+        return AuditorError(microcrab_session::SESSION_RETIRED_AUDIT_SENTINEL.into());
+    }
     super::recorder::error(error.diagnostic_reason())
 }
+#[allow(dead_code)]
 pub(crate) fn io_error(source: std::io::Error) -> AuditorError {
     error(format!(
         "audit storage read failed: {}; kind={:?}; os_error={:?}",
@@ -242,25 +238,20 @@ fn body(value: &Value) -> &Value {
 }
 
 impl Recorder {
-    pub fn open(
-        directory: impl AsRef<Path>,
+    pub async fn open(
+        handle: AuditHandle,
         options: RecorderOptions,
     ) -> Result<Self, AuditorError> {
-        let source = AuditSource::File(directory.as_ref().to_owned());
-        Self::open_source(source, options)
+        Box::pin(Self::open_inner(handle, options)).await
     }
-    pub fn open_source(
-        source: AuditSource,
+
+    async fn open_inner(
+        handle: AuditHandle,
         options: RecorderOptions,
     ) -> Result<Self, AuditorError> {
         options.validate()?;
-        let store = source
-            .open_with_frame_bytes(options.max_frame_bytes)
-            .map_err(storage_error)?;
         let mut recorder = Self {
-            #[cfg(test)]
-            source,
-            store,
+            handle,
             options,
             sequence: 0,
             previous: None,
@@ -269,44 +260,52 @@ impl Recorder {
             fault: None,
             observer: None,
         };
-        if !recorder.replay()? {
-            recorder.append(
-                json!({"kind":"format","format":FORMAT,"retention":recorder.options.retention}),
-            )?;
+        if !recorder.replay().await? {
+            recorder
+                .append(
+                    json!({"kind":"format","format":FORMAT,"retention":recorder.options.retention}),
+                )
+                .await?;
         }
         Ok(recorder)
     }
     /// Verify the durable chain and rebuild only the indexes later records need,
-    /// reading one canonical line at a time.
-    fn replay(&mut self) -> Result<bool, AuditorError> {
-        let file = self.store.reader().map_err(storage_error)?;
-        let mut reader = BufReader::new(file);
+    /// paging committed records directly from `AuditHandle`.
+    async fn replay(&mut self) -> Result<bool, AuditorError> {
+        let mut after = 0u64;
         loop {
-            let mut line = vec![];
-            match reader.read_until(b'\n', &mut line) {
-                Ok(0) => break,
-                Ok(_) if line.ends_with(b"\n") => {}
-                Ok(_) => return Err(error("incomplete audit tail")),
-                Err(source) if source.kind() == std::io::ErrorKind::UnexpectedEof => {
+            let Some(page) = self
+                .handle
+                .read_events_page(after, 256)
+                .await
+                .map_err(storage_error)?
+            else {
+                break;
+            };
+            if page.is_empty() {
+                break;
+            }
+            for (ev_seq, mut line) in page {
+                after = ev_seq;
+                if !line.ends_with(b"\n") {
                     return Err(error("incomplete audit tail"));
                 }
-                Err(source) => return Err(io_error(source)),
+                line.pop();
+                let row: ReplayRow = serde_json::from_slice(&line).map_err(json_error)?;
+                verify_line(&line, &row.sha256)?;
+                if row.sequence != self.sequence + 1 || row.previous != self.previous {
+                    return Err(error("audit sequence/ancestry mismatch"));
+                }
+                if self.sequence == 0
+                    && (row.data.format.as_deref() != Some(FORMAT)
+                        || row.data.retention != Some(self.options.retention))
+                {
+                    return Err(error("audit format or retention mismatch"));
+                }
+                self.sequence = row.sequence;
+                self.previous = Some(row.sha256.clone());
+                self.index(&row);
             }
-            line.pop();
-            let row: ReplayRow = serde_json::from_slice(&line).map_err(json_error)?;
-            verify_line(&line, &row.sha256)?;
-            if row.sequence != self.sequence + 1 || row.previous != self.previous {
-                return Err(error("audit sequence/ancestry mismatch"));
-            }
-            if self.sequence == 0
-                && (row.data.format.as_deref() != Some(FORMAT)
-                    || row.data.retention != Some(self.options.retention))
-            {
-                return Err(error("audit format or retention mismatch"));
-            }
-            self.sequence = row.sequence;
-            self.previous = Some(row.sha256.clone());
-            self.index(&row);
         }
         Ok(self.sequence != 0)
     }
@@ -339,11 +338,11 @@ impl Recorder {
     pub fn request_head(&self, call_id: &str) -> Option<String> {
         self.requests.get(call_id).cloned()
     }
-    pub fn effective(&mut self, request: EffectiveRequest) -> Result<String, AuditorError> {
-        self.record_effective(request, None)
+    pub async fn effective(&mut self, request: EffectiveRequest) -> Result<String, AuditorError> {
+        self.record_effective(request, None).await
     }
 
-    pub(super) fn record_effective(
+    pub(super) async fn record_effective(
         &mut self,
         request: EffectiveRequest,
         protected: Option<ProtectedRequest>,
@@ -365,12 +364,12 @@ impl Recorder {
         } else if self.options.retention.effective() {
             data["request_body"] = json!(request.request_body);
         }
-        let digest = self.append(data)?;
+        let digest = self.append(data).await?;
         self.requests.insert(request.call_id, digest.clone());
         self.scopes.insert(digest.clone(), (epoch, subagent));
         Ok(digest)
     }
-    pub fn publish(&mut self, mut record: Value) -> Result<(), AuditorError> {
+    pub async fn publish(&mut self, mut record: Value) -> Result<(), AuditorError> {
         let body = if record.get("body").is_some() {
             record.get_mut("body").expect("checked body")
         } else {
@@ -400,40 +399,37 @@ impl Recorder {
             data["effective_call_id"] = json!(call);
             data["request_hash"] = json!(identity);
         }
-        let result = self.append(data).map(|_| ());
+        let result = self.append(data).await.map(|_| ());
         if complete && let Some(call) = call {
             self.requests.remove(&call);
         }
         result
     }
-    /// Durability barrier: every record already reached disk in `append`, so this
-    /// surfaces sticky writer faults. Readable projections are not rewritten;
-    /// the selected store remains the authority.
-    pub fn flush(&mut self) -> Result<(), AuditorError> {
-        self.ensure_healthy()?;
-        if let Err(failure) = self.store.flush().map_err(storage_error) {
-            self.fault = Some(failure.clone());
-            return Err(failure);
-        }
-        Ok(())
+    /// Durability barrier: every record already committed inside `append`, so this
+    /// surfaces sticky writer faults.
+    pub async fn flush(&mut self) -> Result<(), AuditorError> {
+        self.ensure_healthy()
     }
     fn ensure_healthy(&self) -> Result<(), AuditorError> {
         self.fault.clone().map_or(Ok(()), Err)
     }
-    fn append(&mut self, data: Value) -> Result<String, AuditorError> {
+    async fn append(&mut self, data: Value) -> Result<String, AuditorError> {
         self.ensure_healthy()?;
         let mut row = json!({"sequence":self.sequence.checked_add(1).ok_or_else(||error("audit sequence overflow"))?,"previous":self.previous,"data":data});
         let digest = hash(canonical(&row)?);
         row["sha256"] = json!(digest);
         let mut bytes = canonical(&row)?;
         bytes.push(b'\n');
-        let result = self.store.append(
-            self.sequence,
-            self.previous.as_deref(),
-            self.sequence + 1,
-            &digest,
-            &bytes,
-        );
+        let result = self
+            .handle
+            .append(
+                self.sequence,
+                self.previous.as_deref(),
+                self.sequence + 1,
+                &digest,
+                &bytes,
+            )
+            .await;
         if let Err(error) = result.map_err(storage_error) {
             // The sticky fault stops later audit writes. Record it once here so the
             // condition is not silent; no record body or credential is logged.
@@ -480,28 +476,6 @@ impl Recorder {
             }
         }
         Ok(digest)
-    }
-    /// Materialize decoded records for assertions.
-    #[cfg(test)]
-    pub(crate) fn rows(&self) -> Result<Vec<Value>, AuditorError> {
-        let file = self
-            .source
-            .reader()
-            .map_err(storage_error)?
-            .ok_or_else(|| error("audit authority disappeared"))?;
-        let mut reader = BufReader::new(file);
-        let mut rows = vec![];
-        loop {
-            let mut line = vec![];
-            if reader.read_until(b'\n', &mut line).map_err(io_error)? == 0 {
-                break;
-            }
-            if !line.ends_with(b"\n") {
-                return Err(error("incomplete audit tail"));
-            }
-            rows.push(serde_json::from_slice(&line).map_err(json_error)?);
-        }
-        Ok(rows)
     }
 }
 

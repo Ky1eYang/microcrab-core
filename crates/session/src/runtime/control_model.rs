@@ -198,11 +198,65 @@ fn publish_control_round_usage(
     );
 }
 
+/// A producer can attach a synchronous observation scope to a terminal audit.
+/// Only the factory travels with a deferred attempt. The guard lives on the
+/// publishing thread, including on cancellation, and never crosses an await.
+#[derive(Clone)]
+pub struct TerminalObservation {
+    enter: std::sync::Arc<dyn Fn(&AuditBody) -> Box<dyn std::any::Any> + Send + Sync>,
+}
+
+tokio::task_local! {
+    static TERMINAL_OBSERVER: TerminalObservation;
+}
+
+impl TerminalObservation {
+    pub fn new<G: 'static>(enter: impl Fn(&AuditBody) -> G + Send + Sync + 'static) -> Self {
+        Self {
+            enter: std::sync::Arc::new(move |body| Box::new(enter(body))),
+        }
+    }
+
+    /// Forward one Generate terminal. Generated decisions can defer this
+    /// observation until decoding has settled the actual outcome.
+    pub fn publish(self, body: AuditBody, forward: impl FnOnce(AuditBody)) {
+        let _guard = (self.enter)(&body);
+        TERMINAL_OBSERVER.sync_scope(self, || forward(body));
+    }
+
+    /// Bind native dispatch to the issued route, even if the caller later
+    /// drops the evaluation future or finishes it on another worker.
+    pub async fn scope<F: std::future::Future>(self, task: F) -> F::Output {
+        TERMINAL_OBSERVER.scope(self, task).await
+    }
+}
+
+struct TrackedTerminal {
+    body: AuditBody,
+    observer: Option<TerminalObservation>,
+}
+
+impl TrackedTerminal {
+    fn new(body: AuditBody) -> Self {
+        Self {
+            body,
+            observer: TERMINAL_OBSERVER.try_with(Clone::clone).ok(),
+        }
+    }
+
+    fn publish(self, auditor: &dyn Auditor) {
+        let _guard = self
+            .observer
+            .map(|observer| (observer.enter)(&self.body));
+        auditor.publish(Moment::RoundCompleted, self.body);
+    }
+}
+
 struct RoundCompletedTracker<'a> {
     inner: &'a dyn Auditor,
     round_completed_published: AtomicBool,
     decision: microcrab_auditor::DecisionAudit,
-    terminal: std::sync::Mutex<Option<AuditBody>>,
+    terminal: std::sync::Mutex<Option<TrackedTerminal>>,
 }
 
 impl<'a> RoundCompletedTracker<'a> {
@@ -225,7 +279,8 @@ impl<'a> RoundCompletedTracker<'a> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
-        if let Some(mut body) = terminal {
+        if let Some(mut terminal) = terminal {
+            let body = &mut terminal.body;
             // A syntactically valid Generate response may fail Decision decoding.
             if matches!(
                 body.outcome,
@@ -239,7 +294,7 @@ impl<'a> RoundCompletedTracker<'a> {
                     _ => AuditOutcome::InvalidResponse,
                 });
             }
-            self.inner.publish(Moment::RoundCompleted, body);
+            terminal.publish(self.inner);
         }
     }
 
@@ -273,9 +328,9 @@ impl Auditor for RoundCompletedTracker<'_> {
                 .terminal
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .replace(body);
+                .replace(TrackedTerminal::new(body));
             if let Some(previous) = previous {
-                self.inner.publish(moment, previous);
+                previous.publish(self.inner);
             }
             return;
         }
@@ -650,6 +705,109 @@ mod control_model_audit_tests {
     use microcrab_auditor::{AuditOutcome, ChannelAuditor, EmptyVariableView, Moment};
     use microcrab_protocol::{Response, Usage};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn generated_terminal_keeps_each_observer_through_retry_and_cancellation() {
+        use std::sync::{Arc, Mutex};
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let auditor = ChannelAuditor::from_sender(tx);
+        let request = DecisionRequest {
+            input: DecisionInput::Text("check".into()),
+            questions: BTreeMap::new(),
+            safety_identifier: None,
+            metadata: None,
+        };
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let tracker = RoundCompletedTracker::new(&auditor, &request, Some("model"));
+        for id in ["first", "last"] {
+            let seen = calls.clone();
+            TerminalObservation::new(move |body| {
+                seen.lock().unwrap().push((id, body.outcome.unwrap()));
+            })
+            .publish(
+                AuditBody {
+                    call_id: Some(id.into()),
+                    outcome: Some(AuditOutcome::Accepted),
+                    ..Default::default()
+                },
+                |body| tracker.publish(Moment::RoundCompleted, body),
+            );
+        }
+        drop(tracker);
+        assert_eq!(rx.try_recv().unwrap().outcome, Some(AuditOutcome::Accepted));
+        assert_eq!(rx.try_recv().unwrap().outcome, Some(AuditOutcome::Cancelled));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![
+                ("first", AuditOutcome::Accepted),
+                ("last", AuditOutcome::Accepted),
+                ("first", AuditOutcome::Accepted),
+                ("last", AuditOutcome::Cancelled),
+            ]
+        );
+        assert!(TERMINAL_OBSERVER.try_with(|_| ()).is_err());
+    }
+
+    #[tokio::test]
+    async fn native_terminal_retains_dispatch_scope_for_failure_and_drop() {
+        use microcrab_decision_transport::client::DecisionObserver;
+        use std::sync::{Arc, Mutex};
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let auditor = ChannelAuditor::from_sender(tx);
+        let request = DecisionRequest {
+            input: DecisionInput::Text("check".into()),
+            questions: BTreeMap::new(),
+            safety_identifier: None,
+            metadata: None,
+        };
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let observe = |route: &'static str| {
+            let seen = calls.clone();
+            TerminalObservation::new(move |body| {
+                assert!(body.usage.is_none());
+                seen.lock().unwrap().push((route, body.epoch, body.outcome));
+            })
+        };
+        let mut first = audit::NativeAttempt::new(&auditor, 1, &request);
+        let mut second = audit::NativeAttempt::new(&auditor, 2, &request);
+        let unpolled = audit::NativeAttempt::new(&auditor, 3, &request);
+        tokio::join!(
+            observe("first").scope(async {
+                first.dispatch("model", "{}");
+                tokio::task::yield_now().await;
+            }),
+            observe("second").scope(async {
+                tokio::task::yield_now().await;
+                second.dispatch("model", "{}");
+            }),
+        );
+        assert!(TERMINAL_OBSERVER.try_with(|_| ()).is_err());
+        assert!(calls.lock().unwrap().is_empty());
+        drop(unpolled);
+        assert!(second.finish(&Err(DecisionError::Timeout)));
+        drop(second);
+        drop(first);
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![
+                ("second", 2, Some(AuditOutcome::TimedOut)),
+                ("first", 1, Some(AuditOutcome::Cancelled)),
+            ]
+        );
+        let mut completed = Vec::new();
+        while let Ok(record) = rx.try_recv() {
+            if record.event == Moment::RoundCompleted {
+                completed.push(record.outcome);
+            }
+        }
+        assert_eq!(
+            completed,
+            vec![Some(AuditOutcome::TimedOut), Some(AuditOutcome::Cancelled)]
+        );
+    }
 
     struct OversizedClient;
 

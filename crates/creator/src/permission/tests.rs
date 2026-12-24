@@ -372,7 +372,7 @@ async fn declarative_child_job_permissions_keep_the_live_parent_ceiling() {
                 child.replace_permissions(policy.revision, config).unwrap();
                 self.prepared.send(child.clone()).map_err(|_| Error::Closed)?;
                 Ok(ChildSession { id: "policy-child".into(), session: child, mode: "execute".into(),
-                    ledger: Arc::new(crate::UsageLedger::open(None)?), auditor: Arc::new(microcrab_auditor::NoopAuditor) })
+                    ledger: Arc::new(crate::UsageLedger::memory()?), auditor: Arc::new(microcrab_auditor::NoopAuditor) })
             }
         }
 

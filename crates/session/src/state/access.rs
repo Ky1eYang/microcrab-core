@@ -558,6 +558,11 @@ impl State {
             prompt.map_or_else(String::new, |metadata| metadata.prompt.clone()),
         )
     }
+    /// Borrow the raw live snapshot under the lock without cloning it.
+    pub(crate) fn with_snapshot<R>(&self, f: impl FnOnce(&SessionState) -> R) -> R {
+        let live = lock_unpoisoned(&self.inner);
+        f(&live.snapshot)
+    }
     pub fn snapshot(&self) -> SessionState {
         let (mut snapshot, executions) = {
             let live = self.inner.lock().unwrap_or_else(|error| error.into_inner());
@@ -1020,7 +1025,7 @@ impl State {
     fn refresh_inner(&self, event: Boundary, read_references: bool) -> Result<(), Error> {
         let time = local_time::time_value_now()?;
         let projection = if read_references {
-            let references = self.snapshot().references.clone();
+            let references = self.with_snapshot(|snapshot| snapshot.references.clone());
             Some(capture_reference_projections(&references)?)
         } else {
             None

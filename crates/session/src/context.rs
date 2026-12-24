@@ -6,15 +6,21 @@ pub use pressure::{
     AutoCompactionPolicy, ContextUsageEvidence, ContextUsageProjection, TokenEstimate,
     TokenEstimator,
 };
+mod call_ids;
+mod items;
 mod semantic;
+pub use call_ids::SnapshotCallIds;
+pub use items::SnapshotItems;
 mod snapshot;
-pub use snapshot::{CompactionMarker, ContextSnapshot};
+pub use snapshot::{CompactionMarker, ContextSnapshot, HistoricalTools};
 pub mod system;
 
 use crate::error::Error;
 
+use microcrab_generate_transport::{
+    CarrierEnvelopeVersion, ImportantInput, StateFrame, UserSource,
+};
 use microcrab_protocol::{InputPart, Response, SessionInput, ToolDefinition};
-use microcrab_generate_transport::{CarrierEnvelopeVersion, ImportantInput, StateFrame, UserSource};
 use serde_json::{Map, Value};
 use std::collections::{BTreeSet, HashSet};
 
@@ -25,6 +31,26 @@ pub(crate) fn latest_direct_user(items: &[ContentItem]) -> Option<&ContentItem> 
         .iter()
         .rev()
         .find(|item| matches!(item, ContentItem::User { source: None, .. }))
+}
+
+#[cfg(test)]
+pub(crate) fn reset_snapshot_restore_item_visits() {
+    snapshot::reset_restore_item_visits();
+}
+
+#[cfg(test)]
+pub(crate) fn snapshot_restore_item_visits() -> usize {
+    snapshot::restore_item_visits()
+}
+
+#[cfg(test)]
+pub(crate) fn reset_certified_prefix_item_visits() {
+    items::reset_certified_prefix_item_visits();
+}
+
+#[cfg(test)]
+pub(crate) fn certified_prefix_item_visits() -> usize {
+    items::certified_prefix_item_visits()
 }
 
 /// Validate and canonicalize Context's state snapshot; text rendering belongs to
@@ -43,6 +69,8 @@ pub struct Context {
     epoch: u64,
     baseline_generation: u64,
     usage_evidence: Option<ContextUsageEvidence>,
+    usage_evidence_certified: bool,
+    usage_fingerprint_cache: pressure::UsageFingerprintCache,
     auto_compaction_attempt: Option<String>,
     auto_compaction_retry: bool,
     pending_epoch: bool,
@@ -50,12 +78,13 @@ pub struct Context {
     compaction: Option<CompactionMarker>,
     system: String,
     items: Vec<ContentItem>,
+    snapshot_cache: items::SnapshotCache,
     tools: Vec<ToolDefinition>,
-    historical_tools: std::collections::BTreeMap<u64, Vec<ToolDefinition>>,
+    historical_tools: HistoricalTools,
     committed_state: Option<Value>,
     pending_calls: BTreeSet<String>,
-    used_call_ids: HashSet<String>,
-    retired_call_ids: BTreeSet<String>,
+    used_call_ids: call_ids::CallIdIndex,
+    retired_call_ids: SnapshotCallIds,
     max_bytes: usize,
 }
 
@@ -212,6 +241,8 @@ impl Context {
             epoch: 0,
             baseline_generation: 0,
             usage_evidence: None,
+            usage_evidence_certified: false,
+            usage_fingerprint_cache: Default::default(),
             auto_compaction_attempt: None,
             auto_compaction_retry: false,
             pending_epoch: false,
@@ -219,12 +250,13 @@ impl Context {
             compaction: None,
             system,
             items: Vec::new(),
+            snapshot_cache: Default::default(),
             tools,
             historical_tools: Default::default(),
             committed_state: None,
             pending_calls: BTreeSet::new(),
-            used_call_ids: HashSet::new(),
-            retired_call_ids: BTreeSet::new(),
+            used_call_ids: Default::default(),
+            retired_call_ids: Default::default(),
             max_bytes,
         })
     }
@@ -259,6 +291,7 @@ impl Context {
         let mut next = self.clone();
         next.prepare_protocol_epoch()?;
         next.materialize_epoch()?;
+        next.snapshot_cache = Default::default();
         let original = std::mem::take(&mut next.items);
         next.committed_state = None;
         let mut projected = None;
@@ -314,6 +347,8 @@ impl Context {
     }
 
     fn clear_transport_replay_hints(&mut self) -> Result<(), Error> {
+        self.invalidate_usage_fingerprint_cache();
+        self.snapshot_cache = Default::default();
         for item in &mut self.items {
             semantic::clear_transport_item(item)?;
         }
@@ -328,13 +363,17 @@ impl Context {
     ) -> Result<(), Error> {
         self.require_settled()?;
         let candidate = Self::with_frozen_tools(
-            system.unwrap_or_else(|| self.system.clone()), tools, self.max_bytes,
+            system.unwrap_or_else(|| self.system.clone()),
+            tools,
+            self.max_bytes,
         )?;
         self.replace_frozen_catalog(candidate.tools)?;
         // A SYSTEM change invalidates the prefix even with identical tools.
+        self.invalidate_usage_fingerprint_cache();
         self.system = candidate.system;
         self.pending_epoch = true;
-        self.pending_epoch_reason.get_or_insert(microcrab_agent_types::EpochReason::EnvironmentRefresh);
+        self.pending_epoch_reason
+            .get_or_insert(microcrab_agent_types::EpochReason::EnvironmentRefresh);
         self.prepare_protocol_epoch()
     }
 
@@ -373,6 +412,7 @@ impl Context {
             .or_insert_with(|| self.tools.clone());
         next.tools = tools;
         next.usage_evidence = None;
+        next.invalidate_usage_fingerprint_cache();
         next.pending_epoch = true;
         next.pending_epoch_reason
             .get_or_insert(microcrab_agent_types::EpochReason::EnvironmentRefresh);
@@ -471,7 +511,7 @@ impl Context {
         if inputs.peek().is_none() {
             return Err(Error::config("carrier admission must not be empty"));
         }
-        let mut items = self.items.clone();
+        let mut items = Vec::new();
         // A real admission always owns one frame. Equal State produces an empty
         // patch without inventing a clock update or rewriting retained history.
         let frame = self
@@ -486,12 +526,27 @@ impl Context {
                 envelope: Some(envelope),
             });
         }
-        let mut candidate = self.clone();
-        candidate.items = items;
-        candidate.committed_state = Some(state.clone());
-        // Validate carrier structure before publication.
-        microcrab_generate_transport::render_ast(&candidate.content(1)?)?;
-        *self = candidate;
+        // Validate only the newly judged carrier run against its exact effective State.
+        // The State patch itself is produced by state_frame above.
+        let mut run = Content {
+            epoch: self.epoch,
+            subagent: None,
+            system: self.system.clone(),
+            items,
+            tools: self.tools.clone(),
+            max_output_tokens: 1,
+            max_bytes: self.max_bytes,
+            turn_id: None,
+            round: None,
+        };
+        let frame = std::mem::replace(
+            &mut run.items[0],
+            ContentItem::State(state_snapshot(state)?),
+        );
+        microcrab_generate_transport::render_ast(&run)?;
+        run.items[0] = frame;
+        self.items.extend(run.items);
+        self.committed_state = Some(state.clone());
         Ok(())
     }
     /// Commit only changed state keys before a model round, retaining the epoch baseline.
@@ -576,6 +631,7 @@ impl Context {
         });
         // The latest accepted response replaces prior measurement authority.
         self.usage_evidence = None;
+        self.usage_evidence_certified = false;
         for call in &response.tool_calls {
             self.pending_calls.insert(call.id.clone());
             self.used_call_ids.insert(call.id.clone());
@@ -657,9 +713,11 @@ impl Context {
                 }],
             },
         ];
-        if self.compaction.as_ref().is_none_or(|marker| {
-            marker.summary != summary || marker.trigger != Some(trigger)
-        }) {
+        if self
+            .compaction
+            .as_ref()
+            .is_none_or(|marker| marker.summary != summary || marker.trigger != Some(trigger))
+        {
             self.compaction = Some(CompactionMarker {
                 id: format!("compact-{}-{summary_id}", self.epoch),
                 epoch: self.epoch,
@@ -673,13 +731,15 @@ impl Context {
             self.pending_epoch_reason = Some(microcrab_agent_types::EpochReason::Compact);
         }
         self.usage_evidence = None;
+        self.invalidate_usage_fingerprint_cache();
+        self.snapshot_cache = Default::default();
         self.items = items;
         self.committed_state = Some(state.clone());
         self.auto_compaction_attempt = None;
         self.auto_compaction_retry = false;
-        self.used_call_ids.clear();
-        self.retired_call_ids.clear();
-        self.historical_tools.clear();
+        self.used_call_ids = Default::default();
+        self.retired_call_ids = Default::default();
+        self.historical_tools = Default::default();
         Ok(())
     }
 
@@ -710,7 +770,7 @@ impl Context {
         })?;
         let mut candidate = self.clone();
         candidate.compact_with_trigger(summary, state, trigger)?;
-        candidate.retired_call_ids = self.used_call_ids.iter().cloned().collect();
+        candidate.retired_call_ids = self.used_call_ids.snapshot();
         candidate.used_call_ids = self.used_call_ids.clone();
         candidate.pending_epoch = false;
         candidate.pending_epoch_reason = None;
@@ -761,6 +821,16 @@ impl Context {
         self.pending_calls.iter().cloned().collect()
     }
 
+    /// Capture the live, possibly unsettled prefix for a runtime admission
+    /// proof without advancing the settled snapshot cache.
+    pub(crate) fn admission_prefix_items(&self) -> Result<SnapshotItems, Error> {
+        self.snapshot_cache
+            .capture_fork(&self.items)
+            .ok_or_else(|| {
+                Error::protocol("admission prefix no longer extends the live snapshot baseline")
+            })
+    }
+
     pub fn epoch(&self) -> u64 {
         self.epoch
     }
@@ -786,6 +856,7 @@ impl Context {
 
     /// Called after input preflight, before allocating the new epoch's first turn.
     pub(crate) fn materialize_epoch(&mut self) -> Result<(), Error> {
+        self.invalidate_usage_fingerprint_cache();
         self.epoch = self.next_model_epoch()?;
         self.pending_epoch = false;
         self.pending_epoch_reason = None;
@@ -835,9 +906,12 @@ impl Context {
             let Some(value) = set.get(field) else {
                 return Ok(None);
             };
-            let delta =
-                microcrab_generate_transport::keyed_state_delta(previous.get(field), value, id_field)
-                    .map_err(Error::protocol)?;
+            let delta = microcrab_generate_transport::keyed_state_delta(
+                previous.get(field),
+                value,
+                id_field,
+            )
+            .map_err(Error::protocol)?;
             if delta.is_some() {
                 set.remove(field);
             }
@@ -861,7 +935,6 @@ impl Context {
         measurement.baseline_generation = self.baseline_generation;
         Ok(measurement)
     }
-
 }
 
 pub(crate) fn validate_response(

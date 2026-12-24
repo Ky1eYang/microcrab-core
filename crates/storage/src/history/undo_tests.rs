@@ -163,102 +163,64 @@ async fn exact_boundary(journal: CreatorJournal) {
 }
 
 #[tokio::test]
-async fn targeted_undo_memory_skips_round_checkpoints_and_redoes_one_step() {
-    let (journal, _) = CreatorJournal::open("unused-memory", "input-undo".into(), false, false)
-        .await
-        .unwrap();
-    exact_boundary(journal).await;
-}
-
-#[cfg(feature = "storage-file")]
-#[tokio::test]
-async fn targeted_undo_file_skips_round_checkpoints_and_redoes_one_step() {
-    let root = std::env::temp_dir().join(format!("microcrab-input-undo-{}", uuid::Uuid::new_v4()));
-    let (journal, _) =
-        CreatorJournal::open(root.to_str().unwrap(), "input-undo".into(), true, false)
-            .await
-            .unwrap();
-    exact_boundary(journal).await;
-}
-
-#[cfg(feature = "storage-sqlite")]
-#[tokio::test]
-async fn targeted_undo_sqlite_skips_round_checkpoints_and_redoes_one_step() {
-    let database = std::env::temp_dir().join(format!(
-        "microcrab-input-undo-{}.sqlite",
-        uuid::Uuid::new_v4()
-    ));
-    let (journal, _) = CreatorJournal::open_sqlite(database, "input-undo".into(), false)
-        .await
-        .unwrap();
-    exact_boundary(journal).await;
-}
-
-#[cfg(feature = "storage-file")]
-#[tokio::test]
-async fn undo_input_crosses_internal_checkpoints_over_legacy_hydration_budget() {
-    use microcrab_session::{NavigationBoundary, context::system::PromptConfig};
-    let root = std::env::temp_dir().join(format!("microcrab-input-undo-{}", uuid::Uuid::new_v4()));
-    let (journal, _) =
-        CreatorJournal::open(root.to_str().unwrap(), "input-undo".into(), true, false)
-            .await
-            .unwrap();
+async fn task_checkpoints_wait_for_rejected_and_committed_selections() {
+    let (journal, _) = CreatorJournal::ephemeral("task-travel").await.unwrap();
     let mut context =
         Context::new("system".into(), vec![], Limits::default().max_context_bytes).unwrap();
+    let boundary = microcrab_session::NavigationBoundary::InterTurn;
     journal
-        .commit_boundary(recover(&context), NavigationBoundary::InterTurn)
+        .commit_boundary(recover(&context), boundary)
         .await
         .unwrap();
-    let before = journal.cursor().await.unwrap();
-    context
-        .admit_user("restore this input", &json!({}))
-        .unwrap();
-    let index = context.items().len() - 1;
-    let input = context.items()[index].clone();
-    let internal_checkpoints = 34;
-    let large_response = "x".repeat(2 * 1024 * 1024);
-    context
-        .append_response(&microcrab_session::protocol::Response {
-            content: large_response,
-            tool_calls: vec![],
-            usage: Default::default(),
-            provider_metadata: None,
-        })
-        .unwrap();
-    for index in 0..internal_checkpoints {
-        let mut checkpoint = recover(&context);
-        checkpoint.prompt_config = Some(PromptConfig {
-            client_prompt: format!("checkpoint {index}"),
-            ..PromptConfig::default()
-        });
-        journal
-            .commit_boundary(checkpoint, NavigationBoundary::Internal)
-            .await
-            .unwrap();
-    }
+    let root = journal.cursor().await.unwrap();
+    context.admit_user("undo me", &json!({})).unwrap();
+    let current = recover(&context);
     journal
-        .commit_boundary(recover(&context), NavigationBoundary::InterTurn)
+        .commit_boundary(current.clone(), boundary)
         .await
         .unwrap();
     let head = journal.cursor().await.unwrap();
-    assert!(journal.history_available().await.unwrap().undo);
-    let selected = journal
-        .prepare_undo_input_from_context(head.clone(), &context.snapshot().unwrap(), index, &input)
-        .await
-        .unwrap();
+    let index = context.items().len() - 1;
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+
+    journal.prepare_travel(Travel::Undo).await.unwrap();
+    let mut late = journal.reserve_task_checkpoint();
+    assert!(late.as_mut().poll(&mut cx).is_pending());
+    assert!(matches!(
+        journal.prepare_travel(Travel::Undo).await,
+        Err(Error::Busy)
+    ));
+    journal.cancel_pending().await;
+    // Another selection can win admission before the previous waiter wakes.
+    journal.prepare_travel(Travel::Undo).await.unwrap();
+    assert!(late.as_mut().poll(&mut cx).is_pending());
+    journal.cancel_pending().await;
+    let checkpoint = late.await.unwrap();
     assert_eq!(journal.cursor().await.as_ref(), Some(&head));
-    assert!(selected.context.items.is_empty());
+
+    // An admitted checkpoint owns its turn until publication has settled.
+    let next = journal.prepare_undo_input(head, index, &context.items()[index]);
+    tokio::pin!(next);
+    assert!(next.as_mut().poll(&mut cx).is_pending());
+    journal.commit(current).await.unwrap();
+    drop(checkpoint);
+    let selected = next.await.unwrap();
+    let mut late = journal.reserve_task_checkpoint();
+    assert!(late.as_mut().poll(&mut cx).is_pending());
     journal.recovered(selected).await.unwrap();
-    assert_eq!(journal.cursor().await.as_ref(), Some(&before));
-    journal.close().await.unwrap();
-    std::fs::remove_dir_all(root).unwrap();
+    let _checkpoint = late.await.unwrap();
+    assert_eq!(journal.cursor().await.as_ref(), Some(&root));
+}
+
+#[tokio::test]
+async fn targeted_undo_memory_skips_round_checkpoints_and_redoes_one_step() {
+    let (journal, _) = CreatorJournal::ephemeral("input-undo").await.unwrap();
+    exact_boundary(journal).await;
 }
 
 #[tokio::test]
 async fn missing_exact_boundary_does_not_remove_earlier_input_or_stage_travel() {
-    let (journal, _) = CreatorJournal::open("unused-memory", "input-undo".into(), false, false)
-        .await
-        .unwrap();
+    let (journal, _) = CreatorJournal::ephemeral("input-undo").await.unwrap();
     let mut context =
         Context::new("system".into(), vec![], Limits::default().max_context_bytes).unwrap();
     journal
@@ -575,43 +537,14 @@ async fn semantic_boundary(journal: CreatorJournal) {
 
 #[tokio::test]
 async fn semantic_undo_memory_preserves_anchors_and_maps_live_indices() {
-    let (journal, _) = CreatorJournal::open("unused-memory", "semantic-undo".into(), false, false)
-        .await
-        .unwrap();
-    semantic_boundary(journal).await;
-}
-
-#[cfg(feature = "storage-file")]
-#[tokio::test]
-async fn semantic_undo_file_preserves_anchors_and_maps_live_indices() {
-    let root =
-        std::env::temp_dir().join(format!("microcrab-semantic-undo-{}", uuid::Uuid::new_v4()));
-    let (journal, _) =
-        CreatorJournal::open(root.to_str().unwrap(), "semantic-undo".into(), true, false)
-            .await
-            .unwrap();
-    semantic_boundary(journal).await;
-}
-
-#[cfg(feature = "storage-sqlite")]
-#[tokio::test]
-async fn semantic_undo_sqlite_preserves_anchors_and_maps_live_indices() {
-    let database = std::env::temp_dir().join(format!(
-        "microcrab-semantic-undo-{}.sqlite",
-        uuid::Uuid::new_v4()
-    ));
-    let (journal, _) = CreatorJournal::open_sqlite(database, "semantic-undo".into(), false)
-        .await
-        .unwrap();
+    let (journal, _) = CreatorJournal::ephemeral("semantic-undo").await.unwrap();
     semantic_boundary(journal).await;
 }
 
 #[tokio::test]
 async fn same_summary_different_compaction_generation_is_a_barrier() {
     let (journal, _) =
-        CreatorJournal::open("unused-memory", "generation-undo".into(), false, false)
-            .await
-            .unwrap();
+        CreatorJournal::ephemeral("generation-undo").await.unwrap();
     let mut context =
         Context::new("system".into(), vec![], Limits::default().max_context_bytes).unwrap();
     let state = json!({"session":{"epoch":0}});

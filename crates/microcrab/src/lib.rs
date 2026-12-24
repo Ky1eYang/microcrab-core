@@ -45,6 +45,8 @@ pub use microcrab_agent_types::{AgentInfo, AgentMode, AgentRole};
 #[cfg(feature = "wasm")]
 pub use microcrab_session::runtime::wasm::{WasmAgent, WasmLimits, WasmProbeReport};
 #[cfg(feature = "wasm")]
+pub use wasm_loader::{load_wasm_agent_bytes, load_wasm_agent_bytes_with_limits};
+#[cfg(all(feature = "wasm", feature = "native-host"))]
 pub use wasm_loader::{load_wasm_agent, load_wasm_agent_with_limits};
 
 // --- Permissions ---
@@ -90,7 +92,3 @@ pub use microcrab_session::{
 pub use microcrab_creator::{UsageLedger, display::DisplayRecorder};
 pub use microcrab_session::runtime::journal::Journal;
 pub use microcrab_storage::history::CreatorJournal;
-#[cfg(feature = "storage-file")]
-pub use microcrab_storage::history::FileJournal;
-#[cfg(any(feature = "storage-sqlite-bundled", feature = "storage-sqlite-system"))]
-pub use microcrab_storage::history::SqliteJournal;

@@ -26,7 +26,6 @@ use microcrab_session::{
     },
 };
 use serde_json::json;
-use std::path::PathBuf;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicUsize, Ordering},

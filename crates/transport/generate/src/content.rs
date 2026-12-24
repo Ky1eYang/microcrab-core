@@ -3,7 +3,6 @@ use crate::Error;
 use microcrab_protocol::{InputPart, ToolCall, ToolDefinition};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::path::Path;
 
 /// Universal content handed from Context to an LLM client.
 ///
@@ -171,25 +170,6 @@ impl StateFrame {
             job_delta: None,
         }
     }
-}
-
-/// Unresolved local paths share one extension guess. Each adapter still builds
-/// its own protocol JSON and may reject paths instead of reading them.
-pub(crate) fn read_local_image(path: &Path) -> Result<(&'static str, Vec<u8>), Error> {
-    let bytes = std::fs::read(path).map_err(|_| Error::protocol("cannot read image path"))?;
-    let media_type = match path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("jpg" | "jpeg") => "image/jpeg",
-        Some("png") => "image/png",
-        Some("gif") => "image/gif",
-        Some("webp") => "image/webp",
-        _ => "application/octet-stream",
-    };
-    Ok((media_type, bytes))
 }
 
 #[cfg(test)]

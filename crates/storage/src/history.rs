@@ -1,210 +1,29 @@
 //! Creator history serializes publication and stages conversation head selection until recovery commits it.
-#[cfg(any(feature = "storage-file", feature = "storage-sqlite"))]
-mod ancestry;
+mod backend;
 #[cfg(test)]
 mod commit_observer_tests;
 mod communication;
-#[cfg(feature = "storage-file")]
-mod disk;
+#[doc(hidden)]
+pub use backend::RuntimeJournalBackend;
+pub use backend::{inspect_request_heads, load_history_point, read_inbox_bytes};
+pub use communication::{InboxBatch, InboxReceiptChange, inspect_inbox_bytes};
 mod file_versions;
-#[cfg(all(test, any(feature = "storage-file", feature = "storage-sqlite")))]
-#[path = "history/gateway_tests.rs"]
-mod gateway_tests;
-#[cfg(all(test, any(feature = "storage-file", feature = "storage-sqlite")))]
-#[path = "history/google_replay_tests.rs"]
-mod google_replay_tests;
-#[cfg(any(feature = "storage-file", feature = "storage-sqlite"))]
-mod incremental;
-mod memory;
 mod mutations;
-#[cfg(feature = "storage-sqlite")]
-mod sqlite;
-#[cfg(all(test, feature = "storage-sqlite"))]
-#[path = "history/sqlite_tests.rs"]
-mod sqlite_tests;
-#[cfg(all(test, feature = "storage-file"))]
-#[path = "history/history_tests.rs"]
-mod tests;
 mod types;
 mod undo;
 #[cfg(test)]
 mod undo_tests;
 
-#[cfg(all(test, any(feature = "storage-file", feature = "storage-sqlite")))]
-mod request_head_tests;
-
-#[cfg(feature = "storage-file")]
-pub use disk::FileJournal;
-pub use memory::MemoryJournal;
+use crate::ir::{DEFAULT_CONTENT_FRAME_BYTES, MemoryStorageInstance, RuntimeStoragePort, SessionScope};
 use microcrab_session::runtime::journal::{
     AdmissionCheckpoint, AgentMutationRecord, EvidenceRef, MutationDirection, MutationLedger,
 };
 use microcrab_session::{Error, Journal, Recover};
-#[cfg(feature = "storage-sqlite")]
-pub use sqlite::SqliteJournal;
-use std::{future::Future, sync::Arc};
+use std::sync::Arc;
 use tokio::sync::Mutex;
 pub use types::*;
 
-/// Safe public reason for a stored v5 history that must remain closed.
-pub const UNSUPPORTED_V5_FORMAT: &str = "journal v5 is unsupported; this version requires v6";
-
-pub trait History: Send + Sync {
-    fn close(&self) -> impl Future<Output = Result<(), Error>> + Send {
-        async { Ok(()) }
-    }
-    fn commit(
-        &self,
-        expected: Option<JournalCursor>,
-        checkpoint: CreatorEnvelope,
-    ) -> impl Future<Output = Result<JournalCursor, Error>> + Send;
-    fn commit_with_mutations(
-        &self,
-        expected: Option<JournalCursor>,
-        checkpoint: CreatorEnvelope,
-        mutations: Vec<AgentMutationRecord>,
-    ) -> impl Future<Output = Result<JournalCursor, Error>> + Send {
-        async move {
-            if !mutations.is_empty() {
-                return Err(Error::config("history backend does not support agent mutations"));
-            }
-            self.commit(expected, checkpoint).await
-        }
-    }
-    fn restore(
-        &self,
-        target: RestoreTarget,
-    ) -> impl Future<Output = Result<RestorePoint, Error>> + Send;
-    fn travel(
-        &self,
-        expected: JournalCursor,
-        direction: Travel,
-    ) -> impl Future<Output = Result<RestorePoint, Error>> + Send;
-    fn move_head(
-        &self,
-        expected: JournalCursor,
-        target: JournalCursor,
-        via: Travel,
-    ) -> impl Future<Output = Result<JournalCursor, Error>> + Send;
-}
-
-enum Backend {
-    Memory(Box<MemoryJournal>),
-    #[cfg(feature = "storage-file")]
-    Disk(FileJournal),
-    #[cfg(feature = "storage-sqlite")]
-    Sqlite(SqliteJournal),
-}
-impl History for Backend {
-    async fn close(&self) -> Result<(), Error> {
-        match self {
-            Self::Memory(x) => x.close().await,
-            #[cfg(feature = "storage-file")]
-            Self::Disk(x) => x.close().await,
-            #[cfg(feature = "storage-sqlite")]
-            Self::Sqlite(x) => x.close().await,
-        }
-    }
-    async fn commit(
-        &self,
-        expected: Option<JournalCursor>,
-        checkpoint: CreatorEnvelope,
-    ) -> Result<JournalCursor, Error> {
-        match self {
-            Self::Memory(x) => x.commit(expected, checkpoint).await,
-            #[cfg(feature = "storage-file")]
-            Self::Disk(x) => x.commit(expected, checkpoint).await,
-            #[cfg(feature = "storage-sqlite")]
-            Self::Sqlite(x) => x.commit(expected, checkpoint).await,
-        }
-    }
-    async fn commit_with_mutations(
-        &self,
-        expected: Option<JournalCursor>,
-        checkpoint: CreatorEnvelope,
-        mutations: Vec<AgentMutationRecord>,
-    ) -> Result<JournalCursor, Error> {
-        match self {
-            Self::Memory(x) => x.commit_with_mutations(expected, checkpoint, mutations).await,
-            #[cfg(feature = "storage-file")]
-            Self::Disk(x) => x.commit_with_mutations(expected, checkpoint, mutations).await,
-            #[cfg(feature = "storage-sqlite")]
-            Self::Sqlite(x) => x.commit_with_mutations(expected, checkpoint, mutations).await,
-        }
-    }
-    async fn restore(&self, target: RestoreTarget) -> Result<RestorePoint, Error> {
-        match self {
-            Self::Memory(x) => x.restore(target).await,
-            #[cfg(feature = "storage-file")]
-            Self::Disk(x) => x.restore(target).await,
-            #[cfg(feature = "storage-sqlite")]
-            Self::Sqlite(x) => x.restore(target).await,
-        }
-    }
-    async fn travel(
-        &self,
-        expected: JournalCursor,
-        direction: Travel,
-    ) -> Result<RestorePoint, Error> {
-        match self {
-            Self::Memory(x) => x.travel(expected, direction).await,
-            #[cfg(feature = "storage-file")]
-            Self::Disk(x) => x.travel(expected, direction).await,
-            #[cfg(feature = "storage-sqlite")]
-            Self::Sqlite(x) => x.travel(expected, direction).await,
-        }
-    }
-    async fn move_head(
-        &self,
-        expected: JournalCursor,
-        target: JournalCursor,
-        via: Travel,
-    ) -> Result<JournalCursor, Error> {
-        match self {
-            Self::Memory(x) => x.move_head(expected, target, via).await,
-            #[cfg(feature = "storage-file")]
-            Self::Disk(x) => x.move_head(expected, target, via).await,
-            #[cfg(feature = "storage-sqlite")]
-            Self::Sqlite(x) => x.move_head(expected, target, via).await,
-        }
-    }
-}
-impl Backend {
-    async fn last_travel(&self) -> Result<Option<TravelCommit>, Error> {
-        match self {
-            Self::Memory(journal) => journal.last_travel(),
-            #[cfg(feature = "storage-file")]
-            Self::Disk(journal) => journal.last_travel().await,
-            #[cfg(feature = "storage-sqlite")]
-            Self::Sqlite(journal) => journal.last_travel().await,
-        }
-    }
-
-    async fn commit_travel(&self, witness: TravelCommit) -> Result<JournalCursor, Error> {
-        match self {
-            Self::Memory(journal) => journal.commit_travel(witness),
-            #[cfg(feature = "storage-file")]
-            Self::Disk(journal) => journal.commit_travel(witness).await,
-            #[cfg(feature = "storage-sqlite")]
-            Self::Sqlite(journal) => journal.commit_travel(witness).await,
-        }
-    }
-
-    async fn navigation_target(
-        &self,
-        expected: JournalCursor,
-        via: Travel,
-    ) -> Result<Option<String>, Error> {
-        match self {
-            Self::Memory(journal) => journal.navigation_target(expected, via),
-            #[cfg(feature = "storage-file")]
-            Self::Disk(journal) => journal.navigation_target(expected, via).await,
-            #[cfg(feature = "storage-sqlite")]
-            Self::Sqlite(journal) => journal.navigation_target(expected, via).await,
-        }
-    }
-}
-
+#[allow(dead_code)]
 fn undo_boundary(
     head: &str,
     mut node: impl FnMut(
@@ -244,19 +63,21 @@ fn undo_boundary(
 }
 
 struct Pending {
+    // Dropping the proposal wakes late execution checkpoints on every exit path.
+    settled: tokio::sync::watch::Sender<()>,
     operation_id: Option<uuid::Uuid>,
     expected: JournalCursor,
     target: JournalCursor,
     via: Travel,
     request_head: Option<String>,
     recover_hash: String,
-    model_selection: Option<crate::directory::ModelSelection>,
+    model_selection: Option<ModelSelection>,
     route_witness: Option<String>,
 }
 struct Selection {
-    model_selection: Option<crate::directory::ModelSelection>,
+    model_selection: Option<ModelSelection>,
     route_witness: Option<String>,
-    prepared_model_selection: Option<crate::directory::ModelSelection>,
+    prepared_model_selection: Option<ModelSelection>,
     prepared_route_witness: Option<Option<String>>,
     head: Option<JournalCursor>,
     pending: Option<Pending>,
@@ -272,14 +93,8 @@ struct Selection {
     display_epoch: Option<u64>,
     display_baseline_generation: Option<u64>,
     display_marker: Option<String>,
-    display_prefix: Option<DisplayPrefix>,
+    display_prefix: Option<microcrab_session::context::SnapshotItems>,
     display_admission: Option<AdmissionCheckpoint>,
-}
-/// Display continuity witness of the selected items. A restored head hashes its
-/// items off the open path; the next commit resolves the result.
-enum DisplayPrefix {
-    Ready(usize, String),
-    Pending(usize, tokio::task::JoinHandle<Result<String, Error>>),
 }
 /// Secondary projections observe an acknowledged new checkpoint before the next
 /// commit or producer proceeds. Implementations must not reenter this Journal;
@@ -291,9 +106,11 @@ pub trait CommitObserver: Send + Sync {
 
 #[derive(Clone)]
 pub struct CreatorJournal {
-    backend: Arc<Backend>,
+    backend: Arc<backend::RuntimeJournalBackend>,
     session_id: String,
+    task_checkpoint: Arc<Mutex<()>>,
     selection: Arc<Mutex<Selection>>,
+    inbox_cache: Arc<Mutex<Option<communication::StoredInbox>>>,
     anchor: Arc<std::sync::Mutex<AuditAnchor>>,
     commit_observer: Arc<std::sync::Mutex<Option<Arc<dyn CommitObserver>>>>,
 }
@@ -309,69 +126,56 @@ impl CreatorJournal {
         *installed = Some(observer);
         Ok(())
     }
+
+    /// Open a journal directly over any scoped `RuntimeStoragePort` (`Memory`, `File`, `Sqlite`, `Postgres`).
     pub async fn open(
-        directory: &str,
-        session_id: String,
-        disk: bool,
+        storage: Arc<dyn RuntimeStoragePort>,
+        owner: impl Into<String>,
+        session_id: impl Into<String>,
         restore: bool,
     ) -> Result<(Self, Option<Recover>), Error> {
-        Self::open_with_options(
-            directory,
-            session_id,
-            disk,
-            restore,
-            JournalOptions::default(),
-        )
-        .await
-    }
-
-    pub async fn open_with_options(
-        directory: &str,
-        session_id: String,
-        disk: bool,
-        restore: bool,
-        options: JournalOptions,
-    ) -> Result<(Self, Option<Recover>), Error> {
-        options.validate()?;
-        let backend = if disk {
-            #[cfg(feature = "storage-file")]
-            {
-                Backend::Disk(FileJournal::open_with_options(directory, options).await?)
-            }
-            #[cfg(not(feature = "storage-file"))]
-            {
-                let _ = directory;
-                return Err(Error::config("file storage is not compiled"));
-            }
-        } else {
-            Backend::Memory(Box::default())
-        };
+        let session_id = session_id.into();
+        let backend = backend::RuntimeJournalBackend::new(storage, owner, session_id.clone());
         Self::from_backend(backend, session_id, restore).await
     }
-    #[cfg(feature = "storage-sqlite")]
-    pub async fn open_sqlite(
-        database: impl AsRef<std::path::Path>,
+
+    /// Attach to a process-local `MemoryStorageInstance`. Reopening never implies restart durability.
+    pub async fn open_memory(
+        memory: Arc<MemoryStorageInstance>,
         session_id: String,
         restore: bool,
     ) -> Result<(Self, Option<Recover>), Error> {
-        Self::open_sqlite_with_options(database, session_id, restore, JournalOptions::default())
-            .await
+        memory
+            .ensure_ephemeral_session(SessionScope {
+                owner: "ephemeral".into(),
+                root_session: session_id.clone(),
+                session_id: session_id.clone(),
+                parent_session: None,
+                project_id: None,
+            })
+            .map_err(crate::ir::map_store_error)?;
+        Self::open(memory, "ephemeral", session_id, restore).await
     }
 
-    #[cfg(feature = "storage-sqlite")]
-    pub async fn open_sqlite_with_options(
-        database: impl AsRef<std::path::Path>,
-        session_id: String,
-        restore: bool,
-        options: JournalOptions,
-    ) -> Result<(Self, Option<Recover>), Error> {
-        let backend = Backend::Sqlite(
-            SqliteJournal::open_with_options(database, session_id.clone(), options).await?,
-        );
-        Self::from_backend(backend, session_id, restore).await
+    /// Convenience constructor backed by a fresh volatile `MemoryStorageInstance`.
+    pub async fn ephemeral(session_id: impl Into<String>) -> Result<(Self, Option<Recover>), Error> {
+        let memory = Arc::new(MemoryStorageInstance::new(
+            "ephemeral",
+            DEFAULT_CONTENT_FRAME_BYTES,
+        ));
+        Self::open_memory(memory, session_id.into(), false).await
     }
+
     async fn from_backend(
-        backend: Backend,
+        backend: backend::RuntimeJournalBackend,
+        session_id: String,
+        restore: bool,
+    ) -> Result<(Self, Option<Recover>), Error> {
+        Box::pin(Self::from_backend_inner(backend, session_id, restore)).await
+    }
+
+    async fn from_backend_inner(
+        backend: backend::RuntimeJournalBackend,
         session_id: String,
         restore: bool,
     ) -> Result<(Self, Option<Recover>), Error> {
@@ -417,6 +221,8 @@ impl CreatorJournal {
                 backend: Arc::new(backend),
                 session_id,
                 anchor,
+                task_checkpoint: Arc::new(Mutex::new(())),
+                inbox_cache: Arc::new(Mutex::new(None)),
                 commit_observer: Arc::new(std::sync::Mutex::new(None)),
                 selection: Arc::new(Mutex::new(Selection {
                     model_selection,
@@ -444,13 +250,7 @@ impl CreatorJournal {
                             .map(|marker| marker.id.clone())
                     }),
                     display_admission: None,
-                    display_prefix: recover.as_ref().map(|recover| {
-                        let items = recover.context.items.clone();
-                        DisplayPrefix::Pending(
-                            items.len(),
-                            tokio::task::spawn_blocking(move || content_hash(&items)),
-                        )
-                    }),
+                    display_prefix: recover.as_ref().map(|r| r.context.items.clone()),
                     head: point.map(|(cursor, _)| cursor),
                     pending: None,
                     compacted: None,
@@ -463,14 +263,14 @@ impl CreatorJournal {
     /// Successful results are cached until acknowledged history publication changes
     /// their meaning. First restored/traveled selection probes remain bounded by the
     /// existing checkpoint size limit; corrupt/inaccessible history remains an error.
-    pub async fn model_selection(&self) -> Option<crate::directory::ModelSelection> {
+    pub async fn model_selection(&self) -> Option<ModelSelection> {
         self.selection.lock().await.model_selection.clone()
     }
     /// The caller owns Session admission. This stages no durable mutation; the
     /// next checkpoint includes the route and Context in one immutable envelope.
     pub async fn prepare_model_route(
         &self,
-        model: crate::directory::ModelSelection,
+        model: ModelSelection,
         witness: Option<String>,
     ) {
         let mut selection = self.selection.lock().await;
@@ -483,7 +283,7 @@ impl CreatorJournal {
         &self,
     ) -> Option<(
         JournalCursor,
-        Option<crate::directory::ModelSelection>,
+        Option<ModelSelection>,
         Option<String>,
     )> {
         let selection = self.selection.lock().await;
@@ -664,43 +464,6 @@ impl CreatorJournal {
         let Some(cursor) = witness.cursor.clone().filter(|_| !wanted.is_empty()) else {
             return Ok(wanted.into_iter().map(|epoch| (epoch, None)).collect());
         };
-        #[cfg(any(feature = "storage-file", feature = "storage-sqlite"))]
-        {
-            let stop = |mut requested: std::collections::BTreeSet<_>| {
-                move |node: &ancestry::VerifiedNode| {
-                    requested.remove(&node.epoch);
-                    requested.is_empty()
-                }
-            };
-            let nodes = match self.backend.as_ref() {
-                Backend::Memory(_) => None,
-                #[cfg(feature = "storage-file")]
-                Backend::Disk(backend) => Some(
-                    backend
-                        .request_metadata(cursor.clone(), stop(wanted.clone()))
-                        .await?,
-                ),
-                #[cfg(feature = "storage-sqlite")]
-                Backend::Sqlite(backend) => Some(
-                    backend
-                        .request_metadata(cursor.clone(), stop(wanted.clone()))
-                        .await?,
-                ),
-            };
-            if let Some(nodes) = nodes {
-                let mut heads = Vec::new();
-                for node in nodes {
-                    if wanted.remove(&node.epoch) {
-                        heads.push((node.epoch, node.request_head));
-                    }
-                }
-                if self.display_witness().await != witness {
-                    return Err(Error::Busy);
-                }
-                heads.extend(wanted.into_iter().map(|epoch| (epoch, None)));
-                return Ok(heads);
-            }
-        }
         let mut next = Some(cursor.checkpoint_id);
         let mut seen = std::collections::HashSet::new();
         let mut heads = vec![];
@@ -761,6 +524,7 @@ impl CreatorJournal {
     }
 
     pub async fn prepare_travel_plan(&self, via: Travel) -> Result<TravelPlan, Error> {
+        let _checkpoint = self.task_checkpoint.lock().await;
         let mut selection = self.selection.lock().await;
         if selection.pending.is_some() {
             return Err(Error::Busy);
@@ -836,6 +600,7 @@ impl CreatorJournal {
         let recover_hash = content_hash(&recover)?;
         let target = point.cursor.clone();
         selection.pending = Some(Pending {
+            settled: tokio::sync::watch::Sender::new(()),
             operation_id: None,
             expected: expected.clone(),
             target: target.clone(),
@@ -902,6 +667,7 @@ impl CreatorJournal {
             Some(proof) => proof.validate(&recover)?,
             None => recover.context.items.len(),
         };
+        let admitted_prefix = admission.as_ref().map(AdmissionCheckpoint::prefix_items);
         let journal = self.clone();
         tokio::spawn(async move {
             let mut selection = journal.selection.lock().await;
@@ -916,30 +682,20 @@ impl CreatorJournal {
                 .clone();
             let display_epoch = recover.state.epoch_id;
             let display_baseline_generation = recover.context.baseline_generation;
-            let display_prefix = (
-                admitted_len,
-                content_hash(&&recover.context.items[..admitted_len])?,
-            );
-            let previous = match selection.display_prefix.take() {
-                Some(DisplayPrefix::Ready(length, hash)) => Some((length, hash)),
-                Some(DisplayPrefix::Pending(length, hashing)) => Some((
-                    length,
-                    hashing
-                        .await
-                        .map_err(|_| Error::protocol("journal display prefix worker failed"))??,
-                )),
-                None => None,
-            };
-            selection.display_prefix = previous
-                .clone()
-                .map(|(length, hash)| DisplayPrefix::Ready(length, hash));
-            let extends = match &previous {
-                Some((length, hash)) if *length <= admitted_len => {
-                    content_hash(&&recover.context.items[..*length])? == *hash
-                }
-                Some(_) => false,
-                None => true,
-            };
+            let previous = selection.display_prefix.as_ref();
+            let items = &recover.context.items;
+            let extends = previous.is_none_or(|prev| {
+                prev.len() <= admitted_len
+                    && admitted_prefix.as_ref().map_or_else(
+                        || {
+                            items.certified_suffix_after(prev).is_some()
+                                || (items.shared_tails(prev).is_none()
+                                    && items[..admitted_len].starts_with(prev))
+                        },
+                        |prefix| prefix.certified_suffix_after(prev).is_some(),
+                    )
+            });
+            let display_prefix = admitted_prefix.clone().unwrap_or_else(|| items.clone());
             let marker = recover
                 .context
                 .compaction
@@ -951,7 +707,7 @@ impl CreatorJournal {
                 && selection.display_marker == marker
                 && previous
                     .as_ref()
-                    .is_some_and(|(length, _)| *length > admitted_len)
+                    .is_some_and(|items| items.len() > admitted_len)
             {
                 return Err(Error::protocol(
                     "admission prefix retracts previously certified display items",
@@ -965,7 +721,7 @@ impl CreatorJournal {
                 .prepared_route_witness
                 .clone()
                 .unwrap_or_else(|| selection.route_witness.clone());
-            let mut checkpoint = CreatorEnvelope {
+            let checkpoint = CreatorEnvelope {
                 session_id: journal.session_id.clone(),
                 recover,
                 request_head,
@@ -973,25 +729,9 @@ impl CreatorJournal {
                 route_witness: route_witness.clone(),
                 navigation_boundary,
             };
-            if navigation_boundary == Some(microcrab_session::NavigationBoundary::Internal)
-                && mutations.is_empty()
-                && let Some(head) = &selection.head
-            {
-                let previous = journal
-                    .backend
-                    .restore(RestoreTarget::Checkpoint {
-                        checkpoint_id: head.checkpoint_id.clone(),
-                    })
-                    .await?
-                    .checkpoint;
-                // An observation/close flush cannot demote a certified boundary or
-                // manufacture a branch solely by changing its navigation label.
-                // Every recovery byte, request head and route witness still match.
-                checkpoint.navigation_boundary = previous.navigation_boundary;
-                if canonical_bytes(&checkpoint)? != canonical_bytes(&previous)? {
-                    checkpoint.navigation_boundary = navigation_boundary;
-                }
-            }
+            // The backend checks identical observation flushes against its current
+            // representation. Restoring and encoding the previous checkpoint here
+            // would traverse every old item on an ordinary Internal commit.
             let cursor = journal
                 .backend
                 .commit_with_mutations(selection.head.clone(), checkpoint, mutations)
@@ -1033,8 +773,7 @@ impl CreatorJournal {
                 selection.lineage = uuid::Uuid::new_v4().to_string();
             }
             selection.display_admission = admission;
-            selection.display_prefix =
-                Some(DisplayPrefix::Ready(display_prefix.0, display_prefix.1));
+            selection.display_prefix = Some(display_prefix);
             selection.display_epoch = Some(display_epoch);
             selection.display_baseline_generation = Some(display_baseline_generation);
             selection.display_marker = marker;
@@ -1063,6 +802,26 @@ impl CreatorJournal {
 }
 #[async_trait::async_trait]
 impl Journal for CreatorJournal {
+    async fn reserve_task_checkpoint(&self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        loop {
+            // Both preparation paths take this gate before the selection lock.
+            // A second proposal can start while we wake, so recheck each time.
+            let guard = self.task_checkpoint.clone().lock_owned().await;
+            let pending = self
+                .selection
+                .lock()
+                .await
+                .pending
+                .as_ref()
+                .map(|proposal| proposal.settled.subscribe());
+            let Some(mut pending) = pending else {
+                return Some(guard);
+            };
+            drop(guard);
+            let _ = pending.changed().await;
+        }
+    }
+
     fn supports_file_versions(&self) -> bool {
         true
     }
@@ -1088,6 +847,23 @@ impl Journal for CreatorJournal {
         inbox: microcrab_session::state::communication::inbox::DurableInbox,
     ) -> Result<(), Error> {
         self.store_inbox(agent_id, inbox).await
+    }
+    fn supports_communication_delta(&self) -> bool {
+        true
+    }
+    async fn commit_communication_delta(
+        &self,
+        agent_id: &microcrab_session::state::communication::AgentId,
+        delta: microcrab_session::state::communication::inbox::InboxDelta,
+    ) -> Result<(), Error> {
+        self.store_inbox_delta(agent_id, delta).await
+    }
+    async fn load_communication_op(
+        &self,
+        agent_id: &microcrab_session::state::communication::AgentId,
+        operation_id: &str,
+    ) -> Result<Option<microcrab_session::state::communication::inbox::OperationReceipt>, Error> {
+        self.read_inbox_op(agent_id, operation_id).await
     }
     async fn load_communication(
         &self,
@@ -1193,7 +969,7 @@ impl Journal for CreatorJournal {
                 "recovery differs from prepared creator target".into(),
             ));
         }
-        let prefix = content_hash(&recover.context.items)?;
+
         let cursor = match pending.operation_id {
             Some(operation_id) => {
                 self.backend
@@ -1222,7 +998,7 @@ impl Journal for CreatorJournal {
         };
         selection.lineage = lineage;
         selection.display_admission = None;
-        selection.display_prefix = Some(DisplayPrefix::Ready(recover.context.items.len(), prefix));
+        selection.display_prefix = Some(recover.context.items.clone());
         selection.display_epoch = Some(recover.state.epoch_id);
         selection.display_baseline_generation = Some(recover.context.baseline_generation);
         selection.display_marker = recover

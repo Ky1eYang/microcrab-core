@@ -7,11 +7,14 @@ use crate::permission::{EmbedPermissionAdapter, EmbedPermissionReviewer};
 use crate::tool::{EmbedExternalTool, EmbedToolAdapter};
 use crate::types::{
     BoxStream, CancellationToken, ContentItem, ControlGenerateRequest, ControlGenerateResponse,
-    DecisionRequest, DecisionResponse, EmbedEvent, EmbedStorageConfig, Limits, PermissionConfig,
-    ResourceLimits, SessionInput, TransportConfig, Travel, WasmAgentConfig,
+    DecisionRequest, DecisionResponse, EmbedEvent, EmbedHostConfig, EmbedStorageConfig, Limits,
+    PermissionConfig, SessionInput, TransportConfig, Travel, WasmAgentConfig, WasmAgentSource,
 };
+#[cfg(feature = "native-host")]
+use crate::types::ResourceLimits;
 use futures_util::stream;
 use microcrab_generate_transport::Client;
+#[cfg(feature = "native-host")]
 use microcrab_host_native::NativeHost;
 use microcrab_session::runtime::tool::Tool;
 use microcrab_session::runtime::wasm::{ResolveBootstrap, WasmAgent, static_catalog};
@@ -19,8 +22,11 @@ use microcrab_session::runtime::{Runtime, ToolRegistration, builtin_tools};
 use microcrab_session::{Journal, Session, SessionStream, TravelOutcome, TravelPlan};
 use microcrab_storage::CreatorJournal;
 use sha2::{Digest, Sha256};
+#[cfg(feature = "fs")]
 use std::fs::File;
+#[cfg(feature = "fs")]
 use std::io::Read;
+#[cfg(feature = "native-host")]
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -40,12 +46,14 @@ pub enum EmbedModelSource {
 /// Owned configuration for constructing an [`EmbedSession`].
 pub struct EmbedSessionConfig {
     pub session_id: String,
-    pub workspace_root: PathBuf,
-    pub host_limits: ResourceLimits,
+    pub host: EmbedHostConfig,
     pub model: EmbedModelSource,
     pub roles: microcrab_session::ModelRoles,
     pub decision_client: Option<EmbedDecisionClient>,
     pub storage: EmbedStorageConfig,
+    /// When supplied, use this scoped async storage port instead of the ephemeral default.
+    /// Tuple is `(port, owner, restore)`.
+    pub storage_port: Option<(Arc<dyn microcrab_storage::ir::RuntimeStoragePort>, String, bool)>,
     pub wasm_agent: Option<WasmAgentConfig>,
     pub initial_mode: Option<String>,
     pub permissions: PermissionConfig,
@@ -61,16 +69,45 @@ pub struct EmbedSessionConfig {
 }
 
 impl EmbedSessionConfig {
-    /// Construct a minimal configuration targeting `workspace_root` and `model`.
-    pub fn new(workspace_root: PathBuf, model: EmbedModelSource) -> Self {
+    /// Construct a minimal diskless configuration with an injected [`microcrab_host_api::Host`].
+    pub fn with_host(host: Arc<dyn microcrab_host_api::Host>, model: EmbedModelSource) -> Self {
         Self {
             session_id: format!("embed-{}", Uuid::new_v4()),
-            workspace_root,
-            host_limits: ResourceLimits::default(),
+            host: EmbedHostConfig::Injected(host),
             model,
             roles: Default::default(),
             decision_client: None,
             storage: EmbedStorageConfig::default(),
+            storage_port: None,
+            wasm_agent: None,
+            initial_mode: None,
+            permissions: PermissionConfig::default(),
+            permission_reviewer: None,
+            review_timeout_ms: 120_000,
+            auditor: None,
+            auditor_config: EmbedAuditorConfig::default(),
+            external_tools: Vec::new(),
+            include_builtin_tools: true,
+            system_prompt: None,
+            limits: Limits::default(),
+            auto_start: false,
+        }
+    }
+
+    /// Construct a minimal configuration targeting `workspace_root` and `model`.
+    #[cfg(feature = "native-host")]
+    pub fn new(workspace_root: PathBuf, model: EmbedModelSource) -> Self {
+        Self {
+            session_id: format!("embed-{}", Uuid::new_v4()),
+            host: EmbedHostConfig::Native {
+                workspace_root,
+                limits: ResourceLimits::default(),
+            },
+            model,
+            roles: Default::default(),
+            decision_client: None,
+            storage: EmbedStorageConfig::default(),
+            storage_port: None,
             wasm_agent: None,
             initial_mode: None,
             permissions: PermissionConfig::default(),
@@ -181,10 +218,17 @@ impl EmbedSession {
             return Err(EmbedError::Config("session_id must not be empty".into()));
         }
 
-        let host = Arc::new(
-            NativeHost::new(&config.workspace_root, config.host_limits)
-                .map_err(|err| EmbedError::Config(err.to_string()))?,
-        );
+        let host: Arc<dyn microcrab_host_api::Host> = match config.host {
+            EmbedHostConfig::Injected(host) => host,
+            #[cfg(feature = "native-host")]
+            EmbedHostConfig::Native {
+                workspace_root,
+                limits,
+            } => Arc::new(
+                NativeHost::new(&workspace_root, limits)
+                    .map_err(|err| EmbedError::Config(err.to_string()))?,
+            ),
+        };
 
         let mut registrations: Vec<ToolRegistration> = if config.include_builtin_tools {
             builtin_tools().into_iter().collect()
@@ -192,20 +236,33 @@ impl EmbedSession {
             Vec::new()
         };
 
-        let (journal, recover) = open_journal(&config.storage, &session_id).await?;
+        let (journal, recover) = match config.storage_port {
+            Some((port, owner, restore)) => CreatorJournal::open(port, owner, session_id.clone(), restore)
+                .await.map_err(EmbedError::from)?,
+            None => open_journal(&config.storage, &session_id).await?,
+        };
         let journal = Arc::new(journal);
         let mut loaded_agent_info = None;
         let mut agent_binding = None;
         let mut wasm_agent_digest = None;
         if let Some(wasm_cfg) = &config.wasm_agent {
-            let (bytes, digest) =
-                read_bounded_wasm(&wasm_cfg.path, wasm_cfg.limits.max_component_bytes)?;
+            let (bytes, digest, label) = match &wasm_cfg.source {
+                WasmAgentSource::Bytes(raw) => {
+                    let digest = format!("{:x}", Sha256::digest(&raw[..]));
+                    (raw.to_vec(), digest, "in-memory WASM bytes".to_owned())
+                }
+                #[cfg(feature = "fs")]
+                WasmAgentSource::Path(path) => {
+                    let (bytes, digest) =
+                        read_bounded_wasm(path, wasm_cfg.limits.max_component_bytes)?;
+                    (bytes, digest, path.display().to_string())
+                }
+            };
             if let Some(expected) = &wasm_cfg.expected_sha256 {
                 let normalized = expected.trim().to_ascii_lowercase();
                 if normalized != digest {
                     return Err(EmbedError::Wasm(format!(
-                        "WASM SHA-256 mismatch for {}: expected {normalized}, got {digest}",
-                        wasm_cfg.path.display()
+                        "WASM SHA-256 mismatch for {label}: expected {normalized}, got {digest}",
                     )));
                 }
             }
@@ -655,6 +712,7 @@ impl EmbedSession {
     }
 }
 
+#[cfg(feature = "fs")]
 fn read_bounded_wasm(
     path: &std::path::Path,
     max_component_bytes: usize,
@@ -677,23 +735,8 @@ async fn open_journal(
     EmbedError,
 > {
     match storage {
-        EmbedStorageConfig::Memory => CreatorJournal::open("", session_id.to_owned(), false, false)
+        EmbedStorageConfig::Memory => CreatorJournal::ephemeral(session_id)
             .await
             .map_err(EmbedError::from),
-        #[cfg(feature = "storage-file")]
-        EmbedStorageConfig::File { directory, restore } => {
-            let dir_str = directory.to_str().ok_or_else(|| {
-                EmbedError::Storage("storage directory path is not valid UTF-8".into())
-            })?;
-            CreatorJournal::open(dir_str, session_id.to_owned(), true, *restore)
-                .await
-                .map_err(EmbedError::from)
-        }
-        #[cfg(any(feature = "storage-sqlite-bundled", feature = "storage-sqlite-system"))]
-        EmbedStorageConfig::Sqlite { database, restore } => {
-            CreatorJournal::open_sqlite(database, session_id.to_owned(), *restore)
-                .await
-                .map_err(EmbedError::from)
-        }
     }
 }

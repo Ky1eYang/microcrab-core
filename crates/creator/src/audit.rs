@@ -3,6 +3,8 @@
 //! Creator owns hashing, retention and ancestry. No derived view is written.
 mod diff;
 mod query;
+#[cfg(test)]
+mod query_tests;
 mod recorder;
 pub use query::{
     AuditAttempt, AuditCommit, AuditQuery, AuditQueryResult, AuditStatus, CommitObserver,
@@ -11,14 +13,9 @@ pub use query::{
     query_selected_turn_metadata, query_selected_turn_metadata_with_heads,
     query_selected_with_ancestry,
 };
-#[cfg(all(test, feature = "storage-file"))]
-mod query_tests;
-#[cfg(all(test, feature = "storage-file"))]
-mod tests;
 mod worker;
 
+#[cfg(test)]
+pub(crate) use query_tests::test_source;
 pub use recorder::{EffectiveRequest, Recorder, RecorderOptions, Retention};
 pub use worker::NativeAuditor;
-
-#[cfg(all(test, feature = "storage-sqlite"))]
-mod sqlite_tests;

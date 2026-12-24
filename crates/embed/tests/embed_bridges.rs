@@ -7,7 +7,7 @@ use microcrab_embed::{
     EmbedPermissionReviewer, EmbedSessionConfig, EmbedStorageConfig, EmbedToolCall,
     EmbedToolOutput, EngineConfig, Injection, Matcher, ModelEvent, Moment, Permission,
     PermissionConfig, PermissionDecision, PermissionReviewRequest, ResourceLimits, ToolDefinition,
-    Travel, Usage, WasmAgentConfig, WasmLimits,
+    Travel, Usage, WasmAgentConfig, WasmAgentSource, WasmLimits,
 };
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -632,7 +632,7 @@ async fn storage_backends_checkpoint_travel_and_wasm_probe_and_digest_pinning() 
         EmbedModelSource::Custom(Arc::new(ScriptedModel::new(vec![]))),
     );
     bad_cfg.wasm_agent = Some(WasmAgentConfig {
-        path: bad_wasm,
+        source: WasmAgentSource::Path(bad_wasm),
         expected_sha256: Some("0".repeat(64)),
         limits: WasmLimits::default(),
     });
@@ -644,17 +644,7 @@ async fn storage_backends_checkpoint_travel_and_wasm_probe_and_digest_pinning() 
         Ok(_) => panic!("expected SHA-256 mismatch error"),
     }
 
-    let mut storages = vec![EmbedStorageConfig::Memory];
-    #[cfg(feature = "storage-file")]
-    storages.push(EmbedStorageConfig::File {
-        directory: dir.path().join("file-journal"),
-        restore: false,
-    });
-    #[cfg(any(feature = "storage-sqlite-bundled", feature = "storage-sqlite-system"))]
-    storages.push(EmbedStorageConfig::Sqlite {
-        database: dir.path().join("journal.sqlite"),
-        restore: false,
-    });
+    let storages = [EmbedStorageConfig::Memory];
 
     for (idx, storage) in storages.into_iter().enumerate() {
         let model = Arc::new(ScriptedModel::new(vec![
@@ -751,36 +741,11 @@ async fn universal_slash_catalog_is_empty_and_removed_commands_reject_before_adm
     let engine = engine_with_current_runtime();
     let wasm_path = find_universal_wasm_path();
 
-    let backends: Vec<(&str, EmbedStorageConfig, EmbedStorageConfig)> = vec![
-        #[cfg(feature = "storage-file")]
-        (
-            "file",
-            EmbedStorageConfig::File {
-                directory: dir.path().join("file-slash"),
-                restore: false,
-            },
-            EmbedStorageConfig::File {
-                directory: dir.path().join("file-slash"),
-                restore: true,
-            },
-        ),
-        #[cfg(any(feature = "storage-sqlite-bundled", feature = "storage-sqlite-system"))]
-        (
-            "sqlite",
-            EmbedStorageConfig::Sqlite {
-                database: dir.path().join("sqlite-slash.sqlite"),
-                restore: false,
-            },
-            EmbedStorageConfig::Sqlite {
-                database: dir.path().join("sqlite-slash.sqlite"),
-                restore: true,
-            },
-        ),
-    ];
-    assert!(
-        !backends.is_empty(),
-        "enable at least one durable storage feature"
-    );
+    let backends = [(
+        "memory",
+        EmbedStorageConfig::Memory,
+        EmbedStorageConfig::Memory,
+    )];
 
     for (label, initial_storage, restore_storage) in backends {
         let model = Arc::new(ScriptedModel::new(vec![vec![
@@ -796,7 +761,7 @@ async fn universal_slash_catalog_is_empty_and_removed_commands_reject_before_adm
         cfg.session_id = format!("embed-slash-{label}");
         cfg.storage = initial_storage;
         cfg.wasm_agent = Some(WasmAgentConfig {
-            path: wasm_path.clone(),
+            source: WasmAgentSource::Path(wasm_path.clone()),
             expected_sha256: None,
             limits: WasmLimits::default(),
         });
@@ -862,7 +827,7 @@ async fn universal_slash_catalog_is_empty_and_removed_commands_reject_before_adm
         restore_cfg.session_id = format!("embed-slash-{label}");
         restore_cfg.storage = restore_storage;
         restore_cfg.wasm_agent = Some(WasmAgentConfig {
-            path: wasm_path.clone(),
+            source: WasmAgentSource::Path(wasm_path.clone()),
             expected_sha256: None,
             limits: WasmLimits::default(),
         });
@@ -1332,4 +1297,32 @@ async fn embed_pre_poll_binding_unpolled_drop_and_native_no_fallback() {
     assert_eq!(main_model.seen_requests.lock().unwrap().len(), 0);
 
     session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn diskless_injected_host_and_wasm_bytes_source_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let host: Arc<dyn microcrab_host_api::Host> = Arc::new(
+        microcrab_host_native::NativeHost::new(dir.path(), ResourceLimits::default()).unwrap(),
+    );
+    let engine = engine_with_current_runtime();
+    let mut cfg = EmbedSessionConfig::with_host(
+        host,
+        EmbedModelSource::Custom(Arc::new(ScriptedModel::new(vec![]))),
+    );
+    cfg.wasm_agent = Some(WasmAgentConfig {
+        source: WasmAgentSource::Bytes(Arc::from(b"fake-wasm-bytes".as_slice())),
+        expected_sha256: Some("0".repeat(64)),
+        limits: WasmLimits::default(),
+    });
+    match engine.open_session(cfg).await {
+        Err(EmbedError::Wasm(msg)) => {
+            assert!(
+                msg.contains("SHA-256 mismatch") && msg.contains("in-memory WASM bytes"),
+                "unexpected: {msg}"
+            );
+        }
+        Err(other) => panic!("expected Wasm SHA-256 mismatch error, got {other:?}"),
+        Ok(_) => panic!("expected SHA-256 mismatch error"),
+    }
 }

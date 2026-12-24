@@ -15,10 +15,57 @@ use microcrab_session::{
     runtime::{BuiltinTool, Runtime, ToolRegistration, tool::Tool},
 };
 use microcrab_storage::CreatorJournal;
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::sync::Arc;
+
+/// Logical lineage scope for a parent Session delegating child sessions (zero filesystem paths).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ParentLineageScope {
+    pub owner: String,
+    pub root_session: String,
+    pub parent_session: String,
+}
+
+impl ParentLineageScope {
+    pub fn new(
+        owner: impl Into<String>,
+        root_session: impl Into<String>,
+        parent_session: impl Into<String>,
+    ) -> Self {
+        Self {
+            owner: owner.into(),
+            root_session: root_session.into(),
+            parent_session: parent_session.into(),
+        }
+    }
+
+    /// Ephemeral single-owner scope for in-memory embeddings and tests.
+    pub fn ephemeral(parent_session: impl Into<String>) -> Self {
+        let parent = parent_session.into();
+        Self {
+            owner: String::new(),
+            root_session: parent.clone(),
+            parent_session: parent,
+        }
+    }
+
+    pub fn child(&self, child_session: impl Into<String>) -> ChildLineageScope {
+        ChildLineageScope {
+            owner: self.owner.clone(),
+            root_session: self.root_session.clone(),
+            parent_session: self.parent_session.clone(),
+            child_session: child_session.into(),
+        }
+    }
+}
+
+/// Logical lineage scope identifying one delegated child session under its owner and root.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ChildLineageScope {
+    pub owner: String,
+    pub root_session: String,
+    pub parent_session: String,
+    pub child_session: String,
+}
 
 /// Native audit policy is injected; Python factories instead fork their callbacks.
 /// Like ChildFactory::create, this future must release unpublished resources on
@@ -29,7 +76,7 @@ pub trait ChildAuditorFactory: Send + Sync {
     /// Returning Some bypasses create, so the auditor is never opened twice.
     async fn create_native(
         &self,
-        _directory: &Path,
+        _scope: &ChildLineageScope,
         _journal: &CreatorJournal,
     ) -> Result<Option<Arc<crate::audit::NativeAuditor>>, Error> {
         Ok(None)
@@ -37,25 +84,29 @@ pub trait ChildAuditorFactory: Send + Sync {
 
     async fn create(
         &self,
-        directory: &Path,
+        scope: &ChildLineageScope,
         journal: &CreatorJournal,
     ) -> Result<Arc<dyn Auditor>, Error>;
 }
 
 /// Server-selected persistence is injected so SQLite children never silently fall
-/// back to file history. Directory allocation still owns audit/artifact paths.
+/// back to file history.
 /// Opening must be cancellation safe: retain ownership of partial resources until
 /// they are returned or dropped, including results produced by blocking workers.
 #[async_trait]
 pub trait ChildJournalFactory: Send + Sync {
-    async fn open(&self, directory: &Path, session_id: &str) -> Result<CreatorJournal, Error>;
-    /// A selected backend may supply durable consumption alongside its Journal.
-    /// None preserves the embedding's explicit file/memory policy.
-    async fn usage(
+    /// A durable provider reserves the child identity in its own owner scope.
+    /// A memory-only child needs only a fresh child session ID under `parent`.
+    async fn reserve(
         &self,
-        _directory: &Path,
-        _session_id: &str,
-    ) -> Result<Option<UsageLedger>, Error> {
+        _parent: &ParentLineageScope,
+    ) -> Result<Option<ChildLineageScope>, Error> {
+        Ok(None)
+    }
+    async fn open(&self, scope: &ChildLineageScope) -> Result<CreatorJournal, Error>;
+    /// A selected backend may supply durable consumption alongside its Journal.
+    /// Without an injected ledger, usage remains in memory.
+    async fn usage(&self, _scope: &ChildLineageScope) -> Result<Option<UsageLedger>, Error> {
         Ok(None)
     }
 }
@@ -108,8 +159,7 @@ pub trait ChildDisplayFactory: Send + Sync {
 
     async fn create(
         &self,
-        directory: &Path,
-        session_id: &str,
+        scope: &ChildLineageScope,
         journal: &CreatorJournal,
         auditor: Option<Arc<crate::audit::NativeAuditor>>,
     ) -> Result<Arc<dyn Client>, Error>;
@@ -129,8 +179,7 @@ pub struct NativeDelegateConfig {
     pub catalog: Vec<AgentInfo>,
     pub permissions: Arc<PermissionController>,
     pub limits: Limits,
-    pub directory: PathBuf,
-    pub disk: bool,
+    pub lineage: ParentLineageScope,
     pub system: Option<String>,
     pub auditors: Option<Arc<dyn ChildAuditorFactory>>,
     pub journals: Option<Arc<dyn ChildJournalFactory>>,
@@ -428,49 +477,42 @@ impl ChildFactory for NativeChildFactory {
             prompts.system_template = system.clone();
         }
         prompts.render_system(Some(&agent))?;
-        let parent = config.directory.clone();
-        let (id, directory) =
-            tokio::task::spawn_blocking(move || crate::paths::reserve_child(&parent))
-                .await
-                .map_err(|_| Error::config("child directory worker failed"))??;
-        let journal = match &config.journals {
-            Some(factory) => factory.open(&directory, &id).await?,
-            None => {
-                let directory_text = directory
-                    .to_str()
-                    .ok_or_else(|| Error::config("child directory must be UTF-8"))?;
-                CreatorJournal::open(directory_text, id.clone(), config.disk, false)
-                    .await?
-                    .0
-            }
-        };
-        let ledger_path = directory.clone();
-        let disk = config.disk;
-        let selected_ledger = match &config.journals {
-            Some(factory) => factory.usage(&directory, &id).await?,
+        let reserved = match &config.journals {
+            Some(factory) => factory.reserve(&config.lineage).await?,
             None => None,
         };
-        let ledger = if let Some(ledger) = selected_ledger {
-            ledger
-        } else {
-            tokio::task::spawn_blocking(move || {
-                UsageLedger::open(if disk {
-                    Some(ledger_path.as_path())
-                } else {
-                    None
-                })
-            })
-            .await
-            .map_err(|_| Error::config("child usage worker failed"))??
+        let scope = match reserved {
+            Some(scope) => scope,
+            None => {
+                let id = format!(
+                    "{:x}",
+                    <sha2::Sha256 as sha2::Digest>::digest(uuid::Uuid::new_v4().as_bytes())
+                )[..16]
+                    .to_owned();
+                config.lineage.child(id)
+            }
+        };
+        let id = scope.child_session.clone();
+        let journal = match &config.journals {
+            Some(factory) => factory.open(&scope).await?,
+            None => CreatorJournal::ephemeral(id.clone()).await?.0,
+        };
+        let selected_ledger = match &config.journals {
+            Some(factory) => factory.usage(&scope).await?,
+            None => None,
+        };
+        let ledger = match selected_ledger {
+            Some(ledger) => ledger,
+            None => UsageLedger::memory()?,
         };
         let native_auditor = match &config.auditors {
-            Some(factory) => factory.create_native(&directory, &journal).await?,
+            Some(factory) => factory.create_native(&scope, &journal).await?,
             None => None,
         };
         let sink: Arc<dyn Auditor> = match &native_auditor {
             Some(auditor) => auditor.clone(),
             None => match &config.auditors {
-                Some(factory) => factory.create(&directory, &journal).await?,
+                Some(factory) => factory.create(&scope, &journal).await?,
                 None => Arc::new(NoopAuditor),
             },
         };
@@ -483,7 +525,7 @@ impl ChildFactory for NativeChildFactory {
         let client = match &self.display_factory {
             Some(factory) => {
                 factory
-                    .create(&directory, &id, &journal, native_auditor)
+                    .create(&scope, &journal, native_auditor)
                     .await?
             }
             None => live_roles.delegate(|| config.client.clone()),

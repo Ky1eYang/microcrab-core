@@ -3,22 +3,45 @@
 
 use crate::{Error, Host, WasmAgent, WasmLimits};
 use sha2::{Digest, Sha256};
+#[cfg(feature = "native-host")]
 use std::fs::File;
+#[cfg(feature = "native-host")]
 use std::io::Read;
+#[cfg(feature = "native-host")]
 use std::path::Path;
 use std::sync::Arc;
+
+/// Load a WASM Agent component from in-memory bytes against `host` using [`WasmLimits::default()`]
+/// and return its full lowercase SHA-256 digest.
+pub fn load_wasm_agent_bytes(bytes: &[u8], host: Arc<dyn Host>) -> Result<(WasmAgent, String), Error> {
+    load_wasm_agent_bytes_with_limits(bytes, WasmLimits::default(), host)
+}
+
+/// Load a WASM Agent component from in-memory bytes against `host` and explicit `limits`,
+/// returning its full lowercase SHA-256 digest over the exact bytes passed to [`WasmAgent::load`].
+pub fn load_wasm_agent_bytes_with_limits(
+    bytes: &[u8],
+    limits: WasmLimits,
+    host: Arc<dyn Host>,
+) -> Result<(WasmAgent, String), Error> {
+    let digest = format!("{:x}", Sha256::digest(bytes));
+    let agent = WasmAgent::load(bytes, limits, host)?;
+    Ok((agent, digest))
+}
 
 /// Load a WASM Agent component against `host` using [`WasmLimits::default()`] and return its
 /// full lowercase SHA-256 digest.
 ///
 /// Hashing and runtime compilation operate on the exact same bounded byte snapshot read from
 /// disk so TOCTOU changes between validation and loading cannot occur.
+#[cfg(feature = "native-host")]
 pub fn load_wasm_agent(path: &Path, host: Arc<dyn Host>) -> Result<(WasmAgent, String), Error> {
     load_wasm_agent_with_limits(path, WasmLimits::default(), host)
 }
 
 /// Load a WASM Agent component against `host` and explicit `limits`, returning its full
 /// lowercase SHA-256 digest over the exact bounded snapshot passed to [`WasmAgent::load`].
+#[cfg(feature = "native-host")]
 pub fn load_wasm_agent_with_limits(
     path: &Path,
     limits: WasmLimits,
@@ -29,6 +52,7 @@ pub fn load_wasm_agent_with_limits(
     Ok((agent, digest))
 }
 
+#[cfg(feature = "native-host")]
 fn read_snapshot(path: &Path, max_component_bytes: usize) -> Result<(Vec<u8>, String), Error> {
     let mut bytes = Vec::new();
     // Retain one overflow byte so Core's WasmAgent::load surfaces its typed LimitKind::WasmBytes error.

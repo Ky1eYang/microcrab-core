@@ -30,11 +30,13 @@ pub use types::{
     ChoiceOption, ContentItem, ControlGenerateRequest, ControlGenerateResponse, DecisionAnswer,
     DecisionBackendKind, DecisionClient, DecisionConfig, DecisionError, DecisionInput,
     DecisionProtocol, DecisionQuestion, DecisionRequest, DecisionResponse, DecisionUsage,
-    EmbedEvent, EmbedStorageConfig, HookPayload, HostInfo, Injection, InputPart, Limits, Matcher,
-    ModelEvent, Moment, OsFamily, Permission, PermissionConfig, PermissionRequest, PolicySnapshot,
-    Protocol, ResolvedSlashDirective, ResourceLimits, Response, ScoreLevel, SessionEvent,
+    EmbedEvent, EmbedHostConfig, EmbedStorageConfig, HookPayload, HostInfo, Injection, InputPart,
+    Limits, Matcher, ModelEvent, Moment, OsFamily, Permission, PermissionConfig, PermissionRequest,
+    PolicySnapshot, Protocol, ResolvedSlashDirective, Response, ScoreLevel, SessionEvent,
     SessionInput, SlashArgSpec, SlashCommandSpec, SlashControlOutput, SlashInvocation,
     SlashTurnDirective, SlashTurnSettlement, ToolCall, ToolDefinition, TransportConfig, Travel,
-    TurnContextVisibility, TurnOutcome, Usage, VariablesChange, WasmAgentConfig, WasmLimits,
-    WasmProbeReport, create_decision_client,
+    TurnContextVisibility, TurnOutcome, Usage, VariablesChange, WasmAgentConfig, WasmAgentSource,
+    WasmLimits, WasmProbeReport, create_decision_client,
 };
+#[cfg(feature = "native-host")]
+pub use types::ResourceLimits;

@@ -2,6 +2,7 @@
 use super::Content;
 use crate::Error;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 #[cfg(test)]
 mod tests;
@@ -64,7 +65,7 @@ impl TokenEstimate {
 
 /// One accepted main request's input measurement, bounded independently of bodies.
 /// Later assistant, tool and user items are outside this measured request.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ContextUsageEvidence {
     /// Zero identifies the historical insertion-order hash. New evidence always
@@ -83,12 +84,63 @@ fn is_legacy_fingerprint(version: &u8) -> bool {
     *version == 0
 }
 
+/// Live-only hash state for the append-only Context item prefix. It is omitted
+/// from snapshots and never changes the serialized evidence contract.
+#[derive(Clone, Debug, Default)]
+pub(super) struct UsageFingerprintCache {
+    header: Option<Vec<u8>>,
+    prefix_items: usize,
+    hasher: Option<Sha256>,
+    last_capture: Option<(u64, u64, usize, String)>,
+}
+
+impl UsageFingerprintCache {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn matches_capture(&self, evidence: &ContextUsageEvidence) -> bool {
+        evidence.fingerprint_version == 1
+            && self.last_capture.as_ref().is_some_and(
+                |(epoch, baseline_generation, prefix_items, fingerprint)| {
+                    *epoch == evidence.epoch
+                        && *baseline_generation == evidence.baseline_generation
+                        && *prefix_items == evidence.prefix_items
+                        && fingerprint == &evidence.fingerprint
+                },
+            )
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static USAGE_FINGERPRINT_ITEM_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn record_usage_fingerprint_item_visits(count: usize) {
+    USAGE_FINGERPRINT_ITEM_VISITS.with(|visits| visits.set(visits.get().saturating_add(count)));
+}
+
+#[cfg(not(test))]
+fn record_usage_fingerprint_item_visits(_: usize) {}
+
+#[cfg(test)]
+fn reset_usage_fingerprint_item_visits() {
+    USAGE_FINGERPRINT_ITEM_VISITS.with(|visits| visits.set(0));
+}
+
+#[cfg(test)]
+fn usage_fingerprint_item_visits() -> usize {
+    USAGE_FINGERPRINT_ITEM_VISITS.with(std::cell::Cell::get)
+}
+
 impl super::Context {
     fn usage_fingerprint(&self, prefix_items: usize, version: u8) -> Result<Option<String>, Error> {
-        use sha2::{Digest, Sha256};
         let Some(prefix) = self.items.get(..prefix_items) else {
             return Ok(None);
         };
+        record_usage_fingerprint_item_visits(prefix.len());
         let material = (
             self.epoch,
             self.baseline_generation,
@@ -111,8 +163,64 @@ impl super::Context {
         Ok(Some(format!("{:x}", Sha256::digest(bytes))))
     }
 
+    fn canonical_usage_header(&self) -> Result<Vec<u8>, Error> {
+        let mut value = serde_json::to_value((
+            self.epoch,
+            self.baseline_generation,
+            &self.system,
+            &self.tools,
+        ))?;
+        value.sort_all_objects();
+        let mut bytes = serde_json::to_vec(&value)?;
+        if bytes.pop() != Some(b']') {
+            return Err(Error::protocol(
+                "invalid canonical usage fingerprint header",
+            ));
+        }
+        bytes.extend_from_slice(b",[");
+        Ok(bytes)
+    }
+
+    fn live_usage_fingerprint(&mut self, prefix_items: usize) -> Result<Option<String>, Error> {
+        let Some(_) = self.items.get(..prefix_items) else {
+            return Ok(None);
+        };
+        let header = self.canonical_usage_header()?;
+        let cache = &mut self.usage_fingerprint_cache;
+        if cache.header.as_ref() != Some(&header) || prefix_items < cache.prefix_items {
+            cache.reset();
+            cache.header = Some(header.clone());
+            let mut hasher = Sha256::new();
+            hasher.update(&header);
+            cache.hasher = Some(hasher);
+        }
+        let hasher = cache
+            .hasher
+            .as_mut()
+            .ok_or_else(|| Error::protocol("missing live usage fingerprint state"))?;
+        for item in &self.items[cache.prefix_items..prefix_items] {
+            let mut value = serde_json::to_value(item)?;
+            value.sort_all_objects();
+            let bytes = serde_json::to_vec(&value)?;
+            if cache.prefix_items > 0 {
+                hasher.update(b",");
+            }
+            hasher.update(bytes);
+            cache.prefix_items += 1;
+            record_usage_fingerprint_item_visits(1);
+        }
+        let mut completed = hasher.clone();
+        completed.update(b"]]");
+        Ok(Some(format!("{:x}", completed.finalize())))
+    }
+
+    pub(super) fn invalidate_usage_fingerprint_cache(&mut self) {
+        self.usage_fingerprint_cache.reset();
+        self.usage_evidence_certified = false;
+    }
+
     pub(crate) fn capture_usage_request(
-        &self,
+        &mut self,
         route: Option<String>,
     ) -> Result<Option<ContextUsageEvidence>, Error> {
         let Some(route) =
@@ -120,15 +228,23 @@ impl super::Context {
         else {
             return Ok(None);
         };
+        let prefix_items = self.items.len();
+        let fingerprint = self
+            .live_usage_fingerprint(prefix_items)?
+            .ok_or_else(|| Error::protocol("usage request prefix disappeared"))?;
+        self.usage_fingerprint_cache.last_capture = Some((
+            self.epoch,
+            self.baseline_generation,
+            prefix_items,
+            fingerprint.clone(),
+        ));
         Ok(Some(ContextUsageEvidence {
             fingerprint_version: 1,
             route,
             epoch: self.epoch,
             baseline_generation: self.baseline_generation,
-            prefix_items: self.items.len(),
-            fingerprint: self
-                .usage_fingerprint(self.items.len(), 1)?
-                .ok_or_else(|| Error::protocol("usage request prefix disappeared"))?,
+            prefix_items,
+            fingerprint,
             input_tokens: 0,
         }))
     }
@@ -140,6 +256,7 @@ impl super::Context {
         usage: &microcrab_protocol::Usage,
     ) -> Result<(), Error> {
         self.usage_evidence = None;
+        self.usage_evidence_certified = false;
         let Some(mut evidence) = evidence else {
             return Ok(());
         };
@@ -152,22 +269,31 @@ impl super::Context {
         if self.matches_usage_evidence(&evidence)? {
             evidence.input_tokens = input_tokens;
             self.usage_evidence = Some(evidence);
+            self.usage_evidence_certified = true;
         }
         Ok(())
     }
 
     fn matches_usage_evidence(&self, evidence: &ContextUsageEvidence) -> Result<bool, Error> {
-        Ok(!self.pending_epoch
+        let identity_matches = !self.pending_epoch
             && matches!(
                 self.items.get(evidence.prefix_items),
                 Some(super::ContentItem::Assistant { .. })
             )
             && evidence.epoch == self.epoch
-            && evidence.baseline_generation == self.baseline_generation
-            && self
-                .usage_fingerprint(evidence.prefix_items, evidence.fingerprint_version)?
-                .as_deref()
-                == Some(evidence.fingerprint.as_str()))
+            && evidence.baseline_generation == self.baseline_generation;
+        if !identity_matches {
+            return Ok(false);
+        }
+        if (self.usage_evidence_certified && self.usage_evidence.as_ref() == Some(evidence))
+            || self.usage_fingerprint_cache.matches_capture(evidence)
+        {
+            return Ok(true);
+        }
+        Ok(self
+            .usage_fingerprint(evidence.prefix_items, evidence.fingerprint_version)?
+            .as_deref()
+            == Some(evidence.fingerprint.as_str()))
     }
 
     pub(crate) fn usage_request_fingerprint(&self) -> Option<&str> {
@@ -258,7 +384,15 @@ impl super::Context {
     /// That lost insertion order cannot be reconstructed or trusted as coverage.
     /// Only this restore boundary can retire that optional calibration; malformed
     /// identities and all new-version mismatches still fail validation.
-    pub(super) fn restore_usage_evidence(&mut self) -> Result<(), Error> {
+    pub(super) fn restore_usage_evidence(
+        &mut self,
+        prefix_certificate_reused: bool,
+    ) -> Result<(), Error> {
+        // The certificate was created only after full prefix/evidence validation and
+        // is reused only for an exact witness on append-only immutable ancestry.
+        if prefix_certificate_reused {
+            return Ok(());
+        }
         self.validate_usage_evidence_identity()?;
         if let Some(evidence) = &self.usage_evidence
             && evidence.fingerprint_version == 0
@@ -270,7 +404,9 @@ impl super::Context {
             );
             self.usage_evidence = None;
         }
-        self.validate_usage_evidence()
+        self.validate_usage_evidence()?;
+        self.usage_evidence_certified = self.usage_evidence.is_some();
+        Ok(())
     }
 
     /// Return the latest accepted main request's exact input usage and current

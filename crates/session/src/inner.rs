@@ -69,11 +69,12 @@ pub(crate) struct CommunicationChannels {
     // Also the reply mutation fence: terminal settlement joins a started write.
     pub(crate) dialogue_reply_store:
         tokio::sync::Mutex<Option<Arc<dyn crate::state::communication::reply::DialogueReplyStore>>>,
-    pub(crate) durable_carrier_consumption: Mutex<
-        std::collections::BTreeMap<String, crate::state::communication::inbox::OperationReceipt>,
-    >,
+    pub(crate) durable_carrier_consumption:
+        Mutex<crate::state::communication::inbox::DurableConsumption>,
     pub(crate) recovered_child_reservations:
         Mutex<std::collections::BTreeMap<String, crate::state::communication::AgentId>>,
+    /// Rebuilt on restore and extended under the communication transaction.
+    pub(crate) receipt_index: Mutex<crate::state::communication::inbox::ReceiptIndex>,
 }
 
 pub(crate) struct DelegationState {

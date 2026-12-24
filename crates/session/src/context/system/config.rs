@@ -151,9 +151,21 @@ impl PromptConfig {
                 )
             })?;
         for (slot, template, bindings) in [
-            ("compact", config.compact_template.as_str(), &["user_input"][..]),
-            ("auto_compact", config.auto_compact_template.as_str(), &[][..]),
-            ("rename", config.rename_template.as_str(), &["user_input"][..]),
+            (
+                "compact",
+                config.compact_template.as_str(),
+                &["user_input"][..],
+            ),
+            (
+                "auto_compact",
+                config.auto_compact_template.as_str(),
+                &[][..],
+            ),
+            (
+                "rename",
+                config.rename_template.as_str(),
+                &["user_input"][..],
+            ),
             (
                 "action_review",
                 config.action_review_template.as_str(),
@@ -425,7 +437,9 @@ mod tests {
             vec!["REVIEW read|read|Read bounded UTF-8 file.|{{ literal }}|{% literal %}"]
         );
         assert_eq!(issuer.system, "FROZEN");
-        assert!(prepare_configured("action_review", Source::System, &issuer, &[], &config).is_err());
+        assert!(
+            prepare_configured("action_review", Source::System, &issuer, &[], &config).is_err()
+        );
         assert!(prepare_configured("action_review", Source::User, &issuer, &[], &config).is_err());
     }
     #[test]

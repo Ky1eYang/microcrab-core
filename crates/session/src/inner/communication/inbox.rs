@@ -14,78 +14,91 @@ impl SessionInner {
     /// State preview that owns input admission. Neither preview nor rendering
     /// publishes the certificate ahead of the Context checkpoint.
     pub(crate) fn stage_carrier_run(
+        &self,
         preview: &crate::State,
         run: &[IdleCarrier],
         turn_number: u64,
         reply_store: bool,
     ) -> Result<Vec<(SessionInput, UserSource, CarrierEnvelopeVersion)>, Error> {
-        let mut snapshot = preview.snapshot();
-        let mut communication = snapshot.communication.take();
-        let mut admissions = Vec::new();
         let mut speakers = std::collections::BTreeMap::new();
         let mut carriers = Vec::with_capacity(run.len());
-        for carrier in run {
-            let (input, source) = carrier.input()?;
-            let mut envelope = CarrierEnvelopeVersion::V1;
-            if let IdleCarrier::Accepted(entry) = carrier {
-                let owner = communication
-                    .as_mut()
-                    .ok_or_else(|| Error::config("carrier admission has no communication owner"))?;
-                let digest = DurableInbox::digest(entry)?;
-                let receipt = owner
-                    .inbox
-                    .receipts
-                    .iter_mut()
-                    .find(|row| row.receipt.operation_id == entry.operation_id)
-                    .filter(|row| {
-                        row.receipt.ordinal == entry.ordinal
-                            && row.receipt.status == DeliveryStatus::Queued
-                            && row.digest == digest
-                    })
-                    .ok_or_else(|| {
-                        Error::config("selected carrier differs from its exact queued admission")
+        let mut consumed_ids = std::collections::HashSet::with_capacity(run.len());
+        let mut positions = Vec::with_capacity(run.len());
+        let witness = preview.with_snapshot(|snapshot| -> Result<_, Error> {
+            let mut index = self
+                .communication
+                .receipt_index
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(owner) = &snapshot.communication {
+                index.sync(&owner.inbox);
+            }
+            let mut admissions = Vec::new();
+            for carrier in run {
+                let (input, source) = carrier.input()?;
+                let mut envelope = CarrierEnvelopeVersion::V1;
+                if let IdleCarrier::Accepted(entry) = carrier {
+                    let owner = snapshot.communication.as_ref().ok_or_else(|| {
+                        Error::config("carrier admission has no communication owner")
                     })?;
-                receipt.receipt.status = DeliveryStatus::Consumed;
-                if let Some(alias) = receipt.dialogue_alias() {
-                    envelope = CarrierEnvelopeVersion::ExternalDialogue {
-                        alias: alias.into(),
+                    let Some(&idx) = index.get(&entry.operation_id) else {
+                        return Err(Error::config(
+                            "selected carrier differs from its exact queued admission",
+                        ));
                     };
-                    if let Some(speaker) = &entry.speaker {
-                        speakers.insert(entry.operation_id.clone(), speaker.identity.clone());
+                    let receipt = &owner.inbox.receipts[idx];
+                    if !consumed_ids.insert(entry.operation_id.as_str())
+                        || receipt.receipt.operation_id != entry.operation_id
+                        || receipt.receipt.ordinal != entry.ordinal
+                        || receipt.receipt.status != DeliveryStatus::Queued
+                        || receipt.digest != DurableInbox::digest(entry)?
+                    {
+                        return Err(Error::config(
+                            "selected carrier differs from its exact queued admission",
+                        ));
                     }
-                    admissions.push(receipt.clone());
+                    positions.push(idx);
+                    if let Some(alias) = receipt.dialogue_alias() {
+                        envelope = CarrierEnvelopeVersion::ExternalDialogue {
+                            alias: alias.into(),
+                        };
+                        if let Some(speaker) = &entry.speaker {
+                            speakers.insert(entry.operation_id.clone(), speaker.identity.clone());
+                        }
+                        let mut consumed = receipt.clone();
+                        consumed.receipt.status = DeliveryStatus::Consumed;
+                        admissions.push(consumed);
+                    }
                 }
+                carriers.push((input, source, envelope));
             }
-            carriers.push((input, source, envelope));
-        }
-        let witness = if let Some(owner) = &mut communication {
-            owner.inbox.pending.retain(|entry| {
-                owner.inbox.receipts.iter().any(|row| {
-                    row.receipt.operation_id == entry.operation_id
-                        && row.receipt.status == DeliveryStatus::Queued
-                })
-            });
             if admissions.is_empty() {
-                None
-            } else {
-                Some(DialogueTurnWitness::new(
-                    owner.identity.agent_id.clone(),
-                    snapshot.epoch_id,
-                    turn_number,
-                    admissions,
-                    reply_store,
-                )?)
+                return Ok(None);
             }
-        } else {
-            None
-        };
+            let owner = snapshot.communication.as_ref().ok_or_else(|| {
+                Error::config("carrier admission has no communication owner")
+            })?;
+            Ok(Some(DialogueTurnWitness::new(
+                owner.identity.agent_id.clone(),
+                snapshot.epoch_id,
+                turn_number,
+                admissions,
+                reply_store,
+            )?))
+        })?;
         let active_entries = witness
             .as_ref()
             .map(|w| w.active_dialogues(&speakers))
             .transpose()?
             .unwrap_or_default();
+        // This preview is private to the admission. Apply the staged edits only
+        // after validating the entire run, including all dialogue witnesses.
         preview.update(|snapshot| {
-            snapshot.communication = communication;
+            if let Some(owner) = &mut snapshot.communication
+                && !positions.is_empty()
+            {
+                owner.inbox.consume_positions(&positions, &consumed_ids);
+            }
             snapshot.dialogue_turn = witness;
             for entry in active_entries {
                 crate::state::communication::turn::ActiveExternalDialogue::upsert_into(
@@ -103,27 +116,11 @@ impl SessionInner {
         let Some(communication) = &recover.state.communication else {
             return Ok(());
         };
-        let mut known = self
+        self
             .communication.durable_carrier_consumption
             .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        for row in communication
-            .inbox
-            .receipts
-            .iter()
-            .filter(|row| row.receipt.status == DeliveryStatus::Consumed)
-        {
-            if let Some(prior) = known.get(&row.receipt.operation_id) {
-                if !prior.same_admission(row) {
-                    return Err(Error::config(
-                        "durable carrier consumption witness mismatch",
-                    ));
-                }
-            } else {
-                known.insert(row.receipt.operation_id.clone(), row.clone());
-            }
-        }
-        Ok(())
+            .unwrap_or_else(|error| error.into_inner())
+            .remember(&communication.inbox)
     }
     fn apply_durable_carrier_consumption(&self, inbox: &mut DurableInbox) -> Result<bool, Error> {
         let known = self
@@ -131,11 +128,11 @@ impl SessionInner {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let mut changed = false;
-        if !known.is_empty() {
+        if !known.rows.is_empty() {
             let known_ids: std::collections::HashSet<&str> =
-                known.keys().map(String::as_str).collect();
+                known.rows.keys().map(String::as_str).collect();
             for row in &mut inbox.receipts {
-                if let Some(consumed) = known.get(&row.receipt.operation_id) {
+                if let Some(consumed) = known.rows.get(&row.receipt.operation_id) {
                     if !consumed.same_admission(row) {
                         return Err(Error::config(
                             "durable carrier consumption witness mismatch",
@@ -156,6 +153,77 @@ impl SessionInner {
         inbox.validate()?;
         Ok(changed)
     }
+    async fn commit_carrier_delta(
+        &self,
+        identity: &crate::state::communication::AgentId,
+        delta: crate::state::communication::inbox::InboxDelta,
+        admission: Option<(&OperationReceipt, &AcceptedCarrier)>,
+    ) -> Result<(), Error> {
+        let next_revision = delta.next_revision;
+        if let Err(error) = self.journal.commit_communication_delta(identity, delta).await {
+            let is_conflict = matches!(error, Error::StateObservationConflict);
+            if let Some((expected, carrier)) = admission {
+                match self
+                    .journal
+                    .load_communication_op(identity, &expected.receipt.operation_id)
+                    .await
+                {
+                    Ok(Some(existing)) if !existing.same_admission(expected) => {
+                        return Err(Error::config(
+                            "operation id already names a different communication admission",
+                        ));
+                    }
+                    Ok(Some(existing)) => {
+                        // A lost ACK can leave the sidecar ahead of the live queue.
+                        // Under the same admission fence, publish the prepared row
+                        // only if the durable state is exactly our next snapshot.
+                        // Observation is read-only and never resubmits the delta.
+                        if !is_conflict
+                            && &existing == expected
+                            && let Ok(Some(stored)) = self.journal.load_communication(identity).await
+                            && stored.revision == next_revision
+                            && stored.next_ordinal == carrier.ordinal
+                            && self.state.with_snapshot(|snapshot| {
+                                let Some(owner) = &snapshot.communication else {
+                                    return false;
+                                };
+                                &owner.identity.agent_id == identity
+                                    && owner.inbox.revision.checked_add(1) == Some(next_revision)
+                                    && stored.receipts.split_last()
+                                        == Some((expected, owner.inbox.receipts.as_slice()))
+                                    && stored.pending.split_last()
+                                        == Some((carrier, owner.inbox.pending.as_slice()))
+                            })
+                        {
+                            return Ok(());
+                        }
+                        // A consumed or superseded admission must never re-enter
+                        // dispatch. Require recovery before another live mutation.
+                        self.faulted.store(true, Ordering::Release);
+                        let mut diagnostic = error.tool_diagnostic();
+                        diagnostic.effects =
+                            crate::observation::diagnostics::EffectKnowledge::Committed;
+                        diagnostic.retryable = Some(false);
+                        return Err(Error::diagnostic(diagnostic));
+                    }
+                    Ok(None) if is_conflict => {
+                        let mut diagnostic = error.tool_diagnostic();
+                        diagnostic.effects =
+                            crate::observation::diagnostics::EffectKnowledge::NotStarted;
+                        diagnostic.retryable = Some(false);
+                        return Err(Error::diagnostic(diagnostic));
+                    }
+                    _ => {}
+                }
+            }
+            self.faulted.store(true, Ordering::Release);
+            let mut diagnostic = error.tool_diagnostic();
+            diagnostic.effects = crate::observation::diagnostics::EffectKnowledge::MayHaveOccurred;
+            diagnostic.retryable = Some(false);
+            return Err(Error::diagnostic(diagnostic));
+        }
+        Ok(())
+    }
     async fn commit_carrier_sidecar(
         &self,
         identity: &crate::state::communication::AgentId,
@@ -175,11 +243,12 @@ impl SessionInner {
             .communication.durable_carrier_consumption
             .lock()
             .unwrap_or_else(|error| error.into_inner())
+            .rows
             .is_empty()
         {
             return Ok(());
         }
-        let Some(communication) = self.state().communication else {
+        let Some(communication) = self.communication_identity() else {
             return Ok(());
         };
         if !self.journal.supports_communication() {
@@ -189,7 +258,7 @@ impl SessionInner {
         }
         if let Some(mut durable) = self
             .journal
-            .load_communication(&communication.identity.agent_id)
+            .load_communication(&communication.agent_id)
             .await?
             && self.apply_durable_carrier_consumption(&mut durable)?
         {
@@ -197,7 +266,7 @@ impl SessionInner {
                 .revision
                 .checked_add(1)
                 .ok_or_else(|| Error::config("communication revision overflow"))?;
-            self.commit_carrier_sidecar(&communication.identity.agent_id, durable)
+            self.commit_carrier_sidecar(&communication.agent_id, durable)
                 .await?;
         }
         Ok(())
@@ -209,18 +278,19 @@ impl SessionInner {
         self.ensure_model_open()?;
         self.restore_communication_inbox().await?;
         let _transaction = self.communication.transaction.lock().await;
-        let mut communication = self
-            .state()
-            .communication
+        let identity = self
+            .communication_identity()
             .ok_or_else(|| Error::denied("legacy Session has no external inbox"))?;
-        if communication.identity.interaction != SessionInteraction::Persistent {
+        if identity.interaction != SessionInteraction::Persistent {
             return Err(Error::denied("return Session has no inbox"));
         }
-        communication.external_speakers = speakers;
-        communication.validate()?;
+        crate::state::communication::CommunicationState::validate_external_speakers(&speakers)?;
         // Server-owned settings are the durable source of this live binding.
-        self.state
-            .update(|snapshot| snapshot.communication = Some(communication));
+        self.state.update(|snapshot| {
+            if let Some(communication) = &mut snapshot.communication {
+                communication.external_speakers = speakers;
+            }
+        });
         Ok(())
     }
     pub(crate) async fn enqueue_external(
@@ -291,57 +361,68 @@ impl SessionInner {
         tokio::spawn(async move {
             let _transaction = transaction;
             inner.ensure_model_open()?;
-            let mut communication = inner
-                .state()
-                .communication
-                .ok_or_else(|| Error::denied("legacy Session has no communication inbox"))?;
-            if communication.identity.interaction != SessionInteraction::Persistent {
-                return Err(Error::denied("return Session has no communication inbox"));
-            }
             let digest = DurableInbox::digest(&carrier)?;
-            if let Some(prior) = communication.inbox.operation(&carrier.operation_id) {
-                let identity = carrier
-                    .speaker
+            let prep = inner.state.with_snapshot(|snapshot| -> Result<_, Error> {
+                let communication = snapshot
+                    .communication
                     .as_ref()
-                    .map(|speaker| speaker.identity.as_str());
-                if !prior.matches_enqueue(&digest, identity, incarnation.as_ref()) {
-                    return Err(Error::config(
-                        "operation id already names a different communication admission",
-                    ));
+                    .ok_or_else(|| Error::denied("legacy Session has no communication inbox"))?;
+                if communication.identity.interaction != SessionInteraction::Persistent {
+                    return Err(Error::denied("return Session has no communication inbox"));
                 }
-                return Ok(prior.clone());
-            }
-            match &carrier.source {
-                UserSource::External { identity } => {
-                    if !communication
-                        .external_speakers
-                        .iter()
-                        .any(|row| &row.identity == identity)
-                    {
-                        return Err(Error::denied("external speaker is disabled or unbound"));
-                    }
-                }
-                UserSource::Agent { agent_id, .. } => {
-                    if carrier
-                        .correspondent
+                if let Some(prior) = inner.lookup_receipt_indexed(&communication.inbox, &carrier.operation_id) {
+                    let identity = carrier
+                        .speaker
                         .as_ref()
-                        .is_none_or(|row| row.agent_id.as_str() != agent_id)
-                        || !communication
-                            .correspondents
+                        .map(|speaker| speaker.identity.as_str());
+                    if !prior.matches_enqueue(&digest, identity, incarnation.as_ref()) {
+                        return Err(Error::config(
+                            "operation id already names a different communication admission",
+                        ));
+                    }
+                    return Ok(Err(prior.clone()));
+                }
+                match &carrier.source {
+                    UserSource::External { identity } => {
+                        if !communication
+                            .external_speakers
                             .iter()
-                            .any(|row| row.agent_id.as_str() == agent_id)
-                    {
-                        return Err(Error::denied(
-                            "sender is not an authenticated live correspondent",
+                            .any(|row| &row.identity == identity)
+                        {
+                            return Err(Error::denied("external speaker is disabled or unbound"));
+                        }
+                    }
+                    UserSource::Agent { agent_id, .. } => {
+                        if carrier
+                            .correspondent
+                            .as_ref()
+                            .is_none_or(|row| row.agent_id.as_str() != agent_id)
+                            || !communication
+                                .correspondents
+                                .iter()
+                                .any(|row| row.agent_id.as_str() == agent_id)
+                        {
+                            return Err(Error::denied(
+                                "sender is not an authenticated live correspondent",
+                            ));
+                        }
+                    }
+                    UserSource::Framework => {
+                        return Err(Error::config(
+                            "framework notices cannot use external enqueue",
                         ));
                     }
                 }
-                UserSource::Framework => {
-                    return Err(Error::config(
-                        "framework notices cannot use external enqueue",
-                    ));
-                }
-            }
+                Ok(Ok((
+                    communication.identity.agent_id.clone(),
+                    communication.inbox.revision,
+                    communication.inbox.next_ordinal,
+                )))
+            })?;
+            let (agent_id, prior_rev, prior_next_ordinal) = match prep {
+                Err(existing) => return Ok(existing),
+                Ok(meta) => meta,
+            };
             carrier.ordinal = {
                 inner
                     .inbox
@@ -351,16 +432,17 @@ impl SessionInner {
                     .id()?
             };
             let receipt = OperationReceipt::new(
-                &communication.inbox,
+                &inner
+                    .communication
+                    .receipt_index
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()),
                 &carrier,
                 digest,
                 incarnation.as_ref(),
             )?;
-            communication.inbox.next_ordinal =
-                communication.inbox.next_ordinal.max(carrier.ordinal);
-            communication.inbox.revision = communication
-                .inbox
-                .revision
+            let next_ordinal = prior_next_ordinal.max(carrier.ordinal);
+            let next_revision = prior_rev
                 .checked_add(1)
                 .ok_or_else(|| Error::config("communication revision overflow"))?;
             let sender_agent_id = carrier
@@ -380,29 +462,69 @@ impl SessionInner {
                 .to_owned()
             });
             let ordinal = carrier.ordinal;
-            communication.inbox.pending.push(carrier);
-            communication.inbox.receipts.push(receipt.clone());
-            communication.validate()?;
-            // Unknown outcomes fault this endpoint. Exact operation observation
-            // consults durable storage; no failed mutation is replayed implicitly.
-            let agent_id = communication.identity.agent_id.clone();
-            inner
-                .commit_carrier_sidecar(&agent_id, communication.inbox.clone())
-                .await?;
-            inner.state.update(|snapshot| {
-                if let Some(live) = &mut snapshot.communication {
-                    live.inbox = communication.inbox.clone();
-                }
-            });
-            inner
-                .inbox
-                .state
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .install_carriers(
-                    communication.inbox.pending,
-                    communication.inbox.next_ordinal,
-                );
+            let single_carrier_for_dispatcher = if inner.journal.supports_communication_delta() {
+                let single = carrier.clone();
+                let (admission, delta) = inner.state.with_snapshot(|snapshot| {
+                    let owner = snapshot.communication.as_ref()
+                        .ok_or_else(|| Error::denied("legacy Session has no communication inbox"))?;
+                    let index = inner.communication.receipt_index.lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    owner.inbox.prepare_admission(&index, carrier, receipt.clone(), next_revision)
+                })?;
+                inner
+                    .commit_carrier_delta(&agent_id, delta, Some((&receipt, &single)))
+                    .await?;
+                inner.state.update(|snapshot| {
+                    if let Some(live) = &mut snapshot.communication {
+                        let idx = live.inbox.receipts.len();
+                        admission.publish(&mut live.inbox);
+                        let mut index = inner
+                            .communication
+                            .receipt_index
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        index.record(&receipt, idx);
+                    }
+                });
+                Some(single)
+            } else {
+                let mut inbox_clone = inner.state.with_snapshot(|snapshot| {
+                    snapshot
+                        .communication
+                        .as_ref()
+                        .map(|c| c.inbox.clone())
+                        .ok_or_else(|| Error::denied("legacy Session has no communication inbox"))
+                })?;
+                inbox_clone.revision = next_revision;
+                inbox_clone.next_ordinal = next_ordinal;
+                inbox_clone.pending.push(carrier);
+                inbox_clone.receipts.push(receipt.clone());
+                inbox_clone.certify_restored_order()?;
+                inner
+                    .commit_carrier_sidecar(&agent_id, inbox_clone.clone())
+                    .await?;
+                let pending = inbox_clone.pending.clone();
+                inner.state.update(|snapshot| {
+                    if let Some(live) = &mut snapshot.communication {
+                        live.inbox = inbox_clone;
+                    }
+                });
+                inner
+                    .inbox
+                    .state
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .install_carriers(pending, next_ordinal);
+                None
+            };
+            if let Some(single) = single_carrier_for_dispatcher {
+                inner
+                    .inbox
+                    .state
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .push_carrier(single, next_ordinal);
+            }
             inner.start_inbox_dispatcher();
             inner.inbox.changed.notify_one();
             inner.publish_activity();
@@ -455,28 +577,27 @@ impl SessionInner {
         operation_id: &str,
     ) -> Result<Option<OperationReceipt>, Error> {
         let identity = self
-            .state()
-            .communication
-            .ok_or_else(|| Error::denied("legacy Session has no communication receipts"))?
-            .identity;
-        let durable = self.journal.load_communication(&identity.agent_id).await?;
-        let stored = durable
-            .as_ref()
-            .and_then(|value| value.operation(operation_id));
+            .communication_identity()
+            .ok_or_else(|| Error::denied("legacy Session has no communication receipts"))?;
+        let stored = self
+            .journal
+            .load_communication_op(&identity.agent_id, operation_id)
+            .await?;
         let selected = self
             .communication.durable_carrier_consumption
             .lock()
             .unwrap_or_else(|error| error.into_inner())
+            .rows
             .get(operation_id)
             .cloned();
         if let Some(row) = selected.as_ref()
-            && stored.is_some_and(|stored| !stored.same_admission(row))
+            && stored.as_ref().is_some_and(|stored| !stored.same_admission(row))
         {
             return Err(Error::config(
                 "durable carrier consumption witness mismatch",
             ));
         }
-        Ok(selected.or_else(|| stored.cloned()))
+        Ok(selected.or(stored))
     }
     pub(crate) async fn restore_communication_inbox(&self) -> Result<(), Error> {
         if self.communication.loaded.load(Ordering::Acquire) {
@@ -516,6 +637,7 @@ impl SessionInner {
             }
             communication.inbox = durable;
         }
+        communication.inbox.certify_restored_order()?;
         self.inbox
             .state
             .lock()
@@ -524,10 +646,34 @@ impl SessionInner {
                 communication.inbox.pending.clone(),
                 communication.inbox.next_ordinal,
             );
+        self.communication
+            .receipt_index
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .rebuild(&communication.inbox);
         self.state
             .update(|snapshot| snapshot.communication = Some(communication));
         self.communication.loaded.store(true, Ordering::Release);
         Ok(())
+    }
+    /// O(1) lookup of an `OperationReceipt` by `operation_id` using the runtime index.
+    pub(crate) fn lookup_receipt_indexed<'a>(
+        &self,
+        inbox: &'a DurableInbox,
+        operation_id: &str,
+    ) -> Option<&'a OperationReceipt> {
+        let mut index = self
+            .communication
+            .receipt_index
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        index.sync(inbox);
+        let &pos = index.get(operation_id)?;
+        inbox
+            .receipts
+            .get(pos)
+            .filter(|row| row.receipt.operation_id == operation_id)
+            .or_else(|| inbox.operation(operation_id))
     }
     pub(crate) async fn acknowledge_carrier_run_locked(
         &self,
@@ -537,40 +683,104 @@ impl SessionInner {
             return Ok(());
         }
 
-        let mut communication = self
-            .state()
-            .communication
-            .ok_or_else(|| Error::config("accepted carrier lost its communication owner"))?;
-        for receipt in &mut communication.inbox.receipts {
-            if accepted.contains(&receipt.receipt.operation_id) {
-                receipt.receipt.status = DeliveryStatus::Consumed;
-            }
-        }
-        communication
-            .inbox
-            .pending
-            .retain(|carrier| !accepted.contains(&carrier.operation_id));
-        communication.inbox.revision = communication
-            .inbox
-            .revision
+        let accepted_set: std::collections::HashSet<&str> =
+            accepted.iter().map(String::as_str).collect();
+        let (agent_id, prior_rev, next_ordinal, delta_changes, matched_positions) =
+            self.state.with_snapshot(|snapshot| -> Result<_, Error> {
+                let communication = snapshot
+                    .communication
+                    .as_ref()
+                    .ok_or_else(|| Error::config("accepted carrier lost its communication owner"))?;
+                let mut index = self
+                    .communication
+                    .receipt_index
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                index.sync(&communication.inbox);
+                let mut positions: Vec<usize> = accepted
+                    .iter()
+                    .filter_map(|op_id| {
+                        let &pos = index.get(op_id.as_str())?;
+                        communication
+                            .inbox
+                            .receipts
+                            .get(pos)
+                            .filter(|row| row.receipt.operation_id == *op_id)
+                            .map(|_| pos)
+                    })
+                    .collect();
+                positions.sort_unstable();
+                positions.dedup();
+                if positions.len() != accepted_set.len() {
+                    return Err(Error::config("accepted carrier has no durable receipt"));
+                }
+                let mut changes = Vec::with_capacity(positions.len());
+                for &pos in &positions {
+                    let mut updated = communication.inbox.receipts[pos].clone();
+                    updated.receipt.status = DeliveryStatus::Consumed;
+                    changes.push(crate::state::communication::inbox::InboxChange {
+                        receipt: updated,
+                        carrier: None,
+                    });
+                }
+                Ok((
+                    communication.identity.agent_id.clone(),
+                    communication.inbox.revision,
+                    communication.inbox.next_ordinal,
+                    changes,
+                    positions,
+                ))
+            })?;
+        let next_revision = prior_rev
             .checked_add(1)
             .ok_or_else(|| Error::config("communication revision overflow"))?;
-        communication.inbox.validate()?;
-        self.commit_carrier_sidecar(
-            &communication.identity.agent_id,
-            communication.inbox.clone(),
-        )
-        .await?;
+        if self.journal.supports_communication_delta() {
+            let delta = crate::state::communication::inbox::InboxDelta {
+                expected_revision: prior_rev,
+                next_revision,
+                next_ordinal,
+                changes: delta_changes,
+            };
+            delta.validate()?;
+            self.commit_carrier_delta(&agent_id, delta, None).await?;
+            self.state.update(|snapshot| {
+                if let Some(live) = &mut snapshot.communication {
+                    // The normal path already removed the staged carriers on
+                    // commit_input. A direct ACK can still target queued rows.
+                    live.inbox.consume_positions(&matched_positions, &accepted_set);
+                    live.inbox.revision = next_revision;
+                }
+            });
+            self.inbox
+                .state
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .remove_carriers(&accepted_set, next_ordinal);
+            return Ok(());
+        }
+        let mut inbox_clone = self.state.with_snapshot(|snapshot| {
+            snapshot
+                .communication
+                .as_ref()
+                .map(|c| c.inbox.clone())
+                .ok_or_else(|| Error::config("accepted carrier lost its communication owner"))
+        })?;
+        inbox_clone.consume_positions(&matched_positions, &accepted_set);
+        inbox_clone.revision = next_revision;
+        inbox_clone.validate()?;
+        self.commit_carrier_sidecar(&agent_id, inbox_clone.clone())
+            .await?;
+        let pending = inbox_clone.pending.clone();
+        self.state.update(|snapshot| {
+            if let Some(live) = &mut snapshot.communication {
+                live.inbox = inbox_clone;
+            }
+        });
         self.inbox
             .state
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .install_carriers(
-                communication.inbox.pending.clone(),
-                communication.inbox.next_ordinal,
-            );
-        self.state
-            .update(|snapshot| snapshot.communication = Some(communication));
+            .install_carriers(pending, next_ordinal);
         Ok(())
     }
 }

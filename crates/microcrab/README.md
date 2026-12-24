@@ -8,7 +8,7 @@ Component Model guests and dual-channel model transports.
 - **Embeddable**: Run in-process inside a Tokio runtime with zero HTTP server or UI baggage (`microcrab-apps` is separate).
 - **Trusted & Auditable AI**: Enforce strict `Allow` / `Ask` / `Deny` tool permissions, nonblocking observation plus bounded `Auditor` intervention, payload-free lifecycle spans (`LifecycleCollector` / `TimelineSummary`), and immutable SHA-256 journal checkpoints.
 - **WASM Agent Guest**: Bounded `.wasm` component loading (`load_wasm_agent` / `load_wasm_agent_with_limits`) with SHA-256 identity pinning, automatic WIT capability discovery (`microcrab:agent@0.13.2`), depth-1 delegation (`DelegateContextMode::Clean | History | LatestK`), and staged Rhai primitives (`session::request_compact`, `session::rename`) without exposing `wasmtime` internals.
-- **Cross-Platform**: Tested across Linux, macOS, and Windows with selectable TLS and SQLite linkage.
+- **Cross-Platform**: Tested across Linux, macOS, and Windows with selectable TLS backends.
 
 ## Module Layout
 
@@ -19,7 +19,7 @@ Component Model guests and dual-channel model transports.
 | `microcrab::transport` | Generative streaming transports (`microcrab-generate-transport`) and shared HTTP/TLS/SSRF primitives (`transport::common`) |
 | `microcrab::decision` | System 1 probability-calibrated decision model transports (`microcrab-decision-transport`) |
 | `microcrab::host` | Host capability traits (`FsApi`, `ProcessApi`, `ShellApi`, `NetApi`) and optional `NativeHost` |
-| `microcrab::storage` | Immutable CAS `Journal` (`FileJournal`, `SqliteJournal`), `Directory`, and `Configuration` stores |
+| `microcrab::storage` | Journal and storage interfaces with in-memory behavior and injected provider ports |
 | `microcrab::auditor` | `Auditor`, `ObservingAuditor`, `LifecycleCollector`, `TimelineSummary`, and `Injection` |
 | `microcrab::permission` | Declarative `PermissionConfig`, RFC6901 argument matchers, and `PolicySnapshot` |
 | `microcrab::creator` | Optional (`creator` feature) session assembly, retry wrapper, usage accounting, and auto-naming |
@@ -31,15 +31,12 @@ Component Model guests and dual-channel model transports.
 | --- | --- | --- |
 | `wasm` | Yes | Enables WASM Component Model guests via `WasmAgent` and `load_wasm_agent` |
 | `native-host` | Yes | Enables `NativeHost` and `ResourceLimits` OS capabilities |
-| `storage-file` | Yes | Enables `FileJournal` and file-backed creator storage |
 | `creator` | Yes | Enables `assemble`, `NativeAuditor`, `DeclarativePermission`, `RetryingClient`, `UsageLedger`, `DisplayRecorder` |
 | `embed` | No | Enables the FFI-ready narrow `microcrab-embed` layer (`microcrab::embed`) |
-| `storage-sqlite-bundled` | No | Zero-system-dependency statically bundled SQLite (`SqliteJournal`) |
-| `storage-sqlite-system` | No | System-linked SQLite (`winsqlite3` on Windows MSVC / `libsqlite3` on Unix) |
 | `tls-rustls` | No | Pure-Rust `rustls` TLS backend across generate & decision transports |
 | `tls-native` | No | OS-native TLS backend across generate & decision transports |
 
-When enabling `microcrab` in embedded libraries, Python/Node native extensions, or cross-platform CLI tools, prefer `features = ["storage-sqlite-bundled", "tls-rustls"]` to avoid system library prerequisites.
+Core owns storage IR and contracts plus in-memory implementations. Applications such as `microcrab-apps` choose durable database instances and implement their adapters.
 
 ## Quick Start
 

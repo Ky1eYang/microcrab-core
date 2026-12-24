@@ -286,7 +286,8 @@ pub(crate) struct InboxState {
     pub retired: bool,
     pub retiring: bool,
     next_id: u64,
-    carriers: Vec<crate::state::communication::inbox::AcceptedCarrier>,
+    carriers: std::collections::BTreeMap<u64, crate::state::communication::inbox::AcceptedCarrier>,
+    carrier_ops: std::collections::HashMap<String, u64>,
     communication_enabled: bool,
     users: VecDeque<UserEntry>,
     notices: Vec<NoticeEntry>,
@@ -853,9 +854,11 @@ impl InboxState {
             let user_id = self.users.front().map(|entry| entry.id).unwrap_or(u64::MAX);
             let mut run = self
                 .carriers
-                .iter()
-                .filter(|entry| entry.ordinal < user_id)
-                .cloned()
+                .range(..user_id)
+                // A later carrier cannot outrank this ordered prefix, even
+                // after interleaving framework notices.
+                .take(MAX_IDLE_CARRIERS)
+                .map(|(_, entry)| entry.clone())
                 .map(IdleCarrier::Accepted)
                 .chain(
                     self.notices
@@ -904,12 +907,40 @@ impl InboxState {
     }
     pub(crate) fn install_carriers(
         &mut self,
-        pending: Vec<crate::state::communication::inbox::AcceptedCarrier>,
+        pending: impl IntoIterator<Item = crate::state::communication::inbox::AcceptedCarrier>,
         next_ordinal: u64,
     ) {
         self.communication_enabled = true;
         self.next_id = self.next_id.max(next_ordinal);
-        self.carriers = pending;
+        self.carriers.clear();
+        self.carrier_ops.clear();
+        for carrier in pending {
+            self.carrier_ops.insert(carrier.operation_id.clone(), carrier.ordinal);
+            self.carriers.insert(carrier.ordinal, carrier);
+        }
+    }
+    pub(crate) fn push_carrier(
+        &mut self,
+        carrier: crate::state::communication::inbox::AcceptedCarrier,
+        next_ordinal: u64,
+    ) {
+        self.communication_enabled = true;
+        self.next_id = self.next_id.max(next_ordinal);
+        self.carrier_ops.insert(carrier.operation_id.clone(), carrier.ordinal);
+        self.carriers.insert(carrier.ordinal, carrier);
+    }
+    pub(crate) fn remove_carriers(
+        &mut self,
+        accepted: &std::collections::HashSet<&str>,
+        next_ordinal: u64,
+    ) {
+        self.communication_enabled = true;
+        self.next_id = self.next_id.max(next_ordinal);
+        for op_id in accepted {
+            if let Some(ordinal) = self.carrier_ops.remove(*op_id) {
+                self.carriers.remove(&ordinal);
+            }
+        }
     }
     pub fn acknowledge(&mut self, users: &[u64], notices: &[u64]) {
         self.users.retain(|entry| {

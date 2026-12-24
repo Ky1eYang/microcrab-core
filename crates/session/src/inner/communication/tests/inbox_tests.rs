@@ -5,6 +5,269 @@ use crate::state::communication::{ExternalSpeaker, SessionInteraction};
 use microcrab_generate_transport::UserSource;
 
 #[tokio::test]
+async fn lost_admission_ack_publishes_only_the_exact_queued_successor_once() {
+    use crate::admission::inbox::{IdleCarrier, TurnEntry};
+    use crate::state::communication::AgentId;
+    use crate::state::communication::inbox::{DurableInbox, InboxChange, InboxDelta, OperationReceipt};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct LoseFirstAck {
+        memory: MemoryJournal,
+        attempts: AtomicUsize,
+        consume_during_observation: bool,
+    }
+    #[async_trait::async_trait]
+    impl Journal for LoseFirstAck {
+        fn supports_communication(&self) -> bool {
+            true
+        }
+        fn supports_communication_delta(&self) -> bool {
+            true
+        }
+        async fn commit(&self, recover: crate::runtime::journal::Recover) -> Result<(), Error> {
+            self.memory.commit(recover).await
+        }
+        async fn commit_communication_delta(
+            &self,
+            id: &AgentId,
+            delta: InboxDelta,
+        ) -> Result<(), Error> {
+            let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
+            self.memory.commit_communication_delta(id, delta).await?;
+            if attempt == 0 {
+                // Same error returned by Apps for a lost PostgreSQL COMMIT ACK.
+                return Err(Error::ExecutionInterrupted);
+            }
+            Ok(())
+        }
+        async fn load_communication_op(
+            &self,
+            id: &AgentId,
+            operation_id: &str,
+        ) -> Result<Option<OperationReceipt>, Error> {
+            let observed = self.memory.load_communication_op(id, operation_id).await?;
+            if self.consume_during_observation
+                && let Some(mut receipt) = observed.clone()
+                && receipt.receipt.status == DeliveryStatus::Queued
+            {
+                // Advance the durable head between the point read and confirmation.
+                receipt.receipt.status = DeliveryStatus::Consumed;
+                self.memory
+                    .commit_communication_delta(
+                        id,
+                        InboxDelta {
+                            expected_revision: 1,
+                            next_revision: 2,
+                            next_ordinal: receipt.receipt.ordinal,
+                            changes: vec![InboxChange { receipt, carrier: None }],
+                        },
+                    )
+                    .await?;
+            }
+            Ok(observed)
+        }
+        async fn load_communication(&self, id: &AgentId) -> Result<Option<DurableInbox>, Error> {
+            self.memory.load_communication(id).await
+        }
+    }
+
+    for consume_during_observation in [false, true] {
+        let journal = Arc::new(LoseFirstAck {
+            memory: MemoryJournal::new(),
+            attempts: AtomicUsize::new(0),
+            consume_during_observation,
+        });
+        let session = builder().journal_arc(journal.clone()).build().unwrap();
+        session.inner.inbox.state.lock().unwrap().paused = true;
+        let agent = session.communication_identity().unwrap().agent_id;
+        session
+            .replace_external_speakers(vec![ExternalSpeaker {
+                identity: "speaker".into(),
+            }])
+            .await
+            .unwrap();
+        let proof = ExternalCredentialIncarnation::new([7; 32]);
+        let enqueue = |op: &str, body: &str| {
+            session.enqueue_authenticated_external(
+                op.to_owned(),
+                "speaker".into(),
+                body.to_owned(),
+                proof.clone(),
+            )
+        };
+        let first = enqueue("first", "hello").await;
+        assert_eq!(journal.attempts.load(Ordering::SeqCst), 1);
+        if consume_during_observation {
+            let diagnostic = first.unwrap_err().tool_diagnostic();
+            assert_eq!(
+                diagnostic.effects,
+                crate::observation::diagnostics::EffectKnowledge::Committed
+            );
+            assert_eq!(diagnostic.retryable, Some(false));
+            assert!(session.is_faulted());
+            assert!(session.state().communication.unwrap().inbox.pending.is_empty());
+            assert!(!session.inner.inbox.state.lock().unwrap().ready());
+            let durable = journal.memory.load_communication(&agent).await.unwrap().unwrap();
+            assert!(durable.pending.is_empty());
+            assert_eq!(durable.receipts[0].receipt.status, DeliveryStatus::Consumed);
+            continue;
+        }
+        let first = first.unwrap();
+        assert!(!session.is_faulted());
+        assert_eq!(first.receipt.status, DeliveryStatus::Queued);
+        assert_eq!(first.receipt.ordinal, 1);
+        assert_eq!(enqueue("first", "hello").await.unwrap(), first);
+        assert!(enqueue("first", "changed").await.is_err());
+        assert_eq!(journal.attempts.load(Ordering::SeqCst), 1);
+        let second = enqueue("second", "next").await.unwrap();
+        assert_eq!(second.receipt.ordinal, 2);
+        assert_eq!(journal.attempts.load(Ordering::SeqCst), 2);
+        let durable = journal.memory.load_communication(&agent).await.unwrap().unwrap();
+        let live = session.state().communication.unwrap().inbox;
+        assert_eq!(live, durable);
+        assert_eq!((live.revision, live.next_ordinal), (2, 2));
+        assert_eq!((live.pending.len(), live.receipts.len()), (2, 2));
+        assert!(live.has_ordered_certificate());
+        assert_eq!(
+            session.authenticated_external_receipt("first", "speaker", &proof).await.unwrap(),
+            Some(first)
+        );
+        let mut dispatcher = session.inner.inbox.state.lock().unwrap();
+        dispatcher.paused = false;
+        let selected = dispatcher.next_turn();
+        dispatcher.paused = true;
+        let Some(TurnEntry::Carriers(run)) = selected else {
+            panic!("both queued admissions must be ready for dispatch")
+        };
+        assert_eq!(run.len(), 2);
+        for (entry, expected) in run.iter().zip(live.pending.iter()) {
+            assert!(matches!(entry, IdleCarrier::Accepted(actual) if actual == expected));
+        }
+    }
+}
+
+#[tokio::test]
+async fn restored_inbox_reuses_receipt_index_for_admission_replay_staging_and_ack() {
+    use crate::admission::inbox::IdleCarrier;
+    use crate::state::communication::inbox::{
+        AcceptedCarrier, DurableInbox, OperationReceipt, ReceiptIndex,
+    };
+    const CONSUMED: u64 = 10_000;
+    for depth in [0, 1, 100, 10_000] {
+        let journal = MemoryJournal::new();
+        let session = builder().journal(journal.clone()).build().unwrap();
+        session.inner.inbox.state.lock().unwrap().paused = true;
+        let agent = session.communication_identity().unwrap().agent_id;
+        let mut seed = DurableInbox {
+            revision: 1,
+            next_ordinal: CONSUMED + depth,
+            ..Default::default()
+        };
+        let empty = ReceiptIndex::default();
+        for ordinal in 1..=seed.next_ordinal {
+            let mut carrier = AcceptedCarrier::external(
+                format!("seed-{ordinal}"),
+                "speaker".into(),
+                "body".into(),
+            )
+            .unwrap();
+            carrier.ordinal = ordinal;
+            let digest = DurableInbox::digest(&carrier).unwrap();
+            let mut receipt = OperationReceipt::new(&empty, &carrier, digest, None).unwrap();
+            if ordinal <= CONSUMED {
+                receipt.receipt.status = DeliveryStatus::Consumed;
+            } else {
+                seed.pending.push(carrier);
+            }
+            seed.receipts.push(receipt);
+        }
+        journal.commit_communication(&agent, seed).await.unwrap();
+        session
+            .replace_external_speakers(vec![ExternalSpeaker {
+                identity: "speaker".into(),
+            }])
+            .await
+            .unwrap();
+        let rebuilds = || session.inner.communication.receipt_index.lock().unwrap().rebuilds;
+        assert_eq!(rebuilds(), 1);
+        let proof = ExternalCredentialIncarnation::new([7; 32]);
+        let enqueue = |body: &str| {
+            session.enqueue_authenticated_external(
+                "new".into(),
+                "speaker".into(),
+                body.to_owned(),
+                proof.clone(),
+            )
+        };
+        let first = enqueue("accepted").await.unwrap();
+        assert_eq!(first.receipt.ordinal, CONSUMED + depth + 1);
+        assert_eq!(enqueue("accepted").await.unwrap(), first);
+        assert!(enqueue("changed").await.is_err());
+        let before = session.state().communication.unwrap().inbox;
+        assert!(before.has_ordered_certificate());
+        let witness = before.ordered_witness().unwrap().unwrap();
+        assert_eq!(witness.admissions as u64, CONSUMED + depth + 1);
+        assert_eq!(witness.consumed as u64, CONSUMED);
+        let checkpoint = session.state_handle().recovery_snapshot().communication.unwrap().inbox;
+        assert!(std::ptr::eq(before.pending.as_ptr(), checkpoint.pending.as_ptr()));
+        assert!(std::ptr::eq(before.receipts.as_ptr(), checkpoint.receipts.as_ptr()));
+        assert_eq!(checkpoint.ordered_witness().unwrap(), Some(witness));
+        assert_eq!(
+            session.delivery_receipt("seed-1").await.unwrap().unwrap().status,
+            DeliveryStatus::Consumed
+        );
+
+        let op = {
+            let _guard = session.inner.communication.transaction.lock().await;
+            let state = session.state_handle();
+            let original = state.preview();
+            let candidate = original.preview();
+            let entry = candidate.with_snapshot(|s| {
+                s.communication.as_ref().unwrap().inbox.pending[0].clone()
+            });
+            let op = entry.operation_id.clone();
+            let selected = IdleCarrier::Accepted(entry);
+            assert!(
+                session
+                    .inner
+                    .stage_carrier_run(&candidate, &[selected.clone(), selected.clone()], 1, false)
+                    .is_err()
+            );
+            // A rejected run must not partially consume its first admission.
+            session
+                .inner
+                .stage_carrier_run(&candidate, &[selected], 1, false)
+                .unwrap();
+            assert!(state.commit_input(&original, &candidate));
+            session
+                .inner
+                .acknowledge_carrier_run_locked(std::slice::from_ref(&op))
+                .await
+                .unwrap();
+            op
+        };
+        let stored = journal.load_communication(&agent).await.unwrap().unwrap();
+        assert_eq!(stored.revision, 3);
+        assert_eq!(stored.pending.len() as u64, depth);
+        assert_eq!(stored.receipts.len() as u64, CONSUMED + depth + 1);
+        assert_eq!(stored.operation(&op).unwrap().receipt.status, DeliveryStatus::Consumed);
+        assert!(stored.pending.iter().map(|c| c.ordinal).eq(CONSUMED + 2..=CONSUMED + depth + 1));
+        session.state_handle().with_snapshot(|s| {
+            let after = &s.communication.as_ref().unwrap().inbox;
+            assert_eq!(after, &stored);
+            assert!(after.has_ordered_certificate());
+            let next = after.ordered_witness().unwrap().unwrap();
+            assert_eq!(next.consumed, witness.consumed + 1);
+            assert_eq!(next.admissions, witness.admissions);
+            assert_eq!(next.digest, witness.digest);
+            assert_eq!(before.ordered_witness().unwrap(), Some(witness));
+            assert_eq!(stored.ordered_witness().unwrap(), Some(next));
+        });
+        assert_eq!(rebuilds(), 1);
+    }
+}
+
+#[tokio::test]
 async fn accepted_receipt_survives_restart_deduplicates_and_keeps_revoked_witness() {
     let journal = MemoryJournal::new();
     let session = builder().journal(journal.clone()).build().unwrap();
@@ -339,8 +602,8 @@ async fn external_inbox_crosses_old_limits_without_replacing_accepted_receipts()
         .await
         .unwrap();
     let after = session.state().communication.unwrap().inbox;
-    assert_eq!(&after.pending[..128], &before.pending);
-    assert_eq!(&after.receipts[..128], &before.receipts);
+    assert_eq!(&after.pending[..128], before.pending.as_slice());
+    assert_eq!(&after.receipts[..128], before.receipts.as_slice());
     assert_eq!(after.pending[128].body, body);
     assert_eq!(session.delivery_receipt("large").await.unwrap(), Some(receipt));
 }

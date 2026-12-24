@@ -66,7 +66,9 @@ impl AgentInitRecord {
         }
         crate::runtime::cache::validate_points(&self.cache_points)?;
         if self.excluded_tools.len() > 64 {
-            return Err(Error::config("initialization excluded tool budget exceeded"));
+            return Err(Error::config(
+                "initialization excluded tool budget exceeded",
+            ));
         }
         let mut seen_excluded = std::collections::HashSet::with_capacity(self.excluded_tools.len());
         for name in &self.excluded_tools {
@@ -105,9 +107,12 @@ impl HistoricalAgent {
     }
 
     pub fn mode_description(&self, name: &str) -> Option<&str> {
-        let mut modes = self.0.get("modes")?.as_array()?.iter().filter(|mode| {
-            mode.get("name").and_then(serde_json::Value::as_str) == Some(name)
-        });
+        let mut modes = self
+            .0
+            .get("modes")?
+            .as_array()?
+            .iter()
+            .filter(|mode| mode.get("name").and_then(serde_json::Value::as_str) == Some(name));
         let mode = modes.next()?;
         if modes.next().is_some() {
             return None;
@@ -268,9 +273,13 @@ impl Recover {
             && (self.state.agent_component.is_none()
                 || names.len() > self.context.tools.len()
                 || names.windows(2).any(|pair| pair[0] >= pair[1])
-                || names.iter().any(|name| !self.context.tools.iter().any(|tool| &tool.name == name)))
+                || names
+                    .iter()
+                    .any(|name| !self.context.tools.iter().any(|tool| &tool.name == name)))
         {
-            return Err(Error::config("frozen Agent tool ownership differs from the catalog"));
+            return Err(Error::config(
+                "frozen Agent tool ownership differs from the catalog",
+            ));
         }
         if self.state.agent_fork_pending
             && (!self.state.agent_initialization_pending
@@ -287,8 +296,15 @@ impl Recover {
         let mut components = std::collections::HashSet::new();
         for record in &self.state.agent_init {
             record.validate()?;
-            if self.state.agent_component.as_ref().is_some_and(|pin| pin != &record.component) {
-                return Err(Error::config("initialization evidence differs from frozen Agent component"));
+            if self
+                .state
+                .agent_component
+                .as_ref()
+                .is_some_and(|pin| pin != &record.component)
+            {
+                return Err(Error::config(
+                    "initialization evidence differs from frozen Agent component",
+                ));
             }
             if !components.insert(&record.component) {
                 return Err(Error::config("duplicate initialization evidence"));

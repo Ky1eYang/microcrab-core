@@ -330,10 +330,15 @@ impl ExecutionRegistry {
 
     async fn quiesce_owned(&self) -> Result<(), Error> {
         let _replacement = self.quiesce_gate.lock().await;
+        let mut changed = false;
         let ids = {
             let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             for entry in state.entries.values() {
                 entry.cancellation.cancel();
+                // Owner-free cleanup can release an unadopted private buffer inline.
+                changed |= !entry.adopted
+                    && !entry.released
+                    && entry.buffer.as_ref().is_some_and(Buffer::is_private);
             }
             state.entries.keys().copied().collect::<Vec<_>>()
         };
@@ -408,14 +413,22 @@ impl ExecutionRegistry {
                 {
                     if entry.row.status.is_pending() {
                         entry.row.status = ExecutionStatus::Interrupted;
+                        changed = true;
                     }
-                    if let Some(buffer) = &mut entry.buffer {
+                    if let Some(buffer) = &mut entry.buffer
+                        && !buffer.closed
+                    {
                         buffer.closed = true;
+                        changed = true;
                     }
                 }
             }
         }
-        self.notify();
+        // Cancellation and asynchronous cleanup publish their own changes. A
+        // no-op fence must not create a checkpoint on rejected history travel.
+        if changed {
+            self.notify();
+        }
         first.map_or(Ok(()), Err)
     }
 

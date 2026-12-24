@@ -226,7 +226,9 @@ impl HostEffectReceipt {
         if let Some(diagnostic) = &self.diagnostic
             && diagnostic.len() > 4096
         {
-            return Err(Error::config("host effect receipt diagnostic exceeds bound"));
+            return Err(Error::config(
+                "host effect receipt diagnostic exceeds bound",
+            ));
         }
         Ok(())
     }

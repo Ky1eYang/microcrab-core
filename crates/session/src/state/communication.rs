@@ -180,7 +180,7 @@ impl CommunicationState {
         self.inbox.validate()?;
         super::reference::focus::validate_snapshots(&self.focus)?;
         let mut agents = std::collections::BTreeSet::new();
-        if self.correspondents.len() > 64 || self.external_speakers.len() > 128 {
+        if self.correspondents.len() > 64 {
             return Err(Error::config("communication disclosure capacity exceeded"));
         }
         for correspondent in &self.correspondents {
@@ -195,8 +195,14 @@ impl CommunicationState {
                 return Err(Error::config("invalid or duplicate correspondent"));
             }
         }
+        Self::validate_external_speakers(&self.external_speakers)
+    }
+    pub(crate) fn validate_external_speakers(entries: &[ExternalSpeaker]) -> Result<(), Error> {
+        if entries.len() > 128 {
+            return Err(Error::config("communication disclosure capacity exceeded"));
+        }
         let mut speakers = std::collections::BTreeSet::new();
-        for speaker in &self.external_speakers {
+        for speaker in entries {
             speaker.validate()?;
             if !speakers.insert(&speaker.identity) {
                 return Err(Error::config("duplicate external identity"));

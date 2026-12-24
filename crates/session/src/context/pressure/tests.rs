@@ -128,9 +128,152 @@ fn canonical_usage_roundtrip_preserves_nested_objects_and_live_frozen_bytes() {
 }
 
 #[test]
+fn live_usage_fingerprint_hashes_only_new_items_after_append() {
+    let mut context = Context::new("Frozen SYSTEM".into(), vec![], 65_536).unwrap();
+    for index in 0..32 {
+        context
+            .admit_user(
+                format!("retained input {index}"),
+                &json!({"sequence": index}),
+            )
+            .unwrap();
+        context
+            .append_response(&response(&format!("retained response {index}")))
+            .unwrap();
+    }
+
+    let first_prefix = context.items.len();
+    let expected_first = context.usage_fingerprint(first_prefix, 1).unwrap().unwrap();
+    reset_usage_fingerprint_item_visits();
+    let first_evidence = context
+        .capture_usage_request(Some(ROUTE.into()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(first_evidence.fingerprint, expected_first);
+    assert_eq!(usage_fingerprint_item_visits(), first_prefix);
+
+    let first_response = response("first measured answer");
+    context.append_response(&first_response).unwrap();
+    context
+        .accept_usage_request(
+            Some(first_evidence),
+            Some(ROUTE.into()),
+            &first_response.usage,
+        )
+        .unwrap();
+    for _ in 0..4 {
+        assert!(context.estimate_tokens(&Capacity, 64).unwrap().is_some());
+    }
+    assert_eq!(usage_fingerprint_item_visits(), first_prefix);
+
+    context
+        .admit_user("later input", &json!({"sequence": 33}))
+        .unwrap();
+    let second_prefix = context.items.len();
+    let expected_second = context
+        .usage_fingerprint(second_prefix, 1)
+        .unwrap()
+        .unwrap();
+    reset_usage_fingerprint_item_visits();
+    let second_evidence = context
+        .capture_usage_request(Some(ROUTE.into()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(second_evidence.fingerprint, expected_second);
+    assert_eq!(
+        usage_fingerprint_item_visits(),
+        second_prefix - first_prefix
+    );
+
+    let second_response = response("second measured answer");
+    context.append_response(&second_response).unwrap();
+    context
+        .accept_usage_request(
+            Some(second_evidence),
+            Some(ROUTE.into()),
+            &second_response.usage,
+        )
+        .unwrap();
+    for _ in 0..4 {
+        assert!(context.estimate_tokens(&Capacity, 64).unwrap().is_some());
+    }
+    assert_eq!(
+        usage_fingerprint_item_visits(),
+        second_prefix - first_prefix
+    );
+}
+
+#[test]
+fn unchanged_usage_evidence_reuses_only_the_certified_append_suffix() {
+    let mut context = fixture(1);
+    let base = context.snapshot().unwrap();
+    crate::context::reset_snapshot_restore_item_visits();
+    base.validate().unwrap();
+    assert_eq!(
+        crate::context::snapshot_restore_item_visits(),
+        base.items.len()
+    );
+
+    context
+        .admit_user("suffix", &json!({"nested": true}))
+        .unwrap();
+    let appended = context.snapshot().unwrap();
+    crate::context::reset_snapshot_restore_item_visits();
+    appended.validate().unwrap();
+    assert_eq!(
+        crate::context::snapshot_restore_item_visits(),
+        appended.items.len() - base.items.len()
+    );
+
+    let mut tampered = appended.clone();
+    tampered
+        .usage_evidence
+        .as_mut()
+        .unwrap()
+        .fingerprint
+        .replace_range(.., &"0".repeat(64));
+    crate::context::reset_snapshot_restore_item_visits();
+    assert!(tampered.validate().is_err());
+    assert_eq!(
+        crate::context::snapshot_restore_item_visits(),
+        tampered.items.len()
+    );
+}
+
+#[test]
+fn unchanged_compaction_marker_reuses_suffix_and_tampering_revalidates() {
+    let mut context = Context::new("sys".into(), Vec::new(), 65_536).unwrap();
+    context.admit_user("old", &json!({"n": 1})).unwrap();
+    context
+        .compact_baseline("retained summary".into(), &json!({"n": 1}))
+        .unwrap();
+    let base = context.snapshot().unwrap();
+    crate::context::reset_snapshot_restore_item_visits();
+    base.validate().unwrap();
+
+    context.admit_user("suffix", &json!({"n": 2})).unwrap();
+    let appended = context.snapshot().unwrap();
+    crate::context::reset_snapshot_restore_item_visits();
+    appended.validate().unwrap();
+    assert_eq!(
+        crate::context::snapshot_restore_item_visits(),
+        appended.items.len() - base.items.len()
+    );
+
+    let mut tampered = appended.clone();
+    tampered.compaction.as_mut().unwrap().summary.push('!');
+    crate::context::reset_snapshot_restore_item_visits();
+    assert!(tampered.validate().is_err());
+    assert!(crate::context::snapshot_restore_item_visits() >= tampered.items.len());
+}
+
+#[test]
 fn changed_material_never_authorizes_measured_tokens_or_new_snapshot() {
     for mutation in 0..4 {
         let mut context = fixture(1);
+        // These direct field edits model the invalidation performed by the
+        // controlled Context rewrite boundaries before changing frozen material.
+        context.invalidate_usage_fingerprint_cache();
         match mutation {
             0 => context.system.push_str(" changed"),
             1 => context.tools[0].parameters["a"] = json!("changed"),
@@ -165,6 +308,7 @@ fn changed_material_never_authorizes_measured_tokens_or_new_snapshot() {
 fn changed_prefix_between_capture_and_accept_does_not_gain_evidence() {
     let mut context = fixture(1);
     let captured = context.capture_usage_request(Some(ROUTE.into())).unwrap();
+    context.invalidate_usage_fingerprint_cache();
     context.system.push_str(" changed");
     let accepted = response("answer");
     context.append_response(&accepted).unwrap();
@@ -308,7 +452,11 @@ fn usage_projection_rounds_verified_occupancy_and_omits_incomplete_or_stale_evid
         available: true,
     };
     assert_eq!(
-        third_ctx.usage_projection(&third_est, 64).unwrap().unwrap().occupancy_percent,
+        third_ctx
+            .usage_projection(&third_est, 64)
+            .unwrap()
+            .unwrap()
+            .occupancy_percent,
         33.33
     );
 

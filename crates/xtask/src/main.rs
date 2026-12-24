@@ -3,6 +3,7 @@
 mod artifact_kind;
 mod build_auxiliary;
 mod build_wasm;
+mod check_sans_fs;
 mod check_session;
 mod compose;
 mod release_plan;

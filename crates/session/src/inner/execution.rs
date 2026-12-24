@@ -1752,7 +1752,7 @@ impl SessionInner {
                 let mut candidate = context.clone();
                 if !carrier_run.is_empty() {
                     let carriers =
-                        Self::stage_carrier_run(&preview, &carrier_run, turn_id, reply_store)?;
+                        self.stage_carrier_run(&preview, &carrier_run, turn_id, reply_store)?;
                     candidate.admit_carriers(carriers, &values)?;
                 } else if framework {
                     candidate.admit_framework(input.clone(), &values)?;

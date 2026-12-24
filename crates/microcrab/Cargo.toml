@@ -1,6 +1,6 @@
 [package]
 name = "microcrab"
-version = "0.7.0"
+version = "0.7.2"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -15,20 +15,9 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
-default = ["wasm", "native-host", "storage-file", "creator"]
+default = ["wasm", "native-host", "creator"]
 wasm = ["microcrab-session/wasm", "dep:sha2"]
 native-host = ["dep:microcrab-host-native"]
-storage-file = ["microcrab-storage/storage-file", "microcrab-creator?/storage-file", "microcrab-embed?/storage-file"]
-storage-sqlite-bundled = [
-    "microcrab-storage/storage-sqlite-bundled",
-    "microcrab-creator?/storage-sqlite-bundled",
-    "microcrab-embed?/storage-sqlite-bundled",
-]
-storage-sqlite-system = [
-    "microcrab-storage/storage-sqlite-system",
-    "microcrab-creator?/storage-sqlite-system",
-    "microcrab-embed?/storage-sqlite-system",
-]
 creator = ["dep:microcrab-creator"]
 embed = ["dep:microcrab-embed"]
 tls-rustls = [
@@ -73,7 +62,7 @@ required-features = ["native-host", "creator"]
 
 [[example]]
 name = "auditable_session"
-required-features = ["native-host", "creator", "storage-file"]
+required-features = ["native-host", "creator"]
 
 [[example]]
 name = "wasm_agent"

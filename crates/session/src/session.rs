@@ -418,9 +418,7 @@ impl Session {
     pub fn communication_identity(
         &self,
     ) -> Option<crate::state::communication::ConversationIdentity> {
-        self.state()
-            .communication
-            .map(|communication| communication.identity)
+        crate::runtime::messaging::AgentPeer::communication_identity(self.inner.as_ref())
     }
     /// Observe the configured reply store without activating the model. The
     /// embedding owner must authenticate and resolve the exact admission first.

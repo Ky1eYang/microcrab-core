@@ -1,6 +1,6 @@
 [package]
 name = "microcrab-embed"
-version = "0.7.0"
+version = "0.7.2"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -15,10 +15,9 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
-default = ["storage-file", "storage-sqlite-bundled", "tls-rustls"]
-storage-file = ["microcrab-storage/storage-file"]
-storage-sqlite-bundled = ["microcrab-storage/storage-sqlite-bundled"]
-storage-sqlite-system = ["microcrab-storage/storage-sqlite-system"]
+default = ["tls-rustls", "native-host"]
+native-host = ["dep:microcrab-host-native", "fs"]
+fs = []
 tls-rustls = [
     "microcrab-transport-common/tls-rustls",
     "microcrab-generate-transport/tls-rustls",
@@ -38,10 +37,10 @@ microcrab-auditor = { version = "0.7.0", path = "../auditor" }
 microcrab-decision-transport.workspace = true
 microcrab-generate-transport.workspace = true
 microcrab-host-api.workspace = true
-microcrab-host-native.workspace = true
+microcrab-host-native = { workspace = true, optional = true }
 microcrab-permission.workspace = true
 microcrab-protocol.workspace = true
-microcrab-session = { version = "0.7.0", path = "../session", default-features = false, features = ["wasm"] }
+microcrab-session = { version = "0.7.1", path = "../session", default-features = false, features = ["wasm"] }
 microcrab-storage.workspace = true
 microcrab-transport-common.workspace = true
 serde.workspace = true
@@ -55,6 +54,7 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+microcrab-host-native.workspace = true
 tempfile = "3"
 tokio = { workspace = true, features = ["test-util"] }
 

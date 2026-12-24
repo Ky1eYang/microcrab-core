@@ -5,6 +5,7 @@ use microcrab_session::{
     protocol::{Response, ToolCall, Usage},
 };
 use serde_json::json;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 struct Answer;
@@ -60,7 +61,7 @@ fn agent() -> AgentInfo {
     .unwrap()
 }
 fn make_factory(
-    root: &Path,
+    _root: &Path,
     host: Arc<dyn Host>,
     runtime: &Runtime,
     children: Children,
@@ -68,7 +69,7 @@ fn make_factory(
 ) -> Arc<NativeChildFactory> {
     Arc::new(NativeChildFactory::new(NativeDelegateConfig {
         children,
-        aggregate: UsageLedger::open(None).unwrap(),
+        aggregate: UsageLedger::memory().unwrap(),
         client: Arc::new(Answer),
         host,
         agent_binding: guest.map(|guest| guest.lifecycle()),
@@ -77,8 +78,7 @@ fn make_factory(
         catalog: guest.map(|guest| guest.selection_catalog()).unwrap_or_else(|| vec![agent()]),
         permissions: runtime.permission_controller(),
         limits: Limits::default(),
-        directory: root.to_owned(),
-        disk: true,
+        lineage: ParentLineageScope::new("", "root-owner", "root-owner"),
         system: None,
         auditors: None,
         journals: None,
@@ -172,7 +172,9 @@ async fn exercise_child_restore(component: Option<Vec<u8>>) {
             WasmAgent::load(bytes, WasmLimits::default(), host).unwrap()
         });
         let guest = load(host.clone());
-        let factory = make_factory(root.path(), host.clone(), &runtime, children.clone(), guest.as_ref());
+        let journals = Arc::new(crate::tests::TestJournals::default());
+        let mut factory = make_factory(root.path(), host.clone(), &runtime, children.clone(), guest.as_ref());
+        Arc::get_mut(&mut factory).unwrap().config.journals = Some(journals.clone());
         let target = factory.config.catalog[0].clone();
         let parent_journal=microcrab_session::runtime::journal::MemoryJournal::new();
         let parent = Session::builder(
@@ -239,20 +241,22 @@ async fn exercise_child_restore(component: Option<Vec<u8>>) {
         )
         .await
         .unwrap();
-        let directory = root.path().join("subsessions").join(&child_id);
-        let (journal, _) =
-            CreatorJournal::open(directory.to_str().unwrap(), child_id.clone(), true, true)
-                .await
-                .unwrap();
+        let scope = ChildLineageScope {
+            owner: String::new(),
+            root_session: "root-owner".into(),
+            parent_session: "root-owner".into(),
+            child_session: child_id.clone(),
+        };
+        let journal = journals.reopen(&child_id).await;
         let frozen = journal.head_recover().await.unwrap().unwrap().context;
         let cursor = journal.cursor().await.unwrap();
         let initial = journal.clone();
         let restoring_factory = restored_factory.clone();
         let restoring_parent = parent.clone();
-        let restoring_directory = directory.clone();
+        let restoring_scope = scope.clone();
         let mut restoring = tokio::spawn(async move {
             restoring_factory
-                .restore_child(&restoring_parent, &restoring_directory, initial)
+                .restore_child(&restoring_parent, &restoring_scope, initial)
                 .await
         });
         tokio::select! {
@@ -262,7 +266,7 @@ async fn exercise_child_restore(component: Option<Vec<u8>>) {
         assert_eq!(journal.cursor().await.as_ref(), Some(&cursor));
         assert!(
             restored_factory
-                .restore_child(&parent, &directory, journal.clone())
+                .restore_child(&parent, &scope, journal.clone())
                 .await
                 .is_err(),
             "concurrent restoration is rejected before sharing process and Journal owners"
@@ -275,7 +279,7 @@ async fn exercise_child_restore(component: Option<Vec<u8>>) {
         let child = restoring.await.unwrap().unwrap();
         assert!(
             restored_factory
-                .restore_child(&parent, &directory, journal.clone())
+                .restore_child(&parent, &scope, journal.clone())
                 .await
                 .is_err(),
             "already-bound child cannot be constructed twice"
@@ -387,7 +391,7 @@ impl ChildConfiguration for RejectGuest {
 
 #[tokio::test]
 #[ignore = "requires MICROCRAB_UNIVERSAL_WASM"]
-async fn maintained_universal_child_checks_embedding_before_directory_reservation() {
+async fn maintained_universal_child_checks_embedding_before_journal_reservation() {
     use microcrab_session::runtime::wasm::{WasmAgent, WasmLimits};
     let bytes = std::fs::read(std::env::var_os("MICROCRAB_UNIVERSAL_WASM").unwrap()).unwrap();
     let root = tempfile::tempdir().unwrap();
@@ -396,7 +400,9 @@ async fn maintained_universal_child_checks_embedding_before_directory_reservatio
     );
     let guest = WasmAgent::load(&bytes, WasmLimits::default(), host.clone()).unwrap();
     let runtime = Runtime::new(vec![], Arc::new(DeclarativePermission)).unwrap();
-    let factory = make_factory(root.path(), host, &runtime, Children::default(), Some(&guest));
+    let journals = Arc::new(crate::tests::TestJournals::default());
+    let mut factory = make_factory(root.path(), host, &runtime, Children::default(), Some(&guest));
+    Arc::get_mut(&mut factory).unwrap().config.journals = Some(journals.clone());
     let mut factory = (*factory).clone().with_child_configuration(Arc::new(RejectGuest));
     let parent = Session::builder_arc(Arc::new(Answer), runtime).build().unwrap();
     let selected = &guest.agents()[0];
@@ -410,7 +416,7 @@ async fn maintained_universal_child_checks_embedding_before_directory_reservatio
     assert!(create(factory.clone()).await.to_string().contains("rejected by embedding"));
     factory.config.wasm = guest.tools();
     assert!(create(factory).await.to_string().contains("resolve their own Guest tools"));
-    assert!(!root.path().join("subsessions").exists());
+    assert!(journals.is_empty(), "rejected child must not reserve a journal");
     parent.close().await.unwrap();
 }
 

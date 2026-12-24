@@ -1,9 +1,58 @@
 use super::*;
 
-#[test]
-fn selected_detail_roundtrips_exact_sse_and_keeps_partial_and_binary_distinct() {
-    let directory = tempfile::tempdir().unwrap();
-    let mut recorder = Recorder::open(directory.path(), RecorderOptions::default()).unwrap();
+#[tokio::test]
+async fn protected_detail_keeps_tool_identities_and_suppresses_transport_evidence() {
+    let (source, mut recorder) = recording(Retention::Both).await;
+    let hash = recorder
+        .record_effective(
+            effective("protected", None),
+            Some(recorder::ProtectedRequest {
+                frozen_tools: Vec::new(),
+                tool_result_ids: vec!["input-id".into()],
+            }),
+        )
+        .await
+        .unwrap();
+    recorder
+        .publish(json!({"event":"request_prepared", "call_id":"protected"})).await.unwrap();
+    recorder.publish(json!({
+        "event":"round_completed", "call_id":"protected", "outcome":"accepted",
+        "protected_tool_call_ids":["output-id"], "response":"private wire response",
+        "response_complete":true, "response_status":200, "response_content_type":"text/event-stream"
+    })).await.unwrap();
+    let detail = query(
+        &source,
+        &AuditQuery {
+            tool_call_id: Some("input-id".into()),
+            ..selector()
+        },
+    ).await
+    .unwrap();
+    assert_eq!(detail.attempts.len(), 1);
+    let attempt = &detail.attempts[0];
+    assert_eq!(attempt.request_hash, hash);
+    assert_eq!(attempt.protected_tool_call_ids, Some(json!(["output-id"])));
+    assert_eq!(attempt.frozen_tools, Some(json!([])));
+    let metadata = query_selected_turn_metadata(&source, &hash, &[(2, 3)]).await.unwrap();
+    assert_eq!(metadata.attempts.len(), 1);
+    assert!(metadata.attempts[0].protected_tool_call_ids.is_none());
+    assert!(metadata.attempts[0].frozen_tools.is_none());
+    for projection in [&detail, &metadata] {
+        let row = &projection.attempts[0];
+        assert!(row.sent_request.is_none());
+        assert!(row.response_raw.is_none());
+        assert!(row.response_complete.is_none());
+        assert!(row.response_status.is_none());
+        assert!(row.response_content_type.is_none());
+        let wire = serde_json::to_string(projection).unwrap();
+        assert!(!wire.contains("private wire response"));
+        assert!(!wire.contains("effective-only-secret"));
+    }
+}
+
+#[tokio::test]
+async fn selected_detail_roundtrips_exact_sse_and_keeps_partial_and_binary_distinct() {
+    let (source, mut recorder) = recording(Retention::Both).await;
     let history_head = "a".repeat(64);
     let sent = "{ \"messages\": [] }";
     let complete =
@@ -42,15 +91,15 @@ fn selected_detail_roundtrips_exact_sse_and_keeps_partial_and_binary_distinct() 
                 round: Some(round as u64 + 1),
                 history_head: Some(history_head.clone()),
                 ..effective(call, hashes.last().cloned())
-            })
+            }).await
             .unwrap();
         hashes.push(identity);
-        send(&mut recorder, call, sent);
+        send(&mut recorder, call, sent).await;
         if !terminal.is_null() {
             let mut terminal = terminal;
             terminal["event"] = json!("round_completed");
             terminal["call_id"] = json!(call);
-            recorder.publish(terminal).unwrap();
+            recorder.publish(terminal).await.unwrap();
         }
     }
     let helper = recorder
@@ -58,17 +107,16 @@ fn selected_detail_roundtrips_exact_sse_and_keeps_partial_and_binary_distinct() 
             history_head: Some(history_head.clone()),
             subagent: Some("review".into()),
             ..effective("helper", None)
-        })
+        }).await
         .unwrap();
-    send(&mut recorder, "helper", sent);
+    send(&mut recorder, "helper", sent).await;
     recorder.publish(json!({"event":"round_completed", "call_id":"helper", "outcome":"cancelled", "response":partial,
-        "response_complete":false, "response_status":200, "response_content_type":content_type})).unwrap();
-    let off_branch = recorder.effective(effective("off-branch", None)).unwrap();
-    send(&mut recorder, "off-branch", sent);
+        "response_complete":false, "response_status":200, "response_content_type":content_type})).await.unwrap();
+    let off_branch = recorder.effective(effective("off-branch", None)).await.unwrap();
+    send(&mut recorder, "off-branch", sent).await;
     recorder
-        .publish(json!({"event":"round_completed", "call_id":"off-branch", "outcome":"accepted", "response":"off-branch raw"}))
-        .unwrap();
-    recorder.flush().unwrap();
+        .publish(json!({"event":"round_completed", "call_id":"off-branch", "outcome":"accepted", "response":"off-branch raw"})).await.unwrap();
+    recorder.flush().await.unwrap();
     drop(recorder);
 
     let selection = AuditQuery {
@@ -76,13 +124,12 @@ fn selected_detail_roundtrips_exact_sse_and_keeps_partial_and_binary_distinct() 
         ..selector()
     };
     let result = query_selected(
-        directory.path(),
+        &source,
         &selection,
         hashes.last().map(String::as_str),
         Some(&history_head),
-    )
-    .unwrap();
-    // Exercise the wire DTO through JSON serialization and parsing, not just its Rust fields.
+    ).await.unwrap();
+    // Check both the serialized DTO and the exact encoded body.
     let wire: Value = serde_json::from_slice(&serde_json::to_vec(&result).unwrap()).unwrap();
     let attempts = wire["attempts"].as_array().unwrap();
     assert_eq!(attempts.len(), 5);
@@ -118,12 +165,11 @@ fn selected_detail_roundtrips_exact_sse_and_keeps_partial_and_binary_distinct() 
     };
     assert!(
         query_selected(
-            directory.path(),
+            &source,
             &off_branch_query,
             hashes.last().map(String::as_str),
             Some(&history_head)
-        )
-        .unwrap()
+        ).await.unwrap()
         .attempts
         .is_empty()
     );
@@ -134,13 +180,12 @@ fn selected_detail_roundtrips_exact_sse_and_keeps_partial_and_binary_distinct() 
         ..selector()
     };
     let summary = query_internal_selected_with_ancestry(
-        directory.path(),
+        &source,
         &helper_query,
         hashes.last().map(String::as_str),
         Some(&history_head),
         std::slice::from_ref(&history_head),
-    )
-    .unwrap();
+    ).await.unwrap();
     assert_eq!(summary.attempts.len(), 1);
     let helper = &summary.attempts[0];
     assert_eq!(helper.completion, "cancelled");
@@ -154,9 +199,11 @@ fn selected_detail_roundtrips_exact_sse_and_keeps_partial_and_binary_distinct() 
         request_hash: Some(hashes[0].clone()),
         ..selector()
     };
-    let metadata = query_attempt_metadata(directory.path(), &exact).unwrap();
+    let metadata = query_attempt_metadata(&source, &exact).await.unwrap();
     let selected_usage =
-        query_selected_turn_metadata(directory.path(), hashes.last().unwrap(), &[(2, 3)]).unwrap();
+        query_selected_turn_metadata(&source, hashes.last().unwrap(), &[(2, 3)]).await.unwrap();
+    assert_eq!(metadata.attempts.len(), 1);
+    assert_eq!(selected_usage.attempts.len(), 5);
     for attempt in metadata.attempts.iter().chain(&selected_usage.attempts) {
         assert!(attempt.response.is_none());
         assert!(attempt.response_raw.is_none());
@@ -166,37 +213,41 @@ fn selected_detail_roundtrips_exact_sse_and_keeps_partial_and_binary_distinct() 
     }
 }
 
-#[test]
-fn raw_sse_detail_counts_json_escapes_toward_aggregate_response_budget() {
-    let directory = tempfile::tempdir().unwrap();
-    let mut recorder = Recorder::open(directory.path(), RecorderOptions::default()).unwrap();
-    // Less than 32 MiB unescaped in total, but more on the wire; each
-    // terminal remains below the recorder's 16 MiB serialized record limit.
+#[tokio::test]
+async fn escaped_sse_detail_stays_exact_across_retries_and_absent_from_metadata() {
+    let (source, mut recorder) = recording(Retention::Both).await;
+    // Three escaped responses exceed the former 32 MiB aggregate threshold.
     let raw = "\r\n".repeat(3 * 1024 * 1024);
     let mut head = None;
     for call in ["first", "second", "third"] {
-        head = Some(recorder.effective(effective(call, head)).unwrap());
-        send(&mut recorder, call, "{}");
+        head = Some(recorder.effective(effective(call, head)).await.unwrap());
+        send(&mut recorder, call, "{}").await;
         recorder
             .publish(
                 json!({"event":"round_completed", "call_id":call, "outcome":"accepted",
             "response":raw, "response_complete":true, "payload":{"response":{"content":"ok"}}}),
-            )
-            .unwrap();
+            ).await.unwrap();
     }
     let head = head.unwrap();
-    let full = query_selected(directory.path(), &selector(), Some(&head), None).unwrap();
+    let full = query_selected(&source, &selector(), Some(&head), None).await.unwrap();
     assert_eq!(full.attempts.len(), 3);
+    assert!(
+        full.attempts
+            .iter()
+            .all(|attempt| attempt.response_raw.as_deref() == Some(raw.as_str()))
+    );
+    drop(full);
     let exact = AuditQuery {
         request_hash: Some(head.clone()),
         ..selector()
     };
-    let detail = query_selected(directory.path(), &exact, Some(&head), None).unwrap();
+    let detail = query_selected(&source, &exact, Some(&head), None).await.unwrap();
     assert_eq!(
         detail.attempts[0].response_raw.as_deref(),
         Some(raw.as_str())
     );
-    let metadata = query_selected_turn_metadata(directory.path(), &head, &[(2, 3)]).unwrap();
+    drop(detail);
+    let metadata = query_selected_turn_metadata(&source, &head, &[(2, 3)]).await.unwrap();
     assert_eq!(metadata.attempts.len(), 3);
     assert!(
         metadata

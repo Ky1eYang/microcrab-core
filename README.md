@@ -1,8 +1,9 @@
 # microcrab-core
 
 An embeddable agent session runtime written in Rust. It provides session-owned
-execution, permissions, conversation state, durable history, model transport and
-WebAssembly agents.
+execution, permissions, conversation state, storage IR and contracts, model transport,
+and WebAssembly agents. Core includes in-memory storage implementations. Applications
+own durable database selection and adapters.
 
 ## Workspace
 
@@ -11,7 +12,7 @@ WebAssembly agents.
 | [`microcrab`](crates/microcrab) | Thin public facade crate re-exporting the minimal embedder loop, WASM loader, and dual transports |
 | [`embed`](crates/embed) | FFI-ready narrow embedder layer (`microcrab-embed`) with owned-DTO async bridges for Python/TypeScript |
 | [`session`](crates/session) | Session lifecycle, context, budgets, execution and policy |
-| [`creator`](crates/creator), [`storage`](crates/storage) | Session assembly, persistence (`storage-file`, `storage-sqlite-bundled`, `storage-sqlite-system`) and recovery |
+| [`creator`](crates/creator), [`storage`](crates/storage) | Session assembly, storage contracts and in-memory behavior |
 | [`transport`](crates/transport) | Shared HTTP/TLS (`common`), System 2 streaming (`generate`), and System 1 decision (`decision`) model transports |
 | [`host`](crates/host) | Host interfaces and cross-platform native OS implementation (`microcrab-host-api`, `microcrab-host-native`) |
 | [`agent`](crates/agent) | Shared agent types, canonical WIT (`microcrab-agent-wit`), Rust guest SDK (`microcrab-agent-sdk`), and Universal WASM agent ([WIT compatibility](docs/agent-wit-compatibility.md)) |
@@ -26,18 +27,18 @@ Add the `microcrab` facade crate (from `crates.io` once published, or via Git wh
 
 ```toml
 [dependencies]
-microcrab = { version = "0.6.19", features = ["storage-sqlite-bundled", "tls-rustls"] }
+microcrab = { version = "0.7.1", features = ["tls-rustls"] }
 # Or while tracking unreleased commits:
-# microcrab = { git = "https://github.com/Ky1eYang/microcrab-core", branch = "main", features = ["storage-sqlite-bundled", "tls-rustls"] }
+# microcrab = { git = "https://github.com/Ky1eYang/microcrab-core", branch = "main", features = ["tls-rustls"] }
 ```
 
-Select `storage-sqlite-bundled` for zero-system-dependency builds (embedders, Python/Node native extensions) or `storage-sqlite-system` for OS-managed SQLite linkage (`winsqlite3` / system `libsqlite3`). Select `tls-rustls` or `tls-native` depending on your certificate store requirements. Advanced consumers can also depend on individual sub-crates (`microcrab-embed`, `microcrab-session`, `microcrab-generate-transport`, `microcrab-decision-transport`, etc.) using the exact same revision or published `0.6.19` series. See [docs/releasing.md](docs/releasing.md) for the topological `crates.io` release order.
+Select `tls-rustls` or `tls-native` depending on your certificate store requirements. Core supplies storage IR, contracts and in-memory implementations. Apps chooses durable database instances and implements the adapters. Advanced consumers can also depend on individual sub-crates (`microcrab-embed`, `microcrab-session`, `microcrab-generate-transport`, `microcrab-decision-transport`, etc.) using the exact same revision or published `0.7.1` series. See [docs/releasing.md](docs/releasing.md) for the topological `crates.io` release order.
 
 ## Development
 
 Use a recent stable Rust toolchain supporting edition 2024 and a native build
 environment for your platform. The Windows configuration expects `rust-lld.exe`
-on `PATH`; SQLite-enabled builds also require the Windows SDK.
+on `PATH`.
 
 ```sh
 git clone git@github.com:Ky1eYang/microcrab-core.git

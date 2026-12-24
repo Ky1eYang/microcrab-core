@@ -4,11 +4,13 @@ use crate::client::EmbedDecisionClient;
 use crate::error::EmbedError;
 use crate::log::{EmbedLogBridge, EmbedLogFilter, EmbedLogSink};
 use crate::session::{EmbedModelSource, EmbedSession, EmbedSessionConfig};
-use crate::types::{
-    DecisionConfig, EmbedStorageConfig, ResourceLimits, WasmLimits, WasmProbeReport,
-};
+use crate::types::{DecisionConfig, EmbedStorageConfig, WasmLimits, WasmProbeReport};
+#[cfg(feature = "native-host")]
+use crate::types::ResourceLimits;
+#[cfg(feature = "native-host")]
 use microcrab_host_native::NativeHost;
 use microcrab_session::runtime::wasm::WasmAgent;
+#[cfg(feature = "native-host")]
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tokio::runtime::{Builder, Handle, Runtime};
@@ -86,7 +88,19 @@ impl EmbedEngine {
         self.default_storage.clone()
     }
 
+    /// Construct an [`EmbedSessionConfig`] with an injected diskless [`microcrab_host_api::Host`].
+    pub fn session_config_with_host(
+        &self,
+        host: Arc<dyn microcrab_host_api::Host>,
+        model: EmbedModelSource,
+    ) -> EmbedSessionConfig {
+        let mut cfg = EmbedSessionConfig::with_host(host, model);
+        cfg.storage = self.default_storage.clone();
+        cfg
+    }
+
     /// Construct an [`EmbedSessionConfig`] pre-populated with this engine's `default_storage`.
+    #[cfg(feature = "native-host")]
     pub fn session_config(
         &self,
         workspace_root: PathBuf,
@@ -105,7 +119,18 @@ impl EmbedEngine {
         EmbedDecisionClient::new(config)
     }
 
+    /// Read-only probe of a Component Model WASM agent using an injected Host without calling `init()`.
+    pub fn probe_wasm_agent_with_host(
+        &self,
+        bytes: &[u8],
+        limits: WasmLimits,
+        host: Arc<dyn microcrab_host_api::Host>,
+    ) -> WasmProbeReport {
+        WasmAgent::probe(bytes, limits, host)
+    }
+
     /// Read-only probe of a Component Model WASM agent without calling `init()`.
+    #[cfg(feature = "native-host")]
     pub fn probe_wasm_agent(
         &self,
         bytes: Vec<u8>,

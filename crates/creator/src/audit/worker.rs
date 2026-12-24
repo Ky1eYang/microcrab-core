@@ -12,7 +12,6 @@ use microcrab_auditor::{
 use microcrab_storage::AuditAnchor;
 use std::{
     collections::HashMap,
-    path::Path,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -91,9 +90,6 @@ enum Command {
     Flush(oneshot::Sender<Result<(), AuditorError>>),
 }
 
-#[cfg(all(test, feature = "storage-file"))]
-mod tests;
-
 #[derive(Clone)]
 struct RequestScope {
     epoch: u64,
@@ -170,29 +166,8 @@ pub struct NativeAuditor {
     close_admission: tokio::sync::Mutex<()>,
 }
 impl NativeAuditor {
-    pub async fn open(
-        directory: impl AsRef<Path>,
-        anchor: Arc<Mutex<AuditAnchor>>,
-        options: RecorderOptions,
-    ) -> Result<Arc<Self>, AuditorError> {
-        Self::open_with_observer(directory, anchor, options, None).await
-    }
     pub async fn open_with_observer(
-        directory: impl AsRef<Path>,
-        anchor: Arc<Mutex<AuditAnchor>>,
-        options: RecorderOptions,
-        observer: Option<super::CommitObserver>,
-    ) -> Result<Arc<Self>, AuditorError> {
-        Self::open_source_with_observer(
-            microcrab_storage::audit::AuditSource::File(directory.as_ref().to_owned()),
-            anchor,
-            options,
-            observer,
-        )
-        .await
-    }
-    pub async fn open_source_with_observer(
-        source: microcrab_storage::audit::AuditSource,
+        handle: microcrab_storage::audit::AuditHandle,
         anchor: Arc<Mutex<AuditAnchor>>,
         options: RecorderOptions,
         observer: Option<super::CommitObserver>,
@@ -200,29 +175,23 @@ impl NativeAuditor {
         options.validate()?;
         let pending = options.pending_records;
         let retention = options.retention;
-        let recorder = tokio::task::spawn_blocking(move || {
-            let mut recorder = Recorder::open_source(source, options)?;
-            recorder.observer = observer;
-            // Opening already verified the chain and indexed retained effectives,
-            // so the branch map is copied instead of re-reading the file.
-            let known = recorder
-                .effective_scopes()
-                .iter()
-                .map(|(digest, (epoch, subagent))| {
-                    (
-                        digest.clone(),
-                        RequestScope {
-                            epoch: *epoch,
-                            subagent: subagent.clone(),
-                        },
-                    )
-                })
-                .collect();
-            Ok::<_, AuditorError>((recorder, known))
-        })
-        .await
-        .map_err(|_| error("audit open worker failed"))??;
-        let (recorder, known) = recorder;
+        let mut recorder = Recorder::open(handle, options).await?;
+        recorder.observer = observer;
+        // Opening already verified the chain and indexed retained effectives,
+        // so the branch map is copied instead of re-reading the stream.
+        let known = recorder
+            .effective_scopes()
+            .iter()
+            .map(|(digest, (epoch, subagent))| {
+                (
+                    digest.clone(),
+                    RequestScope {
+                        epoch: *epoch,
+                        subagent: subagent.clone(),
+                    },
+                )
+            })
+            .collect();
         let mut scopes = ScopeHeads {
             known,
             ..Default::default()
@@ -265,13 +234,8 @@ impl NativeAuditor {
         {
             let _admission = self.close_admission.lock().await;
             if !self.shared.is_closing() {
-                let shared = self.shared.clone();
-                tokio::task::spawn_blocking(move || {
-                    let _order = shared.ingress.lock().unwrap_or_else(|e| e.into_inner());
-                    shared.stop_accepting();
-                })
-                .await
-                .map_err(|_| error("audit close admission worker failed"))?;
+                let _order = self.shared.ingress.lock().unwrap_or_else(|e| e.into_inner());
+                self.shared.stop_accepting();
             }
         }
         self.shared.closed().await
@@ -485,20 +449,17 @@ impl Auditor for NativeAuditor {
                     .and(Err(error("audit writer is closed")));
             };
             let (reply, result) = oneshot::channel();
-            let shared = self.shared.clone();
-            let anchor = self.anchor.clone();
-            let scopes = self.scopes.clone();
-            tokio::task::spawn_blocking(move || {
-                let mut ingress = shared.ingress.lock().unwrap_or_else(|e| e.into_inner());
-                shared.healthy()?;
-                if shared.is_closing() {
+            {
+                let mut ingress = self.shared.ingress.lock().unwrap_or_else(|e| e.into_inner());
+                self.shared.healthy()?;
+                if self.shared.is_closing() {
                     return Err(error("audit writer is closed"));
                 }
                 if reply.is_closed() {
-                    return Ok(());
+                    return Ok(Injection::default());
                 }
-                let anchor = anchor.lock().unwrap_or_else(|e| e.into_inner());
-                let mut scopes = scopes.lock().unwrap_or_else(|e| e.into_inner());
+                let anchor = self.anchor.lock().unwrap_or_else(|e| e.into_inner());
+                let mut scopes = self.scopes.lock().unwrap_or_else(|e| e.into_inner());
                 scopes.synchronize(&anchor);
                 request.history_head = anchor.history_head.clone();
                 request.parent_request = scopes.parent(request.epoch, request.subagent.as_deref());
@@ -526,11 +487,8 @@ impl Auditor for NativeAuditor {
                     Command::Effective(request, protected, admission, reply),
                     permit,
                 );
-                shared.ready.notify_one();
-                Ok(())
-            })
-            .await
-            .map_err(|_| error("audit effective admission worker failed"))??;
+                self.shared.ready.notify_one();
+            }
             match result.await {
                 Ok(result) => result?,
                 Err(_) => self.shared.closed().await?,
@@ -544,16 +502,13 @@ impl Auditor for NativeAuditor {
                 return self.shared.closed().await;
             };
             let (reply, result) = oneshot::channel();
-            let shared = self.shared.clone();
-            tokio::task::spawn_blocking(move || {
-                let mut ingress = shared.ingress.lock().unwrap_or_else(|e| e.into_inner());
-                if !shared.is_closing() && !reply.is_closed() {
+            {
+                let mut ingress = self.shared.ingress.lock().unwrap_or_else(|e| e.into_inner());
+                if !self.shared.is_closing() && !reply.is_closed() {
                     ingress.enqueue(Command::Flush(reply), permit);
-                    shared.ready.notify_one();
+                    self.shared.ready.notify_one();
                 }
-            })
-            .await
-            .map_err(|_| error("audit flush admission worker failed"))?;
+            }
             match result.await {
                 Ok(result) => result,
                 Err(_) => self.shared.closed().await,
@@ -562,43 +517,23 @@ impl Auditor for NativeAuditor {
     }
 }
 
-async fn run(recorder: Recorder, shared: Arc<Shared>, scopes: Arc<Mutex<ScopeHeads>>) {
-    let mut recorder = recorder;
+async fn run(mut recorder: Recorder, shared: Arc<Shared>, scopes: Arc<Mutex<ScopeHeads>>) {
     let mut scratch = ScratchReader::default();
     loop {
         shared.ready.notified().await;
-        let state = shared.clone();
-        let scopes = scopes.clone();
-        match tokio::task::spawn_blocking(move || {
-            match drain(&mut recorder, &mut scratch, &state, &scopes) {
-                Ok(false) => Some((recorder, scratch)),
-                result => {
-                    drop(recorder);
-                    drop(scratch);
-                    state.settle(result.map(|_| ()));
-                    None
-                }
-            }
-        })
-        .await
-        {
-            Ok(Some((writer, reader))) => {
-                recorder = writer;
-                scratch = reader;
-            }
-            Ok(None) => return,
-            Err(_) => {
-                let _ = tokio::task::spawn_blocking(move || {
-                    shared.settle(Err(error("audit writer task failed")));
-                })
-                .await;
+        match drain(&mut recorder, &mut scratch, &shared, &scopes).await {
+            Ok(false) => {}
+            result => {
+                drop(recorder);
+                drop(scratch);
+                shared.settle(result.map(|_| ()));
                 return;
             }
         }
     }
 }
 
-fn drain(
+async fn drain(
     recorder: &mut Recorder,
     scratch: &mut ScratchReader,
     shared: &Shared,
@@ -613,7 +548,7 @@ fn drain(
             Next::Resident(command) => *command,
             Next::Spilled => Command::Published(scratch.read()?),
             Next::Idle if closing => {
-                recorder.flush()?;
+                recorder.flush().await?;
                 return Ok(true);
             }
             Next::Idle => return Ok(false),
@@ -625,7 +560,7 @@ fn drain(
                     epoch: request.epoch,
                     subagent: request.subagent.clone(),
                 };
-                let identity = recorder.record_effective(request, protected)?;
+                let identity = recorder.record_effective(request, protected).await?;
                 let mut scopes = scopes.lock().unwrap_or_else(|e| e.into_inner());
                 scopes.known.insert(identity.clone(), scope);
                 if let Some(head) = scopes.heads.get_mut(&call)
@@ -635,9 +570,9 @@ fn drain(
                 }
                 let _ = reply.send(Ok(()));
             }
-            Command::Published(record) => recorder.publish(record)?,
+            Command::Published(record) => recorder.publish(record).await?,
             Command::Flush(reply) => {
-                recorder.flush()?;
+                recorder.flush().await?;
                 let _ = reply.send(Ok(()));
             }
         }

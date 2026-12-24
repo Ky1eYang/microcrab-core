@@ -3,19 +3,32 @@ use crate::audit::recorder::{error, json_error};
 use microcrab_auditor::AuditorError;
 use serde::Deserialize;
 use serde_json::Value;
-use std::{
-    collections::VecDeque,
-    fs::File,
-    io::{self, BufRead, BufReader, BufWriter, Seek, Write},
-};
+use std::collections::VecDeque;
 use tokio::sync::OwnedSemaphorePermit;
 
-#[derive(Default)]
+/// Default bounded memory cap for spilled non-blocking audit publications (64 MiB).
+pub(super) const DEFAULT_MAX_SPILL_BYTES: usize = 64 * 1024 * 1024;
+
 pub(super) struct Ingress {
     resident: VecDeque<(u64, Command, OwnedSemaphorePermit)>,
-    scratch: Option<File>,
+    scratch: VecDeque<Vec<u8>>,
+    scratch_bytes: usize,
+    max_spill_bytes: usize,
     spilled: u64,
     pub(super) publication: u64,
+}
+
+impl Default for Ingress {
+    fn default() -> Self {
+        Self {
+            resident: VecDeque::new(),
+            scratch: VecDeque::new(),
+            scratch_bytes: 0,
+            max_spill_bytes: DEFAULT_MAX_SPILL_BYTES,
+            spilled: 0,
+            publication: 0,
+        }
+    }
 }
 
 impl Ingress {
@@ -28,31 +41,16 @@ impl Ingress {
             .spilled
             .checked_add(1)
             .ok_or_else(|| error("audit spill sequence overflow"))?;
-        if self.scratch.is_none() {
-            self.scratch = Some(tempfile::tempfile().map_err(|e| scratch_error("create", e))?);
-        }
-        let file = self.scratch.as_mut().expect("scratch was opened above");
-        let mut writer = BufWriter::new(file);
-        serde_json::to_writer(&mut writer, publication).map_err(json_error)?;
-        writer
-            .write_all(b"\n")
-            .and_then(|_| writer.flush())
-            .map_err(|e| scratch_error("write", e))?;
+        let bytes = serde_json::to_vec(publication).map_err(json_error)?;
+        let next_bytes = self
+            .scratch_bytes
+            .checked_add(bytes.len())
+            .filter(|&total| total <= self.max_spill_bytes)
+            .ok_or_else(|| error("audit spill memory budget exceeded"))?;
+        self.scratch.push_back(bytes);
+        self.scratch_bytes = next_bytes;
         self.spilled = next;
         Ok(())
-    }
-
-    #[cfg(all(test, feature = "storage-file"))]
-    pub(super) fn spill_bytes(&mut self) -> Option<Vec<u8>> {
-        use std::io::Read;
-
-        let scratch = self.scratch.as_mut()?;
-        let position = scratch.stream_position().unwrap();
-        scratch.rewind().unwrap();
-        let mut bytes = Vec::new();
-        scratch.read_to_end(&mut bytes).unwrap();
-        scratch.seek(io::SeekFrom::Start(position)).unwrap();
-        Some(bytes)
     }
 
     // Each resident command carries the spill position at admission. This lets
@@ -61,13 +59,12 @@ impl Ingress {
         let before = self.resident.front().map_or(self.spilled, |entry| entry.0);
         if reader.consumed < before {
             if reader.consumed == reader.end {
-                let file = self
-                    .scratch
-                    .take()
-                    .ok_or_else(|| error("audit spill segment missing"))?;
-                reader.file = Some(BufReader::new(file));
+                if self.scratch.is_empty() {
+                    return Err(error("audit spill segment missing"));
+                }
+                reader.batch.append(&mut self.scratch);
+                self.scratch_bytes = 0;
                 reader.end = self.spilled;
-                reader.rewind = true;
             }
             return Ok(Next::Spilled);
         }
@@ -86,49 +83,25 @@ pub(super) enum Next {
 
 #[derive(Default)]
 pub(super) struct ScratchReader {
-    file: Option<BufReader<File>>,
+    batch: VecDeque<Vec<u8>>,
     consumed: u64,
     end: u64,
-    rewind: bool,
 }
 
 impl ScratchReader {
     pub(super) fn read(&mut self) -> Result<Value, AuditorError> {
-        let reader = self
-            .file
-            .as_mut()
+        let bytes = self
+            .batch
+            .pop_front()
             .ok_or_else(|| error("audit spill reader missing"))?;
-        if self.rewind {
-            reader.rewind().map_err(|e| scratch_error("seek", e))?;
-            self.rewind = false;
-        }
-        let mut bytes = Vec::new();
-        reader
-            .read_until(b'\n', &mut bytes)
-            .map_err(|e| scratch_error("read", e))?;
-        if !bytes.ends_with(b"\n") {
-            return Err(error("incomplete audit spill publication"));
-        }
         // The private bytes were serialized by this process from a valid Value.
         let mut decoder = serde_json::Deserializer::from_slice(&bytes);
         decoder.disable_recursion_limit();
         let value = Value::deserialize(&mut decoder).map_err(json_error)?;
         decoder.end().map_err(json_error)?;
         self.consumed += 1;
-        if self.consumed == self.end {
-            self.file = None;
-        }
         Ok(value)
     }
-}
-
-fn scratch_error(operation: &str, source: io::Error) -> AuditorError {
-    error(format!(
-        "audit spill {operation} failed: {}; kind={:?}; os_error={:?}",
-        microcrab_protocol::diagnostic::describe(&source, 1800),
-        source.kind(),
-        source.raw_os_error()
-    ))
 }
 
 #[cfg(test)]
@@ -165,23 +138,27 @@ mod tests {
         assert!(matches!(ingress.next(&mut reader).unwrap(), Next::Spilled));
         assert_eq!(reader.read().unwrap(), after);
         assert!(matches!(ingress.next(&mut reader).unwrap(), Next::Idle));
-        assert!(ingress.scratch.is_none());
-        assert!(reader.file.is_none());
+        assert!(ingress.scratch.is_empty());
+        assert_eq!(ingress.scratch_bytes, 0);
+        assert!(reader.batch.is_empty());
     }
 
     #[test]
-    fn truncated_private_spill_reports_failure_without_consuming_the_record() {
-        let mut ingress = Ingress::default();
-        let mut reader = ScratchReader::default();
-        ingress
-            .spill(&serde_json::json!({"fixture": true}))
-            .unwrap();
-        ingress.scratch.as_ref().unwrap().set_len(1).unwrap();
-        assert!(matches!(ingress.next(&mut reader).unwrap(), Next::Spilled));
-        assert_eq!(
-            reader.read().unwrap_err().0,
-            "incomplete audit spill publication"
+    fn spill_budget_overflow_fails_closed_without_mutating_state() {
+        let mut ingress = Ingress {
+            max_spill_bytes: 16,
+            ..Ingress::default()
+        };
+        let err = ingress
+            .spill(&serde_json::json!({"value": "exceeds-sixteen-bytes"}))
+            .unwrap_err();
+        assert!(
+            err.0.contains("audit spill memory budget exceeded"),
+            "unexpected error: {}",
+            err.0
         );
-        assert_eq!(reader.consumed, 0);
+        assert_eq!(ingress.spilled, 0);
+        assert!(ingress.scratch.is_empty());
+        assert_eq!(ingress.scratch_bytes, 0);
     }
 }

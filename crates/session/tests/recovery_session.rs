@@ -871,10 +871,10 @@ async fn selected_recovery_preserves_files_and_never_runs_the_tool_again() {
     assert!(after.workspace.is_none());
     std::fs::write(&path, b"external edit after tool").unwrap();
     session.recover(before.clone()).await.unwrap();
-    assert_eq!(session.messages(), before.context.items);
+    assert_eq!(before.context.items, session.messages());
     assert_eq!(std::fs::read(&path).unwrap(), b"external edit after tool");
     session.recover(after.clone()).await.unwrap();
-    assert_eq!(session.messages(), after.context.items);
+    assert_eq!(after.context.items, session.messages());
     assert_eq!(std::fs::read(&path).unwrap(), b"external edit after tool");
     assert_eq!(effects.load(Ordering::SeqCst), 1);
     session.close().await.unwrap();
@@ -892,7 +892,7 @@ async fn selected_recovery_preserves_files_and_never_runs_the_tool_again() {
     )
     .await
     .unwrap();
-    assert_eq!(restored_before.messages(), before.context.items);
+    assert_eq!(before.context.items, restored_before.messages());
     assert_eq!(std::fs::read(&path).unwrap(), b"external edit after tool");
     restored_before.close().await.unwrap();
     let restored = Session::restore(
@@ -906,7 +906,7 @@ async fn selected_recovery_preserves_files_and_never_runs_the_tool_again() {
     )
     .await
     .unwrap();
-    assert_eq!(restored.messages(), after.context.items);
+    assert_eq!(after.context.items, restored.messages());
     assert_eq!(effects.load(Ordering::SeqCst), 1);
     assert_eq!(std::fs::read(&path).unwrap(), b"external edit after tool");
     let successor = restored.checkpoint().await.unwrap();

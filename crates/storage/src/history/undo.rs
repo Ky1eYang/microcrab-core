@@ -53,6 +53,7 @@ impl CreatorJournal {
         index: usize,
         input: &ContentItem,
     ) -> Result<TravelPlan, Error> {
+        let _checkpoint = self.task_checkpoint.lock().await;
         let mut selection = self.selection.lock().await;
         if selection.pending.is_some() {
             return Err(Error::Busy);
@@ -78,41 +79,11 @@ impl CreatorJournal {
         let source_context = &source.checkpoint.recover.context;
         let index =
             source_context.undo_input_index(live.unwrap_or(source_context), index, input)?;
-        #[cfg(any(feature = "storage-file", feature = "storage-sqlite"))]
-        let baseline = super::incremental::UndoBaseline::from(source_context);
         let mut next = source.parent;
         let mut seen = std::collections::HashSet::from([expected.checkpoint_id.clone()]);
         while let Some(id) = next {
             if !seen.insert(id.clone()) {
                 return Err(Error::protocol("undo input ancestry cycle"));
-            }
-            #[cfg(any(feature = "storage-file", feature = "storage-sqlite"))]
-            {
-                use super::incremental::InputBoundary;
-                let (boundary, _read) = match self.backend.as_ref() {
-                    Backend::Memory(_) => (InputBoundary::Inspect, 0),
-                    #[cfg(feature = "storage-file")]
-                    Backend::Disk(backend) => {
-                        backend
-                            .input_boundary(
-                                expected.session_id.clone(),
-                                id.clone(),
-                                baseline.clone(),
-                                usize::MAX,
-                            )
-                            .await?
-                    }
-                    #[cfg(feature = "storage-sqlite")]
-                    Backend::Sqlite(backend) => {
-                        backend
-                            .input_boundary(id.clone(), baseline.clone(), usize::MAX)
-                            .await?
-                    }
-                };
-                if let InputBoundary::Skip { parent } = boundary {
-                    next = parent;
-                    continue;
-                }
             }
             let point = self
                 .backend
@@ -152,6 +123,7 @@ impl CreatorJournal {
                 let recover_hash = content_hash(&recover)?;
                 let target = point.cursor.clone();
                 selection.pending = Some(Pending {
+                    settled: tokio::sync::watch::Sender::new(()),
                     operation_id: None,
                     expected: expected.clone(),
                     via: Travel::UndoTo {
