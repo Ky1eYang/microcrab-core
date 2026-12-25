@@ -270,7 +270,7 @@ impl CacheAccumulator {
             input_tokens: known.then_some(self.input_tokens),
             cache_read_tokens: known.then_some(self.cache_read_tokens),
             cache_hit_rate: (known && self.input_tokens > 0)
-                .then(|| self.cache_read_tokens as f64 / self.input_tokens as f64),
+                .then_some(self.cache_read_tokens as f64 / self.input_tokens as f64),
         }
     }
 }
