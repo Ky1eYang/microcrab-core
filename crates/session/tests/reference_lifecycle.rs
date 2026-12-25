@@ -1,5 +1,6 @@
 //! Reference callbacks belong to real lifecycle refreshes, never admission previews.
 use microcrab_auditor::{AuditBody, AuditorError, BoxFuture, HookContext, Injection, Moment};
+use microcrab_generate_transport::StateFrame;
 use microcrab_protocol::{Response, Usage};
 use microcrab_session::context::{Content, ContentItem};
 use microcrab_session::runtime::Runtime;
@@ -9,7 +10,6 @@ use microcrab_session::{
     Auditor, Client, DynReference, Error, Reference, ReferenceCapabilities, ReferenceContent,
     ReferenceEntry, ReferenceError, ReferenceProjection, Session, SessionInput, State,
 };
-use microcrab_generate_transport::StateFrame;
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};

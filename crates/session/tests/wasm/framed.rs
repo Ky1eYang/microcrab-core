@@ -17,7 +17,9 @@ fn component(body: &str) -> Vec<u8> {
     let inline = typed_agent_fixture::resolved_text(
         &component_source("unreachable", 1),
         typed_agent_fixture::READY_INIT_BODY,
-        &super::fixture_catalog(), 0, true,
+        &super::fixture_catalog(),
+        0,
+        true,
     );
     let (inline, _) = inline.trim_end().rsplit_once(')').unwrap();
     wat::parse_str(format!(r#"{inline}

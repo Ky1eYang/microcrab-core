@@ -44,7 +44,10 @@ pub(super) struct StagedReferences {
 }
 
 impl Ingress {
-    pub(super) async fn new(context: &ToolContext, cancel: &CancellationToken) -> Result<Self, Error> {
+    pub(super) async fn new(
+        context: &ToolContext,
+        cancel: &CancellationToken,
+    ) -> Result<Self, Error> {
         let quota = context
             .state
             .reference_quota(Some("media"), cancel.clone())
@@ -149,7 +152,10 @@ impl Ingress {
         if !guard.mounts.contains(&mount) {
             guard.mounts.push(mount);
         }
-        Ok(stable_reference_id("hf", &format!("host_markdown:{normalized_path}")))
+        Ok(stable_reference_id(
+            "hf",
+            &format!("host_markdown:{normalized_path}"),
+        ))
     }
 
     pub(super) fn stage_inline(
@@ -171,7 +177,8 @@ impl Ingress {
         if content.len() > MAX_INLINE_CONTENT_BYTES {
             return Err("inline reference content exceeds 2 MiB limit".into());
         }
-        let canonical_mime = microcrab_protocol::canonical_mime(&media_type).map_err(|e| e.to_string())?;
+        let canonical_mime =
+            microcrab_protocol::canonical_mime(&media_type).map_err(|e| e.to_string())?;
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if guard.creates.len() + guard.mounts.len() >= MAX_STAGED_OBJECTS_PER_CALL {
             return Err("exceeded per-invocation references limit".into());
@@ -194,7 +201,10 @@ impl Ingress {
         if !guard.mounts.contains(&mount) {
             guard.mounts.push(mount);
         }
-        Ok(stable_reference_id("hf", &format!("session_inline:{synthetic_path}")))
+        Ok(stable_reference_id(
+            "hf",
+            &format!("session_inline:{synthetic_path}"),
+        ))
     }
 
     pub(super) fn take(&mut self) -> Option<StagedReferences> {
@@ -230,8 +240,7 @@ impl StagedReferences {
                 .unwrap_or((None, None));
             let is_image = image_type(&entry.media_type).is_some();
             let payload = if !is_image
-                && (entry.media_type.starts_with("text/")
-                    || entry.media_type == "application/json")
+                && (entry.media_type.starts_with("text/") || entry.media_type == "application/json")
                 && let Ok(text) = String::from_utf8(entry.data.clone())
             {
                 ReferencePayload::Text(text)
@@ -248,9 +257,7 @@ impl StagedReferences {
                 title: Some(entry.title),
                 media_type: entry.media_type,
                 payload,
-                locator_hint: execution_id
-                    .as_ref()
-                    .map(|id| format!("tool_capture:{id}")),
+                locator_hint: execution_id.as_ref().map(|id| format!("tool_capture:{id}")),
             };
             let summary = context
                 .state

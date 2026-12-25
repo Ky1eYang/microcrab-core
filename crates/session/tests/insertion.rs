@@ -350,16 +350,24 @@ async fn continuation_preserves_total_ordinal_and_unattended_count() {
     assert!(session.has_continuation());
     assert!(!session.retry_ready());
     let original = session.context_snapshot().unwrap();
-    session.replace_external_tools(vec![Arc::new(Echo)]).await.unwrap();
+    session
+        .replace_external_tools(vec![Arc::new(Echo)])
+        .await
+        .unwrap();
     let rejected = tokio::time::timeout(
-        std::time::Duration::from_secs(3), session.submit("cannot replace round eight"),
-    ).await.expect("admission must reject before entering the gated model");
+        std::time::Duration::from_secs(3),
+        session.submit("cannot replace round eight"),
+    )
+    .await
+    .expect("admission must reject before entering the gated model");
     let error = rejected.unwrap_err();
     assert!(error.to_string().contains("resume or recover"), "{error}");
     assert!(session.has_continuation());
     assert!(client.seen.lock().unwrap().is_empty());
-    assert_eq!(serde_json::to_value(session.context_snapshot().unwrap()).unwrap(),
-        serde_json::to_value(original).unwrap());
+    assert_eq!(
+        serde_json::to_value(session.context_snapshot().unwrap()).unwrap(),
+        serde_json::to_value(original).unwrap()
+    );
     let running = session.clone();
     let resumed = tokio::spawn(async move { running.resume().await });
     client.entered().await;
@@ -541,9 +549,15 @@ async fn explicit_send_activates_paused_idle_fifo_only_after_successful_admissio
     session.steer("older steer").unwrap();
     let before = serde_json::to_value(session.inbox_snapshot()).unwrap();
     let mut invalid = microcrab_session::SessionInput::text("invalid change");
-    invalid.variables.set.insert("references".into(), serde_json::json!(true));
+    invalid
+        .variables
+        .set
+        .insert("references".into(), serde_json::json!(true));
     let error = session.queue_and_activate(invalid).unwrap_err();
-    assert!(error.to_string().contains("reserved variable name"), "{error}");
+    assert!(
+        error.to_string().contains("reserved variable name"),
+        "{error}"
+    );
     assert_eq!(
         serde_json::to_value(session.inbox_snapshot()).unwrap(),
         before

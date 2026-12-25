@@ -1,11 +1,11 @@
 //! Discover, bind, and invoke optional `microcrab:agent/lifecycle` exports.
 use super::RuntimeState;
 use crate::Error;
+use crate::runtime::execution::ToolFailure;
 pub(crate) use crate::runtime::lifecycle::{
     CompactDecision, CompactTrigger, EpochReason, LifecycleEvent, LifecycleEventKind,
     LifecycleOutcome, TurnOrigin, TurnSettlement,
 };
-use crate::runtime::execution::ToolFailure;
 use microcrab_agent_wit::{LIFECYCLE_INTERFACE, LIFECYCLE_INTERFACE_NAME};
 use wasmtime::component::types::{Component, ComponentFunc, ComponentItem, Record, Type};
 use wasmtime::component::{
@@ -241,10 +241,12 @@ impl From<LifecycleEvent> for WitLifecycleEvent {
                     TurnOrigin::External => WitTurnOrigin::External,
                 },
             }),
-            LifecycleEvent::BeforeTurnComplete(ev) => Self::BeforeTurnComplete(WitTurnCompletionEvent {
-                epoch_id: ev.epoch_id,
-                turn_id: ev.turn_id,
-            }),
+            LifecycleEvent::BeforeTurnComplete(ev) => {
+                Self::BeforeTurnComplete(WitTurnCompletionEvent {
+                    epoch_id: ev.epoch_id,
+                    turn_id: ev.turn_id,
+                })
+            }
             LifecycleEvent::OnTurnEnded(ev) => Self::OnTurnEnded(WitTurnEndedEvent {
                 epoch_id: ev.epoch_id,
                 turn_id: ev.turn_id,
@@ -292,10 +294,7 @@ pub(super) fn discover(component: &Component, engine: &Engine) -> Result<Option<
     let ComponentItem::ComponentInstance(interface) = export.ty else {
         return Err(invalid(&matched));
     };
-    match interface
-        .get_export(engine, "on-event")
-        .map(|item| item.ty)
-    {
+    match interface.get_export(engine, "on-event").map(|item| item.ty) {
         Some(ComponentItem::ComponentFunc(function)) if matches_signature(&function) => {
             Ok(Some(matched))
         }
@@ -311,7 +310,9 @@ pub(super) fn bind(
     let interface = instance
         .get_export_index(&mut *store, None, lifecycle_interface)
         .ok_or_else(|| {
-            wasmtime::Error::msg(format!("missing Agent lifecycle interface {lifecycle_interface}"))
+            wasmtime::Error::msg(format!(
+                "missing Agent lifecycle interface {lifecycle_interface}"
+            ))
         })?;
     let export = instance
         .get_export_index(&mut *store, Some(&interface), "on-event")

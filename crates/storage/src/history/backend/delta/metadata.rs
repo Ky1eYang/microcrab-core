@@ -1,8 +1,6 @@
 //! Separate stable, typed parts of a checkpoint from its changing counters.
 //! Only the selected frame needs its metadata bodies on cold restore.
-use super::{
-    ContentDomain, CreatorEnvelope, Digest32, Error, Segments, map_store_error,
-};
+use super::{ContentDomain, CreatorEnvelope, Digest32, Error, Segments, map_store_error};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 

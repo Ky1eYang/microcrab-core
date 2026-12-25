@@ -109,7 +109,11 @@ async fn reattach_rejects_current_process_owner_and_limit_expansion() {
         .build()
         .unwrap();
     root.inner.bind_child_communication(&child).unwrap();
-    child.inner.navigation.restored.store(true, Ordering::Release);
+    child
+        .inner
+        .navigation
+        .restored
+        .store(true, Ordering::Release);
     let relationship = crate::DelegationRelationship {
         parent_session_id: root.process_control().session_id().into(),
         parent_execution_id: crate::runtime::execution::ExecutionId(77),
@@ -134,7 +138,11 @@ async fn reattach_rejects_current_process_owner_and_limit_expansion() {
         .build()
         .unwrap();
     root.inner.bind_child_communication(&returning).unwrap();
-    returning.inner.navigation.restored.store(true, Ordering::Release);
+    returning
+        .inner
+        .navigation
+        .restored
+        .store(true, Ordering::Release);
     assert!(!returning.accepts_user_input());
     assert!(root.attach_recovered_child(&returning).await.is_err());
 }
@@ -171,12 +179,17 @@ async fn reattachment_applies_default_and_explicit_image_ceilings_before_binding
             mode: "both".into(),
         };
         *child.inner.delegation.parent_relationship.lock().unwrap() = Some(relationship);
-        child.inner.navigation.restored.store(true, Ordering::Release);
+        child
+            .inner
+            .navigation
+            .restored
+            .store(true, Ordering::Release);
         let attached = root.attach_recovered_child(&child).await;
         assert_eq!(attached.is_ok(), allowed);
         assert_eq!(
             root.inner
-                .delegation.children
+                .delegation
+                .children
                 .lock()
                 .unwrap()
                 .contains_key(child.process_control().session_id()),
@@ -228,7 +241,13 @@ async fn reattach_restores_mutual_peer_edges() {
     let id_a = child_a.communication_identity().unwrap().agent_id;
     let id_b = child_b.communication_identity().unwrap().agent_id;
     root.inner
-        .apply_peer_link(None, Some(id_a.as_str()), id_b.as_str(), "bidirectional", true)
+        .apply_peer_link(
+            None,
+            Some(id_a.as_str()),
+            id_b.as_str(),
+            "bidirectional",
+            true,
+        )
         .unwrap();
 
     root.start().await.unwrap();
@@ -265,6 +284,16 @@ async fn reattach_restores_mutual_peer_edges() {
     root.attach_recovered_child(&child_a).await.unwrap();
     root.attach_recovered_child(&child_b).await.unwrap();
     use crate::runtime::messaging::AgentDirectory;
-    assert!(root.inner.communication_directory().resolve(&id_a, &id_b).is_ok());
-    assert!(root.inner.communication_directory().resolve(&id_b, &id_a).is_ok());
+    assert!(
+        root.inner
+            .communication_directory()
+            .resolve(&id_a, &id_b)
+            .is_ok()
+    );
+    assert!(
+        root.inner
+            .communication_directory()
+            .resolve(&id_b, &id_a)
+            .is_ok()
+    );
 }

@@ -32,7 +32,8 @@ impl SessionInner {
             ));
         }
         *self
-            .mode_config.limits
+            .mode_config
+            .limits
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = desired.clone();
         self.state.update(|state| {

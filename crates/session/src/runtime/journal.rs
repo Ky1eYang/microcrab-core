@@ -174,10 +174,9 @@ impl AdmissionCheckpoint {
             // layer after validating content-addressed items may use the exact
             // prefix fallback. Mutable access clears that provenance, preserving
             // rejection of detached or rewritten live snapshots.
-            None
-                if items.is_verified_restore()
-                    && items.len() >= self.admitted_prefix_len
-                    && items[..self.admitted_prefix_len] == self.prefix[..] =>
+            None if items.is_verified_restore()
+                && items.len() >= self.admitted_prefix_len
+                && items[..self.admitted_prefix_len] == self.prefix[..] =>
             {
                 &items[self.admitted_prefix_len..]
             }
@@ -349,7 +348,8 @@ mod admission_checkpoint_tests {
         assert!(proof.validate_items(&rewritten).is_err());
 
         let mut rewritten_restore = restored;
-        let crate::context::ContentItem::Tool { content, .. } = rewritten_restore.last_mut().unwrap()
+        let crate::context::ContentItem::Tool { content, .. } =
+            rewritten_restore.last_mut().unwrap()
         else {
             panic!("expected a synthetic Tool receipt")
         };
@@ -361,7 +361,9 @@ mod admission_checkpoint_tests {
     #[test]
     fn first_admission_without_a_prior_snapshot_keeps_its_prefix_certificate() {
         let mut context = context();
-        context.admit_user("first user", &json!({"turn": 1})).unwrap();
+        context
+            .admit_user("first user", &json!({"turn": 1}))
+            .unwrap();
         context
             .append_response(&response(vec![call("pending-a")]))
             .unwrap();
@@ -377,7 +379,9 @@ mod admission_checkpoint_tests {
     fn admission_checkpoint_membership_work_scales_linearly_with_pending_calls() {
         const PENDING_CALLS: usize = 10_000;
         let mut context = context();
-        context.admit_user("large pending batch", &json!({"turn": 1})).unwrap();
+        context
+            .admit_user("large pending batch", &json!({"turn": 1}))
+            .unwrap();
         let tool_calls = (0..PENDING_CALLS)
             .map(|index| call(&format!("pending-{index}")))
             .collect();
@@ -387,7 +391,10 @@ mod admission_checkpoint_tests {
         let proof = AdmissionCheckpoint::from_context(&context).unwrap();
 
         assert_eq!(proof.pending().len(), PENDING_CALLS);
-        assert_eq!(proof.pending()[PENDING_CALLS - 1].call_index, PENDING_CALLS - 1);
+        assert_eq!(
+            proof.pending()[PENDING_CALLS - 1].call_index,
+            PENDING_CALLS - 1
+        );
         assert_eq!(admission_item_visits(), PENDING_CALLS * 2);
     }
 }

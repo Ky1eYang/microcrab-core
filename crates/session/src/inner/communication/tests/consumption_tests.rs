@@ -408,7 +408,10 @@ async fn dialogue_mixed_admission_renders_exact_alias_and_live_retry_keeps_same_
         let calls = model.0.0.lock().unwrap();
         assert_eq!(calls.len(), 2);
         let request = microcrab_generate_transport::render_ast(&calls[0]).unwrap();
-        assert_eq!(request, microcrab_generate_transport::render_ast(&calls[1]).unwrap());
+        assert_eq!(
+            request,
+            microcrab_generate_transport::render_ast(&calls[1]).unwrap()
+        );
         let microcrab_protocol::Message::User { parts } = &request.messages[1] else {
             panic!("expected carrier run")
         };

@@ -1,9 +1,9 @@
 use microcrab_auditor::{AuditOutcome, ChannelAuditor};
-use microcrab_protocol::ToolDefinition;
-use microcrab_session::context::Context;
 use microcrab_generate_transport::Error;
 use microcrab_generate_transport::{Client, ModelEvent};
 use microcrab_generate_transport::{OpenAiCompatible, OpenAiCompatibleConfig};
+use microcrab_protocol::ToolDefinition;
+use microcrab_session::context::Context;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
@@ -129,7 +129,11 @@ async fn fragmented_interleaved_sse_returns_validated_tools_trailing_usage_and_e
     );
     let drain = async {
         let mut events = Vec::new();
-        while let Some(event) = tokio::time::timeout(std::time::Duration::from_secs(10), receiver.recv()).await.expect("timed out waiting for model event") {
+        while let Some(event) =
+            tokio::time::timeout(std::time::Duration::from_secs(10), receiver.recv())
+                .await
+                .expect("timed out waiting for model event")
+        {
             events.push(event);
         }
         events
@@ -227,7 +231,11 @@ async fn gateway_text_done_with_usage_completes_without_inventing_finish_reason(
     assert_eq!(response.usage.input_tokens, Some(46588));
     assert_eq!(response.usage.output_tokens, Some(1488));
     let mut events = Vec::new();
-    while let Some(event) = tokio::time::timeout(std::time::Duration::from_secs(10), receiver.recv()).await.expect("timed out waiting for model event") {
+    while let Some(event) =
+        tokio::time::timeout(std::time::Duration::from_secs(10), receiver.recv())
+            .await
+            .expect("timed out waiting for model event")
+    {
         events.push(event);
     }
     assert_eq!(

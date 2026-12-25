@@ -150,11 +150,12 @@ fn only_an_unchanged_internal_flush_can_reuse_a_different_boundary() {
     assert!(!unchanged_metadata(&prior, &changed, &mut current).unwrap());
 }
 
-
 #[tokio::test]
 async fn memory_reconstructs_scoped_journal_and_audit_bodies() {
     use crate::audit::{AuditHandle, AuditScope};
-    use crate::ir::{MemoryStorageInstance, RuntimeStoragePort, SessionScope, StreamKey, StreamKind};
+    use crate::ir::{
+        MemoryStorageInstance, RuntimeStoragePort, SessionScope, StreamKey, StreamKind,
+    };
     let memory = Arc::new(MemoryStorageInstance::new("frames", 65536));
     for sid in ["frame-a", "frame-b"] {
         memory
@@ -186,11 +187,17 @@ async fn memory_reconstructs_scoped_journal_and_audit_bodies() {
             attachment_types: Vec::new(),
         }],
     );
-    let cursor = journal.publish(None, first.clone(), vec![]).await.unwrap();
+    let cursor = journal
+        .commit_with_mutations(None, first.clone(), vec![])
+        .await
+        .unwrap();
     let mut flush = first.clone();
     flush.navigation_boundary = Some(NavigationBoundary::Internal);
     assert_eq!(
-        journal.publish(Some(cursor.clone()), flush, vec![]).await.unwrap(),
+        journal
+            .commit_with_mutations(Some(cursor.clone()), flush, vec![])
+            .await
+            .unwrap(),
         cursor
     );
     live.admit_user(body.clone(), &json!({"n":1,"permission":inventory}))
@@ -200,11 +207,18 @@ async fn memory_reconstructs_scoped_journal_and_audit_bodies() {
     second.navigation_boundary = Some(NavigationBoundary::Internal);
     second.recover.context.historical_tools = first.recover.context.historical_tools.clone();
     let expected = serde_json::to_vec(&second).unwrap();
-    let next = journal.publish(Some(cursor.clone()), second, vec![]).await.unwrap();
+    let next = journal
+        .commit_with_mutations(Some(cursor.clone()), second, vec![])
+        .await
+        .unwrap();
     let node = Digest32::from_hex(&next.checkpoint_id).unwrap();
     let (_, frame) = journal.frame(node).await.unwrap();
     assert!(frame.catalogs.is_none());
-    let initial = journal.frame(Digest32::from_hex(&cursor.checkpoint_id).unwrap()).await.unwrap().1;
+    let initial = journal
+        .frame(Digest32::from_hex(&cursor.checkpoint_id).unwrap())
+        .await
+        .unwrap()
+        .1;
     assert_eq!(frame.metadata.refs, initial.metadata.refs);
     let other = ContentDomain::Session {
         owner: "owner".into(),
@@ -222,11 +236,18 @@ async fn memory_reconstructs_scoped_journal_and_audit_bodies() {
     let mut ledger = Vec::new();
     let mut previous = None;
     for seq in 1..=3 {
-        let mut raw = serde_json::to_vec(&json!({"id":seq,"envelope":{"payload":[{"text":body}]}})).unwrap();
+        let mut raw =
+            serde_json::to_vec(&json!({"id":seq,"envelope":{"payload":[{"text":body}]}})).unwrap();
         raw.push(b'\n');
         let hash = Digest32::of_bytes(&raw).to_hex();
-        audit.append(seq - 1, previous.as_deref(), seq, &hash, &raw).await.unwrap();
-        audit.append(seq - 1, previous.as_deref(), seq, &hash, &raw).await.unwrap();
+        audit
+            .append(seq - 1, previous.as_deref(), seq, &hash, &raw)
+            .await
+            .unwrap();
+        audit
+            .append(seq - 1, previous.as_deref(), seq, &hash, &raw)
+            .await
+            .unwrap();
         previous = Some(hash);
         ledger.extend_from_slice(&raw);
     }
@@ -247,12 +268,23 @@ async fn memory_reconstructs_scoped_journal_and_audit_bodies() {
     assert_eq!(events.len(), 3);
     for event in events {
         assert_eq!(event.event_kind, crate::ir::AUDIT_BODIES);
-        let envelope = storage.get_bytes(&journal.domain(), event.body).await.unwrap().unwrap();
+        let envelope = storage
+            .get_bytes(&journal.domain(), event.body)
+            .await
+            .unwrap()
+            .unwrap();
         assert!(envelope.len() < body.len());
     }
     let page = audit.read_events_page(0, 10).await.unwrap().unwrap();
     let actual: Vec<u8> = page.into_iter().flat_map(|(_, b)| b).collect();
     assert_eq!(actual, ledger);
-    assert_eq!(storage.get_bytes(&journal.domain(), digest).await.unwrap().unwrap(), body.as_bytes());
+    assert_eq!(
+        storage
+            .get_bytes(&journal.domain(), digest)
+            .await
+            .unwrap()
+            .unwrap(),
+        body.as_bytes()
+    );
     post_compaction::verify(&storage).await;
 }

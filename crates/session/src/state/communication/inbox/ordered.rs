@@ -169,7 +169,8 @@ impl DurableInbox {
                     // validate() already checked the canonical body digest,
                     // ordinal, identity and source for this exact operation.
                     if pending.next().is_none_or(|carrier| {
-                        carrier.operation_id != row.receipt.operation_id || carrier.ordinal != ordinal
+                        carrier.operation_id != row.receipt.operation_id
+                            || carrier.ordinal != ordinal
                     }) {
                         return Ok(None);
                     }
@@ -260,7 +261,9 @@ impl DurableInbox {
         let mut prefix = prior.is_some();
         for &pos in positions {
             if self.receipts[pos].receipt.status == DeliveryStatus::Queued {
-                prefix &= prior.as_ref().is_some_and(|c| pos == c.witness.consumed + count);
+                prefix &= prior
+                    .as_ref()
+                    .is_some_and(|c| pos == c.witness.consumed + count);
                 count += 1;
             }
         }
@@ -283,7 +286,8 @@ impl DurableInbox {
                 }),
             }));
         } else {
-            self.pending.retain(|c| !ids.contains(c.operation_id.as_str()));
+            self.pending
+                .retain(|c| !ids.contains(c.operation_id.as_str()));
         }
     }
 }
@@ -339,10 +343,13 @@ impl DurableConsumption {
             }
             if let Some(prior) = self.rows.get(&row.receipt.operation_id) {
                 if !prior.same_admission(row) {
-                    return Err(Error::config("durable carrier consumption witness mismatch"));
+                    return Err(Error::config(
+                        "durable carrier consumption witness mismatch",
+                    ));
                 }
             } else {
-                self.rows.insert(row.receipt.operation_id.clone(), row.clone());
+                self.rows
+                    .insert(row.receipt.operation_id.clone(), row.clone());
             }
         }
         self.prefix = current.cloned();

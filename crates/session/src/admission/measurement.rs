@@ -65,7 +65,11 @@ mod tests {
     #[test]
     fn bounded_measurement_stops_at_rejection_without_claiming_pre_effects() {
         let visited = Cell::new(0);
-        let error = serialized_size(&Counted(&visited), Some((LimitKind::StateDeliveryBytes, 32))).unwrap_err();
+        let error = serialized_size(
+            &Counted(&visited),
+            Some((LimitKind::StateDeliveryBytes, 32)),
+        )
+        .unwrap_err();
         assert!(visited.get() < 1000);
         let Error::Limit(limit) = error else {
             panic!("expected typed limit")
@@ -80,6 +84,8 @@ mod tests {
             serialized_size(&value, Some((LimitKind::CustomVariableBytes, exact))).unwrap(),
             exact
         );
-        assert!(serialized_size(&value, Some((LimitKind::CustomVariableBytes, exact - 1))).is_err());
+        assert!(
+            serialized_size(&value, Some((LimitKind::CustomVariableBytes, exact - 1))).is_err()
+        );
     }
 }

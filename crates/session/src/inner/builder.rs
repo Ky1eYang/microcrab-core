@@ -3,7 +3,10 @@ use super::*;
 use crate::runtime::execution::process::ProcessControl;
 
 #[cfg(feature = "wasm")]
-fn initial_agent_mode<'a>(configured: &'a str, resolved: Option<&'a str>) -> Result<&'a str, Error> {
+fn initial_agent_mode<'a>(
+    configured: &'a str,
+    resolved: Option<&'a str>,
+) -> Result<&'a str, Error> {
     match resolved {
         Some(mode) if !configured.is_empty() && configured != mode => Err(Error::config(
             "Initial Session mode differs from the resolved Agent mode",
@@ -31,7 +34,11 @@ impl SessionInner {
         }
         let (prompt_config, prompt_provenance) = match parts.prompt_provenance {
             Some(provenance) => {
-                if let Some(overrides) = parts.agent.as_ref().and_then(|a| a.prompt_overrides.as_ref()) {
+                if let Some(overrides) = parts
+                    .agent
+                    .as_ref()
+                    .and_then(|a| a.prompt_overrides.as_ref())
+                {
                     crate::context::system::validate_agent_prompt_overrides(overrides)?;
                 }
                 (parts.prompt_config.resolved(), provenance)
@@ -41,7 +48,9 @@ impl SessionInner {
                 let provenance = config.infer_provenance(parts.agent.as_ref());
                 (config, provenance)
             }
-            None => parts.prompt_config.merge_agent_overrides(parts.agent.as_ref())?,
+            None => parts
+                .prompt_config
+                .merge_agent_overrides(parts.agent.as_ref())?,
         };
         let system = match parts.materialized_system {
             Some(system) => {
@@ -111,7 +120,12 @@ impl SessionInner {
         state.update(|snapshot| {
             if let Some(binding) = parts.runtime.agent_binding() {
                 snapshot.agent_component = Some(binding.component().to_owned());
-                snapshot.agent_tools = Some(parts.runtime.registry().agent_tool_names(binding.identity()));
+                snapshot.agent_tools = Some(
+                    parts
+                        .runtime
+                        .registry()
+                        .agent_tool_names(binding.identity()),
+                );
                 snapshot.agent_initialization_pending = true;
             }
         });
@@ -164,7 +178,10 @@ impl SessionInner {
             #[cfg(feature = "wasm")]
             let configured = initial_agent_mode(
                 configured,
-                parts.runtime.agent_binding().map(|binding| binding.resolved_mode()),
+                parts
+                    .runtime
+                    .agent_binding()
+                    .map(|binding| binding.resolved_mode()),
             )?;
             let selected = if configured.is_empty() {
                 agent

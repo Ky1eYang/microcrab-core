@@ -538,8 +538,8 @@ async fn later_user_mode_selection_rejects_an_older_agent_transition() {
             variables: Default::default(),
             prompt_overrides: None,
             lifecycle_events: vec![],
-        round_hooks: vec![],
-        collaboration_events: vec![],
+            round_hooks: vec![],
+            collaboration_events: vec![],
         })
         .build()
         .unwrap();

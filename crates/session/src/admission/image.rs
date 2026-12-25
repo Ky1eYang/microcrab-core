@@ -19,9 +19,15 @@ pub(crate) fn validate_tool_parts(parts: &[microcrab_protocol::InputPart]) -> Re
             } => {
                 inspect_tool_image(media_type, data)?;
             }
-            InputPart::Attachment { attachment_type, media_type, .. } => {
+            InputPart::Attachment {
+                attachment_type,
+                media_type,
+                ..
+            } => {
                 if *attachment_type == AttachmentType::Image {
-                    return Err(Error::protocol("tool history requires the canonical image part"));
+                    return Err(Error::protocol(
+                        "tool history requires the canonical image part",
+                    ));
                 }
                 validate_attachment_mime(*attachment_type, media_type)?;
             }

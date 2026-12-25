@@ -1,6 +1,5 @@
 //! Pure `RuntimeStoragePort` contract vectors against `MemoryStorageInstance`.
-//! Server-domain vectors (`DirectoryPort`, `OwnerStorePort`, fault/expiry, quota)
-//! live alongside `MemoryAppStorage` in `microcrab-apps`.
+//! Server-domain vectors live alongside the Apps memory storage implementation.
 
 use super::contracts::*;
 use super::memory::MemoryStorageInstance;
@@ -64,7 +63,14 @@ async fn head_aba_fencing_and_persistent_linked_redo_stack() {
     let n_c = mk_node(b"C", Some(n_b.node));
 
     for (cid, rev, sel, node, payload, redo) in [
-        ("c1", 0, None, n_a.clone(), b"A".as_slice(), RedoUpdate::Keep),
+        (
+            "c1",
+            0,
+            None,
+            n_a.clone(),
+            b"A".as_slice(),
+            RedoUpdate::Keep,
+        ),
         (
             "c2",
             1,

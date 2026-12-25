@@ -144,13 +144,20 @@ impl Reference for Catalog {
     fn capabilities(&self) -> microcrab_session::ReferenceCapabilities {
         microcrab_session::ReferenceCapabilities::read_only()
     }
-    async fn load(&self, _cancel: CancellationToken) -> Result<(), microcrab_session::ReferenceError> {
+    async fn load(
+        &self,
+        _cancel: CancellationToken,
+    ) -> Result<(), microcrab_session::ReferenceError> {
         Ok(())
     }
-    fn list(&self) -> Result<Vec<microcrab_session::ReferenceEntry>, microcrab_session::ReferenceError> {
+    fn list(
+        &self,
+    ) -> Result<Vec<microcrab_session::ReferenceEntry>, microcrab_session::ReferenceError> {
         Ok(vec![])
     }
-    fn projections(&self) -> Result<microcrab_session::ReferenceProjection, microcrab_session::ReferenceError> {
+    fn projections(
+        &self,
+    ) -> Result<microcrab_session::ReferenceProjection, microcrab_session::ReferenceError> {
         Ok(microcrab_session::ReferenceProjection {
             exact: Some(json!([{"id":"sample"}])),
             short_model: None,

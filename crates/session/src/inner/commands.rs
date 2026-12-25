@@ -92,7 +92,8 @@ impl SessionInner {
         };
         let _cancel = CancelOnDrop(token.clone());
         if self.started.load(Ordering::SeqCst) {
-            let deadline = std::time::Duration::from_millis(self.state().limits.lifecycle_timeout_ms);
+            let deadline =
+                std::time::Duration::from_millis(self.state().limits.lifecycle_timeout_ms);
             tokio::select! {
                 biased;
                 _ = token.cancelled() => Err(Error::Cancelled),
@@ -145,7 +146,8 @@ impl SessionInner {
         self.start_task_persistence();
         // All three branches share one constructor so polling initialization
         // does not reserve a separate large startup temporary for each branch.
-        let finish_startup = |retry, restored| Box::pin(self.finish_startup(token, retry, restored));
+        let finish_startup =
+            |retry, restored| Box::pin(self.finish_startup(token, retry, restored));
         if self.started.load(Ordering::SeqCst) {
             // Cancellation can land after startup boundaries but before Intent.
             // A restored snapshot without proof of a fresh owner is never enough.
@@ -153,11 +155,14 @@ impl SessionInner {
                 let state = self.state();
                 let restored = self.navigation.restored.load(Ordering::SeqCst);
                 let startup = state.agent_startup();
-                if (!restored && startup == AgentStartup::PendingCreate) || startup == AgentStartup::PendingFork {
+                if (!restored && startup == AgentStartup::PendingCreate)
+                    || startup == AgentStartup::PendingFork
+                {
                     return finish_startup(false, restored).await;
                 }
             }
-            return if retry && self.navigation.restored.load(Ordering::SeqCst)
+            return if retry
+                && self.navigation.restored.load(Ordering::SeqCst)
                 && !self.agent_initialization_complete()
             {
                 finish_startup(true, true).await
@@ -192,7 +197,9 @@ impl SessionInner {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        if !self.navigation.restored.load(Ordering::SeqCst) && self.kind != crate::SessionKind::OneShot {
+        if !self.navigation.restored.load(Ordering::SeqCst)
+            && self.kind != crate::SessionKind::OneShot
+        {
             // Startup intent is durable before guest initialization effects, but
             // cannot certify a navigation baseline until all setup is ready.
             self.persist(&context, None).await?;
@@ -228,8 +235,14 @@ impl SessionInner {
         } else {
             self.dispatch_pending_mode_changed(token).await?;
         }
-        if !restored && self.kind != crate::SessionKind::OneShot
-            && self.navigation.epoch.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+        if !restored
+            && self.kind != crate::SessionKind::OneShot
+            && self
+                .navigation
+                .epoch
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none()
         {
             let context = self
                 .context
@@ -240,16 +253,27 @@ impl SessionInner {
         }
         Ok(())
     }
-    pub(super) async fn prepare_restored_session(&self, token: &CancellationToken) -> Result<(), Error> {
+    pub(super) async fn prepare_restored_session(
+        &self,
+        token: &CancellationToken,
+    ) -> Result<(), Error> {
         // The retained instance may run the hook, but a failed or abandoned
         // preparation cannot leave this Session usable for another command.
-        let mut transition = FaultOnDrop { faulted: &self.faulted, armed: true };
+        let mut transition = FaultOnDrop {
+            faulted: &self.faulted,
+            armed: true,
+        };
         self.dispatch_pending_mode_changed(token).await?;
         self.dispatch_lifecycle_event(
             crate::inner::lifecycle::LifecycleEvent::OnSessionRestored(
-                crate::inner::lifecycle::SessionRestoredEvent { epoch_id: self.state().epoch_id },
-            ), token, None,
-        ).await?;
+                crate::inner::lifecycle::SessionRestoredEvent {
+                    epoch_id: self.state().epoch_id,
+                },
+            ),
+            token,
+            None,
+        )
+        .await?;
         transition.armed = false;
         Ok(())
     }
@@ -336,9 +360,9 @@ impl SessionInner {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
                 .clone();
-            let (original, candidate, candidate_endpoint) = self.state.lifecycle_candidate(
-                self.closed.clone(), self.faulted.clone(),
-            );
+            let (original, candidate, candidate_endpoint) = self
+                .state
+                .lifecycle_candidate(self.closed.clone(), self.faulted.clone());
             // A recovered Intent can predate the pending flag on the live snapshot.
             candidate.update(|state| state.agent_initialization_pending = true);
             'initialize: {
@@ -369,7 +393,9 @@ impl SessionInner {
                         lifecycle.reset(&self.state);
                     }
                 }
-                if previous.as_ref().is_some_and(|record| matches!(record.status, AgentInitStatus::Ready))
+                if previous
+                    .as_ref()
+                    .is_some_and(|record| matches!(record.status, AgentInitStatus::Ready))
                     || lifecycle.ready(&self.state, token).await?
                 {
                     break 'initialize;
@@ -448,14 +474,19 @@ impl SessionInner {
                 // Acknowledged durable intent precedes every guest/Host effect.
                 self.persist_init_evidence(None).await?;
                 let cache_context = invocation.clone();
-                let result = match self.runtime.admit_initialization(lifecycle, &mut invocation) {
+                let result = match self
+                    .runtime
+                    .admit_initialization(lifecycle, &mut invocation)
+                {
                     Ok(()) => {
                         let guard = super::CreationModeGuard(&self.mode_config.pending_mode);
                         lifecycle.initialize(invocation).await.and_then(|()| {
                             creation_mode = crate::utils::lock::lock_unpoisoned(guard.0).take();
                             if let Some(pending) = &creation_mode {
                                 self.validate_creation_mode(pending)?;
-                                candidate.update(|state| state.selected_mode = Some(pending.target.clone()));
+                                candidate.update(|state| {
+                                    state.selected_mode = Some(pending.target.clone())
+                                });
                             }
                             Ok(())
                         })
@@ -464,9 +495,11 @@ impl SessionInner {
                 };
                 // Forks inherit an admitted prefix. Any changed projection already
                 // has a pending environment Epoch, validated at materialization.
-                let result = if result.is_ok() && !self.state().agent_startup().pending_fork()
-                    && self.has_lifecycle_subscriber(microcrab_agent_types::LifecycleEventKind::BeforeEnterEpoch)
-                {
+                let result = if result.is_ok()
+                    && !self.state().agent_startup().pending_fork()
+                    && self.has_lifecycle_subscriber(
+                        microcrab_agent_types::LifecycleEventKind::BeforeEnterEpoch,
+                    ) {
                     use crate::inner::lifecycle::{EnterEpochEvent, LifecycleEvent};
                     self.dispatch_lifecycle_on(
                         &candidate,
@@ -476,7 +509,9 @@ impl SessionInner {
                         }),
                         token,
                         None,
-                    ).await.map(|_| ())
+                    )
+                    .await
+                    .map(|_| ())
                 } else {
                     result
                 };
@@ -521,9 +556,15 @@ impl SessionInner {
                 // Intent remains authoritative until the Journal accepts the entire candidate.
                 record.status = status;
                 record.cache_points = cache_points;
-                let destination = if result.is_ok() { &candidate } else { &self.state };
+                let destination = if result.is_ok() {
+                    &candidate
+                } else {
+                    &self.state
+                };
                 destination.update(|state| {
-                    state.agent_init.retain(|old| old.component != record.component);
+                    state
+                        .agent_init
+                        .retain(|old| old.component != record.component);
                     state.agent_init.push(record);
                 });
                 if let Err(error) = result {
@@ -537,7 +578,8 @@ impl SessionInner {
                     original: &original,
                     candidate: &candidate,
                     mode: creation_mode.as_ref(),
-                })).await?;
+                }))
+                .await?;
             }
             self.state.wasm_instances().permit_initialized_session();
         }
@@ -546,14 +588,18 @@ impl SessionInner {
         Ok(())
     }
 
-    async fn persist_init_evidence(&self, creation: Option<super::CreationCommit<'_>>) -> Result<(), Error> {
+    async fn persist_init_evidence(
+        &self,
+        creation: Option<super::CreationCommit<'_>>,
+    ) -> Result<(), Error> {
         let context = self
             .context
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone();
         let continuation = self
-            .navigation.continuation
+            .navigation
+            .continuation
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone();
@@ -650,11 +696,7 @@ impl SessionInner {
         epoch_guard.finish_result(&result);
         result
     }
-    async fn compact_locked_inner(
-        &self,
-        summary: String,
-        variables: Value,
-    ) -> Result<(), Error> {
+    async fn compact_locked_inner(&self, summary: String, variables: Value) -> Result<(), Error> {
         let proposed = crate::state::Variables::new(variables)?;
         let Value::Object(set) = proposed.as_value() else {
             unreachable!("Variables is an object")

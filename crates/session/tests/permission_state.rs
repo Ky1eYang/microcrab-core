@@ -1,6 +1,7 @@
 //! Concrete tool hints follow Runtime policy without exposing its configuration hierarchy.
 use async_trait::async_trait;
 use microcrab_agent_types::{AgentInfo, AgentMode, AgentRole, Variable};
+use microcrab_generate_transport::StateFrame;
 use microcrab_permission::*;
 use microcrab_protocol::{Response, ToolDefinition, Usage};
 use microcrab_session::context::{Content, ContentItem};
@@ -9,7 +10,6 @@ use microcrab_session::runtime::Runtime;
 use microcrab_session::runtime::execution::ToolOutput;
 use microcrab_session::runtime::tool::{BuiltinTool, Tool, ToolContext, ToolRegistration};
 use microcrab_session::{Auditor, Client, Session, VariableView};
-use microcrab_generate_transport::StateFrame;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;

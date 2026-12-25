@@ -55,7 +55,11 @@ impl Reference for InMemoryTestReference {
 
     fn list(&self) -> Result<Vec<ReferenceEntry>, ReferenceError> {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(guard.entries.values().map(|item| item.entry.clone()).collect())
+        Ok(guard
+            .entries
+            .values()
+            .map(|item| item.entry.clone())
+            .collect())
     }
 
     fn projections(&self) -> Result<ReferenceProjection, ReferenceError> {
@@ -194,7 +198,9 @@ impl Reference for InMemoryTestReference {
                 ReferencePayload::Text(t) => t.len() as u64,
                 ReferencePayload::Binary { data, .. } => data.len() as u64,
             };
-            next_used = old_used.saturating_sub(existing.byte_len).saturating_add(new_len);
+            next_used = old_used
+                .saturating_sub(existing.byte_len)
+                .saturating_add(new_len);
             if next_used > self.max_bytes {
                 return Err(ReferenceError::limit("reference byte quota exceeded"));
             }
@@ -225,7 +231,10 @@ impl Reference for InMemoryTestReference {
         }
     }
 
-    async fn quota(&self, _cancel: CancellationToken) -> Result<Option<ReferenceQuota>, ReferenceError> {
+    async fn quota(
+        &self,
+        _cancel: CancellationToken,
+    ) -> Result<Option<ReferenceQuota>, ReferenceError> {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         Ok(Some(ReferenceQuota {
             used_bytes: guard.used_bytes,

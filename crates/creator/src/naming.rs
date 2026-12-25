@@ -44,9 +44,9 @@ pub async fn maybe_rename(
 mod tests {
     use super::*;
     use microcrab_auditor::{Auditor, VariableView};
+    use microcrab_generate_transport::Content;
     use microcrab_protocol::{Response, Usage};
     use microcrab_session::{Client, runtime::Runtime};
-    use microcrab_generate_transport::Content;
     use std::sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},

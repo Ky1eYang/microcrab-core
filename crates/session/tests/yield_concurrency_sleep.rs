@@ -493,7 +493,14 @@ async fn actual_guest_yields_partial_output_without_process_lifetime_budget(envi
     let root = tempfile::tempdir().unwrap();
     let host = Arc::new(NativeHost::new(root.path(), ResourceLimits::default()).unwrap());
     let agent = if environment == "MICROCRAB_CODING_WASM" {
-        WasmAgent::load_selected(&bytes, WasmLimits::default(), host.clone(), "coding", "build").unwrap()
+        WasmAgent::load_selected(
+            &bytes,
+            WasmLimits::default(),
+            host.clone(),
+            "coding",
+            "build",
+        )
+        .unwrap()
     } else {
         WasmAgent::load(&bytes, WasmLimits::default(), host.clone()).unwrap()
     };
@@ -565,9 +572,9 @@ async fn actual_guest_yields_partial_output_without_process_lifetime_budget(envi
     .await;
     let messages = session.messages();
     let receipt = messages.iter().find_map(|item| match item {
-        ContentItem::Tool { call_id, content, .. } if call_id == "real-guest-shell" => {
-            Some(serde_json::from_str::<Value>(content).unwrap())
-        }
+        ContentItem::Tool {
+            call_id, content, ..
+        } if call_id == "real-guest-shell" => Some(serde_json::from_str::<Value>(content).unwrap()),
         _ => None,
     });
     let inspection = if let Some(receipt) = receipt.as_ref() {
@@ -601,7 +608,9 @@ async fn actual_guest_yields_partial_output_without_process_lifetime_budget(envi
     let waited = messages
         .iter()
         .find_map(|item| match item {
-            ContentItem::Tool { call_id, content, .. } if call_id == "past-legacy-budget" => {
+            ContentItem::Tool {
+                call_id, content, ..
+            } if call_id == "past-legacy-budget" => {
                 Some(serde_json::from_str::<Value>(content).unwrap())
             }
             _ => None,
@@ -612,9 +621,9 @@ async fn actual_guest_yields_partial_output_without_process_lifetime_budget(envi
     let zero: Value = messages
         .iter()
         .find_map(|item| match item {
-            ContentItem::Tool { call_id, content, .. } if call_id == "real-guest-yield-zero" => {
-                Some(serde_json::from_str(content).unwrap())
-            }
+            ContentItem::Tool {
+                call_id, content, ..
+            } if call_id == "real-guest-yield-zero" => Some(serde_json::from_str(content).unwrap()),
             _ => None,
         })
         .expect("zero-yield guest receipt");

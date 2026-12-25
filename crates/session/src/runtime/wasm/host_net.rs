@@ -126,10 +126,7 @@ fn prepare_socket_op(
     read_max: Option<u32>,
     allow_cancelled: bool,
 ) -> Result<PreparedNetOp, types::HostError> {
-    let mut scope_guard = state
-        .net_sockets
-        .get(&id)
-        .cloned();
+    let mut scope_guard = state.net_sockets.get(&id).cloned();
     if scope_guard.is_none() {
         scope_guard = state.net_listeners.get(&id).cloned();
     }
@@ -357,16 +354,17 @@ impl<T: Send> net::HostWithStore<T> for HostNetData {
         accessor: &Accessor<T, Self>,
         l: net::ListenerHandle,
     ) -> Result<(net::SocketHandle, net::SocketAddr), types::HostError> {
-        let (prep, listener_cancel) = accessor.with(|mut store| -> Result<_, types::HostError> {
-            let state = store.get();
-            let cancel = state
-                .net_listeners
-                .get(&l.id)
-                .map_or_else(CancellationToken::new, |s| s.cancel.clone());
-            let prep = begin_state(state, 8)
-                .map_err(|e| record_failure_immediate::<()>(state, Err(e)).unwrap_err())?;
-            Ok((prep, cancel))
-        })?;
+        let (prep, listener_cancel) =
+            accessor.with(|mut store| -> Result<_, types::HostError> {
+                let state = store.get();
+                let cancel = state
+                    .net_listeners
+                    .get(&l.id)
+                    .map_or_else(CancellationToken::new, |s| s.cancel.clone());
+                let prep = begin_state(state, 8)
+                    .map_err(|e| record_failure_immediate::<()>(state, Err(e)).unwrap_err())?;
+                Ok((prep, cancel))
+            })?;
         let listener = host::net::ListenerHandle(host::HandleId(l.id));
         let _cancel_on_drop = prep.context.cancel.clone().drop_guard();
         let dial = new_socket_scope(&prep);
@@ -399,7 +397,8 @@ impl<T: Send> net::HostWithStore<T> for HostNetData {
         s: net::SocketHandle,
         max: u32,
     ) -> Result<Vec<u8>, types::HostError> {
-        let prep = accessor.with(|mut store| prepare_socket_op(store.get(), s.id, 16, Some(max), false))?;
+        let prep = accessor
+            .with(|mut store| prepare_socket_op(store.get(), s.id, 16, Some(max), false))?;
         let socket = host::net::SocketHandle(host::HandleId(s.id));
         let _cancel_on_drop = prep.context.cancel.clone().drop_guard();
         let res = tokio::select! { biased;
@@ -434,11 +433,20 @@ impl<T: Send> net::HostWithStore<T> for HostNetData {
                 return Err(error(types::ErrorCategory::NotFound, "Unknown network socket").wire);
             }
             if timeout_ms > 15_000 {
-                return Err(error(types::ErrorCategory::Conflict, "Receive timeout exceeds 15000 ms").wire);
+                return Err(error(
+                    types::ErrorCategory::Conflict,
+                    "Receive timeout exceeds 15000 ms",
+                )
+                .wire);
             }
             prepare_socket_op(state, s.id, 12, None, false)
         })?;
-        let cancelled = || Err(error(types::ErrorCategory::Cancelled, "Socket receive wait cancelled"));
+        let cancelled = || {
+            Err(error(
+                types::ErrorCategory::Cancelled,
+                "Socket receive wait cancelled",
+            ))
+        };
         let result = tokio::select! {
             biased;
             _ = prep.epoch.cancelled() => cancelled(),
@@ -446,7 +454,9 @@ impl<T: Send> net::HostWithStore<T> for HostNetData {
             _ = prep.socket_cancel.cancelled() => cancelled(),
             _ = tokio::time::sleep(Duration::from_millis(u64::from(timeout_ms))) => Ok(()),
         };
-        accessor.with(|mut store| finish_socket_op(store.get(), prep.foreground, prep.started.elapsed(), result))
+        accessor.with(|mut store| {
+            finish_socket_op(store.get(), prep.foreground, prep.started.elapsed(), result)
+        })
     }
 
     async fn write(
@@ -587,8 +597,11 @@ impl<T: Send> net::HostWithStore<T> for HostNetData {
                     .net_udp_sockets
                     .get(&u.id)
                     .map_or_else(CancellationToken::new, |s| s.cancel.clone());
-                let prep = begin_state(state, addr.host.len().saturating_add(len).saturating_add(16))
-                    .map_err(|e| record_failure_immediate::<()>(state, Err(e)).unwrap_err())?;
+                let prep = begin_state(
+                    state,
+                    addr.host.len().saturating_add(len).saturating_add(16),
+                )
+                .map_err(|e| record_failure_immediate::<()>(state, Err(e)).unwrap_err())?;
                 Ok((prep, socket_addr, cancel))
             })?;
         let socket = host::UdpSocketHandle(host::HandleId(u.id));
@@ -666,8 +679,9 @@ impl<T: Send> net::HostWithStore<T> for HostNetData {
         accessor.with(|mut store| {
             let state = store.get();
             if let Ok(dgram) = &res {
-                state.output_bytes_remaining =
-                    state.output_bytes_remaining.saturating_sub(dgram.data.len());
+                state.output_bytes_remaining = state
+                    .output_bytes_remaining
+                    .saturating_sub(dgram.data.len());
             }
             record_finish(state, elapsed, None, res)
         })

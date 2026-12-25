@@ -13,7 +13,9 @@ async fn reopen_preserves_retention_and_rejects_policy_changes_without_writing()
         assert_eq!(recorder.request_head("one"), Some(hash.clone()));
         send(&mut recorder, "one", "sent-only-secret").await;
         recorder
-            .publish(json!({"event":"round_completed", "call_id":"one", "outcome":"accepted"})).await.unwrap();
+            .publish(json!({"event":"round_completed", "call_id":"one", "outcome":"accepted"}))
+            .await
+            .unwrap();
         recorder.flush().await.unwrap();
         drop(recorder);
 
@@ -72,14 +74,23 @@ async fn reopen_preserves_retention_and_rejects_policy_changes_without_writing()
 async fn incomplete_stream_and_corrupt_committed_evidence_are_distinct() {
     use microcrab_storage::ir::Digest32;
     let source = test_source();
-    assert_eq!(query(&source, &selector()).await.unwrap().committed_sequence, 0);
+    assert_eq!(
+        query(&source, &selector())
+            .await
+            .unwrap()
+            .committed_sequence,
+        0
+    );
     assert_eq!(source.revision().await.unwrap(), None);
-    let mut recorder = Recorder::open(source.clone(), RecorderOptions::default()).await.unwrap();
+    let mut recorder = Recorder::open(source.clone(), RecorderOptions::default())
+        .await
+        .unwrap();
     recorder.effective(effective("last", None)).await.unwrap();
     drop(recorder);
 
     // Append an unterminated raw event (missing trailing LF).
-    let raw_incomplete = br#"{"sequence":3,"previous":"0","data":{"kind":"published"},"sha256":"0"}"#;
+    let raw_incomplete =
+        br#"{"sequence":3,"previous":"0","data":{"kind":"published"},"sha256":"0"}"#;
     source
         .storage()
         .append_event(
@@ -104,11 +115,17 @@ async fn incomplete_stream_and_corrupt_committed_evidence_are_distinct() {
     assert!(prefix.incomplete_tail);
     assert_eq!(prefix.committed_sequence, 2);
     assert_eq!(prefix.status, AuditStatus::Pending);
-    assert!(Recorder::open(source.clone(), RecorderOptions::default()).await.is_err());
+    assert!(
+        Recorder::open(source.clone(), RecorderOptions::default())
+            .await
+            .is_err()
+    );
 
     // A complete LF-terminated event with a bad digest is rejected as integrity mismatch.
     let bad_source = test_source();
-    let mut bad_rec = Recorder::open(bad_source.clone(), RecorderOptions::default()).await.unwrap();
+    let mut bad_rec = Recorder::open(bad_source.clone(), RecorderOptions::default())
+        .await
+        .unwrap();
     let prev = bad_rec.effective(effective("last", None)).await.unwrap();
     drop(bad_rec);
     let mut bad_line = serde_json::to_vec(&json!({
@@ -145,7 +162,11 @@ async fn incomplete_stream_and_corrupt_committed_evidence_are_distinct() {
             .to_string()
             .contains("integrity mismatch")
     );
-    assert!(Recorder::open(bad_source, RecorderOptions::default()).await.is_err());
+    assert!(
+        Recorder::open(bad_source, RecorderOptions::default())
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -155,7 +176,8 @@ async fn query_returns_causal_attempts_and_historical_schema_while_recording() {
     let first = recorder.effective(effective("first", None)).await.unwrap();
     send(&mut recorder, "first", wire).await;
     let second = recorder
-        .effective(effective("second", Some(first.clone()))).await
+        .effective(effective("second", Some(first.clone())))
+        .await
         .unwrap();
     send(&mut recorder, "second", wire).await;
     let result = query(&source, &selector()).await.unwrap();
@@ -176,7 +198,10 @@ async fn query_returns_causal_attempts_and_historical_schema_while_recording() {
 #[tokio::test]
 async fn query_distinguishes_pending_omission_and_missing_evidence() {
     let (source, mut recorder) = recording(Retention::None).await;
-    recorder.effective(effective("pending", None)).await.unwrap();
+    recorder
+        .effective(effective("pending", None))
+        .await
+        .unwrap();
     assert_eq!(
         query(&source, &selector()).await.unwrap().status,
         AuditStatus::Pending
@@ -214,11 +239,13 @@ async fn query_context_delta_replays_selected_parent_and_keeps_metadata_separate
     let first_wire = wire("one");
     send(&mut recorder, "first", &first_wire).await;
     let unrelated = recorder
-        .effective(effective("unrelated", Some(first.clone()))).await
+        .effective(effective("unrelated", Some(first.clone())))
+        .await
         .unwrap();
     send(&mut recorder, "unrelated", &wire("unrelated-branch")).await;
     let selected = recorder
-        .effective(effective("selected", Some(first.clone()))).await
+        .effective(effective("selected", Some(first.clone())))
+        .await
         .unwrap();
     let selected_wire = wire("two");
     send(&mut recorder, "selected", &selected_wire).await;
@@ -273,9 +300,13 @@ async fn query_initial_diff_never_borrows_unrelated_epoch_scope_or_missing_paren
     foreign.subagent = Some("other".into());
     recorder.effective(foreign).await.unwrap();
     send(&mut recorder, "foreign", "{\"after\":true}").await;
-    let missing = recorder.effective(effective("missing", None)).await.unwrap();
+    let missing = recorder
+        .effective(effective("missing", None))
+        .await
+        .unwrap();
     recorder
-        .effective(effective("missing-child", Some(missing))).await
+        .effective(effective("missing-child", Some(missing)))
+        .await
         .unwrap();
     send(&mut recorder, "missing-child", "{\"after\":true}").await;
     recorder.effective(effective("root", None)).await.unwrap();
@@ -307,7 +338,10 @@ async fn durable_observer_can_read_the_announced_commit() {
     recorder.observer = Some(std::sync::Arc::new(move |commit| {
         captured.lock().unwrap().push(commit);
     }));
-    recorder.effective(effective("observed", None)).await.unwrap();
+    recorder
+        .effective(effective("observed", None))
+        .await
+        .unwrap();
     let rev1 = source.revision().await.unwrap().unwrap();
     send(&mut recorder, "observed", "{\"messages\":[]}").await;
     let rev2 = source.revision().await.unwrap().unwrap();
@@ -360,7 +394,13 @@ async fn internal_listing_is_epoch_scoped_bounded_summary_with_exact_lazy_lookup
             .contains("private-helper-input")
     );
     q.history_head = Some(main);
-    assert!(query_internal(&source, &q).await.unwrap().attempts.is_empty());
+    assert!(
+        query_internal(&source, &q)
+            .await
+            .unwrap()
+            .attempts
+            .is_empty()
+    );
 }
 
 #[tokio::test]

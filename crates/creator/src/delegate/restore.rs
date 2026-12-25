@@ -16,13 +16,9 @@ impl NativeChildFactory {
         let factory = self.clone();
         let parent = parent.clone();
         let scope = scope.clone();
-        tokio::spawn(async move {
-            factory
-                .restore_child_owned(parent, scope, journal)
-                .await
-        })
-        .await
-        .map_err(|_| Error::tool("recovered child assembly worker stopped unexpectedly"))?
+        tokio::spawn(async move { factory.restore_child_owned(parent, scope, journal).await })
+            .await
+            .map_err(|_| Error::tool("recovered child assembly worker stopped unexpectedly"))?
     }
     async fn restore_child_owned(
         &self,
@@ -82,15 +78,19 @@ impl NativeChildFactory {
             .selected_mode
             .clone()
             .ok_or_else(|| Error::config("selected child has no current Agent mode"))?;
-        let (agent, mode) = select_child(&self.config.catalog, None, &historical.name, Some(&mode))?;
+        let (agent, mode) =
+            select_child(&self.config.catalog, None, &historical.name, Some(&mode))?;
         // Only an exact component pin permits Session to reconcile dynamic
         // metadata. Application-owned children still require exact metadata.
         match (&self.config.agent_binding, recover.state.agent_component()) {
-            (Some(binding), Some(pin)) if binding.component() == pin && agent.name == historical.name => {}
+            (Some(binding), Some(pin))
+                if binding.component() == pin && agent.name == historical.name => {}
             (None, None) if agent == historical => {}
-            _ => return Err(Error::denied(
-                "selected child Agent differs from current admitted factory identity",
-            )),
+            _ => {
+                return Err(Error::denied(
+                    "selected child Agent differs from current admitted factory identity",
+                ));
+            }
         }
         let limits = recover.state.limits.clone();
         limits.ensure_within_parent(&parent.state().limits)?;

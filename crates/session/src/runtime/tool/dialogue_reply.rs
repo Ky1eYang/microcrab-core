@@ -174,11 +174,9 @@ impl DialogueReplyRegistration {
         {
             let (admitted_agent, epoch, turn, _) = witness.exact_parts();
             (admitted_agent.clone(), epoch, turn.clone())
-        } else if let Some(entry) = state
-            .active_external_dialogues
-            .iter()
-            .find(|entry| entry.alias == request.dialogue_id && entry.admitted_epoch == state.epoch_id)
-        {
+        } else if let Some(entry) = state.active_external_dialogues.iter().find(|entry| {
+            entry.alias == request.dialogue_id && entry.admitted_epoch == state.epoch_id
+        }) {
             if entry.finalized {
                 return Err(Error::tool(
                     "dialogue_finalized: this external dialogue has already been closed",

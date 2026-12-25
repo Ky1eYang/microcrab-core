@@ -74,7 +74,10 @@ pub(super) async fn verify(storage: &Arc<dyn crate::ir::RuntimeStoragePort>) {
     let mut live = compacted(&summary);
     let journal = RuntimeJournalBackend::new(storage.clone(), "owner", "frame-b");
     let first = mounted_checkpoint(&live, &summary, &inline);
-    let mut cursor = journal.publish(None, first, vec![]).await.unwrap();
+    let mut cursor = journal
+        .commit_with_mutations(None, first, vec![])
+        .await
+        .unwrap();
     let (mut previous, baseline) = journal
         .frame(Digest32::from_hex(&cursor.checkpoint_id).unwrap())
         .await
@@ -85,22 +88,14 @@ pub(super) async fn verify(storage: &Arc<dyn crate::ir::RuntimeStoragePort>) {
     );
     let manifest = baseline.metadata.refs.mounts.unwrap();
     let domain = journal.domain();
-    let descriptors = storage
-        .get_bytes(&domain, manifest)
-        .await
-        .unwrap()
-        .unwrap();
+    let descriptors = storage.get_bytes(&domain, manifest).await.unwrap().unwrap();
     assert!(descriptors.len() < 4096);
     let mounts: serde_json::Value = serde_json::from_slice(&descriptors).unwrap();
     for (index, body) in [(0, &inline), (2, &summary), (3, &inline)] {
         let digest = Digest32::of_bytes(body.as_bytes());
         assert_eq!(mounts[index]["content"], json!(digest));
         assert_eq!(
-            storage
-                .get_bytes(&domain, digest)
-                .await
-                .unwrap()
-                .unwrap(),
+            storage.get_bytes(&domain, digest).await.unwrap().unwrap(),
             body.as_bytes()
         );
     }
@@ -109,7 +104,10 @@ pub(super) async fn verify(storage: &Arc<dyn crate::ir::RuntimeStoragePort>) {
         live.admit_user(format!("fixed-{n}"), &json!({})).unwrap();
         let point = mounted_checkpoint(&live, &summary, &inline);
         let expected = serde_json::to_vec(&point).unwrap();
-        cursor = journal.publish(Some(cursor), point, vec![]).await.unwrap();
+        cursor = journal
+            .commit_with_mutations(Some(cursor), point, vec![])
+            .await
+            .unwrap();
         let node = Digest32::from_hex(&cursor.checkpoint_id).unwrap();
         let (row, mut frame) = journal.frame(node).await.unwrap();
         assert!(!frame.reset);
@@ -127,17 +125,29 @@ pub(super) async fn verify(storage: &Arc<dyn crate::ir::RuntimeStoragePort>) {
         let mut flush = restored.checkpoint;
         flush.navigation_boundary = Some(NavigationBoundary::Internal);
         assert_eq!(
-            cold.publish(Some(cursor.clone()), flush, vec![])
+            cold.commit_with_mutations(Some(cursor.clone()), flush, vec![])
                 .await
                 .unwrap(),
             cursor
         );
         if n == 0 {
             frame.metadata.refs.compaction_summary = None;
-            assert!(frame.metadata.decode(storage.as_ref(), &domain).await.is_err());
+            assert!(
+                frame
+                    .metadata
+                    .decode(storage.as_ref(), &domain)
+                    .await
+                    .is_err()
+            );
         } else if n == 1 {
             frame.metadata.refs.mounts = Some(Digest32::of_bytes(b"missing manifest"));
-            assert!(frame.metadata.decode(storage.as_ref(), &domain).await.is_err());
+            assert!(
+                frame
+                    .metadata
+                    .decode(storage.as_ref(), &domain)
+                    .await
+                    .is_err()
+            );
         }
     }
 }

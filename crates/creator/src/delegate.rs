@@ -129,7 +129,9 @@ pub trait ChildDisplayFactory: Send + Sync {
         delegate: Option<Arc<dyn Client>>,
     ) -> Result<Option<Arc<dyn ChildDisplayFactory>>, Error> {
         if delegate.is_some() && model_id.is_none() {
-            return Err(Error::tool("child routing cannot bind an explicit delegate model"));
+            return Err(Error::tool(
+                "child routing cannot bind an explicit delegate model",
+            ));
         }
         if model_id.is_some() {
             return Err(Error::tool(
@@ -197,7 +199,10 @@ pub trait ExternalToolSource: Send + Sync {
 #[async_trait]
 pub trait ChildConfiguration: Send + Sync {
     /// Check embedding-owned namespaces before creating or restoring a Session.
-    fn validate_guest(&self, _guest: &microcrab_session::runtime::wasm::WasmAgent) -> Result<(), Error> {
+    fn validate_guest(
+        &self,
+        _guest: &microcrab_session::runtime::wasm::WasmAgent,
+    ) -> Result<(), Error> {
         Ok(())
     }
 
@@ -226,7 +231,9 @@ impl NativeChildFactory {
     ) -> Result<(AgentInfo, Runtime), Error> {
         let (agent, wasm, binding) = if let Some(binding) = &self.config.agent_binding {
             if !self.config.wasm.is_empty() {
-                return Err(Error::config("bound children must resolve their own Guest tools"));
+                return Err(Error::config(
+                    "bound children must resolve their own Guest tools",
+                ));
             }
             let bootstrap = recover
                 .map(microcrab_session::runtime::wasm::ResolveBootstrap::from_recover)
@@ -237,12 +244,16 @@ impl NativeChildFactory {
             let selected_mode = mode.to_owned();
             let guest = tokio::task::spawn_blocking(move || {
                 binding.resolve_selected(host, &name, &selected_mode, bootstrap.as_ref())
-            }).await.map_err(|_| Error::tool("child Agent resolution worker stopped unexpectedly"))??;
+            })
+            .await
+            .map_err(|_| Error::tool("child Agent resolution worker stopped unexpectedly"))??;
             let (resolved, _) = select_child(guest.agents(), None, &selected.name, Some(mode))?;
             if microcrab_agent_types::catalog::AgentIdentity::from(&resolved)
                 != microcrab_agent_types::catalog::AgentIdentity::from(&selected)
             {
-                return Err(Error::denied("child Agent differs from the selected static identity"));
+                return Err(Error::denied(
+                    "child Agent differs from the selected static identity",
+                ));
             }
             if let Some(configuration) = &self.child_configuration {
                 configuration.validate_guest(&guest)?;
@@ -251,7 +262,10 @@ impl NativeChildFactory {
         } else {
             (selected, self.config.wasm.clone(), None)
         };
-        let mut registrations = wasm.into_iter().map(ToolRegistration::Wasm).collect::<Vec<_>>();
+        let mut registrations = wasm
+            .into_iter()
+            .map(ToolRegistration::Wasm)
+            .collect::<Vec<_>>();
         let external = match &self.external_source {
             Some(source) => source.tools().await?,
             None => self.config.external.clone(),
@@ -386,7 +400,10 @@ impl ChildFactory for NativeChildFactory {
         model_id: Option<&str>,
         parent_processes: Arc<dyn ProcessControl>,
         issuer_epoch: u64,
-        issuer_models: Option<(Option<microcrab_session::Model<dyn Client>>, microcrab_session::ModelRoles)>,
+        issuer_models: Option<(
+            Option<microcrab_session::Model<dyn Client>>,
+            microcrab_session::ModelRoles,
+        )>,
     ) -> Result<ChildSession, Error> {
         let mut captured = self.clone();
         if let Some((routed_main, roles)) = issuer_models {
@@ -402,11 +419,10 @@ impl ChildFactory for NativeChildFactory {
                     .delegate_generate
                     .as_ref()
                     .map(microcrab_session::Model::client);
-                if let Some(scoped) = factory.for_request(
-                    issuer_epoch,
-                    model_id,
-                    delegate_client,
-                ).await? {
+                if let Some(scoped) = factory
+                    .for_request(issuer_epoch, model_id, delegate_client)
+                    .await?
+                {
                     captured.display_factory = Some(scoped);
                 }
             }
@@ -523,24 +539,22 @@ impl ChildFactory for NativeChildFactory {
         ));
         let live_roles = self.current_model_roles();
         let client = match &self.display_factory {
-            Some(factory) => {
-                factory
-                    .create(&scope, &journal, native_auditor)
-                    .await?
-            }
+            Some(factory) => factory.create(&scope, &journal, native_auditor).await?,
             None => live_roles.delegate(|| config.client.clone()),
         };
-        let mut builder =
-            inherit_policy(Session::builder_arc(client, runtime).model_roles(live_roles), &config.permissions)?
-                .session_id(id.clone())
-                .processes_parent(parent_processes)
-                .catalog(Vec::new())
-                .is_main(false)
-                .host(config.host.clone())
-                .limits(config.limits.clone())
-                .agent(agent)
-                .auditor(auditor.clone())
-                .journal(journal);
+        let mut builder = inherit_policy(
+            Session::builder_arc(client, runtime).model_roles(live_roles),
+            &config.permissions,
+        )?
+        .session_id(id.clone())
+        .processes_parent(parent_processes)
+        .catalog(Vec::new())
+        .is_main(false)
+        .host(config.host.clone())
+        .limits(config.limits.clone())
+        .agent(agent)
+        .auditor(auditor.clone())
+        .journal(journal);
         if let Some(callback) = &self.round_limit_callback {
             builder = builder.round_limit_callback(callback.clone());
         }

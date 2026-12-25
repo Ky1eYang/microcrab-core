@@ -77,7 +77,9 @@ pub struct MediaAttachment {
     pub data: Vec<u8>,
 }
 impl MediaAttachment {
-    pub(crate) fn inspect(&self) -> Result<Option<crate::admission::image::ImageMetadata>, crate::Error> {
+    pub(crate) fn inspect(
+        &self,
+    ) -> Result<Option<crate::admission::image::ImageMetadata>, crate::Error> {
         use crate::admission::image::{inspect_tool_image, validate_attachment_mime};
         validate_attachment_mime(self.attachment_type, &self.media_type)?;
         match self.attachment_type {
@@ -87,12 +89,20 @@ impl MediaAttachment {
     }
 
     pub(crate) fn into_part(self) -> InputPart {
-        let Self { attachment_type, media_type, data } = self;
+        let Self {
+            attachment_type,
+            media_type,
+            data,
+        } = self;
         match attachment_type {
             AttachmentType::Image => InputPart::Image {
                 source: ImageSource::Data { media_type, data },
             },
-            _ => InputPart::Attachment { attachment_type, media_type, data },
+            _ => InputPart::Attachment {
+                attachment_type,
+                media_type,
+                data,
+            },
         }
     }
 }

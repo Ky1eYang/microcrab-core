@@ -58,12 +58,7 @@ impl Client for ScriptedClient {
         _: &dyn VariableView,
         _: CancellationToken,
     ) -> Result<Response, microcrab_generate_transport::Error> {
-        let tool_calls = self
-            .turns
-            .lock()
-            .unwrap()
-            .pop_front()
-            .unwrap_or_default();
+        let tool_calls = self.turns.lock().unwrap().pop_front().unwrap_or_default();
         Ok(Response {
             provider_metadata: None,
             content: "ok".into(),
@@ -140,16 +135,13 @@ impl ChildFactory for StubChildFactory {
             .unwrap_or_else(|| info.modes[0].name.clone());
 
         let runtime = Runtime::new(vec![], Arc::new(AllowTools::new(Vec::<String>::new())))?;
-        let session = Session::builder(
-            ScriptedClient::new(vec![]),
-            runtime,
-        )
-        .session_id(id.clone())
-        .is_main(false)
-        .agent(info)
-        .processes_parent(processes)
-        .host(self.host.clone())
-        .build()?;
+        let session = Session::builder(ScriptedClient::new(vec![]), runtime)
+            .session_id(id.clone())
+            .is_main(false)
+            .agent(info)
+            .processes_parent(processes)
+            .host(self.host.clone())
+            .build()?;
         self.spawned.lock().unwrap().push(session.clone());
 
         struct NoopUsage;
@@ -176,13 +168,17 @@ fn eval_rhai_wat_component(script: &str, declare_child: bool) -> Vec<u8> {
         "tools": [{"name": "deploy_pair", "description": "Deploy pair via Rhai", "parameters": {"type": "object"}}]
     }]);
     if declare_child {
-        catalog.as_array_mut().unwrap().push(json!(subagent_catalog()[0]));
+        catalog
+            .as_array_mut()
+            .unwrap()
+            .push(json!(subagent_catalog()[0]));
     }
     let catalog = catalog.to_string();
     let esc_cat: String = catalog.bytes().map(|b| format!("\\{b:02x}")).collect();
     let esc_script: String = script.bytes().map(|b| format!("\\{b:02x}")).collect();
-    crate::typed_agent_fixture::resolved_component(&format!(
-        r#"(component
+    crate::typed_agent_fixture::resolved_component(
+        &format!(
+            r#"(component
       (import "microcrab:session/session@0.6.0" (instance $session
         (type $code (enum "absent" "unavailable" "denied" "invalid-argument" "limit" "cancelled" "script-error"))
         (export "error-code" (type $ec (eq $code)))
@@ -233,9 +229,12 @@ fn eval_rhai_wat_component(script: &str, declare_child: bool) -> Vec<u8> {
       (func (export "invoke") (param "host-info" string) (param "name" string) (param "arguments" string)
         (result (result string (error string)))
         (canon lift (core func $instance "invoke") (memory (core memory $memory "memory")) (realloc (core func $memory "realloc")))))"#,
-        cat_len = catalog.len(),
-        script_len = script.len(),
-    ), crate::typed_agent_fixture::READY_INIT_BODY, &catalog)
+            cat_len = catalog.len(),
+            script_len = script.len(),
+        ),
+        crate::typed_agent_fixture::READY_INIT_BODY,
+        &catalog,
+    )
 }
 
 #[tokio::test]
@@ -280,8 +279,13 @@ let linked = session::delegate(#{
 "#;
     let wasm = eval_rhai_wat_component(script, declare_child);
     let wasm_agent = WasmAgent::load_selected(
-        &wasm, WasmLimits::default(), host.clone(), "rhai-orch-fixture", "orchestrate",
-    ).unwrap();
+        &wasm,
+        WasmLimits::default(),
+        host.clone(),
+        "rhai-orch-fixture",
+        "orchestrate",
+    )
+    .unwrap();
     let fixture_info = wasm_agent.agents()[0].clone();
 
     let mut catalog = subagent_catalog();
@@ -354,7 +358,9 @@ let linked = session::delegate(#{
         .messages()
         .iter()
         .find_map(|item| match item {
-            ContentItem::Tool { call_id, content, .. } if call_id == "call-deploy-pair" => {
+            ContentItem::Tool {
+                call_id, content, ..
+            } if call_id == "call-deploy-pair" => {
                 Some(serde_json::from_str::<Value>(content).unwrap())
             }
             _ => None,
@@ -366,11 +372,15 @@ let linked = session::delegate(#{
         assert!(session.inspect_child("orch-child-1", "coding").is_err());
         assert!(tool_out.get("c1").is_none(), "{tool_out}");
         // The attempt is recorded before adoption, even when no endpoint is published.
-        let attempted = session.execution_snapshots().into_iter().find(|row| {
-            row.delegate_child.as_ref().is_some_and(|binding| {
-                binding.session_id == "orch-child-1" && binding.target == "coding"
+        let attempted = session
+            .execution_snapshots()
+            .into_iter()
+            .find(|row| {
+                row.delegate_child.as_ref().is_some_and(|binding| {
+                    binding.session_id == "orch-child-1" && binding.target == "coding"
+                })
             })
-        }).expect("rejected child attempt remains auditable");
+            .expect("rejected child attempt remains auditable");
         assert!(!attempted.status.is_pending());
         assert!(attempted.failure.is_some(), "{:?}", attempted.status);
         session.close().await.unwrap();
@@ -480,7 +490,11 @@ async fn serve_mcp_http(
 
     let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
     let first_line = head.lines().next().unwrap_or("");
-    let method = first_line.split_whitespace().next().unwrap_or("GET").to_owned();
+    let method = first_line
+        .split_whitespace()
+        .next()
+        .unwrap_or("GET")
+        .to_owned();
     let mut content_length = 0usize;
     let mut auth_header = None;
     for line in head.lines().skip(1) {
@@ -626,8 +640,18 @@ async fn orchestrator_component_topology_and_loopback_mcp_e2e() {
     ] {
         assert!(tool_names.contains(expected), "missing tool {expected}");
     }
-    for forbidden in ["bash", "pwsh", "sh", "read_file", "write_file", "apply_patch"] {
-        assert!(!tool_names.contains(forbidden), "unexpected tool {forbidden}");
+    for forbidden in [
+        "bash",
+        "pwsh",
+        "sh",
+        "read_file",
+        "write_file",
+        "apply_patch",
+    ] {
+        assert!(
+            !tool_names.contains(forbidden),
+            "unexpected tool {forbidden}"
+        );
     }
 
     let mut catalog = subagent_catalog();
@@ -808,7 +832,9 @@ async fn orchestrator_component_topology_and_loopback_mcp_e2e() {
             .messages()
             .iter()
             .find_map(|item| match item {
-                ContentItem::Tool { call_id, content, .. } if call_id == id => Some(content.clone()),
+                ContentItem::Tool {
+                    call_id, content, ..
+                } if call_id == id => Some(content.clone()),
                 _ => None,
             })
             .unwrap_or_else(|| panic!("missing tool output for {id}"));
@@ -840,7 +866,11 @@ async fn orchestrator_component_topology_and_loopback_mcp_e2e() {
     // Check secret was actually sent on HTTP wire while absent from Session variables.
     let auths = server.observed_auth_headers.lock().unwrap().clone();
     assert!(!auths.is_empty());
-    assert!(auths.iter().all(|h| h.as_deref() == Some("Bearer orch_top_secret_token_987")));
+    assert!(
+        auths
+            .iter()
+            .all(|h| h.as_deref() == Some("Bearer orch_top_secret_token_987"))
+    );
     let vars_dump = session.state_handle().variables().to_string();
     assert!(!vars_dump.contains(secret_token));
 

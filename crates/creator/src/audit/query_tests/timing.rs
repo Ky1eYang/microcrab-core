@@ -11,7 +11,9 @@ async fn cancelled_completion_survives_durable_query_and_metadata_projection() {
         let hash = recorder.effective(effective(call, None)).await.unwrap();
         send(&mut recorder, call, "{}").await;
         recorder
-            .publish(json!({"event":"round_completed","call_id":call,"outcome":outcome})).await.unwrap();
+            .publish(json!({"event":"round_completed","call_id":call,"outcome":outcome}))
+            .await
+            .unwrap();
         let mut exact = selector();
         exact.request_hash = Some(hash);
         let full = query(&source, &exact).await.unwrap();
@@ -86,7 +88,9 @@ async fn selected_response_completion_requires_unambiguous_terminal_timing() {
             .unwrap()
             .extend(timing.as_object().unwrap().clone());
         recorder.publish(terminal).await.unwrap();
-        let result = query_selected_attempt_metadata(&source, &head, &[(2, 3, 1)]).await.unwrap();
+        let result = query_selected_attempt_metadata(&source, &head, &[(2, 3, 1)])
+            .await
+            .unwrap();
         assert!(result.selected_ancestry_complete && result.selected_identities_complete);
         if outcome == "accepted" {
             let attempt = &result.attempts[0];
@@ -97,11 +101,16 @@ async fn selected_response_completion_requires_unambiguous_terminal_timing() {
         }
     }
 
-    let head = recorder.effective(effective("conflict", None)).await.unwrap();
+    let head = recorder
+        .effective(effective("conflict", None))
+        .await
+        .unwrap();
     send(&mut recorder, "conflict", "{}").await;
     for (sample, complete) in [(1150, true), (1150, true), (1160, false), (1150, false)] {
         recorder.publish(json!({"event":"round_completed","call_id":"conflict","outcome":"accepted","response_completed_at_ms":sample})).await.unwrap();
-        let result = query_selected_attempt_metadata(&source, &head, &[(2, 3, 1)]).await.unwrap();
+        let result = query_selected_attempt_metadata(&source, &head, &[(2, 3, 1)])
+            .await
+            .unwrap();
         assert_eq!(result.selected_identities_complete, complete);
         assert_eq!(
             result.attempts[0].response_completed_at_ms,
@@ -172,7 +181,10 @@ async fn stream_timing_metadata_survives_durable_queries_without_body_inference(
 #[tokio::test]
 async fn actual_transport_timing_is_projected_for_main_helpers_and_pending_calls() {
     let (source, mut recorder) = recording(Retention::Both).await;
-    let main = recorder.effective(effective("timed-main", None)).await.unwrap();
+    let main = recorder
+        .effective(effective("timed-main", None))
+        .await
+        .unwrap();
     recorder.publish(json!({"event":"request_prepared","call_id":"timed-main","sent_request":"{}","started_at_unix_ms":1000})).await.unwrap();
     recorder.publish(json!({"event":"round_completed","call_id":"timed-main","outcome":"accepted","started_at_unix_ms":1000,"elapsed_ms":125})).await.unwrap();
     let mut helper = effective("timed-helper", None);
@@ -184,24 +196,28 @@ async fn actual_transport_timing_is_projected_for_main_helpers_and_pending_calls
     // A terminal carries the actual transport start and supersedes the prepared value.
     recorder.publish(json!({"body":{"event":"round_completed","call_id":"timed-helper","outcome":"accepted","started_at_unix_ms":1201,"elapsed_ms":49}})).await.unwrap();
     recorder
-        .effective(effective("pending-timing", Some(main.clone()))).await
+        .effective(effective("pending-timing", Some(main.clone())))
+        .await
         .unwrap();
     recorder.publish(json!({"event":"request_prepared","call_id":"pending-timing","sent_request":"{}","started_at_unix_ms":1300})).await.unwrap();
     recorder
         .effective(effective(
             "terminal-with-prepared-start",
             Some(main.clone()),
-        )).await
+        ))
+        .await
         .unwrap();
     recorder.publish(json!({"event":"request_prepared","call_id":"terminal-with-prepared-start","sent_request":"{}","started_at_unix_ms":1400})).await.unwrap();
     recorder.publish(json!({"event":"round_completed","call_id":"terminal-with-prepared-start","outcome":"accepted","elapsed_ms":0})).await.unwrap();
     recorder
-        .effective(effective("untimed", Some(main.clone()))).await
+        .effective(effective("untimed", Some(main.clone())))
+        .await
         .unwrap();
     send(&mut recorder, "untimed", "{}").await;
     recorder.publish(json!({"event":"round_completed","call_id":"untimed","outcome":"accepted","elapsed_ms":17})).await.unwrap();
     recorder
-        .effective(effective("overflow", Some(main))).await
+        .effective(effective("overflow", Some(main)))
+        .await
         .unwrap();
     recorder.publish(json!({"event":"request_prepared","call_id":"overflow","sent_request":"{}","started_at_unix_ms":u64::MAX})).await.unwrap();
     recorder.publish(json!({"event":"round_completed","call_id":"overflow","outcome":"accepted","started_at_unix_ms":u64::MAX,"elapsed_ms":1})).await.unwrap();
@@ -280,7 +296,8 @@ async fn tool_stages_pair_actual_clocks_without_provider_aliases_or_scope_borrow
         Some(100),
         None,
         false,
-    ).await;
+    )
+    .await;
     publish(
         &mut recorder,
         "tool_call",
@@ -289,7 +306,8 @@ async fn tool_stages_pair_actual_clocks_without_provider_aliases_or_scope_borrow
         Some(110),
         None,
         false,
-    ).await;
+    )
+    .await;
     publish(
         &mut recorder,
         "tool_result",
@@ -298,7 +316,8 @@ async fn tool_stages_pair_actual_clocks_without_provider_aliases_or_scope_borrow
         Some(110),
         Some(5),
         true,
-    ).await;
+    )
+    .await;
     publish(
         &mut recorder,
         "tool_result",
@@ -307,7 +326,8 @@ async fn tool_stages_pair_actual_clocks_without_provider_aliases_or_scope_borrow
         Some(100),
         Some(30),
         false,
-    ).await;
+    )
+    .await;
     publish(
         &mut recorder,
         "tool_call",
@@ -316,7 +336,8 @@ async fn tool_stages_pair_actual_clocks_without_provider_aliases_or_scope_borrow
         Some(200),
         None,
         false,
-    ).await;
+    )
+    .await;
     publish(
         &mut recorder,
         "tool_result",
@@ -325,7 +346,8 @@ async fn tool_stages_pair_actual_clocks_without_provider_aliases_or_scope_borrow
         Some(200),
         Some(7),
         false,
-    ).await;
+    )
+    .await;
     recorder.publish(json!({"event":"tool_call","epoch":99,"tool_call_id":"wrong-epoch","started_at_unix_ms":1})).await.unwrap();
     recorder.publish(json!({"event":"tool_call","epoch":2,"subagent":"rename","tool_call_id":"wrong-scope","started_at_unix_ms":1})).await.unwrap();
     recorder.publish(json!({"event":"tool_call","epoch":2,"turn_id":3,"round":1,"payload":{"type":"tool_call","name":"legacy"}})).await.unwrap();
@@ -354,7 +376,10 @@ async fn tool_stages_pair_actual_clocks_without_provider_aliases_or_scope_borrow
     assert_eq!(normal.attempts[0].completion, "succeeded");
     let mut exact = selector();
     exact.history_head = Some(branch);
-    assert_eq!(query_internal(&source, &exact).await.unwrap().stages.len(), 2);
+    assert_eq!(
+        query_internal(&source, &exact).await.unwrap().stages.len(),
+        2
+    );
 }
 
 #[tokio::test]
@@ -381,17 +406,26 @@ async fn stage_unknown_clocks_overflow_and_explicit_budget_are_retained() {
         recorder
             .publish(
                 json!({"event":"tool_call","epoch":2,"tool_call_id":format!("bounded-{index}")}),
-            ).await
+            )
+            .await
             .unwrap();
     }
     assert_eq!(
-        query_internal(&source, &selector()).await.unwrap().stages.len(),
+        query_internal(&source, &selector())
+            .await
+            .unwrap()
+            .stages
+            .len(),
         256
     );
     recorder
-        .publish(json!({"event":"tool_call","epoch":2,"tool_call_id":"too-many"})).await.unwrap();
+        .publish(json!({"event":"tool_call","epoch":2,"tool_call_id":"too-many"}))
+        .await
+        .unwrap();
     assert!(
-        query_internal(&source, &selector()).await.unwrap_err()
+        query_internal(&source, &selector())
+            .await
+            .unwrap_err()
             .to_string()
             .contains("stage budget exceeded")
     );

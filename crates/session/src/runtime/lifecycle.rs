@@ -275,8 +275,14 @@ impl AdmittedTurnInputTracker {
             .unwrap_or_default();
 
         if leading_origin == "user"
-            && let Some((item_index, ContentItem::User { parts, source: None, .. })) =
-                items.iter().enumerate().next_back()
+            && let Some((
+                item_index,
+                ContentItem::User {
+                    parts,
+                    source: None,
+                    ..
+                },
+            )) = items.iter().enumerate().next_back()
         {
             self.latest_direct_input_watermark = Some(InputWatermarkFact {
                 epoch_id,
@@ -362,8 +368,10 @@ impl AdmittedTurnInputTracker {
                 }
             })
             .collect();
-        if let Some((item_index, ContentItem::User { source: None, .. })) =
-            items.iter().enumerate().rfind(|(_, item)| matches!(item, ContentItem::User { .. }))
+        if let Some((item_index, ContentItem::User { source: None, .. })) = items
+            .iter()
+            .enumerate()
+            .rfind(|(_, item)| matches!(item, ContentItem::User { .. }))
         {
             self.latest_direct_input_watermark = Some(InputWatermarkFact {
                 epoch_id,
@@ -511,7 +519,8 @@ impl AdmittedTurnInputTracker {
                     })
                     .map(|prefix| (prefix.generated_part_count, prefix.turn_id, None))
             };
-            if let Some((generated_part_count, slash_turn_id, submission_operation_id)) = slash_slice
+            if let Some((generated_part_count, slash_turn_id, submission_operation_id)) =
+                slash_slice
             {
                 let gen_count = generated_part_count.min(parts.len());
                 let body_parts = &parts[gen_count..];
@@ -759,7 +768,10 @@ fn rebuild_from_context_preserves_slash_prefixes_across_cancelled_and_fallback_r
     tracker.rebuild_from_context(&ctx, None, None, &prefixes);
     assert_eq!(tracker.direct_inputs.len(), 1);
     assert_eq!(tracker.direct_inputs[0].kind, "slash_body");
-    assert_eq!(tracker.direct_inputs[0].text, "Add explicit test requirement");
+    assert_eq!(
+        tracker.direct_inputs[0].text,
+        "Add explicit test requirement"
+    );
     assert_eq!(tracker.direct_inputs[0].turn_id, Some(2));
 
     let continuation = RoundContinuation {

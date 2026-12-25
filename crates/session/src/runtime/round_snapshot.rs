@@ -174,9 +174,9 @@ impl RoundSnapshotHandle {
                     for (part_idx, part) in parts.iter().enumerate() {
                         if let InputPart::Text { text } = part {
                             let name = format!("items[{item_idx}].parts[{part_idx}].text");
-                            total_bytes = total_bytes
-                                .checked_add(text.len())
-                                .ok_or_else(|| reject(LimitKind::Arithmetic, "snapshot byte overflow"))?;
+                            total_bytes = total_bytes.checked_add(text.len()).ok_or_else(|| {
+                                reject(LimitKind::Arithmetic, "snapshot byte overflow")
+                            })?;
                             fields.insert(
                                 name,
                                 FieldState {
@@ -219,9 +219,9 @@ impl RoundSnapshotHandle {
                     for (part_idx, part) in parts.iter().enumerate() {
                         if let InputPart::Text { text } = part {
                             let name = format!("items[{item_idx}].parts[{part_idx}].text");
-                            total_bytes = total_bytes
-                                .checked_add(text.len())
-                                .ok_or_else(|| reject(LimitKind::Arithmetic, "snapshot byte overflow"))?;
+                            total_bytes = total_bytes.checked_add(text.len()).ok_or_else(|| {
+                                reject(LimitKind::Arithmetic, "snapshot byte overflow")
+                            })?;
                             fields.insert(
                                 name,
                                 FieldState {
@@ -300,7 +300,10 @@ impl RoundSnapshotHandle {
         inner.total_bytes = 0;
     }
 
-    pub(crate) fn fields(&self, scope: &RoundScope) -> Result<Vec<RoundFieldInfo>, SnapshotOpError> {
+    pub(crate) fn fields(
+        &self,
+        scope: &RoundScope,
+    ) -> Result<Vec<RoundFieldInfo>, SnapshotOpError> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.verify_scope(scope)?;
         Ok(inner
@@ -403,9 +406,9 @@ impl RoundSnapshotHandle {
         let entry = inner.fields.get(field).ok_or_else(|| {
             SnapshotOpError::InvalidArgument(format!("unknown round field `{field}`"))
         })?;
-        let end = start.checked_add(len).ok_or_else(|| {
-            SnapshotOpError::InvalidArgument("round::text range overflow".into())
-        })?;
+        let end = start
+            .checked_add(len)
+            .ok_or_else(|| SnapshotOpError::InvalidArgument("round::text range overflow".into()))?;
         if end > entry.text.len() {
             return Err(SnapshotOpError::InvalidArgument(
                 "round::text range exceeds field bounds".into(),
@@ -422,9 +425,10 @@ impl RoundSnapshotHandle {
                 inner.limits.max_text_copy_bytes
             )));
         }
-        let next_copied = inner.copied_bytes.checked_add(len).ok_or_else(|| {
-            SnapshotOpError::Limit("round::text cumulative copy overflow".into())
-        })?;
+        let next_copied = inner
+            .copied_bytes
+            .checked_add(len)
+            .ok_or_else(|| SnapshotOpError::Limit("round::text cumulative copy overflow".into()))?;
         if next_copied > inner.limits.max_total_copied_bytes {
             return Err(SnapshotOpError::Limit(format!(
                 "round::text cumulative copied bytes exceed {}",
@@ -557,9 +561,10 @@ impl RoundSnapshotHandle {
 
         inner.total_bytes = new_total_bytes;
         inner.total_patches = next_total_patches;
-        inner.revision = inner.revision.checked_add(1).ok_or_else(|| {
-            SnapshotOpError::Limit("round snapshot revision overflow".into())
-        })?;
+        inner.revision = inner
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| SnapshotOpError::Limit("round snapshot revision overflow".into()))?;
 
         Ok(RoundPatchOutcome {
             revision: inner.revision,
@@ -598,9 +603,10 @@ impl RoundSnapshotHandle {
             }
         }
         inner.total_bytes = next_total;
-        inner.revision = inner.revision.checked_add(1).ok_or_else(|| {
-            SnapshotOpError::Limit("round snapshot revision overflow".into())
-        })?;
+        inner.revision = inner
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| SnapshotOpError::Limit("round snapshot revision overflow".into()))?;
         Ok(inner.revision)
     }
 
@@ -622,7 +628,9 @@ impl RoundSnapshotHandle {
             scanner.scan_available(&compiled, &entry.text, false);
             entry.scanners.insert(check_id.to_owned(), scanner);
         }
-        inner.streaming_patterns.insert(check_id.to_owned(), compiled);
+        inner
+            .streaming_patterns
+            .insert(check_id.to_owned(), compiled);
         Ok(())
     }
 
@@ -695,10 +703,14 @@ impl RoundSnapshotHandle {
     ) -> Result<Option<Content>, Error> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.revoked {
-            return Err(Error::config("round snapshot expired before content commit"));
+            return Err(Error::config(
+                "round snapshot expired before content commit",
+            ));
         }
         if inner.identity.edge != RoundEdge::BeforeRound {
-            return Err(Error::config("content commit requires before-round snapshot"));
+            return Err(Error::config(
+                "content commit requires before-round snapshot",
+            ));
         }
         if inner.total_patches == 0 {
             return Ok(None);
@@ -714,10 +726,14 @@ impl RoundSnapshotHandle {
     ) -> Result<Option<Response>, Error> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.revoked {
-            return Err(Error::config("round snapshot expired before response commit"));
+            return Err(Error::config(
+                "round snapshot expired before response commit",
+            ));
         }
         if inner.identity.edge != RoundEdge::AfterRound {
-            return Err(Error::config("response commit requires after-round snapshot"));
+            return Err(Error::config(
+                "response commit requires after-round snapshot",
+            ));
         }
         if inner.total_patches == 0 {
             return Ok(None);
@@ -731,10 +747,14 @@ impl RoundSnapshotHandle {
     pub(crate) fn apply_to_content(&self, base: &Content) -> Result<Content, Error> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.revoked {
-            return Err(Error::config("round snapshot expired before content commit"));
+            return Err(Error::config(
+                "round snapshot expired before content commit",
+            ));
         }
         if inner.identity.edge != RoundEdge::BeforeRound {
-            return Err(Error::config("content commit requires before-round snapshot"));
+            return Err(Error::config(
+                "content commit requires before-round snapshot",
+            ));
         }
         let mut next = base.clone();
         for (item_idx, item) in next.items.iter_mut().enumerate() {
@@ -797,10 +817,14 @@ impl RoundSnapshotHandle {
     pub(crate) fn apply_to_response(&self, base: &Response) -> Result<Response, Error> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.revoked {
-            return Err(Error::config("round snapshot expired before response commit"));
+            return Err(Error::config(
+                "round snapshot expired before response commit",
+            ));
         }
         if inner.identity.edge != RoundEdge::AfterRound {
-            return Err(Error::config("response commit requires after-round snapshot"));
+            return Err(Error::config(
+                "response commit requires after-round snapshot",
+            ));
         }
         let mut next = base.clone();
         let main = inner

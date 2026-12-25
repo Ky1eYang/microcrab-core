@@ -192,6 +192,7 @@ fn recover_roundtrips_continuation_slash_and_turn_facts() {
 
     // Invalid turn_start_item_index exceeds recovered context length.
     let mut bad_idx = valid.clone();
-    bad_idx.continuation.as_mut().unwrap().turn_start_item_index = Some(valid.context.items.len() + 1);
+    bad_idx.continuation.as_mut().unwrap().turn_start_item_index =
+        Some(valid.context.items.len() + 1);
     assert!(bad_idx.validate().is_err());
 }

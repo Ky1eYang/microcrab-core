@@ -106,9 +106,7 @@ impl InitializedTool for std::sync::Arc<dyn microcrab_session::runtime::tool::To
         arguments: serde_json::Value,
         mut context: microcrab_session::runtime::tool::ToolContext,
     ) -> Result<microcrab_session::runtime::tool::ToolContext, microcrab_session::Error> {
-        use microcrab_session::{
-            runtime::{Runtime, ToolRegistration, tool::AllowTools},
-        };
+        use microcrab_session::runtime::{Runtime, ToolRegistration, tool::AllowTools};
         static ATTEMPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let attempt = ATTEMPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let runtime = Runtime::new(
@@ -227,7 +225,13 @@ pub const READY_INIT_BODY: &str = r#"
 
 /// Keep the fixture's Host calls and traps, but expose only the current
 /// preparation ABI. Separate memory keeps payloads clear of fixture scratch data.
-pub fn resolved_text(text: &str, init: &str, catalog: &str, selected: usize, section: bool) -> String {
+pub fn resolved_text(
+    text: &str,
+    init: &str,
+    catalog: &str,
+    selected: usize,
+    section: bool,
+) -> String {
     resolved_abi(text, init, catalog, selected, section, false, None)
 }
 
@@ -237,8 +241,16 @@ pub fn resolved_component(text: &str, init: &str, catalog: &str) -> Vec<u8> {
 
 /// The probe returns a nonzero word at result + 12 to select the alternate payload.
 pub fn varying_component(text: &str, catalog: &str, alternate: &str) -> Vec<u8> {
-    wat::parse_str(resolved_abi(text, READY_INIT_BODY, catalog, 0, true, false, Some(alternate)))
-        .expect("valid environment-dependent Resolve fixture")
+    wat::parse_str(resolved_abi(
+        text,
+        READY_INIT_BODY,
+        catalog,
+        0,
+        true,
+        false,
+        Some(alternate),
+    ))
+    .expect("valid environment-dependent Resolve fixture")
 }
 
 fn resolution_parts(catalog: &str, selected: usize) -> (Vec<serde_json::Value>, Vec<u8>, Vec<u8>) {
@@ -256,7 +268,9 @@ fn resolution_parts(catalog: &str, selected: usize) -> (Vec<serde_json::Value>, 
             let fields = mode.as_object_mut().unwrap();
             fields.entry("prompt").or_insert(json!(""));
             fields.entry("description").or_insert(json!(""));
-            if let Some(rules) = fields.remove("permissions") && rules != json!([]) {
+            if let Some(rules) = fields.remove("permissions")
+                && rules != json!([])
+            {
                 permissions.push(json!({"mode": mode["name"], "permissions": rules}));
             }
         }
@@ -270,7 +284,8 @@ fn resolution_parts(catalog: &str, selected: usize) -> (Vec<serde_json::Value>, 
             if tools != json!([]) || !permissions.is_empty() {
                 projection = serde_json::to_vec(&json!({
                     "agent":name, "mode":mode, "tools":tools, "permissions":permissions,
-                })).unwrap();
+                }))
+                .unwrap();
             }
             agent["identity"] = identity.clone();
             agent["mode"] = mode.clone();
@@ -282,17 +297,37 @@ fn resolution_parts(catalog: &str, selected: usize) -> (Vec<serde_json::Value>, 
     (identities, resolved, projection)
 }
 
-fn resolved_abi(text: &str, init: &str, catalog: &str, selected: usize, section: bool, legacy: bool, alternate: Option<&str>) -> String {
+fn resolved_abi(
+    text: &str,
+    init: &str,
+    catalog: &str,
+    selected: usize,
+    section: bool,
+    legacy: bool,
+    alternate: Option<&str>,
+) -> String {
     let (identities, resolved, projection) = resolution_parts(catalog, selected);
-    let escape = |bytes: &[u8]| bytes.iter().map(|b| format!("\\{b:02x}")).collect::<String>();
+    let escape = |bytes: &[u8]| {
+        bytes
+            .iter()
+            .map(|b| format!("\\{b:02x}"))
+            .collect::<String>()
+    };
     let outer = if section {
-        format!(r#"(@custom "microcrab:agent-catalog@1" "{}")"#, escape(&serde_json::to_vec(&identities).unwrap()))
+        format!(
+            r#"(@custom "microcrab:agent-catalog@1" "{}")"#,
+            escape(&serde_json::to_vec(&identities).unwrap())
+        )
     } else {
         String::new()
     };
-    let project = if projection.is_empty() { "" } else { r#"
+    let project = if projection.is_empty() {
+        ""
+    } else {
+        r#"
       (func (export "project-tools") (result $resolution_result)
-        (canon lift (core func $prepare "project") (memory (core memory $payload "memory"))))"# };
+        (canon lift (core func $prepare "project") (memory (core memory $payload "memory"))))"#
+    };
     let projected_at = 32 + resolved.len();
     let mut heap = projected_at + projection.len();
     let mut alternate_data = String::new();
@@ -301,12 +336,18 @@ fn resolved_abi(text: &str, init: &str, catalog: &str, selected: usize, section:
     // A multi-mode fixture must report the requested mode in both exports.
     // Keep the selected projection beside its Resolve result on this instance.
     if alternate.is_none()
-        && let Some(modes) = identities.get(selected).and_then(|agent| agent["modes"].as_array())
+        && let Some(modes) = identities
+            .get(selected)
+            .and_then(|agent| agent["modes"].as_array())
     {
         for mode in modes.iter().skip(1) {
-            let Some(name) = mode["name"].as_str() else { continue };
+            let Some(name) = mode["name"].as_str() else {
+                continue;
+            };
             let for_mode = |payload: &[u8]| {
-                if payload.is_empty() { return Vec::new(); }
+                if payload.is_empty() {
+                    return Vec::new();
+                }
                 let mut value: serde_json::Value = serde_json::from_slice(payload).unwrap();
                 value["mode"] = mode["name"].clone();
                 serde_json::to_vec(&value).unwrap()
@@ -316,22 +357,33 @@ fn resolved_abi(text: &str, init: &str, catalog: &str, selected: usize, section:
             let start = heap;
             let tool_start = start + metadata.len();
             heap = tool_start + tools.len();
-            alternate_data.push_str(&format!(r#"(data (i32.const {start}) "{}") (data (i32.const {tool_start}) "{}")"#,
-                escape(&metadata), escape(&tools)));
+            alternate_data.push_str(&format!(
+                r#"(data (i32.const {start}) "{}") (data (i32.const {tool_start}) "{}")"#,
+                escape(&metadata),
+                escape(&tools)
+            ));
             let mut matches = format!("local.get 3 i32.const {} i32.eq", name.len());
             for (offset, byte) in name.bytes().enumerate() {
-                matches.push_str(&format!(" local.get 2 i32.load8_u offset={offset} i32.const {byte} i32.eq i32.and"));
+                matches.push_str(&format!(
+                    " local.get 2 i32.load8_u offset={offset} i32.const {byte} i32.eq i32.and"
+                ));
             }
-            select_payload.push_str(&format!(r#"
+            select_payload.push_str(&format!(
+                r#"
               {matches} if
                 i32.const 16 i32.const {tool_start} i32.store
                 i32.const 0 i32.const {start} i32.const {} call $return return
-              end"#, metadata.len()));
-            project_payload.push_str(&format!(r#"
+              end"#,
+                metadata.len()
+            ));
+            project_payload.push_str(&format!(
+                r#"
               i32.const 16 i32.load i32.const {tool_start} i32.eq if
                 i32.const 4 i32.const {tool_start} i32.store
                 i32.const 8 i32.const {} i32.store i32.const 0 return
-              end"#, tools.len()));
+              end"#,
+                tools.len()
+            ));
         }
     }
     if let Some(alternate) = alternate {
@@ -341,22 +393,32 @@ fn resolved_abi(text: &str, init: &str, catalog: &str, selected: usize, section:
         let start = heap;
         let tool_start = start + metadata.len();
         heap = tool_start + tools.len();
-        alternate_data = format!(r#"(data (i32.const {start}) "{}") (data (i32.const {tool_start}) "{}")"#,
-            escape(&metadata), escape(&tools));
-        select_payload = format!(r#"
+        alternate_data = format!(
+            r#"(data (i32.const {start}) "{}") (data (i32.const {tool_start}) "{}")"#,
+            escape(&metadata),
+            escape(&tools)
+        );
+        select_payload = format!(
+            r#"
           local.get $result i32.load 1 offset=12
           if
             i32.const 16 i32.const 1 i32.store
             i32.const 0 i32.const {start} i32.const {} call $return return
-          end"#, metadata.len());
-        project_payload = format!(r#"
+          end"#,
+            metadata.len()
+        );
+        project_payload = format!(
+            r#"
           i32.const 16 i32.load
           if
             i32.const 4 i32.const {tool_start} i32.store
             i32.const 8 i32.const {} i32.store i32.const 0 return
-          end"#, tools.len());
+          end"#,
+            tools.len()
+        );
     }
-    let exports = format!(r#"
+    let exports = format!(
+        r#"
       {outer}
       (type $resolution_result (result string (error string)))
       (core module $payload_module
@@ -400,14 +462,27 @@ fn resolved_abi(text: &str, init: &str, catalog: &str, selected: usize, section:
         (canon lift (core func $prepare "resolve") (memory (core memory $payload "memory"))
           (realloc (core func $payload "realloc")) string-encoding=utf8 async))
       {project}
-    "#, pages = heap.div_ceil(65536) + 1, metadata = escape(&resolved), tools = escape(&projection),
-        metadata_len = resolved.len(), tools_len = projection.len());
+    "#,
+        pages = heap.div_ceil(65536) + 1,
+        metadata = escape(&resolved),
+        tools = escape(&projection),
+        metadata_len = resolved.len(),
+        tools_len = projection.len()
+    );
     component_text_with_abi(text, init, legacy, &exports)
 }
 
 pub fn component_legacy(text: &str, catalog: &str) -> Vec<u8> {
-    wat::parse_str(resolved_abi(text, READY_INIT_BODY, catalog, 0, true, true, None))
-        .expect("Resolve fixture with retired Session types")
+    wat::parse_str(resolved_abi(
+        text,
+        READY_INIT_BODY,
+        catalog,
+        0,
+        true,
+        true,
+        None,
+    ))
+    .expect("Resolve fixture with retired Session types")
 }
 
 fn component_text_with_abi(text: &str, init_body: &str, legacy: bool, exports: &str) -> String {

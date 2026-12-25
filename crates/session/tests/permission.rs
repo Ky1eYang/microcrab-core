@@ -267,7 +267,10 @@ async fn review_allow_is_once_per_tool_invocation_and_never_enters_conversation(
         panic!("expected text payload");
     };
     let payload: serde_json::Value = serde_json::from_str(text).unwrap();
-    assert_eq!(payload["input"]["latest_direct_user_text"], "private issuer history");
+    assert_eq!(
+        payload["input"]["latest_direct_user_text"],
+        "private issuer history"
+    );
     assert!(
         !serde_json::to_string(&session.messages())
             .unwrap()

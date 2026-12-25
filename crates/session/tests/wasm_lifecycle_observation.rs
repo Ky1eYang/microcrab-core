@@ -55,7 +55,10 @@ fn build_observation_wat(wake_turn_1: bool, spin_on_turn_start: bool) -> String 
         LifecycleEventKind::BeforeTurnComplete.as_str(),
         LifecycleEventKind::OnTurnStarted.as_str(),
     ];
-    let round_hooks = [RoundEdge::BeforeRound.as_str(), RoundEdge::AfterRound.as_str()];
+    let round_hooks = [
+        RoundEdge::BeforeRound.as_str(),
+        RoundEdge::AfterRound.as_str(),
+    ];
     let catalog = json!([{
         "name": "obs-agent",
         "modes": [{"name": "build", "role": "both"}],
@@ -137,7 +140,8 @@ fn build_observation_wat(wake_turn_1: bool, spin_on_turn_start: bool) -> String 
         cat_len = catalog.len(),
     );
 
-    let mut wrapped = crate::typed_agent_fixture::resolved_text(&base, READY_INIT, &catalog, 0, true);
+    let mut wrapped =
+        crate::typed_agent_fixture::resolved_text(&base, READY_INIT, &catalog, 0, true);
     let max_wake_turn = if wake_turn_1 { 1u64 } else { 0u64 };
     let on_turn_start_wat = if spin_on_turn_start {
         "(if (i32.eq (local.get $tag) (i32.const 7)) (then (loop $spin (br $spin))))"
@@ -425,11 +429,19 @@ fn build_obs_session(
         Arc::new(NativeHost::new_filesystem(dir.path(), Default::default()).unwrap());
     let wat = build_observation_wat(wake_turn_1, spin_on_turn_start);
     let bytes = wat::parse_str(&wat).expect("valid observation WAT");
-    let agent =
-        WasmAgent::load_selected(&bytes, WasmLimits::default(), host.clone(), "obs-agent", "build")
-            .unwrap();
-    let mut regs: Vec<ToolRegistration> =
-        agent.tools().into_iter().map(ToolRegistration::Wasm).collect();
+    let agent = WasmAgent::load_selected(
+        &bytes,
+        WasmLimits::default(),
+        host.clone(),
+        "obs-agent",
+        "build",
+    )
+    .unwrap();
+    let mut regs: Vec<ToolRegistration> = agent
+        .tools()
+        .into_iter()
+        .map(ToolRegistration::Wasm)
+        .collect();
     regs.extend(extra_tools);
     let allow = AllowTools::new(allow_names.iter().copied());
     let perms = PermissionConfig {
@@ -604,7 +616,10 @@ async fn lifecycle_observation_captures_timeline_retries_overlap_cancellation_an
     };
 
     let cancel_submit = async {
-        match session3.stream_with_cancellation("run-cancel", token3).await {
+        match session3
+            .stream_with_cancellation("run-cancel", token3)
+            .await
+        {
             Ok(mut stream) => {
                 while let Some(item) = stream.recv().await {
                     item?;
@@ -637,7 +652,10 @@ async fn lifecycle_observation_captures_timeline_retries_overlap_cancellation_an
             token.cancel();
         })
     };
-    let cb_res = match session4.stream_with_cancellation("spin-callback", cb_token).await {
+    let cb_res = match session4
+        .stream_with_cancellation("spin-callback", cb_token)
+        .await
+    {
         Ok(mut stream) => {
             let mut err = None;
             while let Some(item) = stream.recv().await {
@@ -686,14 +704,18 @@ async fn lifecycle_observation_captures_timeline_retries_overlap_cancellation_an
         .filter(|s| s.kind == LifecycleSpanKind::RoundAttempt)
         .collect();
     assert!(
-        attempts.iter().any(|s| s.attempt == Some(1) && s.outcome == Some(LifecycleSpanOutcome::Error)),
+        attempts
+            .iter()
+            .any(|s| s.attempt == Some(1) && s.outcome == Some(LifecycleSpanOutcome::Error)),
         "expected failed attempt=1 in {attempts:?}"
     );
     assert!(
         attempts.iter().any(|s| {
             s.attempt == Some(2)
                 && s.outcome == Some(LifecycleSpanOutcome::Ok)
-                && s.cause.as_ref().is_some_and(|c| c.kind == SpanCauseKind::Retry)
+                && s.cause
+                    .as_ref()
+                    .is_some_and(|c| c.kind == SpanCauseKind::Retry)
         }),
         "expected retried attempt=2 in {attempts:?}"
     );
@@ -702,7 +724,9 @@ async fn lifecycle_observation_captures_timeline_retries_overlap_cancellation_an
     let wake_span = summary
         .spans
         .iter()
-        .find(|s| s.kind == LifecycleSpanKind::WakeDelivery && s.outcome == Some(LifecycleSpanOutcome::Ok))
+        .find(|s| {
+            s.kind == LifecycleSpanKind::WakeDelivery && s.outcome == Some(LifecycleSpanOutcome::Ok)
+        })
         .expect("missing WakeDelivery span");
     let wake_turn = summary
         .spans
@@ -710,7 +734,8 @@ async fn lifecycle_observation_captures_timeline_retries_overlap_cancellation_an
         .find(|s| {
             s.kind == LifecycleSpanKind::Turn
                 && s.cause.as_ref().is_some_and(|c| {
-                    c.kind == SpanCauseKind::AgentWake && c.parent_span_id == Some(wake_span.span_id)
+                    c.kind == SpanCauseKind::AgentWake
+                        && c.parent_span_id == Some(wake_span.span_id)
                 })
         })
         .expect("missing Turn linked to WakeDelivery");
@@ -799,7 +824,15 @@ async fn lifecycle_observation_isolates_disabled_normal_stalled_and_disconnected
             tool_calls: vec![],
             usage: Usage::default(),
         })]));
-        let session = build_obs_session(&dir, false, false, client, chan_only.clone(), vec![], &["ping"]);
+        let session = build_obs_session(
+            &dir,
+            false,
+            false,
+            client,
+            chan_only.clone(),
+            vec![],
+            &["ping"],
+        );
         session.select_mode("build").await.unwrap();
         session.start().await.unwrap();
         assert_eq!(session.submit("hi").await.unwrap().content, "disabled-ok");
@@ -888,7 +921,10 @@ async fn lifecycle_observation_isolates_disabled_normal_stalled_and_disconnected
         let session = build_obs_session(&dir, false, false, client, auditor, vec![], &["ping"]);
         session.select_mode("build").await.unwrap();
         session.start().await.unwrap();
-        assert_eq!(session.submit("hi").await.unwrap().content, "disconnected-ok");
+        assert_eq!(
+            session.submit("hi").await.unwrap().content,
+            "disconnected-ok"
+        );
         session.close().await.unwrap();
 
         let m = collector.metrics();

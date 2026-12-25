@@ -235,9 +235,9 @@ impl VariableEndpoint {
                     actor,
                     reply,
                 } => {
-                    let result = endpoint.ensure_open().and_then(|()| {
-                        endpoint.state.apply_change_batch(changes, actor)
-                    });
+                    let result = endpoint
+                        .ensure_open()
+                        .and_then(|()| endpoint.state.apply_change_batch(changes, actor));
                     let _ = reply.send(result);
                 }
             }

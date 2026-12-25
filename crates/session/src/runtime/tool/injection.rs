@@ -84,12 +84,8 @@ impl Conversion {
 }
 
 enum PlaceholderKind<'a> {
-    Var {
-        key: &'a str,
-    },
-    Ref {
-        id: &'a str,
-    },
+    Var { key: &'a str },
+    Ref { id: &'a str },
 }
 
 struct Placeholder<'a> {
@@ -140,7 +136,10 @@ pub(crate) async fn expand_dispatch(
     let view = state.injection_view();
     let mut cache: HashMap<String, ReferenceContent> = HashMap::new();
     let mut mask = LiteralMask::default();
-    let expanded = visit_async(arguments, &view, state, &mut cache, cancel, &mut mask, "", 0).await?;
+    let expanded = visit_async(
+        arguments, &view, state, &mut cache, cancel, &mut mask, "", 0,
+    )
+    .await?;
     Ok((expanded, mask))
 }
 
@@ -226,8 +225,17 @@ fn visit_async<'a>(
                 for (index, item) in items.iter().enumerate() {
                     let child_ptr = join(pointer, &index.to_string());
                     expanded.push(
-                        visit_async(item, view, state, cache, cancel, mask, &child_ptr, depth + 1)
-                            .await?,
+                        visit_async(
+                            item,
+                            view,
+                            state,
+                            cache,
+                            cancel,
+                            mask,
+                            &child_ptr,
+                            depth + 1,
+                        )
+                        .await?,
                     );
                 }
                 Ok(Value::Array(expanded))
@@ -238,8 +246,17 @@ fn visit_async<'a>(
                     let child_ptr = join(pointer, &escape_pointer(key));
                     expanded.insert(
                         key.clone(),
-                        visit_async(item, view, state, cache, cancel, mask, &child_ptr, depth + 1)
-                            .await?,
+                        visit_async(
+                            item,
+                            view,
+                            state,
+                            cache,
+                            cancel,
+                            mask,
+                            &child_ptr,
+                            depth + 1,
+                        )
+                        .await?,
                     );
                 }
                 Ok(Value::Object(expanded))
@@ -405,7 +422,9 @@ fn parse_ref_placeholder(text: &str) -> Result<Placeholder<'_>, ()> {
     };
     if id.is_empty()
         || id.len() > 256
-        || id.bytes().any(|b| b.is_ascii_whitespace() || matches!(b, b'{' | b'}' | b'\0'))
+        || id
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || matches!(b, b'{' | b'}' | b'\0'))
     {
         return Err(());
     }
@@ -490,7 +509,10 @@ fn validate_pointer_syntax(pointer: &str) -> Result<(), ()> {
     Ok(())
 }
 
-fn converted_var_value(view: &InjectionView, placeholder: &Placeholder<'_>) -> Result<Value, Error> {
+fn converted_var_value(
+    view: &InjectionView,
+    placeholder: &Placeholder<'_>,
+) -> Result<Value, Error> {
     let key = placeholder.key_or_id();
     let value = match view.lookup(key) {
         InjectionKey::Visible(value) => value,
@@ -1007,8 +1029,12 @@ mod tests {
     async fn ref_injection_preserves_conversions_and_large_base64_payloads() {
         let state = crate::State::new(Limits::default());
         let cancel = CancellationToken::new();
-        let mem = DynReference::new(InMemoryTestReference::new("references", 64 * 1024 * 1024, 16))
-            .unwrap();
+        let mem = DynReference::new(InMemoryTestReference::new(
+            "references",
+            64 * 1024 * 1024,
+            16,
+        ))
+        .unwrap();
         state
             .install_references_with_default(
                 References::new(vec![mem]).unwrap(),

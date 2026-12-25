@@ -1,4 +1,5 @@
 use crate::hooks;
+use microcrab_generate_transport::render_ast;
 use microcrab_protocol::{Response, ToolCall, ToolDefinition, Usage};
 use microcrab_session::context::Content;
 use microcrab_session::runtime::execution::ToolOutput;
@@ -8,7 +9,6 @@ use microcrab_session::runtime::{
     tool::{AllowTools, Tool, ToolContext},
 };
 use microcrab_session::{Auditor, Client, Error, Limits, Session};
-use microcrab_generate_transport::render_ast;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::sync::{
@@ -27,7 +27,10 @@ struct Script {
     release: Notify,
 }
 impl Script {
-    fn new(responses: Vec<Result<Response, microcrab_generate_transport::Error>>, pause: bool) -> Self {
+    fn new(
+        responses: Vec<Result<Response, microcrab_generate_transport::Error>>,
+        pause: bool,
+    ) -> Self {
         Self {
             responses: Mutex::new(responses.into()),
             seen: Mutex::new(vec![]),

@@ -113,12 +113,7 @@ impl StreamingFieldScanner {
     /// Advance scan progress on `text`. Before `is_eof`, holds back a safe lookahead margin
     /// (`max_match_bytes + 4`) so greedy alternations, UTF-8 boundaries, `\r\n`, and EOF/word
     /// assertions never settle prematurely or mis-match across chunks.
-    pub(crate) fn scan_available(
-        &mut self,
-        pattern: &StreamingPattern,
-        text: &str,
-        is_eof: bool,
-    ) {
+    pub(crate) fn scan_available(&mut self, pattern: &StreamingPattern, text: &str, is_eof: bool) {
         if !is_eof && self.finalized {
             self.finalized = false;
         }
@@ -218,7 +213,21 @@ fn hir_max_utf8_bytes(hir: &Hir, tail_limit: usize) -> Result<usize, SnapshotOpE
     match hir.kind() {
         HirKind::Empty => Ok(0),
         HirKind::Look(look) => match look {
-            Look::Start | Look::StartLF | Look::StartCRLF | Look::WordUnicode | Look::WordUnicodeNegate | Look::WordAscii | Look::WordAsciiNegate | Look::WordStartUnicode | Look::WordEndUnicode | Look::WordStartAscii | Look::WordEndAscii | Look::WordStartHalfUnicode | Look::WordEndHalfUnicode | Look::WordStartHalfAscii | Look::WordEndHalfAscii => Ok(0),
+            Look::Start
+            | Look::StartLF
+            | Look::StartCRLF
+            | Look::WordUnicode
+            | Look::WordUnicodeNegate
+            | Look::WordAscii
+            | Look::WordAsciiNegate
+            | Look::WordStartUnicode
+            | Look::WordEndUnicode
+            | Look::WordStartAscii
+            | Look::WordEndAscii
+            | Look::WordStartHalfUnicode
+            | Look::WordEndHalfUnicode
+            | Look::WordStartHalfAscii
+            | Look::WordEndHalfAscii => Ok(0),
             Look::End | Look::EndLF | Look::EndCRLF => Ok(0),
         },
         HirKind::Literal(lit) => Ok(lit.0.len()),
@@ -237,9 +246,9 @@ fn hir_max_utf8_bytes(hir: &Hir, tail_limit: usize) -> Result<usize, SnapshotOpE
                 )
             })?;
             let sub = hir_max_utf8_bytes(&rep.sub, tail_limit)?;
-            let total = sub.checked_mul(max as usize).ok_or_else(|| {
-                SnapshotOpError::Limit("streaming regex bound overflow".into())
-            })?;
+            let total = sub
+                .checked_mul(max as usize)
+                .ok_or_else(|| SnapshotOpError::Limit("streaming regex bound overflow".into()))?;
             if total > tail_limit {
                 return Err(SnapshotOpError::Limit(format!(
                     "streaming pattern max match {total} exceeds tail limit {tail_limit}"
@@ -253,7 +262,9 @@ fn hir_max_utf8_bytes(hir: &Hir, tail_limit: usize) -> Result<usize, SnapshotOpE
             for part in parts {
                 sum = sum
                     .checked_add(hir_max_utf8_bytes(part, tail_limit)?)
-                    .ok_or_else(|| SnapshotOpError::Limit("streaming regex bound overflow".into()))?;
+                    .ok_or_else(|| {
+                        SnapshotOpError::Limit("streaming regex bound overflow".into())
+                    })?;
                 if sum > tail_limit {
                     return Err(SnapshotOpError::Limit(format!(
                         "streaming pattern max match {sum} exceeds tail limit {tail_limit}"

@@ -73,8 +73,12 @@ pub(super) async fn start(
 ) -> Result<ToolOutput, Error> {
     // Capture authority before child registration or assembly can yield.
     let issuer_epoch = invocation.state.snapshot().epoch_id;
-    let issuer_models = executor.parent.read().unwrap_or_else(|e| e.into_inner())
-        .as_ref().and_then(std::sync::Weak::upgrade)
+    let issuer_models = executor
+        .parent
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(std::sync::Weak::upgrade)
         .and_then(|parent| parent.issuer_models(issuer_epoch));
     let deadline = timeout_ms
         .map(|ms| {
@@ -257,7 +261,8 @@ pub(super) async fn start(
             child.session.start().await.inspect_err(|error| {
                 let mut diagnostic = error.tool_diagnostic();
                 if diagnostic.phase == crate::observation::diagnostics::DiagnosticPhase::Unknown {
-                    diagnostic.phase = crate::observation::diagnostics::DiagnosticPhase::AgentInitialization;
+                    diagnostic.phase =
+                        crate::observation::diagnostics::DiagnosticPhase::AgentInitialization;
                 }
                 start_diagnostic = Some(diagnostic);
             })?;
@@ -335,7 +340,8 @@ pub(super) async fn start(
         {
             parent.child_settled(&id, &target, cleanup_result.clone());
         }
-        let work_diagnostic = start_diagnostic.or_else(|| result.as_ref().err().map(Error::tool_diagnostic));
+        let work_diagnostic =
+            start_diagnostic.or_else(|| result.as_ref().err().map(Error::tool_diagnostic));
         let terminal = cleanup.and(result);
         // Publish cleanup ACK before the terminal buffer event: an explicit release
         // can immediately request controller cleanup and must not await itself.

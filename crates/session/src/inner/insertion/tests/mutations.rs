@@ -264,7 +264,10 @@ fn invalid_variable_writes_leave_inbox_identity_and_retention_unchanged() {
         .insert("session".into(), serde_json::json!(1));
     assert!(inbox.enqueue(invalid, false).is_err());
     let mut overlapping = SessionInput::text("overlapping custom write");
-    overlapping.variables.set.insert("custom".into(), serde_json::json!(1));
+    overlapping
+        .variables
+        .set
+        .insert("custom".into(), serde_json::json!(1));
     overlapping.variables.remove.push("custom".into());
     assert!(inbox.enqueue(overlapping, false).is_err());
     assert_eq!(serde_json::to_value(inbox.snapshot()).unwrap(), before);

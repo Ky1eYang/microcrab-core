@@ -151,7 +151,14 @@ mod maintained_guests {
         let root = tempfile::tempdir().unwrap();
         let host = Arc::new(NativeHost::new(root.path(), ResourceLimits::default()).unwrap());
         let agent = if environment == "MICROCRAB_CODING_WASM" {
-            WasmAgent::load_selected(&bytes, WasmLimits::default(), host.clone(), "coding", "build").unwrap()
+            WasmAgent::load_selected(
+                &bytes,
+                WasmLimits::default(),
+                host.clone(),
+                "coding",
+                "build",
+            )
+            .unwrap()
         } else {
             WasmAgent::load(&bytes, WasmLimits::default(), host.clone()).unwrap()
         };
@@ -453,13 +460,10 @@ mod maintained_guests {
             .map(ToolRegistration::Wasm)
             .collect();
         registrations.push(ToolRegistration::Builtin(BuiltinTool::Job));
-        let runtime = Runtime::new(
-            registrations,
-            Arc::new(AllowTools::new([shell, "job"])),
-        )
-        .unwrap()
-        .with_agent_binding(agent.lifecycle())
-        .unwrap();
+        let runtime = Runtime::new(registrations, Arc::new(AllowTools::new([shell, "job"])))
+            .unwrap()
+            .with_agent_binding(agent.lifecycle())
+            .unwrap();
         let queue = Arc::new(QueueModel(Mutex::new(VecDeque::new())));
         let session = Session::builder_arc(queue.clone(), runtime)
             .session_id(session_id)
@@ -516,7 +520,9 @@ mod maintained_guests {
                     .into_iter()
                     .rev()
                     .find_map(|item| match item {
-                        ContentItem::Tool { call_id, content, .. } if call_id == cid => Some(content),
+                        ContentItem::Tool {
+                            call_id, content, ..
+                        } if call_id == cid => Some(content),
                         _ => None,
                     })
                     .expect("missing tool result in session messages")
@@ -619,7 +625,10 @@ mod maintained_guests {
                 break waited;
             }
             wait_revision = waited["revision"].as_u64();
-            assert!(wait_revision.is_some(), "expected revision while running: {waited}");
+            assert!(
+                wait_revision.is_some(),
+                "expected revision while running: {waited}"
+            );
         };
         assert_eq!(waited["execution"]["status"], "succeeded");
 
@@ -682,7 +691,13 @@ mod maintained_guests {
         let sleep_id = ExecutionId(sleep_receipt["execution_id"].as_u64().unwrap());
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                if !session.executions().get(sleep_id).unwrap().status.is_pending() {
+                if !session
+                    .executions()
+                    .get(sleep_id)
+                    .unwrap()
+                    .status
+                    .is_pending()
+                {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;

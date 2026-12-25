@@ -489,7 +489,10 @@ async fn wake_pre_cancelled_stream_preserves_unclaimed_and_early_execute_error_c
                 span_anchor: None,
             })
             .unwrap();
-        assert_eq!(outcome, crate::admission::inbox::EnqueueWakeOutcome::Enqueued);
+        assert_eq!(
+            outcome,
+            crate::admission::inbox::EnqueueWakeOutcome::Enqueued
+        );
         let duplicate = inbox
             .enqueue_agent_wake(AgentWakeEntry {
                 id: 0,
@@ -504,7 +507,10 @@ async fn wake_pre_cancelled_stream_preserves_unclaimed_and_early_execute_error_c
                 span_anchor: None,
             })
             .unwrap();
-        assert_eq!(duplicate, crate::admission::inbox::EnqueueWakeOutcome::Duplicate);
+        assert_eq!(
+            duplicate,
+            crate::admission::inbox::EnqueueWakeOutcome::Duplicate
+        );
         inbox.paused = true;
     }
     let cancelled = CancellationToken::new();
@@ -514,14 +520,23 @@ async fn wake_pre_cancelled_stream_preserves_unclaimed_and_early_execute_error_c
         .await;
     match res {
         Ok(mut stream) => {
-            assert!(matches!(stream.recv().await, Some(Err(crate::Error::Cancelled))));
+            assert!(matches!(
+                stream.recv().await,
+                Some(Err(crate::Error::Cancelled))
+            ));
         }
         Err(err) => assert!(matches!(err, crate::Error::Cancelled), "{err:?}"),
     }
     {
         let inbox = session.inner.inbox.state.lock().unwrap();
-        assert!(inbox.ready(), "pre-cancelled stream must not drop unclaimed wake");
-        assert!(inbox.paused, "pre-cancelled stream must not alter inbox pause state");
+        assert!(
+            inbox.ready(),
+            "pre-cancelled stream must not drop unclaimed wake"
+        );
+        assert!(
+            inbox.paused,
+            "pre-cancelled stream must not alter inbox pause state"
+        );
     }
 
     // Case 2 (Blocking #3): claiming AgentWake and failing ensure_model_open() inside execute_queued
@@ -542,7 +557,10 @@ async fn wake_pre_cancelled_stream_preserves_unclaimed_and_early_execute_error_c
     assert!(err.is_err());
     {
         let mut inbox = session.inner.inbox.state.lock().unwrap();
-        assert!(!inbox.ready(), "early pre-worker error must clear claimed AgentWake");
+        assert!(
+            !inbox.ready(),
+            "early pre-worker error must clear claimed AgentWake"
+        );
         inbox.retiring = false;
     }
     session.close().await.unwrap();
@@ -557,12 +575,9 @@ async fn wake_enqueue_error_and_cancelled_veto_never_map_to_inbox_preempted() {
         state: Mutex::new(None),
         seen: Mutex::new(Vec::new()),
     });
-    let session = Session::builder_arc(
-        client,
-        Runtime::new(vec![], Arc::new(DenyAll)).unwrap(),
-    )
-    .build()
-    .unwrap();
+    let session = Session::builder_arc(client, Runtime::new(vec![], Arc::new(DenyAll)).unwrap())
+        .build()
+        .unwrap();
 
     // Cancelled (turn_cancelled == true) vetoes with Cancelled, even if inbox has preempting work.
     {
@@ -615,6 +630,9 @@ async fn wake_enqueue_error_and_cancelled_veto_never_map_to_inbox_preempted() {
             span_anchor: None,
         })
         .unwrap();
-    assert_eq!(outcome, crate::admission::inbox::EnqueueWakeOutcome::Preempted);
+    assert_eq!(
+        outcome,
+        crate::admission::inbox::EnqueueWakeOutcome::Preempted
+    );
     session.close().await.unwrap();
 }

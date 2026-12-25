@@ -1,9 +1,9 @@
 //! Interaction transport ports; Session policy owns settlement.
 use super::*;
+use crate::observation::diagnostics::{PermissionDecisionSource as Source, SafeDiagnosticReason};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
-use crate::observation::diagnostics::{PermissionDecisionSource as Source, SafeDiagnosticReason};
 
 /// The final denied interaction, not a provisional review suggestion.
 #[derive(Debug)]
@@ -15,27 +15,58 @@ pub(super) struct Denial {
 
 impl Denial {
     pub(super) fn unavailable() -> Self {
-        Self::new(Source::Unavailable, "Permission interaction is unavailable.")
+        Self::new(
+            Source::Unavailable,
+            "Permission interaction is unavailable.",
+        )
     }
 
     pub(super) fn invalid_reply() -> Self {
-        Self::new(Source::Interaction, "Permission interaction returned an invalid decision.")
+        Self::new(
+            Source::Interaction,
+            "Permission interaction returned an invalid decision.",
+        )
     }
 
-    pub(super) fn from_reply(answer: &AskReply, submitted: Option<&Decision>, state: &crate::State) -> Self {
+    pub(super) fn from_reply(
+        answer: &AskReply,
+        submitted: Option<&Decision>,
+        state: &crate::State,
+    ) -> Self {
         match (answer.reason.as_str(), submitted) {
-            ("review_auto", Some(decision)) if decision.source == "review" && decision.action == answer.action => {
-                let safe = crate::runtime::execution::InvocationRedaction::from_snapshot(state.secret_snapshot())
-                    .ok().map(|redaction| redaction.redact_text(decision.reason.trim()));
+            ("review_auto", Some(decision))
+                if decision.source == "review" && decision.action == answer.action =>
+            {
+                let safe = crate::runtime::execution::InvocationRedaction::from_snapshot(
+                    state.secret_snapshot(),
+                )
+                .ok()
+                .map(|redaction| redaction.redact_text(decision.reason.trim()));
                 match safe.as_deref().filter(|reason| !reason.is_empty()) {
-                    Some(reason) => Self::new(Source::ActionReview, &format!("Action Review denied the operation: {reason}")),
+                    Some(reason) => Self::new(
+                        Source::ActionReview,
+                        &format!("Action Review denied the operation: {reason}"),
+                    ),
                     None => Self::new(Source::ActionReview, "Action Review denied the operation."),
                 }
             }
-            ("timeout", _) => Self::new(Source::Timeout, "Permission expired without an Allow decision."),
-            ("timeout_or_closed", _) => Self::new(Source::Interaction, "Permission was not granted before the interaction expired or closed."),
-            (_, Some(decision)) if decision.source == "timeout" && decision.action == answer.action && decision.reason == answer.reason => {
-                Self::new(Source::Timeout, "Permission expired without an Allow decision.")
+            ("timeout", _) => Self::new(
+                Source::Timeout,
+                "Permission expired without an Allow decision.",
+            ),
+            ("timeout_or_closed", _) => Self::new(
+                Source::Interaction,
+                "Permission was not granted before the interaction expired or closed.",
+            ),
+            (_, Some(decision))
+                if decision.source == "timeout"
+                    && decision.action == answer.action
+                    && decision.reason == answer.reason =>
+            {
+                Self::new(
+                    Source::Timeout,
+                    "Permission expired without an Allow decision.",
+                )
             }
             ("executor_disconnected" | "session_closed", _) => Self::unavailable(),
             ("user_once", _) => {
@@ -46,22 +77,31 @@ impl Denial {
                     .map(str::trim)
                     .filter(|r| !r.is_empty())
                     .and_then(|raw| {
-                        crate::runtime::execution::InvocationRedaction::from_snapshot(state.secret_snapshot())
-                            .ok()
-                            .map(|redaction| redaction.redact_text(raw))
-                            .or_else(|| Some(raw.to_owned()))
+                        crate::runtime::execution::InvocationRedaction::from_snapshot(
+                            state.secret_snapshot(),
+                        )
+                        .ok()
+                        .map(|redaction| redaction.redact_text(raw))
+                        .or_else(|| Some(raw.to_owned()))
                     });
                 if let Some(user_reason) = safe_user.filter(|r| !r.is_empty()) {
                     denial.user_reason = Some(SafeDiagnosticReason::new(&user_reason));
                 }
                 denial
             }
-            _ => Self::new(Source::Interaction, "The permission interaction denied the operation."),
+            _ => Self::new(
+                Source::Interaction,
+                "The permission interaction denied the operation.",
+            ),
         }
     }
 
     fn new(source: Source, reason: &str) -> Self {
-        Self { source, reason: SafeDiagnosticReason::new(reason), user_reason: None }
+        Self {
+            source,
+            reason: SafeDiagnosticReason::new(reason),
+            user_reason: None,
+        }
     }
 }
 

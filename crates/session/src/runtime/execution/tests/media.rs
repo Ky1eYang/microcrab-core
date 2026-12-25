@@ -70,9 +70,11 @@ async fn rejects_invalid_media_and_preserves_valid_long_text() {
             ..Limits::default()
         });
         let mut handle = owner
-            .start(row("image"), CancellationToken::new(), move |_| async move {
-                Ok(output(data, 1, text))
-            })
+            .start(
+                row("image"),
+                CancellationToken::new(),
+                move |_| async move { Ok(output(data, 1, text)) },
+            )
             .unwrap();
         handle.activate().unwrap();
         let (result, cleanup_unacknowledged) = handle.wait_output().await;
@@ -223,23 +225,33 @@ async fn subordinate_cleanup_retains_failed_owner_and_retries_only_unacknowledge
 #[tokio::test]
 async fn initial_cleanup_failure_survives_explicit_retry_and_unrelated_tool_error() {
     let owner = ExecutionRegistry::new(Limits::default());
-    let cleanup = Arc::new(Cleanup { calls: AtomicUsize::new(0), fail_first: true });
+    let cleanup = Arc::new(Cleanup {
+        calls: AtomicUsize::new(0),
+        fail_first: true,
+    });
     let retained = cleanup.clone();
     let worker_owner = owner.clone();
     let mut handle = owner
-        .start(row("cleanup"), CancellationToken::new(), move |progress| async move {
-            progress.retain_cleanup(retained)?;
-            let id = progress.execution_id();
-            assert!(worker_owner.cleanup_controller(id).await.is_err());
-            worker_owner.release(id, CancellationToken::new()).await?;
-            Err(Error::tool("adapter returned a different error"))
-        })
+        .start(
+            row("cleanup"),
+            CancellationToken::new(),
+            move |progress| async move {
+                progress.retain_cleanup(retained)?;
+                let id = progress.execution_id();
+                assert!(worker_owner.cleanup_controller(id).await.is_err());
+                worker_owner.release(id, CancellationToken::new()).await?;
+                Err(Error::tool("adapter returned a different error"))
+            },
+        )
         .unwrap();
     handle.activate().unwrap();
     let (result, cleanup_unacknowledged) = handle.wait_output().await;
     assert!(matches!(result, Err(Error::Tool(_))));
     assert_eq!(cleanup_unacknowledged, Some(true));
-    assert_eq!(owner.get(handle.id).unwrap().status, ExecutionStatus::Interrupted);
+    assert_eq!(
+        owner.get(handle.id).unwrap().status,
+        ExecutionStatus::Interrupted
+    );
     assert_eq!(cleanup.calls.load(Ordering::SeqCst), 2);
     handle.detach();
     owner.close().await.unwrap();

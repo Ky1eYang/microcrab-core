@@ -100,9 +100,7 @@ impl EvidenceBoundary {
         // IDs are process-scoped; they are neither durable global IDs nor handles.
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let evidence_id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let stop = error
-            .chain()
-            .find_map(|cause| cause.downcast_ref::<Stop>());
+        let stop = error.chain().find_map(|cause| cause.downcast_ref::<Stop>());
         let failure = match stop {
             Some(Stop::Cancelled) => FailureClass::Cancelled,
             Some(Stop::Deadline) => FailureClass::Timeout,

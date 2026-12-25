@@ -203,7 +203,11 @@ async fn directed_exchanges_reply_once_reverse_pair_independent_and_caller_asks(
     call(&child, "reporting", "report", json!({"body":"one way"}))
         .await
         .unwrap();
-    assert_eq!(child_asks.0.load(Ordering::SeqCst), 1, "report is allowed by default");
+    assert_eq!(
+        child_asks.0.load(Ordering::SeqCst),
+        1,
+        "report is allowed by default"
+    );
     assert!(matches!(
         &root
             .state()
@@ -285,15 +289,17 @@ async fn sibling_peer_messaging_with_references_and_delegate_auto_allow() {
     coder
         .inner
         .state
-        .install_focused_references(vec![crate::state::reference::focus::FocusSnapshot::capture(
-            microcrab_host_api::ReferenceInfo {
-                id: "spec-1".into(),
-                title: "Spec".into(),
-                location: "spec.md".into(),
-                description: "task spec".into(),
-            },
-            "peer-shared-spec".into(),
-        )])
+        .install_focused_references(vec![
+            crate::state::reference::focus::FocusSnapshot::capture(
+                microcrab_host_api::ReferenceInfo {
+                    id: "spec-1".into(),
+                    title: "Spec".into(),
+                    location: "spec.md".into(),
+                    description: "task spec".into(),
+                },
+                "peer-shared-spec".into(),
+            ),
+        ])
         .unwrap();
     coder
         .inner

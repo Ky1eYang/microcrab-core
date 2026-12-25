@@ -196,7 +196,10 @@ impl ProcessRegistry {
             .clone();
         let ctx = self.context(admission_token.clone());
         let capture = matches!(&request, Launch::Shell(_));
-        let private = matches!(&request, Launch::PrivateShell(_) | Launch::PrivateProcess(_));
+        let private = matches!(
+            &request,
+            Launch::PrivateShell(_) | Launch::PrivateProcess(_)
+        );
         let spawn = async {
             match request {
                 Launch::Shell(mut request) => {

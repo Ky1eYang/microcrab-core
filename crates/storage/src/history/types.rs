@@ -280,33 +280,9 @@ pub fn valid_hash(id: &str) -> Result<(), Error> {
 
 /// Canonical JSON v4: recursively sorted object keys, compact serde JSON scalar
 /// encoding, and original array order. Version and kind domain-separate nodes.
-fn sort_canonical(value: &mut serde_json::Value) {
-    sort(value);
-    fn sort(value: &mut serde_json::Value) {
-        match value {
-            serde_json::Value::Object(map) => {
-                map.sort_keys();
-                for child in map.values_mut() {
-                    sort(child);
-                }
-            }
-            serde_json::Value::Array(items) => {
-                for child in items {
-                    if matches!(
-                        child,
-                        serde_json::Value::Object(_) | serde_json::Value::Array(_)
-                    ) {
-                        sort(child);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-}
 pub fn canonical_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>, Error> {
     let mut value = serde_json::to_value(value)?;
-    sort_canonical(&mut value);
+    crate::ir::sort_canonical(&mut value);
     Ok(serde_json::to_vec(&value)?)
 }
 pub fn content_hash<T: Serialize>(value: &T) -> Result<String, Error> {
@@ -315,7 +291,7 @@ pub fn content_hash<T: Serialize>(value: &T) -> Result<String, Error> {
 /// `content_hash` of an owned JSON value without re-encoding it first; the
 /// canonical bytes, and therefore the hash, are identical.
 pub fn content_hash_value(mut value: serde_json::Value) -> Result<String, Error> {
-    sort_canonical(&mut value);
+    crate::ir::sort_canonical(&mut value);
     let mut hasher = Sha256::new();
     serde_json::to_writer(&mut HashWriter(&mut hasher), &value)?;
     Ok(format!("{:x}", hasher.finalize()))

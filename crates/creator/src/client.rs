@@ -1,12 +1,12 @@
 //! Retries one provider request only; a published stream event forbids replay.
 use microcrab_auditor::{Auditor, VariableView};
-use microcrab_session::protocol::Response;
 use microcrab_generate_transport::Content;
 use microcrab_generate_transport::{
     Client, Error, ImageHostingConfig, ImageHostingGrant, ImageHostingScope, ImageUrlResolver,
     MediaProjection, ModelEvent, OpenAiCompatibleConfig, ProjectedMedia, Protocol, ResponseOutcome,
     ToolImagePosition, TransportClient, TransportConfig,
 };
+use microcrab_session::protocol::Response;
 use std::{sync::Arc, time::Duration};
 use tokio::{sync::mpsc, time::sleep};
 use tokio_util::sync::CancellationToken;
@@ -48,16 +48,16 @@ impl RetryingClient {
         )
     }
     pub fn new_transport(config: TransportConfig, policy: RetryPolicy) -> Result<Self, Error> {
-        Self::from_model(microcrab_session::Model::generate(config, Default::default())?, policy)
+        Self::from_model(
+            microcrab_session::Model::generate(config, Default::default())?,
+            policy,
+        )
     }
     pub fn from_model(
         model: microcrab_session::Model<TransportClient>,
         policy: RetryPolicy,
     ) -> Result<Self, Error> {
-        if policy.attempts == 0
-            || policy.attempts > 10
-            || policy.backoff_ms > 60_000
-        {
+        if policy.attempts == 0 || policy.attempts > 10 || policy.backoff_ms > 60_000 {
             return Err(Error::config(
                 "retry attempts must be 1..=10 with a positive idle window and backoff <= 60000 ms",
             ));
@@ -185,7 +185,10 @@ impl RetryingClient {
         self
     }
 
-    pub fn with_observer(mut self, observer: Arc<dyn microcrab_generate_transport::ModelObserver>) -> Self {
+    pub fn with_observer(
+        mut self,
+        observer: Arc<dyn microcrab_generate_transport::ModelObserver>,
+    ) -> Self {
         self.inner = Arc::new(self.inner.as_ref().clone().with_observer(observer));
         self
     }

@@ -27,20 +27,20 @@ mod process_shell;
 mod runtime;
 #[path = "shell_initial_output.rs"]
 mod shell_initial_output;
+#[path = "step_boundary_recovery.rs"]
+mod step_boundary_recovery;
 #[cfg(feature = "wasm")]
 #[path = "stream_job_session.rs"]
 mod stream_job_session;
 #[path = "tool_argument_rewrite.rs"]
 mod tool_argument_rewrite;
-#[path = "variable_injection.rs"]
-mod variable_injection;
 #[path = "tool_job_batches.rs"]
 mod tool_job_batches;
 #[path = "tool_jobs.rs"]
 mod tool_jobs;
 #[path = "tool_metadata_v019.rs"]
 mod tool_metadata_v019;
-#[path = "step_boundary_recovery.rs"]
-mod step_boundary_recovery;
+#[path = "variable_injection.rs"]
+mod variable_injection;
 #[path = "yield_concurrency_sleep.rs"]
 mod yield_concurrency_sleep;

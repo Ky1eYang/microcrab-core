@@ -18,6 +18,6 @@ pub use reference::{
     ReferenceNodeKind, ReferencePatch, ReferencePayload, ReferenceProjection, ReferenceQuota,
     ReferenceWrite,
 };
-pub use session::{AgentStartup, AgentWakeReceipt, SessionState};
 pub(crate) use session::SlashItemPrefix;
+pub use session::{AgentStartup, AgentWakeReceipt, SessionState};
 pub use variables::Variables;

@@ -126,7 +126,8 @@ impl SessionInner {
         let captured_focus = if references.is_empty() {
             crate::state::reference::focus::CapturedFocus::default()
         } else {
-            self.capture_delegation_focus(references, &invocation).await?
+            self.capture_delegation_focus(references, &invocation)
+                .await?
         };
         let operation = self.message_operation(&invocation);
         let directory = self.communication_directory();

@@ -29,15 +29,15 @@ pub use microcrab_auditor::{
     AuditBody, AuditOutcome, AuditRecord, Auditor, AuditorError, CONTROL_PLANE_SUBAGENT,
     ChannelAuditor, HookContext, HookPayload, Injection, Moment, NoopAuditor, VariableView,
 };
+pub use microcrab_decision_transport as decision_transport;
+pub use microcrab_decision_transport::{
+    DecisionConfig, DecisionError, DecisionProtocol, create_decision_client,
+};
 pub use microcrab_generate_transport::{Client, ImportantInput, ModelEvent, UserSource};
 pub use microcrab_protocol as protocol;
 pub use microcrab_protocol::{ImageSource, InputPart, SessionInput, VariablesChange};
 pub use observation::activity::{
     CompletedTurn, InboxFailure, InboxFailureKind, RoundLimitStop, SessionActivity,
-};
-pub use microcrab_decision_transport as decision_transport;
-pub use microcrab_decision_transport::{
-    DecisionConfig, DecisionError, DecisionProtocol, create_decision_client,
 };
 pub use runtime::control_model::{
     ChoiceOption, ControlGenerateRequest, ControlGenerateResponse, DecisionAnswer,

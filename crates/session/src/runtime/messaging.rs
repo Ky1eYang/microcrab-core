@@ -149,8 +149,8 @@ impl LineageDirectory {
             && from.parent_session_id.as_deref() == Some(target_peer.session_id().as_str()))
             || (to.parent_agent_id.as_ref() == Some(&from.agent_id)
                 && to.parent_session_id.as_deref() == Some(source.session_id().as_str()));
-        let peer_linked = self.has_peer_edge(sender, target)
-            || (for_reply && self.has_peer_edge(target, sender));
+        let peer_linked =
+            self.has_peer_edge(sender, target) || (for_reply && self.has_peer_edge(target, sender));
         if from.lineage != to.lineage || (!direct && !peer_linked) {
             return Err(Error::denied(
                 "messaging requires exact same-lineage parent, child, or linked peer",

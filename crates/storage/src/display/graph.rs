@@ -16,7 +16,7 @@ pub struct DisplayBlock {
     pub stream_key: String,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DisplayChunk {
+pub(super) struct DisplayChunk {
     #[serde(flatten)]
     pub block: DisplayBlock,
     pub content_offset: u64,
@@ -53,7 +53,7 @@ pub struct DisplayGraph {
     active: Option<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct GraphMeta {
+pub(super) struct GraphMeta {
     pub sequence: u64,
     pub hash: String,
     pub selected_head: Option<String>,
@@ -67,7 +67,7 @@ pub struct GraphMeta {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct GraphDelta {
+pub(super) struct GraphDelta {
     pub meta: GraphMeta,
     pub upserted_blocks: Vec<(String, DisplayBlock, u64, Option<DisplayScope>)>,
     pub upserted_checkpoints: Vec<(String, Option<String>)>,
@@ -77,7 +77,7 @@ pub struct GraphDelta {
 }
 
 impl DisplayGraph {
-    pub fn from_persisted(
+    pub(super) fn from_persisted(
         meta: GraphMeta,
         blocks: BTreeMap<String, DisplayBlock>,
         lengths: BTreeMap<String, u64>,
@@ -352,14 +352,14 @@ impl DisplayGraph {
         }
         Ok(())
     }
-    pub fn plan_delta(
+    pub(super) fn plan_delta(
         &self,
         record: &ArchiveRecord,
         hash: String,
     ) -> Result<GraphDelta, Error> {
         self.validate(record)?;
-        let mut projection_incomplete =
-            self.projection_incomplete || (record.event["phase"] == "display_projection_unavailable");
+        let mut projection_incomplete = self.projection_incomplete
+            || (record.event["phase"] == "display_projection_unavailable");
         let mut legacy_content_records = self.legacy_content_records;
         let mut selected_head = self.selected_head.clone();
         let mut selection_known = self.selection_known;
@@ -386,8 +386,7 @@ impl DisplayGraph {
                 if self.selection_intents.contains_key(&record.attempt_id) {
                     unresolved_selection = true;
                 }
-                upserted_selection_intents
-                    .push((record.attempt_id.clone(), record.event.clone()));
+                upserted_selection_intents.push((record.attempt_id.clone(), record.event.clone()));
             }
             Some("selection_commit" | "selection_abort") => {
                 if self.selection_intents.contains_key(&record.attempt_id) {
@@ -405,11 +404,7 @@ impl DisplayGraph {
         if let Some(value) = record.event.get("display_block") {
             let chunk: DisplayChunk = serde_json::from_value(value.clone())?;
             let id = chunk.block.block_id.clone();
-            let block = self
-                .blocks
-                .get(&id)
-                .cloned()
-                .unwrap_or(chunk.block);
+            let block = self.blocks.get(&id).cloned().unwrap_or(chunk.block);
             let length = chunk.content_offset + chunk.content_bytes;
             let origin = self.origins.get(&id).cloned();
             active = Some(id.clone());
@@ -464,22 +459,26 @@ impl DisplayGraph {
         })
     }
 
-    pub fn apply_delta(&mut self, delta: &GraphDelta) {
+    pub(super) fn apply_delta(&mut self, delta: &GraphDelta) {
         for (id, block, length, origin) in &delta.upserted_blocks {
             self.lengths.insert(id.clone(), *length);
             if let Some(scope) = origin {
                 self.origins.insert(id.clone(), scope.clone());
             }
-            self.blocks.entry(id.clone()).or_insert_with(|| block.clone());
+            self.blocks
+                .entry(id.clone())
+                .or_insert_with(|| block.clone());
         }
         for (checkpoint, selected) in &delta.upserted_checkpoints {
-            self.checkpoints.insert(checkpoint.clone(), selected.clone());
+            self.checkpoints
+                .insert(checkpoint.clone(), selected.clone());
         }
         for (attempt, parent) in &delta.upserted_attempt_parents {
             self.attempt_parents.insert(attempt.clone(), parent.clone());
         }
         for (attempt, intent) in &delta.upserted_selection_intents {
-            self.selection_intents.insert(attempt.clone(), intent.clone());
+            self.selection_intents
+                .insert(attempt.clone(), intent.clone());
         }
         for attempt in &delta.removed_selection_intents {
             self.selection_intents.remove(attempt);
@@ -491,14 +490,14 @@ impl DisplayGraph {
         self.high_water = delta.meta.high_water;
         self.unresolved_selection = delta.meta.unresolved_selection;
         self.active = delta.meta.active.clone();
-        self.pending_selection =
-            if self.unresolved_selection || !self.selection_intents.is_empty() {
-                Some(
-                    serde_json::json!({"intents":self.selection_intents,"unresolved":self.unresolved_selection}),
-                )
-            } else {
-                None
-            };
+        self.pending_selection = if self.unresolved_selection || !self.selection_intents.is_empty()
+        {
+            Some(
+                serde_json::json!({"intents":self.selection_intents,"unresolved":self.unresolved_selection}),
+            )
+        } else {
+            None
+        };
     }
 
     pub fn apply(&mut self, record: &ArchiveRecord) -> Result<(), Error> {

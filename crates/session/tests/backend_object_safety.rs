@@ -124,7 +124,10 @@ async fn dyn_default_stream_passes_auditor_live_variables_and_cancellation_to_co
         .stream(&content, &auditor, &View, token, Some(events))
         .await;
     signal.await.unwrap();
-    assert!(matches!(result, Err(microcrab_generate_transport::Error::Cancelled)));
+    assert!(matches!(
+        result,
+        Err(microcrab_generate_transport::Error::Cancelled)
+    ));
     assert!(audits.try_recv().is_ok());
     assert!(received.try_recv().is_err());
 }

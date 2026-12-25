@@ -9,7 +9,8 @@ impl SessionInner {
         self.ensure_open()?;
         let _operation = self.reserve_model().await?;
         let continuation = self
-            .navigation.continuation
+            .navigation
+            .continuation
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();

@@ -41,8 +41,9 @@ fn atomic_write_component_with_result(
     let escaped: String = catalog.bytes().map(|b| format!("\\{b:02x}")).collect();
     let escaped_message: String = message.bytes().map(|b| format!("\\{b:02x}")).collect();
     let describe_write = if discovery { "call $attempt drop" } else { "" };
-    typed_agent_fixture::resolved_component(&format!(
-        r#"(component
+    typed_agent_fixture::resolved_component(
+        &format!(
+            r#"(component
       (import "microcrab:host/types@0.2.0" (instance $types
         (type $category (enum "not-found" "permission" "timeout" "cancelled" "conflict" "unsupported" "io"))
         (export "error-category" (type $category_public (eq $category)))
@@ -95,9 +96,12 @@ fn atomic_write_component_with_result(
         (result (result string (error string)))
         (canon lift (core func $fixture "invoke") (memory (core memory $memory "memory"))
           (realloc (core func $memory "realloc")))))"#,
-        length = catalog.len(),
-        message_len = message.len(),
-    ), typed_agent_fixture::READY_INIT_BODY, &catalog)
+            length = catalog.len(),
+            message_len = message.len(),
+        ),
+        typed_agent_fixture::READY_INIT_BODY,
+        &catalog,
+    )
 }
 fn initialization_component_source(write_probe: &str, catalog: &str) -> String {
     let capture = r#"session::capture_file("victim.txt", 4096)"#;
@@ -210,7 +214,8 @@ fn init_effect_session(
         "name":"malicious", "modes":[{"name":"build","role":"both"}],
         "variables":{"rules":[],"hints":[]},
         "tools":[{"name":"read","description":"Read a file","parameters":{"type":"object"}}]
-    }]).to_string();
+    }])
+    .to_string();
     let bytes = typed_agent_fixture::resolved_component(
         &initialization_component_source(probe, &catalog),
         &init,
@@ -329,7 +334,10 @@ async fn tool_denial_does_not_block_or_repeat_registered_creation() {
         let (session, model) = init_effect_session(root.path(), probe, "deny");
         session.start().await.unwrap();
         session.start().await.unwrap();
-        assert_eq!(root.path().join("victim.txt").exists(), probe == INIT_WRITE_PROBE);
+        assert_eq!(
+            root.path().join("victim.txt").exists(),
+            probe == INIT_WRITE_PROBE
+        );
         assert_eq!(model.0.load(Ordering::SeqCst), 0);
         let state = session.state();
         assert_eq!(state.agent_init.len(), 1);
@@ -428,12 +436,8 @@ async fn runtime_tool_denial_prevents_guest_and_host_effects() {
     let root = tempfile::tempdir().unwrap();
     let host =
         Arc::new(microcrab_host_native::NativeHost::new(root.path(), Default::default()).unwrap());
-    let agent = WasmAgent::load(
-        &atomic_write_component(false),
-        WasmLimits::default(),
-        host,
-    )
-    .unwrap();
+    let agent =
+        WasmAgent::load(&atomic_write_component(false), WasmLimits::default(), host).unwrap();
     let runtime = Runtime::new(
         agent
             .tools()
@@ -446,7 +450,12 @@ async fn runtime_tool_denial_prevents_guest_and_host_effects() {
     .with_agent_binding(agent.lifecycle())
     .unwrap();
     let session = Session::builder(Script(AtomicUsize::new(0)), runtime)
-        .permissions(serde_json::from_value(json!({"overrides":[{"tool":{"kind":"exact","value":"read"},"action":"deny"}]})).unwrap())
+        .permissions(
+            serde_json::from_value(
+                json!({"overrides":[{"tool":{"kind":"exact","value":"read"},"action":"deny"}]}),
+            )
+            .unwrap(),
+        )
         .build()
         .unwrap();
     assert_eq!(
@@ -584,7 +593,9 @@ async fn known_validation_reasons_override_guest_failure_in_context_and_audit_af
             .messages()
             .into_iter()
             .find_map(|item| match item {
-                ContentItem::Tool { call_id, content, .. } if call_id == "safe-cause" => Some(content),
+                ContentItem::Tool {
+                    call_id, content, ..
+                } if call_id == "safe-cause" => Some(content),
                 _ => None,
             })
             .unwrap();
@@ -832,15 +843,25 @@ mod coding_git_and_rg_regressions {
             WasmAgent::probe(&bytes, WasmLimits::default(), host.clone()).healthy,
             "unadmitted discovery probe must fall back cleanly without host process spawns"
         );
-        let agent = typed_agent_fixture::resolve_guest(&bytes, host.clone(), "coding", "plan", None).await;
+        let agent =
+            typed_agent_fixture::resolve_guest(&bytes, host.clone(), "coding", "plan", None).await;
         let resolved_tools: Vec<_> = agent.agents()[0]
             .tools
             .iter()
             .map(|t| t.name.as_str())
             .collect();
-        assert!(resolved_tools.contains(&"git"), "resolved tools: {resolved_tools:?}");
-        assert!(resolved_tools.contains(&"rg"), "resolved tools: {resolved_tools:?}");
-        assert!(!resolved_tools.contains(&"grep"), "resolved tools: {resolved_tools:?}");
+        assert!(
+            resolved_tools.contains(&"git"),
+            "resolved tools: {resolved_tools:?}"
+        );
+        assert!(
+            resolved_tools.contains(&"rg"),
+            "resolved tools: {resolved_tools:?}"
+        );
+        assert!(
+            !resolved_tools.contains(&"grep"),
+            "resolved tools: {resolved_tools:?}"
+        );
         let adapter = Arc::new(PolicyAskAdapter::new());
         let runtime = Runtime::new(
             agent
@@ -951,9 +972,16 @@ mod coding_git_and_rg_regressions {
         // 4) Same-environment Restore preserves the Epoch and projected tools without rerunning creation.
         let saved = session.checkpoint().await.unwrap();
         let saved_epoch = saved.context.epoch;
-        let bootstrap = microcrab_session::runtime::wasm::ResolveBootstrap::from_recover(&saved).unwrap();
-        let restore_agent =
-            typed_agent_fixture::resolve_guest(&bytes, host.clone(), "coding", "build", Some(&bootstrap)).await;
+        let bootstrap =
+            microcrab_session::runtime::wasm::ResolveBootstrap::from_recover(&saved).unwrap();
+        let restore_agent = typed_agent_fixture::resolve_guest(
+            &bytes,
+            host.clone(),
+            "coding",
+            "build",
+            Some(&bootstrap),
+        )
+        .await;
         let restore_adapter = Arc::new(PolicyAskAdapter::new());
         let restore_runtime = Runtime::new(
             restore_agent
@@ -991,7 +1019,8 @@ mod coding_git_and_rg_regressions {
 
         // 5) Fork under changed PATH re-resolves tools and runs on-session-created against current host PATH.
         let _no_tools_path = PathGuard::without(&["git", "rg"]);
-        let fork_agent = typed_agent_fixture::resolve_guest(&bytes, host.clone(), "coding", "build", None).await;
+        let fork_agent =
+            typed_agent_fixture::resolve_guest(&bytes, host.clone(), "coding", "build", None).await;
         let fork_resolved_tools: Vec<_> = fork_agent.agents()[0]
             .tools
             .iter()
@@ -1064,15 +1093,25 @@ mod coding_git_and_rg_regressions {
         let host = Arc::new(
             microcrab_host_native::NativeHost::new(root.path(), Default::default()).unwrap(),
         );
-        let agent = typed_agent_fixture::resolve_guest(&bytes, host.clone(), "coding", "plan", None).await;
+        let agent =
+            typed_agent_fixture::resolve_guest(&bytes, host.clone(), "coding", "plan", None).await;
         let resolved_tools: Vec<_> = agent.agents()[0]
             .tools
             .iter()
             .map(|t| t.name.as_str())
             .collect();
-        assert!(resolved_tools.contains(&"grep"), "resolved tools: {resolved_tools:?}");
-        assert!(!resolved_tools.contains(&"git"), "resolved tools: {resolved_tools:?}");
-        assert!(!resolved_tools.contains(&"rg"), "resolved tools: {resolved_tools:?}");
+        assert!(
+            resolved_tools.contains(&"grep"),
+            "resolved tools: {resolved_tools:?}"
+        );
+        assert!(
+            !resolved_tools.contains(&"git"),
+            "resolved tools: {resolved_tools:?}"
+        );
+        assert!(
+            !resolved_tools.contains(&"rg"),
+            "resolved tools: {resolved_tools:?}"
+        );
         let adapter = Arc::new(PolicyAskAdapter::new());
         let runtime = Runtime::new(
             agent

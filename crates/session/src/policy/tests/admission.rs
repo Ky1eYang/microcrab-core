@@ -704,7 +704,8 @@ async fn conditional_confirmation_asks_conditional_owners_in_ancestor_order_and_
 
     // 1. Local conditional Allow asks, caches exact (claim, reason), and prompts anew on changes.
     let order = Arc::new(Mutex::new(Vec::new()));
-    let adapter = RecordingConfirmAdapter::new("local", [Action::Allow, Action::Deny], order.clone());
+    let adapter =
+        RecordingConfirmAdapter::new("local", [Action::Allow, Action::Deny], order.clone());
     let local = Arc::new(PermissionController::new(adapter.clone()));
     let snap = local.snapshot().unwrap();
     local

@@ -1,9 +1,9 @@
 //! HTTP-only remote-image fallback fixtures. No provider credentials or uploads.
 use super::*;
-use microcrab_session::protocol::{ImageSource, InputPart};
 use microcrab_generate_transport::{
     ContentItem, HostedImageHint, ImageHintRevocation, ImageUpload, ImageUploadError,
 };
+use microcrab_session::protocol::{ImageSource, InputPart};
 use serde_json::{Value, json};
 use std::{
     sync::atomic::{AtomicUsize, Ordering},

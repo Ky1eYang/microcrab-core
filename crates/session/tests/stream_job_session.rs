@@ -72,7 +72,11 @@ impl FsApi for LoopbackNetHost {}
 
 #[async_trait]
 impl NetApi for LoopbackNetHost {
-    async fn connect_tcp(&self, ctx: &OpContext, address: SocketAddr) -> microcrab_host_api::types::Result<SocketHandle> {
+    async fn connect_tcp(
+        &self,
+        ctx: &OpContext,
+        address: SocketAddr,
+    ) -> microcrab_host_api::types::Result<SocketHandle> {
         if !address.ip().is_loopback() {
             return Err(HostError::new(ErrorCategory::Permission, "loopback only"));
         }
@@ -94,7 +98,12 @@ impl NetApi for LoopbackNetHost {
         Ok(SocketHandle(HandleId(id)))
     }
 
-    async fn read(&self, ctx: &OpContext, socket: SocketHandle, max: usize) -> microcrab_host_api::types::Result<microcrab_host_api::Bytes> {
+    async fn read(
+        &self,
+        ctx: &OpContext,
+        socket: SocketHandle,
+        max: usize,
+    ) -> microcrab_host_api::types::Result<microcrab_host_api::Bytes> {
         let entry = self
             .sockets
             .lock()
@@ -119,7 +128,12 @@ impl NetApi for LoopbackNetHost {
         Ok(microcrab_host_api::Bytes::from(buf))
     }
 
-    async fn write(&self, ctx: &OpContext, socket: SocketHandle, data: microcrab_host_api::Bytes) -> microcrab_host_api::types::Result<usize> {
+    async fn write(
+        &self,
+        ctx: &OpContext,
+        socket: SocketHandle,
+        data: microcrab_host_api::Bytes,
+    ) -> microcrab_host_api::types::Result<usize> {
         let entry = self
             .sockets
             .lock()
@@ -142,7 +156,11 @@ impl NetApi for LoopbackNetHost {
         Ok(data.len())
     }
 
-    async fn close_socket(&self, _ctx: &OpContext, socket: SocketHandle) -> microcrab_host_api::types::Result<()> {
+    async fn close_socket(
+        &self,
+        _ctx: &OpContext,
+        socket: SocketHandle,
+    ) -> microcrab_host_api::types::Result<()> {
         let entry = self.sockets.lock().unwrap().remove(&socket.0.0);
         if let Some(entry) = entry {
             entry.cancel.cancel();
@@ -223,7 +241,12 @@ async fn zig_stream_job_runs_through_session_job_and_concurrent_reentry() {
     registrations.push(ToolRegistration::Builtin(BuiltinTool::Job));
     let runtime = Runtime::new(
         registrations,
-        Arc::new(AllowTools::new(["probe_connect", "probe_send", "probe_stats", "job"])),
+        Arc::new(AllowTools::new([
+            "probe_connect",
+            "probe_send",
+            "probe_stats",
+            "job",
+        ])),
     )
     .unwrap()
     .with_agent_binding(agent.lifecycle())
@@ -461,9 +484,15 @@ async fn zig_stream_job_runs_through_session_job_and_concurrent_reentry() {
             break wait2;
         }
         wait2_rev = wait2["revision"].as_u64();
-        assert!(wait2_rev.is_some(), "expected revision while running: {wait2}");
+        assert!(
+            wait2_rev.is_some(),
+            "expected revision while running: {wait2}"
+        );
     };
-    assert_eq!(wait2_json["execution"]["status"], "succeeded", "wait2={wait2_json}");
+    assert_eq!(
+        wait2_json["execution"]["status"], "succeeded",
+        "wait2={wait2_json}"
+    );
 
     let read2_out = run_call(
         ToolCall {

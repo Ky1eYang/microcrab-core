@@ -409,12 +409,17 @@ impl crate::Reference for TurnEndProjectionFailure {
     }
 
     fn projections(&self) -> Result<crate::ReferenceProjection, crate::ReferenceError> {
-        let after_round = self.owner.get().and_then(std::sync::Weak::upgrade)
+        let after_round = self
+            .owner
+            .get()
+            .and_then(std::sync::Weak::upgrade)
             .and_then(|owner| owner.state.view().ok())
             .is_some_and(|view| view["session"]["boundary"] == "round_ended");
         if after_round && self.attempts.fetch_add(1, Ordering::SeqCst) == 0 {
             assert!(!self.panic, "injected TurnEnded callback panic");
-            return Err(crate::ReferenceError::failed("injected TurnEnded read failure"));
+            return Err(crate::ReferenceError::failed(
+                "injected TurnEnded read failure",
+            ));
         }
         Ok(crate::ReferenceProjection {
             exact: Some(serde_json::json!([])),
@@ -439,12 +444,16 @@ async fn turn_end_reference_failure_and_panic_preserve_settlement_and_clear_acti
         let runtime = Runtime::new(vec![], Arc::new(DenyAll)).unwrap();
         let model = Arc::new(CoherentInputModel::default());
         let session = crate::Session::builder_arc(model.clone(), runtime)
-            .references(vec![crate::DynReference::new(TurnEndProjectionFailure {
-                owner: owner.clone(),
-                attempts: attempts.clone(),
-                panic,
-            }).unwrap()])
-            .build().unwrap();
+            .references(vec![
+                crate::DynReference::new(TurnEndProjectionFailure {
+                    owner: owner.clone(),
+                    attempts: attempts.clone(),
+                    panic,
+                })
+                .unwrap(),
+            ])
+            .build()
+            .unwrap();
         owner.set(Arc::downgrade(&session.inner)).unwrap();
         session.start().await.unwrap();
         session.submit("settle the first turn").await.unwrap();
@@ -605,7 +614,12 @@ async fn admitted_state_conflict_persists_exact_retry_boundary_without_replaying
     let session = crate::Session::builder_arc(model.clone(), runtime)
         .agent(agent)
         .references(vec![
-            crate::DynReference::new(ModePublicationGap { controller, armed, cancel: None }).unwrap(),
+            crate::DynReference::new(ModePublicationGap {
+                controller,
+                armed,
+                cancel: None,
+            })
+            .unwrap(),
         ])
         .journal(journal.clone())
         .build()
@@ -775,11 +789,13 @@ async fn slash_composed_resolver_commits_only_on_admitted_model_turn() {
                 return Err(Error::config("resolver aborted"));
             }
             let committed = self.committed.clone();
-            Ok(crate::PreparedInputAdmission::new(Default::default(), None).with_commit(
-                move || {
-                    committed.fetch_add(1, Ordering::SeqCst);
-                },
-            ))
+            Ok(
+                crate::PreparedInputAdmission::new(Default::default(), None).with_commit(
+                    move || {
+                        committed.fetch_add(1, Ordering::SeqCst);
+                    },
+                ),
+            )
         }
     }
 
@@ -907,16 +923,18 @@ async fn slash_projection_cancellation_cannot_publish_recorded_input() {
     session.start().await.unwrap();
     let before = session.state().last_turn_id;
     armed.store(true, Ordering::SeqCst);
-    let result = session.execute_slash_directive(
-        "record",
-        "",
-        crate::SlashTurnDirective::SettleDirect {
-            output: "discard".into(),
-            visibility: crate::TurnContextVisibility::Recorded,
-            rejected: false,
-        },
-        cancel.clone(),
-    ).await;
+    let result = session
+        .execute_slash_directive(
+            "record",
+            "",
+            crate::SlashTurnDirective::SettleDirect {
+                output: "discard".into(),
+                visibility: crate::TurnContextVisibility::Recorded,
+                rejected: false,
+            },
+            cancel.clone(),
+        )
+        .await;
     assert!(cancel.is_cancelled());
     assert!(matches!(result, Err(Error::Cancelled)));
     assert_eq!(session.state().last_turn_id, before);

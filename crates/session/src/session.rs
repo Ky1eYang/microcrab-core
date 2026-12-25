@@ -277,7 +277,8 @@ impl Session {
     pub fn builder_models(models: crate::SessionModels, runtime: Runtime) -> SessionBuilder {
         let identity = models.main.identity().cloned();
         let max_output_tokens = models.main.max_output_tokens();
-        let mut builder = Self::builder_arc(models.main.client(), runtime).model_roles(models.roles);
+        let mut builder =
+            Self::builder_arc(models.main.client(), runtime).model_roles(models.roles);
         if let Some(id) = identity {
             builder = builder.main_identity(id);
         }
@@ -397,6 +398,15 @@ impl Session {
         reason: crate::state::communication::reply::DialogueTerminalReason,
     ) -> Result<(), Error> {
         self.inner.settle_external_dialogue(alias, reason).await
+    }
+    /// Close an authenticated, bound admission without interrupting its Turn.
+    /// The caller owns authentication and lifecycle fences until the durable
+    /// result returns. None means no reply record has opened yet.
+    pub async fn close_bound_dialogue(
+        &self,
+        key: &DialogueAdmissionKey,
+    ) -> Result<Option<DurableDialogueReply>, Error> {
+        self.inner.close_bound_dialogue(key).await
     }
     pub async fn resume_child(&self, child_id: &str, target: &str) -> Result<TurnOutcome, Error> {
         use crate::runtime::tool::delegate::DelegateParent;
@@ -549,7 +559,27 @@ impl Session {
         incarnation: crate::state::communication::inbox::ExternalCredentialIncarnation,
     ) -> Result<crate::state::communication::inbox::ExternalDialogueReceipt, Error> {
         self.inner
-            .enqueue_authenticated_external(operation_id, identity, body, incarnation)
+            .enqueue_authenticated_external(operation_id, identity, body, incarnation, None)
+            .await
+    }
+    /// Bind transport-specific retry evidence in the same durable admission as
+    /// the authenticated carrier. Observing a matching winner never dispatches it.
+    pub async fn enqueue_authenticated_external_bound(
+        &self,
+        operation_id: String,
+        identity: String,
+        body: String,
+        incarnation: crate::state::communication::inbox::ExternalCredentialIncarnation,
+        binding: crate::state::communication::inbox::ExternalInputBinding,
+    ) -> Result<crate::state::communication::inbox::ExternalDialogueReceipt, Error> {
+        self.inner
+            .enqueue_authenticated_external(
+                operation_id,
+                identity,
+                body,
+                incarnation,
+                Some(binding),
+            )
             .await
     }
     /// Observe an authenticated operation without replaying an uncertain enqueue.
@@ -1201,7 +1231,12 @@ impl Session {
         let (stream, guard) = self
             .stream_agent_slash_batch_with_settlement(commands, user_input, None, cancellation)
             .await?;
-        drain_slash_stream(stream, guard, "agent slash batch stream ended without outcome").await
+        drain_slash_stream(
+            stream,
+            guard,
+            "agent slash batch stream ended without outcome",
+        )
+        .await
     }
     /// Test-only helper executing a pre-resolved slash batch directly without a WASM guest.
     #[cfg(test)]
@@ -1734,7 +1769,9 @@ impl SessionBuilder {
         mut self,
         client: Arc<dyn microcrab_decision_transport::DecisionClient>,
     ) -> Self {
-        self.roles.functional_decision = Some(crate::DecisionModel::Native(crate::Model::from_decision_client(client)));
+        self.roles.functional_decision = Some(crate::DecisionModel::Native(
+            crate::Model::from_decision_client(client),
+        ));
         self
     }
     pub fn permissions(mut self, config: crate::policy::PermissionConfig) -> Self {

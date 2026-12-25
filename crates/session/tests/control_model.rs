@@ -603,7 +603,11 @@ async fn control_model_emits_single_terminal_span_on_cancel_and_dropped_futures(
             s.kind == LifecycleSpanKind::ControlModel && s.phase == LifecycleEventPhase::Completed
         })
         .collect();
-    assert_eq!(started.len(), 2, "expected 2 started control spans: {spans:?}");
+    assert_eq!(
+        started.len(),
+        2,
+        "expected 2 started control spans: {spans:?}"
+    );
     assert_eq!(
         completed.len(),
         2,
@@ -618,19 +622,32 @@ async fn model_assembly_shares_execution_without_sharing_cancellation() {
     let client = Arc::new(RecordingGenClient::immediate());
     let model = Model::from_client(client.clone());
     let judge = Model::from_decision_client(Arc::new(MockDecisionClient::immediate()));
-    let session = Session::builder_arc(model.clone().client(), Runtime::new(
-        vec![], Arc::new(AllowTools::new(["echo_tool"]))).unwrap())
-        .decision_client(judge.client()).build().unwrap();
+    let session = Session::builder_arc(
+        model.clone().client(),
+        Runtime::new(vec![], Arc::new(AllowTools::new(["echo_tool"]))).unwrap(),
+    )
+    .decision_client(judge.client())
+    .build()
+    .unwrap();
     let request = ControlGenerateRequest {
-        prompt: "check".into(), system: None, max_output_tokens: None, timeout_ms: None,
+        prompt: "check".into(),
+        system: None,
+        max_output_tokens: None,
+        timeout_ms: None,
     };
     let cancelled = CancellationToken::new();
     cancelled.cancel();
     assert!(session.generate(request.clone(), cancelled).await.is_err());
-    let response = session.generate(request, CancellationToken::new()).await.unwrap();
+    let response = session
+        .generate(request, CancellationToken::new())
+        .await
+        .unwrap();
     assert_eq!(response.usage.total_tokens, Some(16));
     assert_eq!(client.calls.load(Ordering::SeqCst), 1);
-    session.decision(&sample_decision_request(), CancellationToken::new()).await.unwrap();
+    session
+        .decision(&sample_decision_request(), CancellationToken::new())
+        .await
+        .unwrap();
     assert!(session.messages().is_empty());
     session.close().await.unwrap();
 }
@@ -647,19 +664,38 @@ async fn control_model_roles_bind_functional_and_clear_to_main() {
         delegate_generate: Some(Model::from_client(delegate.clone())),
         ..Default::default()
     };
-    let session = Session::builder_models(models, Runtime::new(vec![], Arc::new(AllowTools::new(["echo_tool"]))).unwrap()).build().unwrap();
+    let session = Session::builder_models(
+        models,
+        Runtime::new(vec![], Arc::new(AllowTools::new(["echo_tool"]))).unwrap(),
+    )
+    .build()
+    .unwrap();
     let request = || ControlGenerateRequest {
-        system: None, prompt: "hello".into(), max_output_tokens: Some(32), timeout_ms: None
+        system: None,
+        prompt: "hello".into(),
+        max_output_tokens: Some(32),
+        timeout_ms: None,
     };
-    session.generate(request(), CancellationToken::new()).await.unwrap();
+    session
+        .generate(request(), CancellationToken::new())
+        .await
+        .unwrap();
     assert_eq!(helper.calls.load(Ordering::SeqCst), 1);
     assert_eq!(main.calls.load(Ordering::SeqCst), 0);
-    let captured = session.model_roles().delegate(|| panic!("explicit delegate"));
+    let captured = session
+        .model_roles()
+        .delegate(|| panic!("explicit delegate"));
     session.replace_model_roles(ModelRoles::default()).unwrap();
-    session.generate(request(), CancellationToken::new()).await.unwrap();
+    session
+        .generate(request(), CancellationToken::new())
+        .await
+        .unwrap();
     assert_eq!(main.calls.load(Ordering::SeqCst), 1);
     assert_eq!(helper.calls.load(Ordering::SeqCst), 1);
-    assert!(Arc::ptr_eq(&captured, &(delegate as Arc<dyn microcrab_session::Client>)));
+    assert!(Arc::ptr_eq(
+        &captured,
+        &(delegate as Arc<dyn microcrab_session::Client>)
+    ));
     assert!(session.messages().is_empty());
 }
 
@@ -733,7 +769,9 @@ async fn m2_routing_matrix_direct_core_no_server_and_compact_prefix_stability() 
     impl TurnRouting for SwitchingRoute {
         async fn prepare(&self) -> Result<Option<microcrab_session::ConfigurationEffect>, Error> {
             if self.switch_to_b.load(Ordering::Acquire) {
-                Ok(Some(microcrab_session::ConfigurationEffect::MODEL_SELECTION))
+                Ok(Some(
+                    microcrab_session::ConfigurationEffect::MODEL_SELECTION,
+                ))
             } else {
                 Ok(None)
             }
@@ -750,16 +788,10 @@ async fn m2_routing_matrix_direct_core_no_server_and_compact_prefix_stability() 
                 .cloned()
                 .unwrap_or_else(|| self.a.clone())
         }
-        async fn before_checkpoint(
-            &self,
-            _: &microcrab_session::Recover,
-        ) -> Result<(), Error> {
+        async fn before_checkpoint(&self, _: &microcrab_session::Recover) -> Result<(), Error> {
             Ok(())
         }
-        async fn checkpoint_committed(
-            &self,
-            _: &microcrab_session::Recover,
-        ) -> Result<(), Error> {
+        async fn checkpoint_committed(&self, _: &microcrab_session::Recover) -> Result<(), Error> {
             Ok(())
         }
         async fn restore(&self, _: &microcrab_session::Recover) -> Result<(), Error> {
@@ -796,10 +828,15 @@ async fn m2_routing_matrix_direct_core_no_server_and_compact_prefix_stability() 
         a: client_a.clone(),
         b: client_b.clone(),
         switch_to_b: std::sync::atomic::AtomicBool::new(false),
-        epochs: Mutex::new(BTreeMap::from([(0, client_a.clone() as Arc<dyn microcrab_session::Client>)])),
+        epochs: Mutex::new(BTreeMap::from([(
+            0,
+            client_a.clone() as Arc<dyn microcrab_session::Client>,
+        )])),
     });
 
-    let models = SessionModels::new(Model::from_client(Arc::new(RoutedMainClient(route.clone()))));
+    let models = SessionModels::new(Model::from_client(Arc::new(RoutedMainClient(
+        route.clone(),
+    ))));
     let session = Session::builder_models(
         models,
         Runtime::new(vec![], Arc::new(AllowTools::new(["echo_tool"]))).unwrap(),
@@ -826,9 +863,17 @@ async fn m2_routing_matrix_direct_core_no_server_and_compact_prefix_stability() 
     inflight_epoch0.await.unwrap().unwrap();
     session.rename_with_model("name on A").await.unwrap();
     session.submit("turn 1 on A").await.unwrap();
-    session.compact_with_model("compact on A", json!({})).await.unwrap();
-    let d_fallback = session.model_roles().delegate(|| route.client(session.state().epoch_id));
-    assert!(Arc::ptr_eq(&d_fallback, &(client_a.clone() as Arc<dyn microcrab_session::Client>)));
+    session
+        .compact_with_model("compact on A", json!({}))
+        .await
+        .unwrap();
+    let d_fallback = session
+        .model_roles()
+        .delegate(|| route.client(session.state().epoch_id));
+    assert!(Arc::ptr_eq(
+        &d_fallback,
+        &(client_a.clone() as Arc<dyn microcrab_session::Client>)
+    ));
     assert_eq!(client_a.seen.lock().unwrap().len(), 4);
     assert_eq!(client_b.seen.lock().unwrap().len(), 0);
 
@@ -840,7 +885,10 @@ async fn m2_routing_matrix_direct_core_no_server_and_compact_prefix_stability() 
             functional_decision: None,
         })
         .unwrap();
-    session.generate(req(), CancellationToken::new()).await.unwrap();
+    session
+        .generate(req(), CancellationToken::new())
+        .await
+        .unwrap();
     session.rename_with_model("name on F").await.unwrap();
     assert_eq!(client_f.seen.lock().unwrap().len(), 2);
     assert!(Arc::ptr_eq(
@@ -848,7 +896,10 @@ async fn m2_routing_matrix_direct_core_no_server_and_compact_prefix_stability() 
         &(client_d.clone() as Arc<dyn microcrab_session::Client>)
     ));
     session.submit("turn 2 on A").await.unwrap();
-    session.compact_with_model("compact still A", json!({})).await.unwrap();
+    session
+        .compact_with_model("compact still A", json!({}))
+        .await
+        .unwrap();
     assert_eq!(client_a.seen.lock().unwrap().len(), 6);
     assert_eq!(client_f.seen.lock().unwrap().len(), 2);
     assert_eq!(client_d.seen.lock().unwrap().len(), 0);
@@ -885,15 +936,23 @@ async fn m2_routing_matrix_direct_core_no_server_and_compact_prefix_stability() 
     assert_eq!(client_a.seen.lock().unwrap().len(), 7);
 
     // Explicit F and D remain fixed after main switch A -> B.
-    session.generate(req(), CancellationToken::new()).await.unwrap();
+    session
+        .generate(req(), CancellationToken::new())
+        .await
+        .unwrap();
     assert_eq!(client_f.seen.lock().unwrap().len(), 3);
     assert!(Arc::ptr_eq(
-        &session.model_roles().delegate(|| panic!("D stays fixed across main switch")),
+        &session
+            .model_roles()
+            .delegate(|| panic!("D stays fixed across main switch")),
         &(client_d.clone() as Arc<dyn microcrab_session::Client>)
     ));
 
     // Compact after switch on epoch_b uses B and retains canonical prefix up to compact suffix.
-    session.compact_with_model("focus summary", json!({})).await.unwrap();
+    session
+        .compact_with_model("focus summary", json!({}))
+        .await
+        .unwrap();
     {
         let b_reqs = client_b.seen.lock().unwrap();
         assert_eq!(b_reqs.len(), 2);
@@ -916,7 +975,8 @@ async fn m2_routing_matrix_direct_core_no_server_and_compact_prefix_stability() 
     // Scenario 6: In-flight generate keeps F across concurrent replace_model_roles; next call hits B.
     let inflight_f_entered = Arc::new(Notify::new());
     let inflight_f_release = Arc::new(tokio::sync::Semaphore::new(0));
-    let blocking_f = CapturingClient::blocking_once(inflight_f_entered.clone(), inflight_f_release.clone());
+    let blocking_f =
+        CapturingClient::blocking_once(inflight_f_entered.clone(), inflight_f_release.clone());
     session
         .replace_model_roles(ModelRoles {
             functional_generate: Some(Model::from_client(blocking_f.clone())),
@@ -933,10 +993,18 @@ async fn m2_routing_matrix_direct_core_no_server_and_compact_prefix_stability() 
     inflight_f_release.add_permits(1);
     inflight_f.await.unwrap().unwrap();
     assert_eq!(blocking_f.seen.lock().unwrap().len(), 1);
-    session.generate(req(), CancellationToken::new()).await.unwrap();
+    session
+        .generate(req(), CancellationToken::new())
+        .await
+        .unwrap();
     assert_eq!(client_b.seen.lock().unwrap().len(), 3);
-    let after_clear = session.model_roles().delegate(|| route.client(session.state().epoch_id));
-    assert!(Arc::ptr_eq(&after_clear, &(client_b.clone() as Arc<dyn microcrab_session::Client>)));
+    let after_clear = session
+        .model_roles()
+        .delegate(|| route.client(session.state().epoch_id));
+    assert!(Arc::ptr_eq(
+        &after_clear,
+        &(client_b.clone() as Arc<dyn microcrab_session::Client>)
+    ));
     session.close().await.unwrap();
 }
 
@@ -1053,16 +1121,25 @@ async fn m2_nested_delegation_inherits_explicit_roles_and_resolves_omitted_to_ch
                     Usage::default()
                 }
             }
-            let roles = issuer_models.expect("OwnedDelegateExecutor supplies issuer_models").1;
+            let roles = issuer_models
+                .expect("OwnedDelegateExecutor supplies issuer_models")
+                .1;
             self.observed_roles
                 .lock()
                 .unwrap()
                 .push((target.to_owned(), roles.functional_generate.is_some()));
-            let (id, main_client): (String, Arc<dyn microcrab_session::Client>) = if target == "child" {
-                ("child-1".to_owned(), roles.delegate(|| self.child_main.clone()))
-            } else {
-                ("grandchild-2".to_owned(), roles.delegate(|| self.grandchild_main.clone()))
-            };
+            let (id, main_client): (String, Arc<dyn microcrab_session::Client>) =
+                if target == "child" {
+                    (
+                        "child-1".to_owned(),
+                        roles.delegate(|| self.child_main.clone()),
+                    )
+                } else {
+                    (
+                        "grandchild-2".to_owned(),
+                        roles.delegate(|| self.grandchild_main.clone()),
+                    )
+                };
             let mut runtime = Runtime::new(
                 vec![ToolRegistration::Builtin(BuiltinTool::Delegate)],
                 Arc::new(AllowTools::new(["delegate"])),
@@ -1130,7 +1207,10 @@ async fn m2_nested_delegation_inherits_explicit_roles_and_resolves_omitted_to_ch
         Arc::new(AllowTools::new(["delegate"])),
     )
     .unwrap()
-    .with_delegate_executor(Arc::new(OwnedDelegateExecutor::new(Children::default(), factory)));
+    .with_delegate_executor(Arc::new(OwnedDelegateExecutor::new(
+        Children::default(),
+        factory,
+    )));
     let parent = Session::builder_models(
         SessionModels::new(Model::from_client(parent_main.clone())),
         parent_runtime,
@@ -1170,7 +1250,10 @@ async fn m2_nested_delegation_inherits_explicit_roles_and_resolves_omitted_to_ch
     assert_eq!(grandchild_main.calls.load(Ordering::SeqCst), 0);
     assert_eq!(child_main.calls.load(Ordering::SeqCst), 1);
     assert!(parent_main.calls.load(Ordering::SeqCst) >= 2);
-    assert_eq!(*observed_roles.lock().unwrap(), vec![("child".to_owned(), false)]);
+    assert_eq!(
+        *observed_roles.lock().unwrap(),
+        vec![("child".to_owned(), false)]
+    );
     assert!(child_session.model_roles().functional_generate.is_none());
     child_session
         .generate(
@@ -1204,7 +1287,10 @@ async fn m2_nested_delegation_inherits_explicit_roles_and_resolves_omitted_to_ch
         Arc::new(AllowTools::new(["delegate"])),
     )
     .unwrap()
-    .with_delegate_executor(Arc::new(OwnedDelegateExecutor::new(Children::default(), leaf_factory)));
+    .with_delegate_executor(Arc::new(OwnedDelegateExecutor::new(
+        Children::default(),
+        leaf_factory,
+    )));
     let leaf_parent = Session::builder_models(
         SessionModels::new(Model::from_client(leaf_parent_main.clone())),
         leaf_runtime,
@@ -1269,12 +1355,9 @@ async fn m2_nested_delegation_inherits_explicit_roles_and_resolves_omitted_to_ch
             .any(|p| p.contains("compact omitted leaf"))
     );
     assert!(
-        !leaf_parent_main
-            .prompts
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|p| p.contains("leaf child generate omitted") || p.contains("compact omitted leaf"))
+        !leaf_parent_main.prompts.lock().unwrap().iter().any(|p| p
+            .contains("leaf child generate omitted")
+            || p.contains("compact omitted leaf"))
     );
     drop(leaf_child);
     leaf_parent.close().await.unwrap();
@@ -1299,7 +1382,10 @@ async fn m2_nested_delegation_inherits_explicit_roles_and_resolves_omitted_to_ch
         Arc::new(AllowTools::new(["delegate"])),
     )
     .unwrap()
-    .with_delegate_executor(Arc::new(OwnedDelegateExecutor::new(Children::default(), factory2)));
+    .with_delegate_executor(Arc::new(OwnedDelegateExecutor::new(
+        Children::default(),
+        factory2,
+    )));
     let mut models2 = SessionModels::new(Model::from_client(parent_main2.clone()));
     models2.roles.functional_generate = Some(Model::from_client(helper_f.clone()));
     models2.roles.delegate_generate = Some(Model::from_client(delegate_d.clone()));
@@ -1331,7 +1417,10 @@ async fn m2_nested_delegation_inherits_explicit_roles_and_resolves_omitted_to_ch
     assert_eq!(delegate_d.calls.load(Ordering::SeqCst), 1);
     assert_eq!(child_main2.calls.load(Ordering::SeqCst), 0);
     assert_eq!(grandchild_main2.calls.load(Ordering::SeqCst), 0);
-    assert_eq!(*observed_roles2.lock().unwrap(), vec![("child".to_owned(), true)]);
+    assert_eq!(
+        *observed_roles2.lock().unwrap(),
+        vec![("child".to_owned(), true)]
+    );
     assert!(child_session2.model_roles().functional_generate.is_some());
     assert!(child_session2.model_roles().delegate_generate.is_some());
     child_session2
@@ -1476,7 +1565,10 @@ async fn m3_decision_over_generate_precedence_usage_redaction_and_isolation() {
         ) -> Result<Response, microcrab_generate_transport::Error> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.seen_tools.lock().unwrap().push(content.tools.clone());
-            self.seen_systems.lock().unwrap().push(content.system.clone());
+            self.seen_systems
+                .lock()
+                .unwrap()
+                .push(content.system.clone());
             let mut prompt_text = String::new();
             for item in &content.items {
                 if let microcrab_generate_transport::ContentItem::User { parts, .. } = item {
@@ -1602,7 +1694,9 @@ async fn m3_decision_over_generate_precedence_usage_redaction_and_isolation() {
                 "route-a"
             };
             Some(ModelIdentity {
-                protocol: ModelProtocol::Generate(microcrab_generate_transport::Protocol::OpenaiCompatible),
+                protocol: ModelProtocol::Generate(
+                    microcrab_generate_transport::Protocol::OpenaiCompatible,
+                ),
                 model: model.into(),
                 variant: None,
             })
@@ -1631,15 +1725,25 @@ async fn m3_decision_over_generate_precedence_usage_redaction_and_isolation() {
     };
 
     let runtime = Runtime::new(
-        vec![microcrab_session::runtime::ToolRegistration::External(Arc::new(DummyTool))],
+        vec![microcrab_session::runtime::ToolRegistration::External(
+            Arc::new(DummyTool),
+        )],
         Arc::new(AllowTools::new(["echo_tool"])),
     )
     .unwrap();
-    let mut models = SessionModels::new(Model::from_client_with_identity(main_a.clone(), identity("main-a")));
+    let mut models = SessionModels::new(Model::from_client_with_identity(
+        main_a.clone(),
+        identity("main-a"),
+    ));
     models.roles = ModelRoles {
-        functional_generate: Some(Model::from_client_with_identity(func_f.clone(), identity("func-f"))),
+        functional_generate: Some(Model::from_client_with_identity(
+            func_f.clone(),
+            identity("func-f"),
+        )),
         delegate_generate: None,
-        functional_decision: Some(DecisionModel::Native(Model::from_decision_client(native_n.clone()))),
+        functional_decision: Some(DecisionModel::Native(Model::from_decision_client(
+            native_n.clone(),
+        ))),
     };
     let session = Session::builder_models(models, runtime)
         .turn_routing(route.clone())
@@ -1664,7 +1768,10 @@ async fn m3_decision_over_generate_precedence_usage_redaction_and_isolation() {
     // 2. Explicit Generate Decision overrides functional_generate F and main A.
     session
         .replace_model_roles(ModelRoles {
-            functional_generate: Some(Model::from_client_with_identity(func_f.clone(), identity("func-f"))),
+            functional_generate: Some(Model::from_client_with_identity(
+                func_f.clone(),
+                identity("func-f"),
+            )),
             delegate_generate: None,
             functional_decision: Some(DecisionModel::Generate(Model::from_client_with_identity(
                 explicit_g.clone(),
@@ -1688,7 +1795,10 @@ async fn m3_decision_over_generate_precedence_usage_redaction_and_isolation() {
     // 3. Omitted functional_decision falls back to functional_generate F.
     session
         .replace_model_roles(ModelRoles {
-            functional_generate: Some(Model::from_client_with_identity(func_f.clone(), identity("func-f"))),
+            functional_generate: Some(Model::from_client_with_identity(
+                func_f.clone(),
+                identity("func-f"),
+            )),
             delegate_generate: None,
             functional_decision: None,
         })
@@ -1763,7 +1873,11 @@ async fn m3_decision_over_generate_precedence_usage_redaction_and_isolation() {
             .await
             .is_err()
     );
-    assert_eq!(bad_gen.calls.load(Ordering::SeqCst), 1, "decode failure must not trigger retry or fallback");
+    assert_eq!(
+        bad_gen.calls.load(Ordering::SeqCst),
+        1,
+        "decode failure must not trigger retry or fallback"
+    );
     assert_eq!(
         auditor.round_usages.lock().unwrap().len(),
         before_usages + 1,
@@ -1780,7 +1894,10 @@ async fn m3_decision_over_generate_precedence_usage_redaction_and_isolation() {
             .is_err()
     );
     assert_eq!(bad_gen.calls.load(Ordering::SeqCst), 1);
-    assert_eq!(auditor.round_usages.lock().unwrap().len(), before_usages + 1);
+    assert_eq!(
+        auditor.round_usages.lock().unwrap().len(),
+        before_usages + 1
+    );
 
     // Tool-call emission is rejected without retry, recording 1x usage once.
     let tool_emitting = Arc::new(ScriptedDecisionGenClient {
@@ -1810,7 +1927,9 @@ async fn m3_decision_over_generate_precedence_usage_redaction_and_isolation() {
     });
     session
         .replace_model_roles(ModelRoles {
-            functional_decision: Some(DecisionModel::Generate(Model::from_client(tool_emitting.clone()))),
+            functional_decision: Some(DecisionModel::Generate(Model::from_client(
+                tool_emitting.clone(),
+            ))),
             ..Default::default()
         })
         .unwrap();
@@ -1821,13 +1940,18 @@ async fn m3_decision_over_generate_precedence_usage_redaction_and_isolation() {
             .is_err()
     );
     assert_eq!(tool_emitting.calls.load(Ordering::SeqCst), 1);
-    assert_eq!(auditor.round_usages.lock().unwrap().len(), before_usages + 2);
+    assert_eq!(
+        auditor.round_usages.lock().unwrap().len(),
+        before_usages + 2
+    );
 
     // When TransportClient already published RoundCompleted, no double counting occurs.
     let transport_emitted = ScriptedDecisionGenClient::emitting_round_completed(valid_json);
     session
         .replace_model_roles(ModelRoles {
-            functional_decision: Some(DecisionModel::Generate(Model::from_client(transport_emitted.clone()))),
+            functional_decision: Some(DecisionModel::Generate(Model::from_client(
+                transport_emitted.clone(),
+            ))),
             ..Default::default()
         })
         .unwrap();
@@ -1837,7 +1961,10 @@ async fn m3_decision_over_generate_precedence_usage_redaction_and_isolation() {
         .unwrap();
     assert_eq!(r_transport.backend, Some(DecisionBackendKind::Generated));
     assert_eq!(transport_emitted.calls.load(Ordering::SeqCst), 1);
-    assert_eq!(auditor.round_usages.lock().unwrap().len(), before_usages + 3);
+    assert_eq!(
+        auditor.round_usages.lock().unwrap().len(),
+        before_usages + 3
+    );
     assert_eq!(session.messages().len(), before_msgs);
     session.close().await.unwrap();
 }
@@ -1911,8 +2038,14 @@ async fn m4_action_review_through_functional_decision_end_to_end() {
             _: CancellationToken,
         ) -> Result<Response, microcrab_generate_transport::Error> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            self.seen_systems.lock().unwrap().push(content.system.clone());
-            self.seen_tools_len.lock().unwrap().push(content.tools.len());
+            self.seen_systems
+                .lock()
+                .unwrap()
+                .push(content.system.clone());
+            self.seen_tools_len
+                .lock()
+                .unwrap()
+                .push(content.tools.len());
             if let Some(microcrab_session::context::ContentItem::User { parts, .. }) =
                 content.items.first()
             {
@@ -2130,12 +2263,8 @@ async fn m4_action_review_through_functional_decision_end_to_end() {
     assert_eq!(o1.content, "first completed");
     assert_eq!(review_gen.calls.load(Ordering::SeqCst), 1);
     assert_eq!(review_gen.seen_tools_len.lock().unwrap().as_slice(), &[0]);
-    assert!(
-        review_gen.seen_systems.lock().unwrap()[0].contains("microcrab-decision-generated/v1")
-    );
-    assert!(
-        review_gen.seen_prompts.lock().unwrap()[0].contains("Run echo_tool once")
-    );
+    assert!(review_gen.seen_systems.lock().unwrap()[0].contains("microcrab-decision-generated/v1"));
+    assert!(review_gen.seen_prompts.lock().unwrap()[0].contains("Run echo_tool once"));
     let msgs_after_t1 = session.messages().len();
 
     // Turn 2: Second identical invocation must still go through review (no minted grant) and denies on disclosure.
@@ -2161,12 +2290,12 @@ async fn m4_action_review_through_functional_decision_end_to_end() {
 
 #[tokio::test]
 async fn m8_pre_poll_binding_unpolled_drop_native_no_fallback_and_target_budgets() {
-    use microcrab_session::{
-        DecisionModel, Limits, Model, ModelIdentity, ModelProtocol, ModelRoles, SessionModels,
-    };
     use microcrab_session::runtime::Runtime;
     use microcrab_session::runtime::journal::MemoryJournal;
     use microcrab_session::runtime::tool::DenyAll;
+    use microcrab_session::{
+        DecisionModel, Limits, Model, ModelIdentity, ModelProtocol, ModelRoles, SessionModels,
+    };
 
     struct FailingNativeDecision {
         calls: AtomicUsize,
@@ -2379,7 +2508,10 @@ async fn m8_pre_poll_binding_unpolled_drop_native_no_fallback_and_target_budgets
         .decision(&req_dec, CancellationToken::new())
         .await
         .unwrap_err();
-    assert!(matches!(err, Error::ProviderStatus { status: 503, .. }), "got {err:?}");
+    assert!(
+        matches!(err, Error::ProviderStatus { status: 503, .. }),
+        "got {err:?}"
+    );
     assert_eq!(failing_native.calls.load(Ordering::SeqCst), 1);
     assert_eq!(gen_b.calls.load(Ordering::SeqCst), 1);
     assert_eq!(main_client.calls.load(Ordering::SeqCst), 0);
@@ -2390,9 +2522,9 @@ async fn m8_pre_poll_binding_unpolled_drop_native_no_fallback_and_target_budgets
 #[tokio::test]
 async fn generated_decision_and_generate_ignore_lifecycle_timeout_unless_explicitly_requested() {
     use microcrab_auditor::VariableView;
-    use microcrab_session::{Client, Limits};
     use microcrab_session::runtime::journal::MemoryJournal;
     use microcrab_session::runtime::tool::DenyAll;
+    use microcrab_session::{Client, Limits};
 
     struct SlowGenerateClient {
         delay: Duration,

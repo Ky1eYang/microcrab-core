@@ -10,6 +10,10 @@ use std::{
 };
 use uuid::Uuid;
 
+mod settlement;
+pub use settlement::close_bound_dialogue;
+pub(crate) use settlement::{now_ms, settle_bound, uncertain};
+
 // Retain the canonical v1 byte representation for already-persisted records.
 const UNSETTLED_PADDING: usize = 128;
 

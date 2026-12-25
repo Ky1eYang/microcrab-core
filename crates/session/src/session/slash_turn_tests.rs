@@ -1,5 +1,3 @@
-use microcrab_auditor::{Auditor, VariableView};
-use microcrab_protocol::{ImageSource, InputPart, Response, SessionInput, Usage};
 use crate::context::{Content, ContentItem};
 use crate::runtime::journal::{Journal, MemoryJournal, Recover};
 use crate::runtime::tool::DenyAll;
@@ -8,6 +6,8 @@ use crate::{
     Client, Error, ResolvedSlashDirective, Session, SlashInvocation, SlashTurnDirective,
     TurnContextVisibility,
 };
+use microcrab_auditor::{Auditor, VariableView};
+use microcrab_protocol::{ImageSource, InputPart, Response, SessionInput, Usage};
 use serde_json::json;
 use std::sync::{
     Arc, Mutex,
@@ -206,7 +206,10 @@ async fn slash_settle_ephemeral_preserves_pending_retry_continuation() {
     // Retry must still succeed and report its original Turn ID (1) without colliding with 2!
     let mut stream = session.retry_stream().await.unwrap();
     let mut outcome = None;
-    while let Some(ev) = tokio::time::timeout(Duration::from_secs(10), stream.recv()).await.expect("timed out waiting for stream event") {
+    while let Some(ev) = tokio::time::timeout(Duration::from_secs(10), stream.recv())
+        .await
+        .expect("timed out waiting for stream event")
+    {
         if let crate::SessionEvent::Finished { outcome: done } = ev.unwrap() {
             outcome = Some(done);
         }
@@ -757,7 +760,10 @@ async fn pending_slash_settlement_persists_through_retry_and_recover_without_rep
         .await
         .unwrap();
     let mut saw_err = false;
-    while let Some(ev) = tokio::time::timeout(Duration::from_secs(10), stream.recv()).await.expect("timed out waiting for stream event") {
+    while let Some(ev) = tokio::time::timeout(Duration::from_secs(10), stream.recv())
+        .await
+        .expect("timed out waiting for stream event")
+    {
         if let Err(err) = ev {
             assert!(matches!(err, Error::Transport), "{err:?}");
             saw_err = true;
@@ -786,7 +792,10 @@ async fn pending_slash_settlement_persists_through_retry_and_recover_without_rep
     // 2. Explicit in-memory retry preserves original slash settlement.
     let mut retry = session.retry_stream().await.unwrap();
     let mut retry_outcome = None;
-    while let Some(ev) = tokio::time::timeout(Duration::from_secs(10), retry.recv()).await.expect("timed out waiting for retry event") {
+    while let Some(ev) = tokio::time::timeout(Duration::from_secs(10), retry.recv())
+        .await
+        .expect("timed out waiting for retry event")
+    {
         if let crate::SessionEvent::Finished { outcome } = ev.unwrap() {
             retry_outcome = Some(outcome);
         }
@@ -812,7 +821,10 @@ async fn pending_slash_settlement_persists_through_retry_and_recover_without_rep
     .unwrap();
     let mut restored_retry = restored.retry_stream().await.unwrap();
     let mut restored_outcome = None;
-    while let Some(ev) = tokio::time::timeout(Duration::from_secs(10), restored_retry.recv()).await.expect("timed out waiting for restored retry event") {
+    while let Some(ev) = tokio::time::timeout(Duration::from_secs(10), restored_retry.recv())
+        .await
+        .expect("timed out waiting for restored retry event")
+    {
         if let crate::SessionEvent::Finished { outcome } = ev.unwrap() {
             restored_outcome = Some(outcome);
         }
@@ -820,10 +832,7 @@ async fn pending_slash_settlement_persists_through_retry_and_recover_without_rep
     let restored_settled = restored_outcome.unwrap();
     assert_eq!(restored_settled.content, "restored-slash-reply");
     assert_eq!(
-        restored_settled
-            .slash
-            .as_ref()
-            .map(|s| s.command.as_str()),
+        restored_settled.slash.as_ref().map(|s| s.command.as_str()),
         Some("brief")
     );
 

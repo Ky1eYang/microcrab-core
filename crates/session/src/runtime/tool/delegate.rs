@@ -327,9 +327,7 @@ pub(crate) struct DelegatedAutoAllowInput {
     pub args: Vec<crate::policy::ArgumentPredicate>,
 }
 
-pub(crate) fn parse_auto_allow(
-    arguments: &Value,
-) -> Result<Vec<crate::policy::Permission>, Error> {
+pub(crate) fn parse_auto_allow(arguments: &Value) -> Result<Vec<crate::policy::Permission>, Error> {
     let Some(raw) = arguments.get("auto_allow") else {
         return Ok(Vec::new());
     };
@@ -364,8 +362,9 @@ pub(crate) fn parse_auto_allow(
             rules: rules.clone(),
             revoked: false,
         };
-        crate::policy::validate_delegated_grant(&preview)
-            .map_err(|e| Error::tool_with_private("delegate auto_allow validation failed", e.to_string()))?;
+        crate::policy::validate_delegated_grant(&preview).map_err(|e| {
+            Error::tool_with_private("delegate auto_allow validation failed", e.to_string())
+        })?;
     }
     Ok(rules)
 }
@@ -592,9 +591,7 @@ async fn execute_inner(
         .transpose()?
         .unwrap_or_default();
     if references.len() > crate::state::reference::focus::MAX_FOCUS_REFERENCES {
-        return Err(Error::tool(
-            "delegate start references exceeds 32 entries",
-        ));
+        return Err(Error::tool("delegate start references exceeds 32 entries"));
     }
     let role = arguments
         .get("role")
@@ -771,7 +768,8 @@ pub trait DelegateParent: Send + Sync {
         _turn_id: Option<u64>,
         _succeeded: bool,
         _cancelled: bool,
-    ) {}
+    ) {
+    }
     async fn submit_child(
         &self,
         child_id: &str,
@@ -786,7 +784,9 @@ pub trait DelegateParent: Send + Sync {
         focus: crate::state::reference::focus::CapturedFocus,
     ) -> Result<crate::runtime::TurnOutcome, Error> {
         if !focus.snapshots.is_empty() || !focus.shared_refs.is_empty() {
-            return Err(Error::tool("delegate parent does not support follow-up focus"));
+            return Err(Error::tool(
+                "delegate parent does not support follow-up focus",
+            ));
         }
         self.submit_child(child_id, target, input).await
     }

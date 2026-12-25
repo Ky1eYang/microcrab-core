@@ -45,7 +45,10 @@ impl AgentPeer for SessionInner {
     }
     fn communication_identity(&self) -> Option<ConversationIdentity> {
         self.state.with_snapshot(|snapshot| {
-            snapshot.communication.as_ref().map(|owner| owner.identity.clone())
+            snapshot
+                .communication
+                .as_ref()
+                .map(|owner| owner.identity.clone())
         })
     }
     fn session_id(&self) -> String {
@@ -159,7 +162,8 @@ impl SessionInner {
     pub(crate) fn owned_child_by_id(&self, id: &str) -> Result<crate::Session, Error> {
         self.ensure_open()?;
         let children = self
-            .delegation.children
+            .delegation
+            .children
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let child = children
@@ -402,8 +406,8 @@ impl SessionInner {
             let had_edge = directory.has_peer_edge(&source_id, &target_id)
                 || (bidirectional && directory.has_peer_edge(&target_id, &source_id));
             directory.unlink_peers(&source_id, &target_id, bidirectional);
-            let still_linked =
-                directory.has_peer_edge(&source_id, &target_id) || directory.has_peer_edge(&target_id, &source_id);
+            let still_linked = directory.has_peer_edge(&source_id, &target_id)
+                || directory.has_peer_edge(&target_id, &source_id);
             if !still_linked {
                 source
                     .inner
@@ -438,7 +442,10 @@ impl SessionInner {
             let seq = PEER_EDGE_SEQ.fetch_add(1, Ordering::Relaxed);
             let event = crate::runtime::collaboration::CollaborationEvent::PeerEdgeChanged(
                 crate::runtime::collaboration::PeerEdgeChangedEvent {
-                    operation_id: format!("peer-edge:{}:{seq}", if connected { "link" } else { "unlink" }),
+                    operation_id: format!(
+                        "peer-edge:{}:{seq}",
+                        if connected { "link" } else { "unlink" }
+                    ),
                     source_agent_id: source_id.to_string(),
                     peer_agent_id: target_id.to_string(),
                     connected,
@@ -462,7 +469,8 @@ impl SessionInner {
         // Accepted carriers retain their own authenticated disclosure witness.
         let (child, siblings) = {
             let children = self
-                .delegation.children
+                .delegation
+                .children
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
             let child = children

@@ -3,9 +3,9 @@ use super::{
     Action, CompiledToolPolicy, PermissionController, PermissionError, PermissionListError,
     PolicySnapshot,
 };
-use crate::runtime::handler::permissions::AppliedCatalog;
 #[cfg(test)]
 use crate::runtime::ToolOrigin;
+use crate::runtime::handler::permissions::AppliedCatalog;
 use serde_json::{Value, json};
 use std::sync::{Arc, RwLock, Weak};
 

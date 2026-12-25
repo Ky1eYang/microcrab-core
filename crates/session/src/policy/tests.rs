@@ -35,9 +35,9 @@ impl crate::runtime::subagents::ActionReviewEvaluator for ReviewProbe {
         request: &microcrab_decision_transport::DecisionRequest,
         _: &CancellationToken,
     ) -> Result<microcrab_decision_transport::DecisionResponse, crate::Error> {
-        request
-            .validate()
-            .map_err(|e| crate::Error::config_with_private("invalid decision request", e.to_string()))?;
+        request.validate().map_err(|e| {
+            crate::Error::config_with_private("invalid decision request", e.to_string())
+        })?;
         self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(microcrab_decision_transport::DecisionResponse {
             model: Some("decision-probe".into()),
@@ -240,9 +240,22 @@ async fn user_denial_reason_is_redacted_and_isolated_in_diagnostic() {
     };
     let json_out = err.into_runtime_error().tool_diagnostic().result_json();
     let parsed: serde_json::Value = serde_json::from_str(&json_out).unwrap();
-    assert_eq!(parsed["diagnostic"]["reason"], "The user denied the operation.");
-    assert!(parsed["diagnostic"]["user_reason"].as_str().unwrap().contains("do not touch"));
-    assert!(parsed["error"].as_str().unwrap().contains("The user denied the operation:"));
+    assert_eq!(
+        parsed["diagnostic"]["reason"],
+        "The user denied the operation."
+    );
+    assert!(
+        parsed["diagnostic"]["user_reason"]
+            .as_str()
+            .unwrap()
+            .contains("do not touch")
+    );
+    assert!(
+        parsed["error"]
+            .as_str()
+            .unwrap()
+            .contains("The user denied the operation:")
+    );
 }
 
 #[tokio::test]
@@ -349,7 +362,12 @@ async fn delegated_auto_allow_grant_binds_scope_enforces_narrowing_and_invalidat
         revision: c_snap.revision,
         confirmation: None,
     };
-    assert!(child.admit(&req_ok, &make_ctx("c1"), &issuer, None).await.is_ok());
+    assert!(
+        child
+            .admit(&req_ok, &make_ctx("c1"), &issuer, None)
+            .await
+            .is_ok()
+    );
 
     // 2. Unmatched args escalate to Ask (and FailIfAsked returns user_reason Deny).
     let req_other = PermissionRequest {
@@ -358,7 +376,9 @@ async fn delegated_auto_allow_grant_binds_scope_enforces_narrowing_and_invalidat
         ..req_ok.clone()
     };
     assert!(matches!(
-        child.admit(&req_other, &make_ctx("c2"), &issuer, None).await,
+        child
+            .admit(&req_other, &make_ctx("c2"), &issuer, None)
+            .await,
         Err(PermissionError::SettledDenied { .. })
     ));
 
@@ -380,7 +400,9 @@ async fn delegated_auto_allow_grant_binds_scope_enforces_narrowing_and_invalidat
         ..req_ok.clone()
     };
     assert!(matches!(
-        child.admit(&req_narrowed, &make_ctx("c3"), &issuer, None).await,
+        child
+            .admit(&req_narrowed, &make_ctx("c3"), &issuer, None)
+            .await,
         Err(PermissionError::SettledDenied { .. })
     ));
 
@@ -403,7 +425,12 @@ async fn delegated_auto_allow_grant_binds_scope_enforces_narrowing_and_invalidat
         revision: superseded.revision,
         ..req_ok.clone()
     };
-    assert!(child.admit(&req_superseded, &make_ctx("c3-allow"), &issuer, None).await.is_ok());
+    assert!(
+        child
+            .admit(&req_superseded, &make_ctx("c3-allow"), &issuer, None)
+            .await
+            .is_ok()
+    );
 
     // 4. Removing overrides restores grant, then revoking grant invalidates it.
     let (restored_snap, _) = child
@@ -414,7 +441,12 @@ async fn delegated_auto_allow_grant_binds_scope_enforces_narrowing_and_invalidat
         revision: restored_snap.revision,
         ..req_ok.clone()
     };
-    assert!(child.admit(&req_restored, &make_ctx("c4"), &issuer, None).await.is_ok());
+    assert!(
+        child
+            .admit(&req_restored, &make_ctx("c4"), &issuer, None)
+            .await
+            .is_ok()
+    );
 
     let (revoked_snap, grants_after) = child
         .replace_child_policy(restored_snap.revision, vec![], &[String::from("g-1")])
@@ -426,7 +458,9 @@ async fn delegated_auto_allow_grant_binds_scope_enforces_narrowing_and_invalidat
         ..req_ok
     };
     assert!(matches!(
-        child.admit(&req_revoked, &make_ctx("c5"), &issuer, None).await,
+        child
+            .admit(&req_revoked, &make_ctx("c5"), &issuer, None)
+            .await,
         Err(PermissionError::SettledDenied { .. })
     ));
 }

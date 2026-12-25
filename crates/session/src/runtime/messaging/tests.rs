@@ -140,16 +140,32 @@ fn peer_edges_link_unlink_directed_reply_and_unregister_purge() {
     directory.register(Arc::downgrade(&peer_a)).unwrap();
     directory.register(Arc::downgrade(&peer_b)).unwrap();
 
-    assert!(directory.resolve(&child_a.agent_id, &child_b.agent_id).is_err());
-    assert!(directory.link_peers(child_a.agent_id.clone(), child_a.agent_id.clone(), true).is_err());
+    assert!(
+        directory
+            .resolve(&child_a.agent_id, &child_b.agent_id)
+            .is_err()
+    );
+    assert!(
+        directory
+            .link_peers(child_a.agent_id.clone(), child_a.agent_id.clone(), true)
+            .is_err()
+    );
 
     // Directed edge A -> B: A can send to B, B cannot proactively send to A,
     // but B can resolve A for closing an open reply.
     directory
         .link_peers(child_a.agent_id.clone(), child_b.agent_id.clone(), false)
         .unwrap();
-    assert!(directory.resolve(&child_a.agent_id, &child_b.agent_id).is_ok());
-    assert!(directory.resolve(&child_b.agent_id, &child_a.agent_id).is_err());
+    assert!(
+        directory
+            .resolve(&child_a.agent_id, &child_b.agent_id)
+            .is_ok()
+    );
+    assert!(
+        directory
+            .resolve(&child_b.agent_id, &child_a.agent_id)
+            .is_err()
+    );
     assert!(
         directory
             .resolve_with_reply(&child_b.agent_id, &child_a.agent_id, true)
@@ -157,7 +173,11 @@ fn peer_edges_link_unlink_directed_reply_and_unregister_purge() {
     );
 
     directory.unlink_peers(&child_a.agent_id, &child_b.agent_id, false);
-    assert!(directory.resolve(&child_a.agent_id, &child_b.agent_id).is_err());
+    assert!(
+        directory
+            .resolve(&child_a.agent_id, &child_b.agent_id)
+            .is_err()
+    );
 
     directory
         .link_peers(child_a.agent_id.clone(), child_b.agent_id.clone(), true)

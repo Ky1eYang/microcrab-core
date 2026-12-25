@@ -1,10 +1,9 @@
 //! Session-scoped mutation ledger fence and per-invocation/travel proof scope.
 use crate::observation::wasm::Phase;
 use crate::runtime::journal::{
-    AgentMutationRecord, EvidenceRef, HostEffectReceipt, HostEffectStatus,
-    MAX_EVIDENCE_BLOB_BYTES, MAX_MUTATION_EVIDENCE_REFS, MAX_MUTATION_PATHS, MAX_MUTATION_TEXT_BYTES,
-    MutationDirection, MutationInvocation, MutationLedger, PendingMutation, PendingMutationStatus,
-    valid_sha256,
+    AgentMutationRecord, EvidenceRef, HostEffectReceipt, HostEffectStatus, MAX_EVIDENCE_BLOB_BYTES,
+    MAX_MUTATION_EVIDENCE_REFS, MAX_MUTATION_PATHS, MAX_MUTATION_TEXT_BYTES, MutationDirection,
+    MutationInvocation, MutationLedger, PendingMutation, PendingMutationStatus, valid_sha256,
 };
 use crate::{Error, Journal};
 use microcrab_host_api::{Host, OpContext, tool_api::ResourceApi};
@@ -45,7 +44,11 @@ struct CachedTrieNode {
     children: BTreeMap<String, Arc<CachedTrieNode>>,
 }
 
-type CachedControlledState = (EvidenceRef, Arc<BTreeMap<String, Option<String>>>, Arc<CachedTrieNode>);
+type CachedControlledState = (
+    EvidenceRef,
+    Arc<BTreeMap<String, Option<String>>>,
+    Arc<CachedTrieNode>,
+);
 
 #[derive(Default)]
 struct ControlledCache {
@@ -221,8 +224,11 @@ impl MutationOwner {
             }
             Some(root) if updates.is_empty() && !root.children.is_empty() => root,
             Some(root) => {
-                let mut flat: Vec<(String, Option<String>)> =
-                    root.leaves.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                let mut flat: Vec<(String, Option<String>)> = root
+                    .leaves
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
                 for (k, v) in updates {
                     flat.push((k.clone(), v.clone()));
                 }
@@ -230,7 +236,10 @@ impl MutationOwner {
             }
             None => {
                 let all: Vec<(String, Option<String>)> = if updates.is_empty() {
-                    full_map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+                    full_map
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect()
                 } else {
                     updates.to_vec()
                 };
@@ -299,7 +308,9 @@ impl MutationOwner {
         node: Option<&'a CachedTrieNode>,
         updates: &'a [(String, Option<String>)],
         depth: usize,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Arc<CachedTrieNode>, Error>> + Send + 'a>> {
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Arc<CachedTrieNode>, Error>> + Send + 'a>,
+    > {
         Box::pin(async move {
             let mut leaves = node.map(|n| n.leaves.clone()).unwrap_or_default();
             let mut children = node.map(|n| n.children.clone()).unwrap_or_default();
@@ -347,7 +358,11 @@ impl MutationOwner {
 fn path_nibble(path: &str, depth: usize) -> String {
     let digest = Sha256::digest(path.as_bytes());
     let byte = digest[depth / 2];
-    let nibble = if depth.is_multiple_of(2) { byte >> 4 } else { byte & 0x0f };
+    let nibble = if depth.is_multiple_of(2) {
+        byte >> 4
+    } else {
+        byte & 0x0f
+    };
     format!("{nibble:x}")
 }
 
@@ -449,7 +464,10 @@ pub(crate) struct MutationScope {
 }
 
 impl MutationScope {
-    #[expect(clippy::too_many_arguments, reason = "Invocation scope binds exact evidence and endpoint state")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Invocation scope binds exact evidence and endpoint state"
+    )]
     pub(crate) fn for_invoke(
         owner: Arc<MutationOwner>,
         host: Arc<dyn Host>,
@@ -527,11 +545,7 @@ impl MutationScope {
     }
 
     pub(crate) fn is_travel(&self) -> bool {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .phase
-            == Phase::Travel
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).phase == Phase::Travel
     }
 
     pub(crate) fn invocation(&self) -> MutationInvocation {
@@ -612,21 +626,27 @@ impl MutationScope {
             MAX_MUTATION_TEXT_BYTES,
         )
         .map_err(|error| match error {
-            Error::Limit(limit) => {
-                Error::Limit(limit.with_label("mutation argument evidence bytes").before_effects())
-            }
+            Error::Limit(limit) => Error::Limit(
+                limit
+                    .with_label("mutation argument evidence bytes")
+                    .before_effects(),
+            ),
             error => error,
         })?;
         if raw_paths.is_empty() || raw_paths.len() > MAX_MUTATION_PATHS {
             return Err(Error::config("mutation intent requires 1..=64 paths"));
         }
         if !valid_sha256(&before_sha256) {
-            return Err(Error::config("mutation intent before_sha256 must be 64-hex"));
+            return Err(Error::config(
+                "mutation intent before_sha256 must be 64-hex",
+            ));
         }
         if let Some(root) = &batch_before_root
             && !valid_sha256(root)
         {
-            return Err(Error::config("mutation intent batch_before_root must be 64-hex"));
+            return Err(Error::config(
+                "mutation intent batch_before_root must be 64-hex",
+            ));
         }
         crate::budget::check(
             crate::budget::LimitKind::CachePoints,
@@ -640,7 +660,9 @@ impl MutationScope {
         let (invocation, component, host_authority, direction, allowed_paths, allowed_evidence) = {
             let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if guard.intent.is_some() {
-                return Err(Error::config("mutation intent already registered for this call"));
+                return Err(Error::config(
+                    "mutation intent already registered for this call",
+                ));
             }
             (
                 guard.invocation.clone(),
@@ -895,7 +917,12 @@ impl MutationScope {
 
     pub(crate) fn take_travel_outcome(
         &self,
-    ) -> (Option<RegisteredIntent>, Option<SubmittedCheckpoint>, Vec<HostEffectReceipt>, bool) {
+    ) -> (
+        Option<RegisteredIntent>,
+        Option<SubmittedCheckpoint>,
+        Vec<HostEffectReceipt>,
+        bool,
+    ) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         (
             guard.intent.take(),
@@ -958,10 +985,14 @@ impl MutationScope {
             .err()
             .map(|error| {
                 let error = match error {
-                    Error::Limit(limit) => Error::Limit(limit.with_label("mutation result evidence bytes")),
+                    Error::Limit(limit) => {
+                        Error::Limit(limit.with_label("mutation result evidence bytes"))
+                    }
                     error => error,
                 };
-                let committed = host_receipts.iter().any(|receipt| matches!(receipt.status, HostEffectStatus::Committed));
+                let committed = host_receipts
+                    .iter()
+                    .any(|receipt| matches!(receipt.status, HostEffectStatus::Committed));
                 super::framed::output_error(error, committed)
             })
         } else {
@@ -1018,7 +1049,8 @@ impl MutationScope {
                         "tool output did not settle with the submitted mutation checkpoint"
                     } else {
                         "tool exited after Host file effect without submitting mutation checkpoint"
-                    }.into(),
+                    }
+                    .into(),
                 };
             }
             ledger_guard.commit().await?;
@@ -1030,7 +1062,9 @@ impl MutationScope {
                 .ledger()
                 .in_flight
                 .as_ref()
-                .is_some_and(|pending| !matches!(pending.status, PendingMutationStatus::Ambiguous { .. }));
+                .is_some_and(|pending| {
+                    !matches!(pending.status, PendingMutationStatus::Ambiguous { .. })
+                });
             if clear {
                 ledger_guard.ledger_mut().in_flight = None;
                 ledger_guard.commit().await?;
@@ -1091,7 +1125,14 @@ mod tests {
             full.insert(format!("src/module_{i}/file.rs"), Some(format!("{i:064x}")));
         }
         let root_ref = owner.write_controlled_state(&full).await.unwrap();
-        assert_eq!(owner.read_controlled_state(Some(&root_ref)).await.unwrap().len(), 4_200);
+        assert_eq!(
+            owner
+                .read_controlled_state(Some(&root_ref))
+                .await
+                .unwrap()
+                .len(),
+            4_200
+        );
 
         let before_delta_puts = journal.puts.load(Ordering::Relaxed);
         let delta = vec![("src/module_4200/file.rs".to_owned(), Some("f".repeat(64)))];
@@ -1105,6 +1146,13 @@ mod tests {
             delta_puts <= TRIE_MAX_DEPTH + 2,
             "expected O(depth) sparse trie writes, got {delta_puts}"
         );
-        assert_eq!(owner.read_controlled_state(Some(&next_ref)).await.unwrap().len(), 4_201);
+        assert_eq!(
+            owner
+                .read_controlled_state(Some(&next_ref))
+                .await
+                .unwrap()
+                .len(),
+            4_201
+        );
     }
 }

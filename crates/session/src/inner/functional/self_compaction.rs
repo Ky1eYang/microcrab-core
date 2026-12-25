@@ -22,13 +22,7 @@ impl SessionInner {
         cancellation: &CancellationToken,
     ) -> Result<(), Error> {
         let outcome = match self
-            .self_compact_pre_commit(
-                pending,
-                context,
-                final_round,
-                output_tokens,
-                cancellation,
-            )
+            .self_compact_pre_commit(pending, context, final_round, output_tokens, cancellation)
             .await
         {
             Ok(outcome) => outcome,
@@ -53,8 +47,7 @@ impl SessionInner {
                     faulted: &self.faulted,
                     armed: true,
                 };
-                self.boundary(Boundary::EpochEnded, cancellation)
-                    .await?;
+                self.boundary(Boundary::EpochEnded, cancellation).await?;
                 self.journal
                     .retire_file_versions(self.state.processes().session_id())
                     .await?;
@@ -75,8 +68,7 @@ impl SessionInner {
                 replacement.materialize_epoch()?;
                 *self.context.lock().unwrap_or_else(|e| e.into_inner()) = replacement.clone();
                 self.sync_context_usage(&replacement)?;
-                self.boundary(Boundary::EpochStarted, cancellation)
-                    .await?;
+                self.boundary(Boundary::EpochStarted, cancellation).await?;
                 self.persist_compacted(&replacement, continuation).await?;
                 self.admitted_inputs
                     .lock()
@@ -163,9 +155,7 @@ impl SessionInner {
         }
         self.ensure_open()?;
         if summary.trim().is_empty() {
-            return Err(Error::config(
-                "compaction needs a summary and object state",
-            ));
+            return Err(Error::config("compaction needs a summary and object state"));
         }
 
         // Stage 3 pre-commit validation & Epoch preparation.

@@ -44,9 +44,9 @@ mod transition_failure;
 #[path = "usage.rs"]
 mod usage;
 
+#[path = "control_model.rs"]
+mod control_model;
 #[path = "insertion.rs"]
 mod insertion;
 #[path = "round_limit.rs"]
 mod round_limit;
-#[path = "control_model.rs"]
-mod control_model;

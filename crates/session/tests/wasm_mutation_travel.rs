@@ -3,8 +3,8 @@
 //! ambiguous recovery state, and explicit rejection of historical components.
 use crate::typed_agent_fixture;
 use microcrab_host_api::{
-    CachePointRequest, FileCachePoint, FsApi, Host, HostAPI, HostInfo, NetApi, OpContext,
-    Platform, ProcessApi, ReadOutput, ReadRequest, ShellApi, ToolError, WriteOutput, WriteRequest,
+    CachePointRequest, FileCachePoint, FsApi, Host, HostAPI, HostInfo, NetApi, OpContext, Platform,
+    ProcessApi, ReadOutput, ReadRequest, ShellApi, ToolError, WriteOutput, WriteRequest,
 };
 use microcrab_host_native::NativeHost;
 use microcrab_protocol::{Response, ToolCall, Usage};
@@ -118,7 +118,10 @@ impl FsApi for AuthorityHost {
         &self,
         ctx: &OpContext,
         dir: &std::path::Path,
-    ) -> microcrab_host_api::types::Result<(std::path::PathBuf, microcrab_host_api::filesystem::FileHandle)> {
+    ) -> microcrab_host_api::types::Result<(
+        std::path::PathBuf,
+        microcrab_host_api::filesystem::FileHandle,
+    )> {
         self.0.create_temp(ctx, dir).await
     }
     async fn atomic_write(
@@ -344,7 +347,10 @@ fn mutation_component_wat() -> String {
     let register_script = format!(
         r#"mutation::register_intent(#{{ paths: ["note.txt"], before_sha256: "{empty_sha}", evidence: [] }}); "ok""#
     );
-    let escaped_register: String = register_script.bytes().map(|b| format!("\\{b:02x}")).collect();
+    let escaped_register: String = register_script
+        .bytes()
+        .map(|b| format!("\\{b:02x}"))
+        .collect();
 
     let checkpoint_script = format!(
         r#"mutation::submit_checkpoint(#{{ before_sha256: "{empty_sha}", after_sha256: "{hello_sha}", controlled_updates: #{{ "note.txt": "{hello_sha}" }}, evidence: [] }}); "ok""#
@@ -559,7 +565,10 @@ async fn run_mode(
 async fn mutation_intent_gate_rejects_unregistered_writes_and_traps_mark_ambiguous() {
     // 1. Missing intent rejects Host text-write and leaves file absent.
     let (dir1, journal1, sid1, res1, outs1) = run_mode("no_intent").await;
-    assert!(res1.is_ok(), "session should complete cleanly on rejected tool write: {res1:?}");
+    assert!(
+        res1.is_ok(),
+        "session should complete cleanly on rejected tool write: {res1:?}"
+    );
     assert_eq!(outs1.len(), 1);
     assert!(
         outs1[0].contains("file mutation requires prior mutation::register_intent")
@@ -580,17 +589,28 @@ async fn mutation_intent_gate_rejects_unregistered_writes_and_traps_mark_ambiguo
         "note.txt missing after trap_after_write: res2={res2:?}, outs2={outs2:?}, ledger2={:?}",
         journal2.load_mutation_ledger(&sid2).await
     );
-    assert_eq!(std::fs::read_to_string(dir2.path().join("note.txt")).unwrap(), "hello");
+    assert_eq!(
+        std::fs::read_to_string(dir2.path().join("note.txt")).unwrap(),
+        "hello"
+    );
     let ledger2 = journal2.load_mutation_ledger(&sid2).await.unwrap().unwrap();
-    let pending = ledger2.in_flight.expect("trapped write must preserve in_flight");
-    assert!(matches!(pending.status, PendingMutationStatus::Ambiguous { .. }));
+    let pending = ledger2
+        .in_flight
+        .expect("trapped write must preserve in_flight");
+    assert!(matches!(
+        pending.status,
+        PendingMutationStatus::Ambiguous { .. }
+    ));
     assert_eq!(pending.receipts.len(), 1);
 
     // 3. Intent + write + submit_checkpoint settles AgentMutationRecord and drains on commit.
     let (dir3, journal3, sid3, res3, outs3) = run_mode("ok_with_checkpoint").await;
     assert!(res3.is_ok(), "expected ok outcome: {res3:?}");
     assert_eq!(outs3, vec!["ok_written"]);
-    assert_eq!(std::fs::read_to_string(dir3.path().join("note.txt")).unwrap(), "hello");
+    assert_eq!(
+        std::fs::read_to_string(dir3.path().join("note.txt")).unwrap(),
+        "hello"
+    );
     let ledger3 = journal3.load_mutation_ledger(&sid3).await.unwrap().unwrap();
     assert!(ledger3.in_flight.is_none());
     assert!(ledger3.controlled_state_ref.is_some());
@@ -649,7 +669,8 @@ impl Journal for RecordingMutationJournal {
     async fn load_file_versions(
         &self,
         session: &str,
-    ) -> Result<Option<microcrab_session::runtime::journal::FileVersions>, microcrab_session::Error> {
+    ) -> Result<Option<microcrab_session::runtime::journal::FileVersions>, microcrab_session::Error>
+    {
         self.inner.load_file_versions(session).await
     }
     async fn commit_file_versions(
@@ -665,7 +686,8 @@ impl Journal for RecordingMutationJournal {
     async fn load_mutation_ledger(
         &self,
         session: &str,
-    ) -> Result<Option<microcrab_session::runtime::journal::MutationLedger>, microcrab_session::Error> {
+    ) -> Result<Option<microcrab_session::runtime::journal::MutationLedger>, microcrab_session::Error>
+    {
         self.inner.load_mutation_ledger(session).await
     }
     async fn commit_mutation_ledger(
@@ -675,16 +697,32 @@ impl Journal for RecordingMutationJournal {
     ) -> Result<(), microcrab_session::Error> {
         self.inner.commit_mutation_ledger(session, ledger).await
     }
-    async fn reserve_evidence(&self, session: &str, bytes: u64) -> Result<(), microcrab_session::Error> {
+    async fn reserve_evidence(
+        &self,
+        session: &str,
+        bytes: u64,
+    ) -> Result<(), microcrab_session::Error> {
         self.inner.reserve_evidence(session, bytes).await
     }
-    async fn put_evidence(&self, session: &str, data: Vec<u8>) -> Result<EvidenceRef, microcrab_session::Error> {
+    async fn put_evidence(
+        &self,
+        session: &str,
+        data: Vec<u8>,
+    ) -> Result<EvidenceRef, microcrab_session::Error> {
         self.inner.put_evidence(session, data).await
     }
-    async fn get_evidence(&self, session: &str, sha256: &str) -> Result<Vec<u8>, microcrab_session::Error> {
+    async fn get_evidence(
+        &self,
+        session: &str,
+        sha256: &str,
+    ) -> Result<Vec<u8>, microcrab_session::Error> {
         self.inner.get_evidence(session, sha256).await
     }
-    async fn verify_evidence(&self, session: &str, refs: &[EvidenceRef]) -> Result<(), microcrab_session::Error> {
+    async fn verify_evidence(
+        &self,
+        session: &str,
+        refs: &[EvidenceRef],
+    ) -> Result<(), microcrab_session::Error> {
         self.inner.verify_evidence(session, refs).await
     }
     async fn commit(&self, recover: Recover) -> Result<(), microcrab_session::Error> {
@@ -697,7 +735,9 @@ impl Journal for RecordingMutationJournal {
         recover: Recover,
         boundary: NavigationBoundary,
     ) -> Result<(), microcrab_session::Error> {
-        self.inner.commit_boundary(recover.clone(), boundary).await?;
+        self.inner
+            .commit_boundary(recover.clone(), boundary)
+            .await?;
         self.checkpoints.lock().unwrap().push((recover, Vec::new()));
         Ok(())
     }
@@ -842,7 +882,10 @@ fn travel_test_component_bytes() -> Vec<u8> {
     ];
     let mut data_wat = String::new();
     for (s, off) in data_table {
-        data_wat.push_str(&format!("        (data (i32.const {off}) \"{}\")\n", esc(s)));
+        data_wat.push_str(&format!(
+            "        (data (i32.const {off}) \"{}\")\n",
+            esc(s)
+        ));
     }
 
     let wat_base = format!(
@@ -1046,7 +1089,13 @@ fn travel_test_component_bytes() -> Vec<u8> {
         "(local $result i32)",
         "(local $result i32) i32.const 0 i32.const 0 i32.const 0 i32.const 0 i32.const 0 i32.const 0 call $invoke drop",
     );
-    wat::parse_str(component_with_travel(&wat_base, &init_body, "travel_exec", &catalog)).unwrap()
+    wat::parse_str(component_with_travel(
+        &wat_base,
+        &init_body,
+        "travel_exec",
+        &catalog,
+    ))
+    .unwrap()
 }
 
 fn hex_head(tag: &str) -> String {
@@ -1089,12 +1138,12 @@ fn setup_travel_session(
         .unwrap()
 }
 
-fn initial_published_checkpoint(
-    checkpoints: &[(Recover, Vec<AgentMutationRecord>)],
-) -> Recover {
+fn initial_published_checkpoint(checkpoints: &[(Recover, Vec<AgentMutationRecord>)]) -> Recover {
     checkpoints
         .iter()
-        .find(|(rec, _)| rec.state.agent_startup() == microcrab_session::state::AgentStartup::Published)
+        .find(|(rec, _)| {
+            rec.state.agent_startup() == microcrab_session::state::AgentStartup::Published
+        })
         .expect("initial Published checkpoint")
         .0
         .clone()
@@ -1121,15 +1170,28 @@ async fn joint_travel_undo_redo_and_cold_recovery_on_session() {
     // Turn 1: empty -> hello
     *model.next_call.lock().unwrap() = Some(("c1", json!({ "mode": "step1" })));
     session.submit("write step1").await.unwrap();
-    assert_eq!(std::fs::read_to_string(dir.path().join("note.txt")).unwrap(), "hello");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("note.txt")).unwrap(),
+        "hello"
+    );
 
     // Turn 2: hello -> world
     *model.next_call.lock().unwrap() = Some(("c2", json!({ "mode": "step2" })));
     session.submit("write step2").await.unwrap();
-    assert_eq!(std::fs::read_to_string(dir.path().join("note.txt")).unwrap(), "world");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("note.txt")).unwrap(),
+        "world"
+    );
 
-    let ledger = journal.load_mutation_ledger("sess-joint-travel").await.unwrap().unwrap();
-    assert!(ledger.settled_buffer.is_empty(), "checkpoint must drain settled_buffer");
+    let ledger = journal
+        .load_mutation_ledger("sess-joint-travel")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        ledger.settled_buffer.is_empty(),
+        "checkpoint must drain settled_buffer"
+    );
     assert!(ledger.seed.is_some());
 
     let checkpoints = journal.checkpoints.lock().unwrap().clone();
@@ -1178,7 +1240,10 @@ async fn joint_travel_undo_redo_and_cold_recovery_on_session() {
         .await
         .unwrap();
     assert_eq!(out_undo, TravelOutcome::Committed);
-    assert_eq!(std::fs::read_to_string(dir.path().join("note.txt")).unwrap(), "");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("note.txt")).unwrap(),
+        ""
+    );
     assert_eq!(journal.recovered_heads.lock().unwrap().len(), 1);
 
     // Redo both steps (empty -> hello -> world)
@@ -1198,7 +1263,10 @@ async fn joint_travel_undo_redo_and_cold_recovery_on_session() {
         .await
         .unwrap();
     assert_eq!(out_redo, TravelOutcome::Committed);
-    assert_eq!(std::fs::read_to_string(dir.path().join("note.txt")).unwrap(), "world");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("note.txt")).unwrap(),
+        "world"
+    );
     session.close().await.unwrap();
 
     // Cold recovery: Session::restore WITHOUT init re-running can still travel via ephemeral WASM!
@@ -1243,7 +1311,10 @@ async fn joint_travel_undo_redo_and_cold_recovery_on_session() {
         .await
         .unwrap();
     assert_eq!(cold_undo, TravelOutcome::Committed);
-    assert_eq!(std::fs::read_to_string(dir.path().join("note.txt")).unwrap(), "");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("note.txt")).unwrap(),
+        ""
+    );
     session2.close().await.unwrap();
 }
 
@@ -1269,7 +1340,10 @@ async fn joint_travel_rejects_pre_effect_and_compensates_mid_travel_failure() {
     session.submit("s1").await.unwrap();
     *model.next_call.lock().unwrap() = Some(("c2", json!({ "mode": "step2" })));
     session.submit("s2").await.unwrap();
-    assert_eq!(std::fs::read_to_string(dir.path().join("note.txt")).unwrap(), "world");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("note.txt")).unwrap(),
+        "world"
+    );
 
     let checkpoints = journal.checkpoints.lock().unwrap().clone();
     let r_init = initial_published_checkpoint(&checkpoints);
@@ -1297,7 +1371,10 @@ async fn joint_travel_rejects_pre_effect_and_compensates_mid_travel_failure() {
         )
         .await
         .unwrap();
-    assert!(matches!(pre_err, TravelOutcome::RejectedPreEffect { .. }), "{pre_err:?}");
+    assert!(
+        matches!(pre_err, TravelOutcome::RejectedPreEffect { .. }),
+        "{pre_err:?}"
+    );
     assert_eq!(
         std::fs::read_to_string(dir.path().join("note.txt")).unwrap(),
         "external-edit"
@@ -1332,8 +1409,15 @@ async fn joint_travel_rejects_pre_effect_and_compensates_mid_travel_failure() {
         "expected RejectedCompensated, got {comp_out:?}"
     );
     // Compensation restored note.txt back to "world" and did not set travel_failure.
-    assert_eq!(std::fs::read_to_string(dir.path().join("note.txt")).unwrap(), "world");
-    let ledger = journal.load_mutation_ledger("sess-comp-travel").await.unwrap().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("note.txt")).unwrap(),
+        "world"
+    );
+    let ledger = journal
+        .load_mutation_ledger("sess-comp-travel")
+        .await
+        .unwrap()
+        .unwrap();
     assert!(ledger.travel_failure.is_none());
     assert!(journal.recovered_heads.lock().unwrap().is_empty());
     session.close().await.unwrap();
@@ -1362,7 +1446,10 @@ async fn joint_travel_failed_unverified_fences_history_until_successor_branch_se
     // Forward of trap_undo behaves identically to step2 (writes world and commits checkpoint).
     *model.next_call.lock().unwrap() = Some(("c2", json!({ "mode": "trap_undo" })));
     session.submit("s2").await.unwrap();
-    assert_eq!(std::fs::read_to_string(dir.path().join("note.txt")).unwrap(), "world");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("note.txt")).unwrap(),
+        "world"
+    );
 
     let checkpoints = journal.checkpoints.lock().unwrap().clone();
     let r_init = initial_published_checkpoint(&checkpoints);
@@ -1396,12 +1483,19 @@ async fn joint_travel_failed_unverified_fences_history_until_successor_branch_se
     };
     assert_eq!(failure.expected_head, h2);
     assert_eq!(failure.known_effects.len(), 1);
-    assert_eq!(std::fs::read_to_string(dir.path().join("note.txt")).unwrap(), "dirty");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("note.txt")).unwrap(),
+        "dirty"
+    );
     assert!(journal.recovered_heads.lock().unwrap().is_empty());
 
     // An inspection checkpoint can persist execution metadata while the lock is active.
     session.checkpoint().await.unwrap();
-    let pending = journal.load_mutation_ledger("sess-unverified").await.unwrap().unwrap();
+    let pending = journal
+        .load_mutation_ledger("sess-unverified")
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(pending.travel_failure.as_ref(), Some(&failure));
 
     // Subsequent travel is locked out while travel_failure is active.
@@ -1420,13 +1514,23 @@ async fn joint_travel_failed_unverified_fences_history_until_successor_branch_se
         )
         .await
         .unwrap();
-    assert!(matches!(retry_err, TravelOutcome::RejectedPreEffect { .. }), "{retry_err:?}");
-    assert_eq!(std::fs::read_to_string(dir.path().join("note.txt")).unwrap(), "dirty");
+    assert!(
+        matches!(retry_err, TravelOutcome::RejectedPreEffect { .. }),
+        "{retry_err:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("note.txt")).unwrap(),
+        "dirty"
+    );
 
     // Normal conversation turn on successor branch succeeds, copies failure into state barrier,
     // records h2 into ledger.irreversible_barriers, and clears ledger.travel_failure.
     session.submit("continue branch").await.unwrap();
-    let ledger_after = journal.load_mutation_ledger("sess-unverified").await.unwrap().unwrap();
+    let ledger_after = journal
+        .load_mutation_ledger("sess-unverified")
+        .await
+        .unwrap()
+        .unwrap();
     assert!(ledger_after.travel_failure.is_none());
     assert_eq!(ledger_after.irreversible_barriers, vec![h2]);
     {
@@ -1538,16 +1642,19 @@ async fn real_coding_wasm_round_trips_write_edit_patch_apply_patch_and_rejection
                 }],
                 ("turn_apply_patch", 2) => {
                     let prev_outputs = self.last_tool_outputs.lock().unwrap().clone();
-                    let h_app = serde_json::from_str::<serde_json::Value>(&prev_outputs[prev_outputs.len() - 2])
-                        .unwrap()["file_hash"]
+                    let h_app = serde_json::from_str::<serde_json::Value>(
+                        &prev_outputs[prev_outputs.len() - 2],
+                    )
+                    .unwrap()["file_hash"]
                         .as_str()
                         .unwrap()
                         .to_owned();
-                    let h_empty = serde_json::from_str::<serde_json::Value>(prev_outputs.last().unwrap())
-                        .unwrap()["file_hash"]
-                        .as_str()
-                        .unwrap()
-                        .to_owned();
+                    let h_empty =
+                        serde_json::from_str::<serde_json::Value>(prev_outputs.last().unwrap())
+                            .unwrap()["file_hash"]
+                            .as_str()
+                            .unwrap()
+                            .to_owned();
                     vec![ToolCall {
                         provider_metadata: None,
                         id: "c_ap".into(),
@@ -1582,7 +1689,14 @@ async fn real_coding_wasm_round_trips_write_edit_patch_apply_patch_and_rejection
 
     let local = Arc::new(NativeHost::new(dir.path(), Default::default()).unwrap());
     let host: Arc<dyn Host> = Arc::new(AuthorityHost(local));
-    let agent = WasmAgent::load_selected(&bytes, WasmLimits::default(), host.clone(), "coding", "build").unwrap();
+    let agent = WasmAgent::load_selected(
+        &bytes,
+        WasmLimits::default(),
+        host.clone(),
+        "coding",
+        "build",
+    )
+    .unwrap();
     let model = Arc::new(CodingScriptedModel {
         step: Mutex::new("init".into()),
         phase: AtomicUsize::new(0),
@@ -1590,7 +1704,11 @@ async fn real_coding_wasm_round_trips_write_edit_patch_apply_patch_and_rejection
     });
     let journal = Arc::new(RecordingMutationJournal::new());
     let permission: Arc<dyn SessionPermission> = Arc::new(AllowTools::new([
-        "read", "write", "edit", "patch", "apply_patch",
+        "read",
+        "write",
+        "edit",
+        "patch",
+        "apply_patch",
     ]));
     let runtime = Runtime::new(
         agent
@@ -1635,8 +1753,14 @@ async fn real_coding_wasm_round_trips_write_edit_patch_apply_patch_and_rejection
         "empty.txt still exists! last outputs: {:?}",
         model.last_tool_outputs.lock().unwrap()
     );
-    assert_eq!(std::fs::read_to_string(dir.path().join("moved_empty.txt")).unwrap(), "");
-    assert_eq!(std::fs::read_to_string(dir.path().join("extra.txt")).unwrap(), "hi\n");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("moved_empty.txt")).unwrap(),
+        ""
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("extra.txt")).unwrap(),
+        "hi\n"
+    );
     assert_eq!(
         std::fs::read_to_string(dir.path().join("app.txt")).unwrap(),
         "ONE\nTWO\nFINAL\n"
@@ -1646,7 +1770,10 @@ async fn real_coding_wasm_round_trips_write_edit_patch_apply_patch_and_rejection
     *model.step.lock().unwrap() = "turn_big_overwrite".into();
     model.phase.store(0, Ordering::SeqCst);
     session.submit("turn_big_overwrite").await.unwrap();
-    assert_eq!(std::fs::metadata(dir.path().join("big.bin")).unwrap().len(), 1_048_577);
+    assert_eq!(
+        std::fs::metadata(dir.path().join("big.bin")).unwrap().len(),
+        1_048_577
+    );
     let checkpoints = journal.checkpoints.lock().unwrap().clone();
     assert!(
         checkpoints.last().unwrap().1.is_empty(),
@@ -1658,7 +1785,11 @@ async fn real_coding_wasm_round_trips_write_edit_patch_apply_patch_and_rejection
         .iter()
         .flat_map(|(_, b)| b.iter().cloned())
         .collect();
-    assert_eq!(muts.len(), 5, "expected write_empty, write, edit, patch, apply_patch");
+    assert_eq!(
+        muts.len(),
+        5,
+        "expected write_empty, write, edit, patch, apply_patch"
+    );
     let r_after_all = checkpoints.last().unwrap().0.clone();
 
     // External edit pre-effect rejection before any disk write.
@@ -1678,7 +1809,10 @@ async fn real_coding_wasm_round_trips_write_edit_patch_apply_patch_and_rejection
         )
         .await
         .unwrap();
-    assert!(matches!(pre_reject, TravelOutcome::RejectedPreEffect { .. }), "{pre_reject:?}");
+    assert!(
+        matches!(pre_reject, TravelOutcome::RejectedPreEffect { .. }),
+        "{pre_reject:?}"
+    );
     std::fs::write(dir.path().join("app.txt"), "ONE\nTWO\nFINAL\n").unwrap();
 
     // Full multi-turn Undo back to initial empty workspace (except pre-existing big.bin).
@@ -1706,7 +1840,10 @@ async fn real_coding_wasm_round_trips_write_edit_patch_apply_patch_and_rejection
     assert!(!dir.path().join("moved_empty.txt").exists());
     assert!(!dir.path().join("extra.txt").exists());
     assert!(!dir.path().join("app.txt").exists());
-    assert_eq!(std::fs::metadata(dir.path().join("big.bin")).unwrap().len(), 1_048_577);
+    assert_eq!(
+        std::fs::metadata(dir.path().join("big.bin")).unwrap().len(),
+        1_048_577
+    );
 
     // Full Redo back to final state (including distinct empty moved file).
     let redo_out = session
@@ -1730,8 +1867,14 @@ async fn real_coding_wasm_round_trips_write_edit_patch_apply_patch_and_rejection
         "empty.txt still exists! last outputs: {:?}",
         model.last_tool_outputs.lock().unwrap()
     );
-    assert_eq!(std::fs::read_to_string(dir.path().join("moved_empty.txt")).unwrap(), "");
-    assert_eq!(std::fs::read_to_string(dir.path().join("extra.txt")).unwrap(), "hi\n");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("moved_empty.txt")).unwrap(),
+        ""
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("extra.txt")).unwrap(),
+        "hi\n"
+    );
     assert_eq!(
         std::fs::read_to_string(dir.path().join("app.txt")).unwrap(),
         "ONE\nTWO\nFINAL\n"

@@ -1,4 +1,5 @@
 //! Host-owned Markdown and Skill references reach State and batch expand through real Session admission.
+use microcrab_generate_transport::StateFrame;
 use microcrab_protocol::{Response, ToolCall, Usage};
 use microcrab_session::{
     Auditor, Client, Session,
@@ -8,7 +9,6 @@ use microcrab_session::{
         tool::{DenyAll, builtin_tools},
     },
 };
-use microcrab_generate_transport::StateFrame;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
@@ -97,7 +97,9 @@ async fn configured_host_sources_disclose_expand_and_patch_after_explicit_refres
         .messages()
         .into_iter()
         .find_map(|item| match item {
-            ContentItem::Tool { call_id, content, .. } if call_id == "expand-batch" => Some(content),
+            ContentItem::Tool {
+                call_id, content, ..
+            } if call_id == "expand-batch" => Some(content),
             _ => None,
         })
         .unwrap();
@@ -190,8 +192,9 @@ async fn default_h2_compact_catalog_uses_short_ids_and_expands_exact_sections() 
         assert!(entry.entry.id.starts_with("md-"));
         assert_eq!(entry.entry.id.len(), 27);
     }
-    *model.calls.lock().unwrap() =
-        Some(json!({"action":"expand","id":listed.iter().map(|row| &row.entry.id).collect::<Vec<_>>()}));
+    *model.calls.lock().unwrap() = Some(
+        json!({"action":"expand","id":listed.iter().map(|row| &row.entry.id).collect::<Vec<_>>()}),
+    );
     session
         .submit("Expand the disclosed catalog")
         .await
@@ -200,7 +203,9 @@ async fn default_h2_compact_catalog_uses_short_ids_and_expands_exact_sections() 
         .messages()
         .into_iter()
         .find_map(|item| match item {
-            ContentItem::Tool { call_id, content, .. } if call_id == "expand-batch" => Some(content),
+            ContentItem::Tool {
+                call_id, content, ..
+            } if call_id == "expand-batch" => Some(content),
             _ => None,
         })
         .unwrap();

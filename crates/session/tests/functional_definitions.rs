@@ -1,8 +1,8 @@
+use microcrab_generate_transport::render_ast;
 use microcrab_protocol::{InputPart, Message, Response, ToolCall, ToolDefinition, Usage};
 use microcrab_session::Error;
 use microcrab_session::context::{Content, ContentItem, Context};
 use microcrab_session::runtime::subagents::{ContextMode, Definition, Source, discover, prepare};
-use microcrab_generate_transport::render_ast;
 use serde_json::json;
 
 const PROMPT: &str = "# system\n\nOwn instructions\n\n# user\n\nTask: {{ user_input }}\n";

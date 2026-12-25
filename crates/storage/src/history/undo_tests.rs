@@ -543,8 +543,7 @@ async fn semantic_undo_memory_preserves_anchors_and_maps_live_indices() {
 
 #[tokio::test]
 async fn same_summary_different_compaction_generation_is_a_barrier() {
-    let (journal, _) =
-        CreatorJournal::ephemeral("generation-undo").await.unwrap();
+    let (journal, _) = CreatorJournal::ephemeral("generation-undo").await.unwrap();
     let mut context =
         Context::new("system".into(), vec![], Limits::default().max_context_bytes).unwrap();
     let state = json!({"session":{"epoch":0}});

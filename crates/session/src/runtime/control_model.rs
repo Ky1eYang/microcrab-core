@@ -9,14 +9,16 @@ pub use model::{DecisionModel, Model, ModelIdentity, ModelProtocol, ModelRoles, 
 use crate::Error;
 use crate::observation::lifecycle::{LifecycleSpanGuard, SpanMeta};
 use crate::utils::cancel::CancelOnDrop;
-use microcrab_auditor::{AuditBody, AuditOutcome, Auditor, LifecycleSpanKind, Moment, VariableView};
+use microcrab_auditor::{
+    AuditBody, AuditOutcome, Auditor, LifecycleSpanKind, Moment, VariableView,
+};
+use microcrab_decision_transport::generated::{
+    GENERATED_DECISION_SYSTEM_PROMPT_V1, decode_generated_response, encode_generated_prompt,
+};
 pub use microcrab_decision_transport::{
     ChoiceOption, DecisionAnswer, DecisionBackendKind, DecisionClient, DecisionConfig,
     DecisionError, DecisionInput, DecisionMessage, DecisionQuestion, DecisionRequest,
     DecisionResponse, DecisionUsage, ScoreLevel,
-};
-use microcrab_decision_transport::generated::{
-    GENERATED_DECISION_SYSTEM_PROMPT_V1, decode_generated_response, encode_generated_prompt,
 };
 use microcrab_generate_transport::{Client, Content, ContentItem};
 use microcrab_protocol::{ErrorReason, HookPayload, InputPart, Usage};
@@ -203,6 +205,7 @@ fn publish_control_round_usage(
 /// publishing thread, including on cancellation, and never crosses an await.
 #[derive(Clone)]
 pub struct TerminalObservation {
+    #[allow(clippy::type_complexity)]
     enter: std::sync::Arc<dyn Fn(&AuditBody) -> Box<dyn std::any::Any> + Send + Sync>,
 }
 
@@ -245,9 +248,7 @@ impl TrackedTerminal {
     }
 
     fn publish(self, auditor: &dyn Auditor) {
-        let _guard = self
-            .observer
-            .map(|observer| (observer.enter)(&self.body));
+        let _guard = self.observer.map(|observer| (observer.enter)(&self.body));
         auditor.publish(Moment::RoundCompleted, self.body);
     }
 }
@@ -348,7 +349,9 @@ impl Auditor for RoundCompletedTracker<'_> {
         self.inner.intervene(moment, context)
     }
 
-    fn flush(&self) -> microcrab_auditor::BoxFuture<'_, Result<(), microcrab_auditor::AuditorError>> {
+    fn flush(
+        &self,
+    ) -> microcrab_auditor::BoxFuture<'_, Result<(), microcrab_auditor::AuditorError>> {
         self.inner.flush()
     }
 
@@ -381,12 +384,13 @@ pub(crate) async fn execute_decision(
     if cancellation.is_cancelled() {
         return Err(Error::Cancelled);
     }
-    let mut span_guard = LifecycleSpanGuard::start(auditor, LifecycleSpanKind::ControlModel, || SpanMeta {
-        session_id: Some(session_id.to_owned()),
-        epoch: Some(epoch),
-        hook_name: Some("decision".into()),
-        ..Default::default()
-    });
+    let mut span_guard =
+        LifecycleSpanGuard::start(auditor, LifecycleSpanKind::ControlModel, || SpanMeta {
+            session_id: Some(session_id.to_owned()),
+            epoch: Some(epoch),
+            hook_name: Some("decision".into()),
+            ..Default::default()
+        });
     let child = cancellation.child_token();
     let _drop_cancel = CancelOnDrop(child.clone());
     let started = Instant::now();
@@ -463,11 +467,7 @@ pub(crate) async fn execute_generated_decision(
     let total_input_bytes = GENERATED_DECISION_SYSTEM_PROMPT_V1
         .len()
         .saturating_add(prompt_json.len());
-    crate::budget::check(
-        crate::LimitKind::InputBytes,
-        total_input_bytes,
-        max_bytes,
-    )?;
+    crate::budget::check(crate::LimitKind::InputBytes, total_input_bytes, max_bytes)?;
     let max_output_tokens =
         effective_output_cap(default_max_output_tokens, model_max_output_tokens, None)?;
     if cancellation.is_cancelled() {
@@ -489,12 +489,13 @@ pub(crate) async fn execute_generated_decision(
         round: None,
     };
 
-    let mut span_guard = LifecycleSpanGuard::start(auditor, LifecycleSpanKind::ControlModel, || SpanMeta {
-        session_id: Some(session_id.to_owned()),
-        epoch: Some(epoch),
-        hook_name: Some("decision_generated".into()),
-        ..Default::default()
-    });
+    let mut span_guard =
+        LifecycleSpanGuard::start(auditor, LifecycleSpanKind::ControlModel, || SpanMeta {
+            session_id: Some(session_id.to_owned()),
+            epoch: Some(epoch),
+            hook_name: Some("decision_generated".into()),
+            ..Default::default()
+        });
     let child = cancellation.child_token();
     let _drop_cancel = CancelOnDrop(child.clone());
     let started = Instant::now();
@@ -603,11 +604,7 @@ pub(crate) async fn execute_generate(
         None => DEFAULT_CONTROL_SYSTEM.to_owned(),
     };
     let total_input_bytes = system.len().saturating_add(request.prompt.len());
-    crate::budget::check(
-        crate::LimitKind::InputBytes,
-        total_input_bytes,
-        max_bytes,
-    )?;
+    crate::budget::check(crate::LimitKind::InputBytes, total_input_bytes, max_bytes)?;
     let max_output_tokens = effective_output_cap(
         default_max_output_tokens,
         model_max_output_tokens,
@@ -616,7 +613,9 @@ pub(crate) async fn execute_generate(
     if cancellation.is_cancelled() {
         return Err(Error::Cancelled);
     }
-    let explicit_timeout = request.timeout_ms.map(|ms| Duration::from_millis(ms.max(1)));
+    let explicit_timeout = request
+        .timeout_ms
+        .map(|ms| Duration::from_millis(ms.max(1)));
     let content = Content {
         epoch,
         subagent: Some(microcrab_auditor::CONTROL_PLANE_SUBAGENT.into()),
@@ -635,12 +634,13 @@ pub(crate) async fn execute_generate(
         round: None,
     };
 
-    let mut span_guard = LifecycleSpanGuard::start(auditor, LifecycleSpanKind::ControlModel, || SpanMeta {
-        session_id: Some(session_id.to_owned()),
-        epoch: Some(epoch),
-        hook_name: Some("generate".into()),
-        ..Default::default()
-    });
+    let mut span_guard =
+        LifecycleSpanGuard::start(auditor, LifecycleSpanKind::ControlModel, || SpanMeta {
+            session_id: Some(session_id.to_owned()),
+            epoch: Some(epoch),
+            hook_name: Some("generate".into()),
+            ..Default::default()
+        });
     let child = cancellation.child_token();
     let _drop_cancel = CancelOnDrop(child.clone());
     let started = Instant::now();
@@ -736,7 +736,10 @@ mod control_model_audit_tests {
         }
         drop(tracker);
         assert_eq!(rx.try_recv().unwrap().outcome, Some(AuditOutcome::Accepted));
-        assert_eq!(rx.try_recv().unwrap().outcome, Some(AuditOutcome::Cancelled));
+        assert_eq!(
+            rx.try_recv().unwrap().outcome,
+            Some(AuditOutcome::Cancelled)
+        );
         assert!(rx.try_recv().is_err());
         assert_eq!(
             *calls.lock().unwrap(),
@@ -879,7 +882,10 @@ mod control_model_audit_tests {
         )
         .await
         .unwrap_err();
-        assert!(matches!(err, Error::Limit(ref l) if l.kind == crate::LimitKind::ProviderResponse), "{err:?}");
+        assert!(
+            matches!(err, Error::Limit(ref l) if l.kind == crate::LimitKind::ProviderResponse),
+            "{err:?}"
+        );
         let mut terminal_outcome = None;
         while let Ok(record) = rx.try_recv() {
             if record.event == Moment::RoundCompleted {

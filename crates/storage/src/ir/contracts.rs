@@ -47,7 +47,11 @@ pub trait ContentPort: Send + Sync {
         domain: &ContentDomain,
         digest: Digest32,
     ) -> StoreResult<Option<Vec<u8>>>;
-    async fn chunk_count(&self, domain: &ContentDomain, digest: Digest32) -> StoreResult<Option<u64>>;
+    async fn chunk_count(
+        &self,
+        domain: &ContentDomain,
+        digest: Digest32,
+    ) -> StoreResult<Option<u64>>;
 }
 
 #[async_trait]
@@ -137,6 +141,7 @@ pub trait InboxPort: Send + Sync {
         session_id: &str,
     ) -> StoreResult<Option<InboxHeadEntry>>;
 
+    #[allow(clippy::too_many_arguments)]
     async fn admit_message(
         &self,
         owner: &OwnerScope,
@@ -238,41 +243,6 @@ pub trait StreamPort: Send + Sync {
         &self,
         event: SegmentedEvent<'_>,
     ) -> StoreResult<CommitOutcome<(StreamHeadEntry, StreamEventEntry)>>;
-
-    /// Atomically store deduplicated Display payload blobs alongside the event envelope,
-    /// stream head advance, Display graph deltas, and checkpoint in one transaction.
-    #[allow(clippy::too_many_arguments)]
-    async fn append_display_event(
-        &self,
-        key: StreamKey,
-        expected_seq: u64,
-        origin: String,
-        input_hash: Digest32,
-        envelope_bytes: &[u8],
-        extra_blobs: Vec<Vec<u8>>,
-        attempt: Option<String>,
-        occurred_ms: u64,
-        display_blocks: Vec<DisplayBlockEntry>,
-        display_links: Vec<DisplayLinkEntry>,
-        checkpoint_bytes: Option<Vec<u8>>,
-    ) -> StoreResult<CommitOutcome<(StreamHeadEntry, StreamEventEntry)>> {
-        self.append_segmented_event(SegmentedEvent {
-            key,
-            expected_seq,
-            origin,
-            input_hash,
-            envelope_bytes,
-            extra_blobs,
-            occurred_ms,
-            details: EventDetails::Display {
-                attempt,
-                blocks: display_blocks,
-                links: display_links,
-                checkpoint: checkpoint_bytes,
-            },
-        })
-        .await
-    }
 
     async fn list_display_blocks(
         &self,

@@ -294,8 +294,14 @@ async fn large_final_failure_is_retained_and_reopens_under_legacy_caps() {
         body["content"],
         "content with \"escaped bytes\"\n".repeat(100_000)
     );
-    assert_eq!(recover.state.executions[0].result.as_deref(), body["content"].as_str());
+    assert_eq!(
+        recover.state.executions[0].result.as_deref(),
+        body["content"].as_str()
+    );
     assert!(recover.state.executions[0].invocation_result.as_deref() == Some(result.as_str()));
-    assert_eq!(session.execution_snapshots()[0].result_available, Some(true));
+    assert_eq!(
+        session.execution_snapshots()[0].result_available,
+        Some(true)
+    );
     session.close().await.unwrap();
 }

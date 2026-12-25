@@ -1,7 +1,6 @@
 //! Caller-facing execution handles, progress ports, and typed completion payloads.
 use super::{
-    ExecutionController, ExecutionId, ExecutionStatus,
-    cleanup::CleanupUnacknowledged,
+    ExecutionController, ExecutionId, ExecutionStatus, cleanup::CleanupUnacknowledged,
     registry::ExecutionRegistry,
 };
 use crate::Error;
@@ -184,7 +183,9 @@ impl ExecutionHandle {
         self.wait_completion().await?.text_result()
     }
 
-    pub(crate) async fn wait_output(&mut self) -> (Result<super::ResolvedOutput, Error>, Option<bool>) {
+    pub(crate) async fn wait_output(
+        &mut self,
+    ) -> (Result<super::ResolvedOutput, Error>, Option<bool>) {
         match self.wait_completion().await {
             Ok(completion) => (
                 completion.result(),

@@ -2110,7 +2110,10 @@ async fn m7_goal_evidence_provenance_r3_pre_mutation_and_readonly_completion() {
             !dec_dump.contains(secret_token),
             "raw shell command/secret leaked into Judge request: {dec_dump}"
         );
-        assert!(dec_dump.contains("\"source\":\"coding_tool\""), "{dec_dump}");
+        assert!(
+            dec_dump.contains("\"source\":\"coding_tool\""),
+            "{dec_dump}"
+        );
         assert!(dec_dump.contains("\"outcome\":\"exit_0\""), "{dec_dump}");
         session.close().await.unwrap();
     }

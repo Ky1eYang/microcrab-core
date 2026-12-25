@@ -57,26 +57,24 @@ impl Tool for Launch {
         }
     }
     async fn execute(&self, args: Value, context: ToolContext) -> Result<ToolOutput, Error> {
-        let handle = context
-            .processes
-            .launch_shell(
-                &context.tool,
-                &context.call_id,
-                ShellRequest {
-                    command: args["command"].as_str().unwrap().into(),
-                    cwd: None,
-                    // Host capture admits a declared bounded cap; usize::MAX is
-                    // not an unbounded-capture sentinel. Session may narrow it.
-                    output_bytes: context
-                        .state
-                        .snapshot()
-                        .limits
-                        .output_buffer_bytes
-                        .min(microcrab_host_native::ResourceLimits::default().capture_ring_bytes),
-                },
-                context.cancellation.clone(),
-            )
-            .await?;
+        let handle =
+            context
+                .processes
+                .launch_shell(
+                    &context.tool,
+                    &context.call_id,
+                    ShellRequest {
+                        command: args["command"].as_str().unwrap().into(),
+                        cwd: None,
+                        // Host capture admits a declared bounded cap; usize::MAX is
+                        // not an unbounded-capture sentinel. Session may narrow it.
+                        output_bytes: context.state.snapshot().limits.output_buffer_bytes.min(
+                            microcrab_host_native::ResourceLimits::default().capture_ring_bytes,
+                        ),
+                    },
+                    context.cancellation.clone(),
+                )
+                .await?;
         self.handles.lock().unwrap().push(handle);
         let output = context
             .adopt_process_output(handle, vec!["stdout".into(), "stderr".into()], true)

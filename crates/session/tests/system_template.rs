@@ -472,7 +472,10 @@ async fn agent_prompt_overrides_flow_into_session_compact_and_provenance() {
         prov.auto_compact,
         microcrab_session::PromptTemplateSource::Agent
     );
-    assert_eq!(prov.rename, microcrab_session::PromptTemplateSource::Default);
+    assert_eq!(
+        prov.rename,
+        microcrab_session::PromptTemplateSource::Default
+    );
     assert_eq!(
         prov.action_review,
         microcrab_session::PromptTemplateSource::Agent

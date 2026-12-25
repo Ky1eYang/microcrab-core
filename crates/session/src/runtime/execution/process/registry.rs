@@ -1,10 +1,10 @@
 //! Process identity, bounded admission, descendant routing and owned Host cleanup.
+#[cfg(test)]
+use super::{ProcessControl, SessionProcessState};
 use super::{
     SessionProcessStatus,
     launch::{Admission, RawPipe, redact_process_status, release_handle},
 };
-#[cfg(test)]
-use super::{ProcessControl, SessionProcessState};
 use crate::{Error, Limits, observation::diagnostics::ToolDiagnostic};
 use futures_util::FutureExt;
 use microcrab_host_api::{Host, OpContext, ProcessApi, process::ProcessHandle};
@@ -700,7 +700,12 @@ impl ProcessRegistry {
             }
         }
     }
-    pub(super) fn release_detached(&self, host: Arc<dyn Host>, handle: ProcessHandle, session: String) {
+    pub(super) fn release_detached(
+        &self,
+        host: Arc<dyn Host>,
+        handle: ProcessHandle,
+        session: String,
+    ) {
         // Caller reserves cleanup before removing the entry. Keep a retryable
         // handle even if no runtime exists or shutdown drops an unpolled worker.
         self.pending

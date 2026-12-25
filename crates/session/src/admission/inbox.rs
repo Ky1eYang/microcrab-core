@@ -141,7 +141,9 @@ fn is_tag_safe_token(value: &str) -> bool {
         })
 }
 
-fn validate_submission_source(source: Option<&microcrab_generate_transport::UserSource>) -> Result<(), Error> {
+fn validate_submission_source(
+    source: Option<&microcrab_generate_transport::UserSource>,
+) -> Result<(), Error> {
     if let Some(microcrab_generate_transport::UserSource::External { identity }) = source
         && !is_tag_safe_token(identity)
     {
@@ -154,7 +156,10 @@ fn validate_submission_source(source: Option<&microcrab_generate_transport::User
 
 fn retained_user_bytes(retained: usize, incoming: usize) -> Result<usize, Error> {
     retained.checked_add(incoming).ok_or_else(|| {
-        crate::budget::reject(crate::LimitKind::Arithmetic, "Inbox encoded byte count overflow")
+        crate::budget::reject(
+            crate::LimitKind::Arithmetic,
+            "Inbox encoded byte count overflow",
+        )
     })
 }
 
@@ -553,11 +558,7 @@ impl InboxState {
         }
     }
     pub(crate) fn clear_unclaimed_agent_wake(&mut self) -> Option<AgentWakeEntry> {
-        if self
-            .agent_wake
-            .as_ref()
-            .is_some_and(|entry| !entry.claimed)
-        {
+        if self.agent_wake.as_ref().is_some_and(|entry| !entry.claimed) {
             self.agent_wake.take()
         } else {
             None
@@ -915,7 +916,8 @@ impl InboxState {
         self.carriers.clear();
         self.carrier_ops.clear();
         for carrier in pending {
-            self.carrier_ops.insert(carrier.operation_id.clone(), carrier.ordinal);
+            self.carrier_ops
+                .insert(carrier.operation_id.clone(), carrier.ordinal);
             self.carriers.insert(carrier.ordinal, carrier);
         }
     }
@@ -926,7 +928,8 @@ impl InboxState {
     ) {
         self.communication_enabled = true;
         self.next_id = self.next_id.max(next_ordinal);
-        self.carrier_ops.insert(carrier.operation_id.clone(), carrier.ordinal);
+        self.carrier_ops
+            .insert(carrier.operation_id.clone(), carrier.ordinal);
         self.carriers.insert(carrier.ordinal, carrier);
     }
     pub(crate) fn remove_carriers(
@@ -1134,6 +1137,9 @@ mod carrier_order_tests {
 
         // Ordinal exhaustion returns Err(Error::Limit) instead of collapsing to Preempted.
         inbox.next_id = u64::MAX;
-        assert!(matches!(inbox.enqueue_agent_wake(entry), Err(Error::Limit(_))));
+        assert!(matches!(
+            inbox.enqueue_agent_wake(entry),
+            Err(Error::Limit(_))
+        ));
     }
 }

@@ -71,14 +71,8 @@ impl ToolRegistry {
                         SecretDelivery::ForwardPlaceholders
                     },
                 ),
-                Implementation::Wasm(tool) => (
-                    tool.definition(),
-                    SecretDelivery::Resolve,
-                ),
-                Implementation::External(tool) => (
-                    tool.definition(),
-                    tool.secret_delivery(),
-                ),
+                Implementation::Wasm(tool) => (tool.definition(), SecretDelivery::Resolve),
+                Implementation::External(tool) => (tool.definition(), tool.secret_delivery()),
             };
             if implementation.origin() != ToolOrigin::Builtin
                 && BuiltinTool::from_name(&definition.name).is_some()
@@ -197,24 +191,44 @@ impl ToolRegistry {
         Self::new(registrations)
     }
     #[cfg(feature = "wasm")]
-    pub(crate) fn replacing_agent(&self, identity: usize, tools: Vec<Arc<dyn Tool>>) -> Result<Self, Error> {
-        let mut registrations = self.entries.values().filter_map(|entry| match &entry.implementation {
-            Implementation::Wasm(tool) if tool.wasm_lifecycle()
-                .is_some_and(|owner| owner.identity() == identity) => None,
-            implementation => Some(implementation.registration()),
-        }).collect::<Vec<_>>();
+    pub(crate) fn replacing_agent(
+        &self,
+        identity: usize,
+        tools: Vec<Arc<dyn Tool>>,
+    ) -> Result<Self, Error> {
+        let mut registrations = self
+            .entries
+            .values()
+            .filter_map(|entry| match &entry.implementation {
+                Implementation::Wasm(tool)
+                    if tool
+                        .wasm_lifecycle()
+                        .is_some_and(|owner| owner.identity() == identity) =>
+                {
+                    None
+                }
+                implementation => Some(implementation.registration()),
+            })
+            .collect::<Vec<_>>();
         registrations.extend(tools.into_iter().map(ToolRegistration::Wasm));
         Self::new(registrations)
     }
     #[cfg(feature = "wasm")]
     pub(crate) fn agent_tool_names(&self, identity: usize) -> Vec<String> {
-        let mut names = self.entries.iter().filter_map(|(name, entry)| {
-            match &entry.implementation {
-                Implementation::Wasm(tool) if tool.wasm_lifecycle()
-                    .is_some_and(|owner| owner.identity() == identity) => Some(name.clone()),
+        let mut names = self
+            .entries
+            .iter()
+            .filter_map(|(name, entry)| match &entry.implementation {
+                Implementation::Wasm(tool)
+                    if tool
+                        .wasm_lifecycle()
+                        .is_some_and(|owner| owner.identity() == identity) =>
+                {
+                    Some(name.clone())
+                }
                 _ => None,
-            }
-        }).collect::<Vec<_>>();
+            })
+            .collect::<Vec<_>>();
         names.sort_unstable();
         names
     }

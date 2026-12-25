@@ -9,7 +9,11 @@ pub struct AgentLifecycle {
 }
 impl AgentLifecycle {
     pub(crate) fn declares_agent(&self, name: &str) -> bool {
-        self.compiled.identities.agents().iter().any(|agent| agent.name == name)
+        self.compiled
+            .identities
+            .agents()
+            .iter()
+            .any(|agent| agent.name == name)
     }
 
     /// Prepare a new invocation owner using the exact registered bytes and
@@ -42,19 +46,33 @@ impl AgentLifecycle {
         &self,
         bootstrap: ResolveBootstrap,
     ) -> Result<(AgentInfo, Vec<Arc<dyn Tool>>, Arc<Result<String, String>>), Error> {
-        let host = self.compiled.host.clone()
+        let host = self
+            .compiled
+            .host
+            .clone()
             .ok_or_else(|| Error::config("Agent refresh requires the bound Host"))?;
-        let resolved = self.resolve_selected(host, &bootstrap.agent, &bootstrap.mode, Some(&bootstrap))?;
+        let resolved =
+            self.resolve_selected(host, &bootstrap.agent, &bootstrap.mode, Some(&bootstrap))?;
         let [agent] = resolved.agents() else {
-            return Err(Error::config("Agent refresh requires one selected identity"));
+            return Err(Error::config(
+                "Agent refresh requires one selected identity",
+            ));
         };
-        let tools = resolved.tools.iter().map(|tool| {
-            Arc::new(WasmTool {
-                compiled: self.compiled.clone(),
-                definition: tool.definition(),
-            }) as Arc<dyn Tool>
-        }).collect();
-        Ok((agent.clone(), tools, resolved.lifecycle.compiled.host_info_json.clone()))
+        let tools = resolved
+            .tools
+            .iter()
+            .map(|tool| {
+                Arc::new(WasmTool {
+                    compiled: self.compiled.clone(),
+                    definition: tool.definition(),
+                }) as Arc<dyn Tool>
+            })
+            .collect();
+        Ok((
+            agent.clone(),
+            tools,
+            resolved.lifecycle.compiled.host_info_json.clone(),
+        ))
     }
 
     pub(crate) fn resolved_mode(&self) -> &str {
@@ -62,7 +80,10 @@ impl AgentLifecycle {
     }
 
     pub(crate) fn agents(&self) -> &[AgentInfo] {
-        self.compiled.agents.get().expect("validated catalog installed before publishing binding")
+        self.compiled
+            .agents
+            .get()
+            .expect("validated catalog installed before publishing binding")
     }
     pub(crate) fn identity(&self) -> usize {
         Arc::as_ptr(&self.compiled) as usize
@@ -85,9 +106,10 @@ impl AgentLifecycle {
         kind: microcrab_agent_types::LifecycleEventKind,
     ) -> bool {
         self.compiled.lifecycle_interface.is_some()
-            && self.agents().iter().any(|agent| {
-                agent.name == agent_name && agent.lifecycle_events.contains(&kind)
-            })
+            && self
+                .agents()
+                .iter()
+                .any(|agent| agent.name == agent_name && agent.lifecycle_events.contains(&kind))
     }
     pub(crate) fn subscribes_to_round(
         &self,
@@ -106,9 +128,10 @@ impl AgentLifecycle {
         kind: microcrab_agent_types::CollaborationEventKind,
     ) -> bool {
         self.compiled.collaboration_interface.is_some()
-            && self.agents().iter().any(|agent| {
-                agent.name == agent_name && agent.collaboration_events.contains(&kind)
-            })
+            && self
+                .agents()
+                .iter()
+                .any(|agent| agent.name == agent_name && agent.collaboration_events.contains(&kind))
     }
     pub fn generation(&self, state: &crate::State) -> Result<u64, Error> {
         Ok(state.wasm_instances().slot(&self.compiled)?.generation)
@@ -214,10 +237,7 @@ impl AgentLifecycle {
                         );
                     }
                 };
-                let super::actor::InitReply {
-                    result,
-                    mut meta,
-                } = reply;
+                let super::actor::InitReply { result, mut meta } = reply;
                 let final_res = match result {
                     Ok(Some(staged)) => {
                         let commit_cancel = cancellation.child_token();
@@ -249,7 +269,9 @@ impl AgentLifecycle {
         &self,
         invocation: ToolContext,
         event: super::lifecycle_hooks::LifecycleEvent,
-        staged_wake: Option<Arc<std::sync::Mutex<Option<crate::runtime::lifecycle::StagedWakeIntent>>>>,
+        staged_wake: Option<
+            Arc<std::sync::Mutex<Option<crate::runtime::lifecycle::StagedWakeIntent>>>,
+        >,
         turn_facts: Option<crate::runtime::lifecycle::TurnCompletionFacts>,
         timeout_ms: u64,
     ) -> Result<super::lifecycle_hooks::LifecycleOutcome, Error> {
@@ -560,7 +582,9 @@ impl AgentLifecycle {
         cancellation: &CancellationToken,
     ) -> Result<crate::SlashTurnDirective, Error> {
         if !self.supports_slash_commands() {
-            return Err(Error::config("active Agent does not implement slash commands"));
+            return Err(Error::config(
+                "active Agent does not implement slash commands",
+            ));
         }
         let compiled = self.compiled.clone();
         let host_info = state.wasm_instances().host_info(&compiled);

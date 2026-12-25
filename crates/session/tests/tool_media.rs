@@ -124,16 +124,22 @@ async fn native_image_enters_context_as_data_and_audit_as_metadata_only() {
     let effects = Arc::new(AtomicUsize::new(0));
     let seen = Arc::new(Mutex::new(vec![]));
     let (sender, mut records) = tokio::sync::mpsc::unbounded_channel();
-    let session = Session::builder(Model { seen: seen.clone(), calls: vec![native_image_call()] }, runtime(effects.clone(), vec![AttachmentType::Image]))
-        .limits(Limits {
-            max_tool_output_bytes: 8,
-            ..Limits::default()
-        })
-        .auditor(Arc::new(microcrab_auditor::ChannelAuditor::from_sender(
-            sender,
-        )))
-        .build()
-        .unwrap();
+    let session = Session::builder(
+        Model {
+            seen: seen.clone(),
+            calls: vec![native_image_call()],
+        },
+        runtime(effects.clone(), vec![AttachmentType::Image]),
+    )
+    .limits(Limits {
+        max_tool_output_bytes: 8,
+        ..Limits::default()
+    })
+    .auditor(Arc::new(microcrab_auditor::ChannelAuditor::from_sender(
+        sender,
+    )))
+    .build()
+    .unwrap();
     session.submit("inspect").await.unwrap();
     assert_eq!(effects.load(Ordering::SeqCst), 1);
     {
@@ -232,20 +238,31 @@ async fn reference_expand_delivers_incident_size_and_allows_next_input() {
     let runtime = Runtime::new(
         vec![ToolRegistration::Builtin(BuiltinTool::Reference)],
         Arc::new(AllowTools::new(["reference"])),
-    ).unwrap();
-    let session = Session::builder(Model {
-        seen: seen.clone(),
-        calls: vec![reference_call(
-            "expand-png",
-            json!({"action": "expand", "id": "media-png"}),
-        )],
-    }, runtime)
-    .limits(Limits { max_tool_image_bytes: 64, ..Limits::default() })
-    .references(vec![DynReference::new(ImageReference {
-        image: image.clone(),
-        reads: Arc::default(),
-    }).unwrap()])
-    .build().unwrap();
+    )
+    .unwrap();
+    let session = Session::builder(
+        Model {
+            seen: seen.clone(),
+            calls: vec![reference_call(
+                "expand-png",
+                json!({"action": "expand", "id": "media-png"}),
+            )],
+        },
+        runtime,
+    )
+    .limits(Limits {
+        max_tool_image_bytes: 64,
+        ..Limits::default()
+    })
+    .references(vec![
+        DynReference::new(ImageReference {
+            image: image.clone(),
+            reads: Arc::default(),
+        })
+        .unwrap(),
+    ])
+    .build()
+    .unwrap();
     session.submit("inspect the attachment").await.unwrap();
     session.submit("continue").await.unwrap();
     assert!(!session.is_faulted());
@@ -254,14 +271,24 @@ async fn reference_expand_delivers_incident_size_and_allows_next_input() {
         assert_eq!(seen.len(), 3);
         assert_eq!(seen[0].tools[0].attachment_types, [AttachmentType::Image]);
         let mut results = seen[1].items.iter().filter_map(|item| match item {
-            ContentItem::Tool { call_id, content, parts } if call_id == "expand-png" => Some((content, parts)),
+            ContentItem::Tool {
+                call_id,
+                content,
+                parts,
+            } if call_id == "expand-png" => Some((content, parts)),
             _ => None,
         });
         let (content, parts) = results.next().unwrap();
         assert!(results.next().is_none());
-        assert_eq!(parts, &[InputPart::Image { source: ImageSource::Data {
-            media_type: "image/png".into(), data: image,
-        }}]);
+        assert_eq!(
+            parts,
+            &[InputPart::Image {
+                source: ImageSource::Data {
+                    media_type: "image/png".into(),
+                    data: image,
+                }
+            }]
+        );
         let content: Value = serde_json::from_str(content).unwrap();
         assert_eq!(content["items"][0]["byte_len"], 131_634);
         assert_eq!(content["items"][0]["image_index"], 0);
@@ -283,7 +310,10 @@ async fn reference_expand_limit_settles_only_its_call_and_allows_next_input() {
         Model {
             seen: seen.clone(),
             calls: vec![
-                reference_call("limited", json!({"action": "expand", "id": "media-limited"})),
+                reference_call(
+                    "limited",
+                    json!({"action": "expand", "id": "media-limited"}),
+                ),
                 reference_call("sibling", json!({"action": "expand", "id": "media-png"})),
                 reference_call(
                     "malformed",
@@ -320,7 +350,11 @@ async fn reference_expand_limit_settles_only_its_call_and_allows_next_input() {
             .items
             .iter()
             .filter_map(|item| match item {
-                ContentItem::Tool { call_id, content, parts } => Some((
+                ContentItem::Tool {
+                    call_id,
+                    content,
+                    parts,
+                } => Some((
                     call_id.as_str(),
                     serde_json::from_str::<Value>(content).unwrap(),
                     parts.as_slice(),
@@ -330,34 +364,50 @@ async fn reference_expand_limit_settles_only_its_call_and_allows_next_input() {
             .collect();
         let byte_len = image.len();
         let image_part = [InputPart::Image {
-            source: ImageSource::Data { media_type: "image/png".into(), data: image },
+            source: ImageSource::Data {
+                media_type: "image/png".into(),
+                data: image,
+            },
         }];
         let limit_reason = "Reference byte budget exceeded";
-        let malformed_reason = "tool error: reference expand accepts either [redacted] or [redacted], not both";
+        let malformed_reason =
+            "tool error: reference expand accepts either [redacted] or [redacted], not both";
         assert_eq!(
             results,
             [
-                ("limited", json!({
-                    "error": limit_reason,
-                    "diagnostic": {
-                        "code": "output_limit", "layer": "runtime", "phase": "output_validation",
-                        "effects": "not_started", "reason": limit_reason,
-                    },
-                }), &[][..]),
-                ("sibling", json!({
-                    "action": "expand",
-                    "items": [{
-                        "id": "media-png", "media_type": "image/png", "kind": "image",
-                        "image_index": 0, "width": 1, "height": 1, "byte_len": byte_len,
-                    }],
-                }), image_part.as_slice()),
-                ("malformed", json!({
-                    "error": malformed_reason,
-                    "diagnostic": {
-                        "code": "invalid_argument", "layer": "runtime", "phase": "validation",
-                        "effects": "not_started", "reason": malformed_reason,
-                    },
-                }), &[][..]),
+                (
+                    "limited",
+                    json!({
+                        "error": limit_reason,
+                        "diagnostic": {
+                            "code": "output_limit", "layer": "runtime", "phase": "output_validation",
+                            "effects": "not_started", "reason": limit_reason,
+                        },
+                    }),
+                    &[][..]
+                ),
+                (
+                    "sibling",
+                    json!({
+                        "action": "expand",
+                        "items": [{
+                            "id": "media-png", "media_type": "image/png", "kind": "image",
+                            "image_index": 0, "width": 1, "height": 1, "byte_len": byte_len,
+                        }],
+                    }),
+                    image_part.as_slice()
+                ),
+                (
+                    "malformed",
+                    json!({
+                        "error": malformed_reason,
+                        "diagnostic": {
+                            "code": "invalid_argument", "layer": "runtime", "phase": "validation",
+                            "effects": "not_started", "reason": malformed_reason,
+                        },
+                    }),
+                    &[][..]
+                ),
             ],
         );
         assert!(matches!(

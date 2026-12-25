@@ -71,7 +71,9 @@ impl Ingress {
         Ok(self
             .resident
             .pop_front()
-            .map_or(Next::Idle, |(_, command, _)| Next::Resident(Box::new(command))))
+            .map_or(Next::Idle, |(_, command, _)| {
+                Next::Resident(Box::new(command))
+            }))
     }
 }
 

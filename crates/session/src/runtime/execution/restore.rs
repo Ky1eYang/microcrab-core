@@ -3,8 +3,7 @@ use super::{
     ExecutionId, ExecutionSnapshot, ExecutionStatus, OutputOptions,
     buffer::Buffer,
     registry::{
-        CapacitySlots, CapturedRow, Entry, ExecutionCapacity, ExecutionRegistry,
-        RegistryState,
+        CapacitySlots, CapturedRow, Entry, ExecutionCapacity, ExecutionRegistry, RegistryState,
     },
 };
 use crate::{Error, Limits};

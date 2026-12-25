@@ -82,9 +82,10 @@ pub(crate) struct ReservedCatalog<'a> {
 impl ReservedCatalog<'_> {
     pub(crate) fn publish(self) {
         let mut applied = self.applied.write().unwrap_or_else(|e| e.into_inner());
-        self.policy.publish_tools(self.next.registry.origins(), self.provider, || {
-            *applied = self.next;
-        });
+        self.policy
+            .publish_tools(self.next.registry.origins(), self.provider, || {
+                *applied = self.next;
+            });
     }
 }
 
@@ -96,11 +97,16 @@ impl Runtime {
         guest: &[Permission],
         mode: Option<&str>,
     ) -> Result<ReservedCatalog<'_>, PermissionError> {
-        let applied = self.tools.read().map_err(|_| PermissionError::Unavailable)?;
+        let applied = self
+            .tools
+            .read()
+            .map_err(|_| PermissionError::Unavailable)?;
         let revision = applied.revision.checked_add(1).ok_or_else(|| {
             PermissionError::InvalidConfiguration("applied catalog revision exhausted".into())
         })?;
-        let policy = self.permission.reserve_tools(&registry.origins(), &provider, guest, mode)?;
+        let policy = self
+            .permission
+            .reserve_tools(&registry.origins(), &provider, guest, mode)?;
         Ok(ReservedCatalog {
             applied: &self.tools,
             next: AppliedCatalog { registry, revision },

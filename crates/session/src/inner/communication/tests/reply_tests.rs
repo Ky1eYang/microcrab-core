@@ -1,3 +1,5 @@
+mod close;
+
 use super::*;
 use crate::policy::{Action, Matcher, Permission};
 use crate::runtime::journal::MemoryJournal;
@@ -690,8 +692,14 @@ async fn definite_failure_is_no_reply_but_ambiguous_ack_quarantines_the_session(
         let result = session.resume().await;
         assert_eq!(result.is_err(), commit_then_lose_ack);
         assert_eq!(session.is_faulted(), commit_then_lose_ack);
-        assert_eq!(adapter.calls.load(Ordering::Relaxed), if commit_then_lose_ack { 1 } else { 2 });
-        assert_eq!(model.calls.lock().unwrap().len(), usize::from(commit_then_lose_ack));
+        assert_eq!(
+            adapter.calls.load(Ordering::Relaxed),
+            if commit_then_lose_ack { 1 } else { 2 }
+        );
+        assert_eq!(
+            model.calls.lock().unwrap().len(),
+            usize::from(commit_then_lose_ack)
+        );
         let effect = adapter.error.lock().unwrap().as_ref().unwrap().effects;
         assert_eq!(
             effect,
@@ -775,14 +783,23 @@ async fn post_turn_dialogue_settlement_panic_faults_and_clears_the_worker() {
     let runner = session.clone();
     let turn = tokio::spawn(async move { runner.resume().await });
     let timeout = Duration::from_secs(3);
-    tokio::time::timeout(timeout, settlement.entered.notified()).await.unwrap();
+    tokio::time::timeout(timeout, settlement.entered.notified())
+        .await
+        .unwrap();
     assert!(session.inbox_snapshot().active);
     session.queue("leave this input pending").unwrap();
     settlement.release.notify_one();
 
-    let error = tokio::time::timeout(timeout, turn).await.unwrap().unwrap().unwrap_err();
+    let error = tokio::time::timeout(timeout, turn)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
     assert!(matches!(error, Error::Tool(_)));
-    assert_eq!(error.public_reason(), Some("session worker stopped unexpectedly"));
+    assert_eq!(
+        error.public_reason(),
+        Some("session worker stopped unexpectedly")
+    );
     assert!(session.is_faulted());
     assert!(session.inner.active.lock().unwrap().is_none());
     let inbox = session.inbox_snapshot();
@@ -792,11 +809,17 @@ async fn post_turn_dialogue_settlement_panic_faults_and_clears_the_worker() {
     assert!(!inbox.items[0].claimed);
 
     let retry = session.resume().await.unwrap_err();
-    assert_eq!(retry.public_reason(), Some("session faulted; create a new session"));
+    assert_eq!(
+        retry.public_reason(),
+        Some("session faulted; create a new session")
+    );
     assert_eq!(model.calls.lock().unwrap().len(), 1);
     assert_eq!(settlement.attempts.load(Ordering::SeqCst), 1);
     let completed = record(&session, &key).await;
-    assert_eq!(completed.terminal().unwrap().reason(), DialogueTerminalReason::Completed);
+    assert_eq!(
+        completed.terminal().unwrap().reason(),
+        DialogueTerminalReason::Completed
+    );
     let retained = journal.latest().unwrap();
     retained.validate().unwrap();
     assert_eq!(retained.state.last_turn_id(), 1);

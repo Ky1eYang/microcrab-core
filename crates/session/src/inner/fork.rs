@@ -17,7 +17,9 @@ impl SessionInner {
         self.ensure_open()?;
         let _fence = self.endpoint.fence().await?;
         if !self.agent_initialization_complete() {
-            return Err(Error::lifecycle("fork requires successful source Agent initialization"));
+            return Err(Error::lifecycle(
+                "fork requires successful source Agent initialization",
+            ));
         }
         if self.has_continuation() || self.state.executions().has_pending() {
             return Err(Error::config(

@@ -164,12 +164,8 @@ impl Collector {
         let bytes = pending.bytes.checked_add(size).ok_or_else(|| {
             crate::budget::reject(crate::LimitKind::CacheBytes, "round cache byte budget")
         })?;
-        crate::budget::check(
-            crate::LimitKind::CacheBytes,
-            bytes,
-            MAX_BYTES,
-        )
-        .map_err(|error| cache_label(error, "round cache point budget"))?;
+        crate::budget::check(crate::LimitKind::CacheBytes, bytes, MAX_BYTES)
+            .map_err(|error| cache_label(error, "round cache point budget"))?;
         if let Some(report) = &pending.report {
             crate::budget::check(
                 crate::LimitKind::CachePoints,

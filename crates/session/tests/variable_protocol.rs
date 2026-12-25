@@ -485,13 +485,22 @@ async fn input_hook_observes_exact_scoped_input_and_server_precedence_without_se
     assert!(!audit.contains("server-private-fixture"));
     let metadata = session.state().variables.metadata();
     for (key, persistence) in [
-        ("private", microcrab_protocol::VariablePersistence::Ephemeral),
-        ("collision", microcrab_protocol::VariablePersistence::Persisted),
+        (
+            "private",
+            microcrab_protocol::VariablePersistence::Ephemeral,
+        ),
+        (
+            "collision",
+            microcrab_protocol::VariablePersistence::Persisted,
+        ),
     ] {
         let attrs = &metadata[key];
         assert_eq!(attrs.owner, microcrab_protocol::VariableRole::Client);
         assert_eq!(attrs.editors, [microcrab_protocol::VariableRole::Client]);
-        assert_eq!(attrs.visibility, microcrab_protocol::VariableVisibility::Invisible);
+        assert_eq!(
+            attrs.visibility,
+            microcrab_protocol::VariableVisibility::Invisible
+        );
         assert_eq!(attrs.persistence, persistence);
     }
     let recover = session.checkpoint().await.unwrap();

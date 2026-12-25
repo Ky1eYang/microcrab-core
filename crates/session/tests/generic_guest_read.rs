@@ -135,7 +135,14 @@ async fn maintained_coding_glob_injects_concrete_live_paths_only_on_the_dispatch
     std::fs::write(root.path().join("sub/.ignore"), "*.png\n").unwrap();
     let host = Arc::new(NativeHost::new(root.path(), ResourceLimits::default()).unwrap());
     let bytes = std::fs::read(std::env::var_os("MICROCRAB_CODING_WASM").unwrap()).unwrap();
-    let agent = WasmAgent::load_selected(&bytes, WasmLimits::default(), host.clone(), "coding", "plan").unwrap();
+    let agent = WasmAgent::load_selected(
+        &bytes,
+        WasmLimits::default(),
+        host.clone(),
+        "coding",
+        "plan",
+    )
+    .unwrap();
     let runtime = Runtime::new(
         agent
             .tools()
@@ -385,7 +392,14 @@ async fn maintained_coding_large_read_preserves_escaped_unicode_through_closed_b
     } else {
         Arc::new(VersionedReadHost(local.clone()))
     };
-    let agent = WasmAgent::load_selected(&bytes, WasmLimits::default(), host.clone(), "coding", "build").unwrap();
+    let agent = WasmAgent::load_selected(
+        &bytes,
+        WasmLimits::default(),
+        host.clone(),
+        "coding",
+        "build",
+    )
+    .unwrap();
     let runtime = Runtime::new(
         agent
             .tools()
@@ -432,9 +446,10 @@ async fn maintained_coding_large_read_preserves_escaped_unicode_through_closed_b
     let rows = session.executions().snapshot();
     // Init + read + Coding lifecycle@0.13.3 hooks (`before_turn_complete`, `on_turn_ended`).
     assert_eq!(rows.len(), 4, "{rows:?}");
-    assert!(rows.iter().all(|row| {
-        row.status == ExecutionStatus::Succeeded && row.output.is_none()
-    }));
+    assert!(
+        rows.iter()
+            .all(|row| { row.status == ExecutionStatus::Succeeded && row.output.is_none() })
+    );
     assert_eq!(rows.iter().filter(|row| row.tool == "read").count(), 1);
     assert!(!session.executions().has_pending());
     let decoded: Value = serde_json::from_str(&result_text).unwrap();
@@ -504,7 +519,9 @@ async fn maintained_coding_layered_fs_async_prunes_target_and_nested_git_across_
                     .collect(),
                 depth: options.depth,
             });
-            self.inner.list_stream(ctx, paths, options, batch_size).await
+            self.inner
+                .list_stream(ctx, paths, options, batch_size)
+                .await
         }
 
         async fn open(
@@ -589,7 +606,9 @@ async fn maintained_coding_layered_fs_async_prunes_target_and_nested_git_across_
             request: microcrab_host_api::GlobRequest,
             paths: Vec<String>,
         ) -> Result<microcrab_host_api::ResolvedGlobOutput, ToolError> {
-            self.inner.glob_with_ignored_paths(ctx, request, paths).await
+            self.inner
+                .glob_with_ignored_paths(ctx, request, paths)
+                .await
         }
     }
 
@@ -634,7 +653,11 @@ async fn maintained_coding_layered_fs_async_prunes_target_and_nested_git_across_
     std::fs::create_dir_all(root.path().join("target/nested")).unwrap();
     std::fs::create_dir_all(root.path().join("sub/.git")).unwrap();
     std::fs::create_dir_all(root.path().join("sub/nested")).unwrap();
-    std::fs::write(root.path().join(".gitignore"), "target/\n*.log\n!keep.log\n").unwrap();
+    std::fs::write(
+        root.path().join(".gitignore"),
+        "target/\n*.log\n!keep.log\n",
+    )
+    .unwrap();
     std::fs::write(root.path().join(".git/objects/00/deadbeef"), b"obj").unwrap();
     std::fs::write(root.path().join("target/AGENTS.md"), b"ignored doc").unwrap();
     for i in 0..40 {
@@ -647,7 +670,11 @@ async fn maintained_coding_layered_fs_async_prunes_target_and_nested_git_across_
     std::fs::write(root.path().join("sub/.gitignore"), "*.tmp\n").unwrap();
     std::fs::write(root.path().join("sub/.git/HEAD"), b"ref: refs/heads/main\n").unwrap();
     std::fs::write(root.path().join("sub/ignored.tmp"), b"tmp").unwrap();
-    std::fs::write(root.path().join("sub/nested/deep.rs"), b"pub fn deep() {}\n").unwrap();
+    std::fs::write(
+        root.path().join("sub/nested/deep.rs"),
+        b"pub fn deep() {}\n",
+    )
+    .unwrap();
     std::fs::write(root.path().join("AGENTS.md"), b"root doc").unwrap();
     std::fs::write(root.path().join("sub/AGENTS.md"), b"sub doc").unwrap();
     std::fs::write(root.path().join("keep.log"), b"keep").unwrap();
@@ -664,9 +691,20 @@ async fn maintained_coding_layered_fs_async_prunes_target_and_nested_git_across_
             .expect("MICROCRAB_CODING_WASM must point to the built coding component"),
     )
     .unwrap();
-    let agent = WasmAgent::load_selected(&bytes, WasmLimits::default(), host.clone(), "coding", "plan").unwrap();
+    let agent = WasmAgent::load_selected(
+        &bytes,
+        WasmLimits::default(),
+        host.clone(),
+        "coding",
+        "plan",
+    )
+    .unwrap();
     let runtime = Runtime::new(
-        agent.tools().into_iter().map(ToolRegistration::Wasm).collect(),
+        agent
+            .tools()
+            .into_iter()
+            .map(ToolRegistration::Wasm)
+            .collect(),
         Arc::new(DenyAll),
     )
     .unwrap()
@@ -691,10 +729,16 @@ async fn maintained_coding_layered_fs_async_prunes_target_and_nested_git_across_
         let recorded = host.stream_calls.lock().unwrap();
         assert!(!recorded.is_empty(), "expected list_stream wave calls");
         for call in recorded.iter() {
-            assert_eq!(call.depth, Some(1), "every Coding list wave must request depth=1");
+            assert_eq!(
+                call.depth,
+                Some(1),
+                "every Coding list wave must request depth=1"
+            );
             for p in &call.paths {
                 assert!(
-                    !p.starts_with("target") && !p.starts_with(".git") && !p.starts_with("sub/.git"),
+                    !p.starts_with("target")
+                        && !p.starts_with(".git")
+                        && !p.starts_with("sub/.git"),
                     "pruned directory {p:?} must never be re-expanded in subsequent waves"
                 );
             }
@@ -703,7 +747,13 @@ async fn maintained_coding_layered_fs_async_prunes_target_and_nested_git_across_
 
     assert_eq!(
         session.state_handle().extract("glob_ignored"),
-        Some(json!([".git/", "drop.log", "sub/.git/", "sub/ignored.tmp", "target/"]))
+        Some(json!([
+            ".git/",
+            "drop.log",
+            "sub/.git/",
+            "sub/ignored.tmp",
+            "target/"
+        ]))
     );
     let refs = session.state_handle().list_references().unwrap();
     let doc_paths: Vec<&str> = refs.iter().map(|r| r.entry.id.as_str()).collect();
@@ -713,27 +763,36 @@ async fn maintained_coding_layered_fs_async_prunes_target_and_nested_git_across_
         .messages()
         .into_iter()
         .find_map(|item| match item {
-            ContentItem::Tool { call_id, content, .. } if call_id == "layered-glob" => {
-                Some(serde_json::from_str(&content).unwrap())
-            }
+            ContentItem::Tool {
+                call_id, content, ..
+            } if call_id == "layered-glob" => Some(serde_json::from_str(&content).unwrap()),
             _ => None,
         })
         .unwrap();
     let matched_glob = glob_out.to_string();
-    assert!(matched_glob.contains("deep.rs"), "glob missed deep.rs: {glob_out}");
-    assert!(!matched_glob.contains("item_00.rs"), "glob leaked target/: {glob_out}");
+    assert!(
+        matched_glob.contains("deep.rs"),
+        "glob missed deep.rs: {glob_out}"
+    );
+    assert!(
+        !matched_glob.contains("item_00.rs"),
+        "glob leaked target/: {glob_out}"
+    );
 
     let grep_out: Value = session
         .messages()
         .into_iter()
         .find_map(|item| match item {
-            ContentItem::Tool { call_id, content, .. } if call_id == "layered-grep" => {
-                Some(serde_json::from_str(&content).unwrap())
-            }
+            ContentItem::Tool {
+                call_id, content, ..
+            } if call_id == "layered-grep" => Some(serde_json::from_str(&content).unwrap()),
             _ => None,
         })
         .unwrap();
-    assert!(grep_out.to_string().contains("deep.rs"), "grep missed deep.rs: {grep_out}");
+    assert!(
+        grep_out.to_string().contains("deep.rs"),
+        "grep missed deep.rs: {grep_out}"
+    );
 
     session.close().await.unwrap();
 }

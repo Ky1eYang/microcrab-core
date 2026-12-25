@@ -1,10 +1,10 @@
 //! Usage fixtures exercise the public transport and aggregation contract.
 use microcrab_auditor::ChannelAuditor;
-use microcrab_protocol::Usage;
-use microcrab_session::context::Context;
 use microcrab_generate_transport::Client;
 use microcrab_generate_transport::Error;
 use microcrab_generate_transport::{OpenAiCompatible, OpenAiCompatibleConfig};
+use microcrab_protocol::Usage;
+use microcrab_session::context::Context;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;

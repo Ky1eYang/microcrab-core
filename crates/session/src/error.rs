@@ -216,10 +216,12 @@ impl Error {
     }
 
     pub fn protocol_with_private_reason(reason: &'static str, private_reason: String) -> Self {
-        Self::Protocol(microcrab_generate_transport::ProtocolError::with_private_reason(
-            reason,
-            private_reason,
-        ))
+        Self::Protocol(
+            microcrab_generate_transport::ProtocolError::with_private_reason(
+                reason,
+                private_reason,
+            ),
+        )
     }
 
     pub fn protocol(reason: &'static str) -> Self {
@@ -305,7 +307,11 @@ impl From<microcrab_generate_transport::Error> for Error {
                 None => cause.to_string().into(),
             }),
             TransportError::Cancelled => Self::Cancelled,
-            TransportError::RequestTooLarge { required, budget, sent } => {
+            TransportError::RequestTooLarge {
+                required,
+                budget,
+                sent,
+            } => {
                 let limit = crate::LimitError::new(crate::LimitKind::ProviderRequest).bytes(
                     usize::try_from(required).unwrap_or(usize::MAX),
                     usize::try_from(budget).unwrap_or(usize::MAX),
@@ -323,7 +329,9 @@ impl From<microcrab_generate_transport::Error> for Error {
                 };
                 crate::budget::reject(kind, message)
             }
-            TransportError::ProviderStatus { status, detail } => Self::ProviderStatus { status, detail },
+            TransportError::ProviderStatus { status, detail } => {
+                Self::ProviderStatus { status, detail }
+            }
             TransportError::Transport => Self::Transport,
             TransportError::TransportFailure(cause) => {
                 Self::TransportFailure(cause.public_reason().unwrap_or("network failure").into())
@@ -339,9 +347,9 @@ impl From<microcrab_generate_transport::Error> for Error {
                 })
             }
             TransportError::Provider(message) => Self::Provider(message),
-            TransportError::ProviderUnavailable(failure) => {
-                Self::Provider(microcrab_generate_transport::ProviderError::failure(failure))
-            }
+            TransportError::ProviderUnavailable(failure) => Self::Provider(
+                microcrab_generate_transport::ProviderError::failure(failure),
+            ),
             TransportError::Protocol(message) => Self::Protocol(message),
             TransportError::Audit(cause) => Self::Lifecycle(match cause.public_reason() {
                 Some(reason) => ErrorReason::with_private(reason, cause.to_string()),

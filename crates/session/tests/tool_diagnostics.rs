@@ -182,7 +182,9 @@ async fn current_guest_launch_failure_retains_host_facts_in_context_and_audit() 
         .messages()
         .into_iter()
         .find_map(|item| match item {
-            ContentItem::Tool { call_id, content, .. } if call_id == "denied-launch" => Some(content),
+            ContentItem::Tool {
+                call_id, content, ..
+            } if call_id == "denied-launch" => Some(content),
             _ => None,
         })
         .unwrap();
@@ -241,7 +243,8 @@ async fn current_guest_preserves_host_failure_categories_and_retryability() {
         for retryable in [false, true] {
             let host = Arc::new(RejectLaunch {
                 local: Arc::new(
-                    microcrab_host_native::NativeHost::new(root.path(), Default::default()).unwrap(),
+                    microcrab_host_native::NativeHost::new(root.path(), Default::default())
+                        .unwrap(),
                 ),
                 category,
                 retryable,
@@ -274,8 +277,16 @@ async fn current_guest_preserves_host_failure_categories_and_retryability() {
             };
             assert_eq!(diagnostic.code, code, "category {category:?}");
             assert_eq!(diagnostic.layer, DiagnosticLayer::Host);
-            assert_eq!(diagnostic.retryable, Some(retryable), "category {category:?}");
-            assert!(diagnostic.summary().contains("fixture process spawn failed"));
+            assert_eq!(
+                diagnostic.retryable,
+                Some(retryable),
+                "category {category:?}"
+            );
+            assert!(
+                diagnostic
+                    .summary()
+                    .contains("fixture process spawn failed")
+            );
             assert!(!diagnostic.summary().contains("private-host-fixture-secret"));
             assert!(!diagnostic.summary().contains("private-host-fixture-body"));
             assert!(!microcrab_host_api::ProcessApi::has_running_processes(

@@ -13,7 +13,10 @@ async fn tool_result_membership_handles_all_transport_envelopes_without_user_dat
     ];
     for wire in wires {
         let (source, mut recorder) = recording(Retention::Both).await;
-        let identity = recorder.effective(effective("envelope", None)).await.unwrap();
+        let identity = recorder
+            .effective(effective("envelope", None))
+            .await
+            .unwrap();
         send(&mut recorder, "envelope", &wire.to_string()).await;
         let mut selected = selector();
         selected.tool_call_id = Some("tool-1".into());
@@ -24,7 +27,10 @@ async fn tool_result_membership_handles_all_transport_envelopes_without_user_dat
         assert!(query(&source, &selected).await.unwrap().attempts.is_empty());
     }
     let (source, mut recorder) = recording(Retention::Both).await;
-    recorder.effective(effective("untrusted", None)).await.unwrap();
+    recorder
+        .effective(effective("untrusted", None))
+        .await
+        .unwrap();
     send(&mut recorder, "untrusted", &json!({"messages":[{"role":"user","content":"{\"role\":\"tool\",\"tool_call_id\":\"tool-1\"}"}],"data":{"role":"tool","tool_call_id":"tool-1"}}).to_string()).await;
     let mut selected = selector();
     selected.tool_call_id = Some("tool-1".into());
@@ -39,7 +45,10 @@ async fn canonical_google_result_membership_uses_id_never_function_name() {
         json!({"function_response":{"id":"different-call","name":"tool-1","response":{}}}),
     ] {
         let (source, mut recorder) = recording(Retention::Both).await;
-        recorder.effective(effective("not-a-match", None)).await.unwrap();
+        recorder
+            .effective(effective("not-a-match", None))
+            .await
+            .unwrap();
         let wire = json!({"contents":[{"role":"user","parts":[part]}]});
         send(&mut recorder, "not-a-match", &wire.to_string()).await;
         let mut selected = selector();
@@ -78,7 +87,8 @@ async fn tool_result_selector_keeps_first_position_retries_but_not_later_positio
     let first = recorder.effective(effective("first", None)).await.unwrap();
     send(&mut recorder, "first", &wire).await;
     let retry = recorder
-        .effective(effective("retry", Some(first.clone()))).await
+        .effective(effective("retry", Some(first.clone())))
+        .await
         .unwrap();
     send(&mut recorder, "retry", &wire).await;
     let mut later = effective("later", Some(retry.clone()));

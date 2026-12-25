@@ -365,15 +365,21 @@ impl ToolDiagnostic {
             failure: Some(self.failure_class()),
         }
         .trace();
-        let error_text: std::borrow::Cow<'_, str> = match (self.code, self.decision_source, &self.user_reason) {
-            (DiagnosticCode::PermissionDenied, Some(PermissionDecisionSource::User), Some(user)) => {
-                std::borrow::Cow::Owned(format!("The user denied the operation: {}", user.as_str()))
-            }
-            (_, _, Some(user)) => {
-                std::borrow::Cow::Owned(format!("{}: {}", self.summary(), user.as_str()))
-            }
-            _ => std::borrow::Cow::Borrowed(self.summary()),
-        };
+        let error_text: std::borrow::Cow<'_, str> =
+            match (self.code, self.decision_source, &self.user_reason) {
+                (
+                    DiagnosticCode::PermissionDenied,
+                    Some(PermissionDecisionSource::User),
+                    Some(user),
+                ) => std::borrow::Cow::Owned(format!(
+                    "The user denied the operation: {}",
+                    user.as_str()
+                )),
+                (_, _, Some(user)) => {
+                    std::borrow::Cow::Owned(format!("{}: {}", self.summary(), user.as_str()))
+                }
+                _ => std::borrow::Cow::Borrowed(self.summary()),
+            };
         serde_json::json!({"error": error_text, "diagnostic": self}).to_string()
     }
 }
@@ -403,7 +409,8 @@ mod tests {
             diagnostic.json_line = Some(u64::MAX);
             diagnostic.json_column = Some(u64::MAX);
             assert_eq!(diagnostic.summary(), reason);
-            let result: serde_json::Value = serde_json::from_str(&diagnostic.result_json()).unwrap();
+            let result: serde_json::Value =
+                serde_json::from_str(&diagnostic.result_json()).unwrap();
             assert_eq!(result["diagnostic"]["reason"], reason);
         }
         assert!(

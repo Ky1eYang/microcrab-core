@@ -1,6 +1,7 @@
 //! Session execution owner. Host/controller callbacks run outside short locks.
 //! The trusted notice sink is the exception: registry -> inbox serialization
 //! publishes semantic facts before quiescence, and never invokes user callbacks.
+pub(super) use super::handle::{Completion, ExecutionHandle, ExecutionProgress};
 use super::{
     ExecutionController, ExecutionId, ExecutionSnapshot, ExecutionStatus, ToolFailureKind,
     ToolOutput,
@@ -9,7 +10,6 @@ use super::{
 };
 #[cfg(test)]
 use super::{OutputOptions, OutputWriter};
-pub(super) use super::handle::{Completion, ExecutionHandle, ExecutionProgress};
 use crate::{Error, Limits};
 use futures_util::FutureExt;
 use std::{
@@ -783,14 +783,20 @@ impl ExecutionRegistry {
         id: ExecutionId,
         output: super::FinalOutput,
     ) -> Result<(), Error> {
-        self.settle(id, Ok(ToolOutput::Final(output))).await.0.map(|_| ())
+        self.settle(id, Ok(ToolOutput::Final(output)))
+            .await
+            .0
+            .map(|_| ())
     }
 
     async fn settle(
         self: &Arc<Self>,
         id: ExecutionId,
         result: Result<ToolOutput, Error>,
-    ) -> (Result<super::ResolvedOutput, Error>, Option<CleanupUnacknowledged>) {
+    ) -> (
+        Result<super::ResolvedOutput, Error>,
+        Option<CleanupUnacknowledged>,
+    ) {
         match self.resolve(id, result).await {
             Ok(output) => (Ok(output), None),
             Err(ResolveError::Invocation(error)) => {
@@ -855,7 +861,8 @@ impl ExecutionRegistry {
                     serde_json::to_string(&serde_json::json!({
                         "content": &final_output.content,
                         "failure": &final_output.failure,
-                    })).map_err(Error::from)?
+                    }))
+                    .map_err(Error::from)?
                 } else {
                     final_output.content.clone()
                 };

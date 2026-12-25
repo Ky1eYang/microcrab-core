@@ -209,7 +209,10 @@ impl crate::inner::SessionInner {
                             body.to_owned(),
                         );
                         bytes = bytes.checked_add(snapshot.body.len()).ok_or_else(|| {
-                            crate::budget::reject(crate::LimitKind::Arithmetic, "focus byte overflow")
+                            crate::budget::reject(
+                                crate::LimitKind::Arithmetic,
+                                "focus byte overflow",
+                            )
                         })?;
                         crate::budget::check(crate::LimitKind::ReferenceBytes, bytes, limit)?;
                         snapshots.push(snapshot);

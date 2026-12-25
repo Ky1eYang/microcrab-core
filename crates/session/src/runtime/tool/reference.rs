@@ -207,9 +207,7 @@ fn validate_inner(arguments: &Value) -> Result<(), Error> {
             let has_content = object.contains_key("content");
             let has_locator = object.contains_key("locator");
             if !has_content && !has_locator {
-                return Err(Error::tool(
-                    "reference add requires `content` or `locator`",
-                ));
+                return Err(Error::tool("reference add requires `content` or `locator`"));
             }
             if has_content {
                 let _ = parse_payload_fields(object)?;
@@ -362,7 +360,11 @@ fn parse_id_list(value: &Value) -> Result<Vec<String>, Error> {
                 })
                 .collect::<Result<Vec<_>, _>>()?
         }
-        _ => return Err(Error::tool("reference id must be a string or array of strings")),
+        _ => {
+            return Err(Error::tool(
+                "reference id must be a string or array of strings",
+            ));
+        }
     };
     let mut seen = HashSet::new();
     for id in &ids {

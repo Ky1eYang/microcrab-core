@@ -7,8 +7,8 @@ use microcrab_host_api::Host;
 use microcrab_host_native::NativeHost;
 use microcrab_protocol::{Response, Usage};
 use microcrab_session::{
-    Auditor, Client, DynReference, Reference, ReferenceCapabilities, ReferenceContent, ReferenceEntry,
-    ReferenceError, ReferenceProjection, Session,
+    Auditor, Client, DynReference, Reference, ReferenceCapabilities, ReferenceContent,
+    ReferenceEntry, ReferenceError, ReferenceProjection, Session,
     context::{Content, ContentItem},
     policy::{PermissionConfig, SessionPermission},
     runtime::{
@@ -162,7 +162,9 @@ const READY_INIT: &str = r#"
 
 #[derive(Clone, Copy)]
 enum HookMode {
-    StageCreation { reject: bool },
+    StageCreation {
+        reject: bool,
+    },
     CheckSupersededTurn,
     RejectFirstStart,
     CheckResumedTurn,
@@ -200,7 +202,10 @@ impl microcrab_session::budget::RoundLimitCallback for Confirmation {
         request: microcrab_session::budget::RoundLimitRequest,
         cancel: CancellationToken,
     ) -> Result<microcrab_session::budget::RoundLimitDecision, microcrab_session::Error> {
-        assert_eq!(request.kind, microcrab_session::budget::ConfirmationKind::Rounds);
+        assert_eq!(
+            request.kind,
+            microcrab_session::budget::ConfirmationKind::Rounds
+        );
         assert_eq!(request.turn_id, 1);
         match self.case {
             SettlementCase::Cancelled => {
@@ -509,7 +514,10 @@ fn lifecycle_component_wat(events: &[LifecycleEventKind], mode: HookMode) -> Str
     );
 
     let init = if matches!(mode, HookMode::StageCreation { .. }) {
-        format!("i32.const 3072 i32.const {} call $describe drop i32.const 256", mount_script.len())
+        format!(
+            "i32.const 3072 i32.const {} call $describe drop i32.const 256",
+            mount_script.len()
+        )
     } else {
         READY_INIT.to_owned()
     };
@@ -618,7 +626,15 @@ async fn build_lifecycle_session(
     replies: Vec<&str>,
     refs: Vec<DynReference>,
 ) -> (Session, Arc<RecordingClient>) {
-    build_with_journal(dir, events, mode, replies, refs, Arc::new(MemoryJournal::default())).await
+    build_with_journal(
+        dir,
+        events,
+        mode,
+        replies,
+        refs,
+        Arc::new(MemoryJournal::default()),
+    )
+    .await
 }
 
 async fn build_with_journal(
@@ -643,16 +659,24 @@ fn unstarted_with_journal(
     refs: Vec<DynReference>,
     journal: Arc<dyn Journal>,
 ) -> (Session, Arc<RecordingClient>) {
-    let host: Arc<dyn Host> = Arc::new(
-        NativeHost::new_filesystem(dir.path(), Default::default()).unwrap(),
-    );
+    let host: Arc<dyn Host> =
+        Arc::new(NativeHost::new_filesystem(dir.path(), Default::default()).unwrap());
     let wat = lifecycle_component_wat(events, mode);
     let bytes = wat::parse_str(&wat).expect("valid lifecycle WAT component");
     let agent = WasmAgent::load_selected(
-        &bytes, WasmLimits::default(), host.clone(), "hook-agent", "build",
-    ).unwrap();
+        &bytes,
+        WasmLimits::default(),
+        host.clone(),
+        "hook-agent",
+        "build",
+    )
+    .unwrap();
     let runtime = Runtime::new(
-        agent.tools().into_iter().map(ToolRegistration::Wasm).collect(),
+        agent
+            .tools()
+            .into_iter()
+            .map(ToolRegistration::Wasm)
+            .collect(),
         Arc::new(AllowTools::new(["ping"])),
     )
     .unwrap()
@@ -668,10 +692,16 @@ fn unstarted_with_journal(
     let builder = Session::builder_arc(client.clone(), runtime);
     let builder = if let HookMode::CheckSettlement(case) = mode {
         client.ping_once.store(true, Ordering::SeqCst);
-        let builder = builder.limits(microcrab_session::Limits { max_rounds: 1, ..Default::default() });
+        let builder = builder.limits(microcrab_session::Limits {
+            max_rounds: 1,
+            ..Default::default()
+        });
         match case {
             SettlementCase::BudgetEnded => builder,
-            _ => builder.round_limit_callback(Arc::new(Confirmation { case, client: client.clone() })),
+            _ => builder.round_limit_callback(Arc::new(Confirmation {
+                case,
+                client: client.clone(),
+            })),
         }
     } else {
         builder
@@ -690,9 +720,8 @@ fn unstarted_with_journal(
 #[test]
 fn missing_lifecycle_export_rejects_declared_subscriptions() {
     let dir = tempfile::TempDir::new().unwrap();
-    let host: Arc<dyn Host> = Arc::new(
-        NativeHost::new_filesystem(dir.path(), Default::default()).unwrap(),
-    );
+    let host: Arc<dyn Host> =
+        Arc::new(NativeHost::new_filesystem(dir.path(), Default::default()).unwrap());
     let catalog = json!([{
         "name": "no-export",
         "modes": [{"name": "build", "role": "both"}],
@@ -751,14 +780,17 @@ fn missing_lifecycle_export_rejects_declared_subscriptions() {
         len = catalog.len()
     );
     let bytes = crate::typed_agent_fixture::resolved_component(
-        &raw, crate::typed_agent_fixture::READY_INIT_BODY, &catalog,
+        &raw,
+        crate::typed_agent_fixture::READY_INIT_BODY,
+        &catalog,
     );
     let err = match WasmAgent::load(&bytes, WasmLimits::default(), host.clone()) {
         Ok(_) => panic!("expected load failure when lifecycle export missing"),
         Err(err) => err,
     };
     assert!(
-        err.to_string().contains(microcrab_agent_wit::LIFECYCLE_INTERFACE),
+        err.to_string()
+            .contains(microcrab_agent_wit::LIFECYCLE_INTERFACE),
         "unexpected error: {err}"
     );
     let probe = WasmAgent::probe(&bytes, WasmLimits::default(), host);
@@ -818,7 +850,10 @@ async fn compact_hooks_persist_file_rewrite_summary_and_refresh_epoch_refs() {
                     if format!("{parts:?}").contains("REWRITTEN_SUMMARY")
             )
         });
-        assert!(has_rewritten_summary, "missing rewritten summary in epoch 1 request");
+        assert!(
+            has_rewritten_summary,
+            "missing rewritten summary in epoch 1 request"
+        );
         let state_json = serde_json::to_string(&post_compact_req.items).unwrap();
         assert!(
             state_json.contains("Updated readonly content"),
@@ -855,7 +890,10 @@ async fn after_compact_summary_error_aborts_atomically_without_poisoning_instanc
         .compact_with_model("compact", json!({}))
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("blocked by hook"), "unexpected err: {err}");
+    assert!(
+        err.to_string().contains("blocked by hook"),
+        "unexpected err: {err}"
+    );
 
     let post_abort_snap = session.context_snapshot().unwrap();
     assert_eq!(post_abort_snap.epoch, pre_snap.epoch);
@@ -888,35 +926,54 @@ async fn assert_terminal_settlement(case: SettlementCase) {
     let dir = tempfile::TempDir::new().unwrap();
     let (session, client) = build_lifecycle_session(
         &dir,
-        &[LifecycleEventKind::BeforeTurnComplete, LifecycleEventKind::OnTurnEnded],
+        &[
+            LifecycleEventKind::BeforeTurnComplete,
+            LifecycleEventKind::OnTurnEnded,
+        ],
         HookMode::CheckSettlement(case),
         vec![""],
         vec![],
-    ).await;
+    )
+    .await;
     let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         if matches!(case, SettlementCase::Cancelled) {
             tokio::join!(session.submit("ping once"), async {
                 client.blocked.notified().await;
                 session.interrupt();
-            }).0
+            })
+            .0
         } else {
             session.submit("ping once").await
         }
-    }).await.expect("confirmation must settle");
+    })
+    .await
+    .expect("confirmation must settle");
     match case {
-        SettlementCase::Cancelled => assert!(matches!(result, Err(microcrab_session::Error::Cancelled))),
-        SettlementCase::Failed => assert!(matches!(result, Err(microcrab_session::Error::StateObservationConflict))),
-        SettlementCase::BudgetEnded => assert_eq!(result.unwrap().stop_reason, TurnStopReason::RoundLimit),
+        SettlementCase::Cancelled => {
+            assert!(matches!(result, Err(microcrab_session::Error::Cancelled)))
+        }
+        SettlementCase::Failed => assert!(matches!(
+            result,
+            Err(microcrab_session::Error::StateObservationConflict)
+        )),
+        SettlementCase::BudgetEnded => {
+            assert_eq!(result.unwrap().stop_reason, TurnStopReason::RoundLimit)
+        }
     }
     assert_eq!(client.calls.load(Ordering::SeqCst), 1);
     assert!(!session.has_continuation());
-    let events: Vec<_> = session.execution_snapshots().into_iter().filter_map(|row| {
-        match row.subject {
+    let events: Vec<_> = session
+        .execution_snapshots()
+        .into_iter()
+        .filter_map(|row| match row.subject {
             InvocationSubject::AgentLifecycle { event, .. } => Some((event, row.status)),
             _ => None,
-        }
-    }).collect();
-    assert_eq!(events, [("on-turn-ended".to_owned(), ExecutionStatus::Succeeded)]);
+        })
+        .collect();
+    assert_eq!(
+        events,
+        [("on-turn-ended".to_owned(), ExecutionStatus::Succeeded)]
+    );
     session.close().await.unwrap();
 }
 
@@ -927,10 +984,18 @@ async fn non_user_turns_report_their_origin_and_settle_once() {
     // WIT turn-origin discriminants, independent of the Runtime's mapping.
     assert_carrier_turn(1, |_| UserSource::Framework).await;
     assert_carrier_turn(2, |session| UserSource::Agent {
-        agent_id: session.communication_identity().unwrap().agent_id.to_string(),
+        agent_id: session
+            .communication_identity()
+            .unwrap()
+            .agent_id
+            .to_string(),
         exchange: None,
-    }).await;
-    assert_carrier_turn(3, |_| UserSource::External { identity: "speaker".into() }).await;
+    })
+    .await;
+    assert_carrier_turn(3, |_| UserSource::External {
+        identity: "speaker".into(),
+    })
+    .await;
 }
 
 async fn assert_carrier_turn(
@@ -958,7 +1023,9 @@ async fn assert_carrier_turn(
     match source(&session) {
         microcrab_session::UserSource::External { identity } => {
             session
-                .replace_external_speakers(vec![ExternalSpeaker { identity: identity.clone() }])
+                .replace_external_speakers(vec![ExternalSpeaker {
+                    identity: identity.clone(),
+                }])
                 .await
                 .unwrap();
             session
@@ -974,7 +1041,10 @@ async fn assert_carrier_turn(
         .await
         .unwrap_or_else(|_| {
             let activity = session.subscribe_activity();
-            panic!("origin {expected_origin}: {:?}", activity.borrow().latest_inbox_failure)
+            panic!(
+                "origin {expected_origin}: {:?}",
+                activity.borrow().latest_inbox_failure
+            )
         })
         .unwrap();
     assert_eq!(completed.turn, 1);
@@ -991,7 +1061,10 @@ async fn assert_carrier_turn(
             _ => None,
         })
         .collect();
-    assert_eq!(events, ["on-turn-started", "before-turn-complete", "on-turn-ended"]);
+    assert_eq!(
+        events,
+        ["on-turn-started", "before-turn-complete", "on-turn-ended"]
+    );
     session.close().await.unwrap();
 }
 
@@ -1002,12 +1075,17 @@ async fn rejected_turn_start_settles_once_and_allows_a_new_input() {
     let journal = Arc::new(MemoryJournal::default());
     let (session, client) = build_with_journal(
         &dir,
-        &[LifecycleEventKind::OnTurnStarted, LifecycleEventKind::BeforeTurnComplete, LifecycleEventKind::OnTurnEnded],
+        &[
+            LifecycleEventKind::OnTurnStarted,
+            LifecycleEventKind::BeforeTurnComplete,
+            LifecycleEventKind::OnTurnEnded,
+        ],
         HookMode::RejectFirstStart,
         vec!["second answer"],
         vec![],
         journal.clone(),
-    ).await;
+    )
+    .await;
     let error = session.submit("no model request").await.unwrap_err();
     assert!(error.to_string().contains("blocked by hook"), "{error}");
     assert_eq!(client.calls.load(Ordering::SeqCst), 0);
@@ -1018,22 +1096,35 @@ async fn rejected_turn_start_settles_once_and_allows_a_new_input() {
     assert_eq!(checkpoint.state.turn_id, None);
     assert_eq!(checkpoint.state.last_turn_id(), 1);
     assert!(session.resume().await.is_err());
-    assert_eq!(session.submit("second input").await.unwrap().content, "second answer");
+    assert_eq!(
+        session.submit("second input").await.unwrap().content,
+        "second answer"
+    );
     assert_eq!(client.calls.load(Ordering::SeqCst), 1);
     assert_eq!(client.requests.lock().unwrap()[0].turn_id, Some(2));
-    let events: Vec<_> = session.execution_snapshots().into_iter().filter_map(|row| {
-        match row.subject {
-            microcrab_session::policy::InvocationSubject::AgentLifecycle { event, .. } => Some((event, row.status)),
+    let events: Vec<_> = session
+        .execution_snapshots()
+        .into_iter()
+        .filter_map(|row| match row.subject {
+            microcrab_session::policy::InvocationSubject::AgentLifecycle { event, .. } => {
+                Some((event, row.status))
+            }
             _ => None,
-        }
-    }).collect();
-    assert_eq!(events, [
-        ("on-turn-started".to_owned(), ExecutionStatus::Failed),
-        ("on-turn-ended".to_owned(), ExecutionStatus::Succeeded),
-        ("on-turn-started".to_owned(), ExecutionStatus::Succeeded),
-        ("before-turn-complete".to_owned(), ExecutionStatus::Succeeded),
-        ("on-turn-ended".to_owned(), ExecutionStatus::Succeeded),
-    ]);
+        })
+        .collect();
+    assert_eq!(
+        events,
+        [
+            ("on-turn-started".to_owned(), ExecutionStatus::Failed),
+            ("on-turn-ended".to_owned(), ExecutionStatus::Succeeded),
+            ("on-turn-started".to_owned(), ExecutionStatus::Succeeded),
+            (
+                "before-turn-complete".to_owned(),
+                ExecutionStatus::Succeeded
+            ),
+            ("on-turn-ended".to_owned(), ExecutionStatus::Succeeded),
+        ]
+    );
     session.close().await.unwrap();
 }
 
@@ -1043,7 +1134,9 @@ struct RejectTurnCommit(u64);
 impl Journal for RejectTurnCommit {
     async fn commit(&self, recover: Recover) -> Result<(), microcrab_session::Error> {
         if recover.state.last_turn_id() == self.0 {
-            return Err(microcrab_session::Error::tool("injected checkpoint failure"));
+            return Err(microcrab_session::Error::tool(
+                "injected checkpoint failure",
+            ));
         }
         Ok(())
     }
@@ -1060,23 +1153,40 @@ async fn start_trap_or_unacknowledged_rejection_quarantines_session_without_noti
         };
         let (session, client) = build_with_journal(
             &dir,
-            &[LifecycleEventKind::OnTurnStarted, LifecycleEventKind::OnTurnEnded],
-            if trap { HookMode::TrapIfCalled } else { HookMode::RejectFirstStart },
-            vec![], vec![], journal,
-        ).await;
+            &[
+                LifecycleEventKind::OnTurnStarted,
+                LifecycleEventKind::OnTurnEnded,
+            ],
+            if trap {
+                HookMode::TrapIfCalled
+            } else {
+                HookMode::RejectFirstStart
+            },
+            vec![],
+            vec![],
+            journal,
+        )
+        .await;
         let error = session.submit("failed preparation").await.unwrap_err();
         if !trap {
-            assert!(error.to_string().contains("injected checkpoint failure"), "{error}");
+            assert!(
+                error.to_string().contains("injected checkpoint failure"),
+                "{error}"
+            );
         }
         assert!(session.is_faulted(), "{error}");
         assert!(session.submit("must not run").await.is_err());
         assert_eq!(client.calls.load(Ordering::SeqCst), 0);
-        let events: Vec<_> = session.execution_snapshots().into_iter().filter_map(|row| {
-            match row.subject {
-                microcrab_session::policy::InvocationSubject::AgentLifecycle { event, .. } => Some(event),
+        let events: Vec<_> = session
+            .execution_snapshots()
+            .into_iter()
+            .filter_map(|row| match row.subject {
+                microcrab_session::policy::InvocationSubject::AgentLifecycle { event, .. } => {
+                    Some(event)
+                }
                 _ => None,
-            }
-        }).collect();
+            })
+            .collect();
         assert_eq!(events, ["on-turn-started"]);
         session.close().await.unwrap();
     }
@@ -1089,25 +1199,37 @@ async fn failed_replacement_checkpoint_cannot_notify_or_start_the_next_turn() {
     let dir = tempfile::TempDir::new().unwrap();
     let (session, client) = build_with_journal(
         &dir,
-        &[LifecycleEventKind::OnTurnStarted, LifecycleEventKind::OnTurnEnded],
+        &[
+            LifecycleEventKind::OnTurnStarted,
+            LifecycleEventKind::OnTurnEnded,
+        ],
         HookMode::CheckSupersededTurn,
         vec![],
         vec![],
         Arc::new(RejectTurnCommit(2)),
-    ).await;
+    )
+    .await;
     *client.next_failure.lock().unwrap() = Some(RequestFailure::Transport);
-    assert!(matches!(session.submit("first").await, Err(microcrab_session::Error::Transport)));
+    assert!(matches!(
+        session.submit("first").await,
+        Err(microcrab_session::Error::Transport)
+    ));
     assert!(session.retry_ready());
     let error = session.submit("replacement").await.unwrap_err();
-    assert!(error.to_string().contains("injected checkpoint failure"), "{error}");
+    assert!(
+        error.to_string().contains("injected checkpoint failure"),
+        "{error}"
+    );
     assert!(session.is_faulted());
     assert_eq!(client.calls.load(Ordering::SeqCst), 1);
-    let events: Vec<_> = session.execution_snapshots().into_iter().filter_map(|row| {
-        match row.subject {
+    let events: Vec<_> = session
+        .execution_snapshots()
+        .into_iter()
+        .filter_map(|row| match row.subject {
             InvocationSubject::AgentLifecycle { event, .. } => Some(event),
             _ => None,
-        }
-    }).collect();
+        })
+        .collect();
     assert_eq!(events, ["on-turn-started"]);
     session.close().await.unwrap();
 }
@@ -1131,35 +1253,63 @@ async fn superseded_retry_ends_once_only_after_new_input_admission() {
             vec!["replacement answer"],
             vec![],
             journal.clone(),
-        ).await;
+        )
+        .await;
         *client.next_failure.lock().unwrap() = Some(RequestFailure::Transport);
-        assert!(matches!(session.submit("first").await, Err(microcrab_session::Error::Transport)));
+        assert!(matches!(
+            session.submit("first").await,
+            Err(microcrab_session::Error::Transport)
+        ));
         if restore {
             let snapshot = journal.latest().unwrap();
             assert!(snapshot.continuation.is_some());
             session.recover(snapshot).await.unwrap();
         }
-        let events = || session.execution_snapshots().into_iter().filter_map(|row| {
-            match row.subject {
-                InvocationSubject::AgentLifecycle { event, .. } => {
-                    assert_eq!(row.status, ExecutionStatus::Succeeded, "{event}, restore={restore}");
-                    Some(event)
-                }
-                _ => None,
-            }
-        }).collect::<Vec<_>>();
+        let events = || {
+            session
+                .execution_snapshots()
+                .into_iter()
+                .filter_map(|row| match row.subject {
+                    InvocationSubject::AgentLifecycle { event, .. } => {
+                        assert_eq!(
+                            row.status,
+                            ExecutionStatus::Succeeded,
+                            "{event}, restore={restore}"
+                        );
+                        Some(event)
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
         let before = events();
         assert!(session.submit("\0").await.is_err());
         assert!(session.retry_ready());
         assert_eq!(events(), before);
         assert_eq!(client.calls.load(Ordering::SeqCst), 1);
-        assert_eq!(session.submit("replacement").await.unwrap().content, "replacement answer");
-        assert_eq!(&events()[before.len()..], [
-            "on-turn-ended", "on-turn-started", "before-turn-complete", "on-turn-ended",
-        ], "restore={restore}");
+        assert_eq!(
+            session.submit("replacement").await.unwrap().content,
+            "replacement answer"
+        );
+        assert_eq!(
+            &events()[before.len()..],
+            [
+                "on-turn-ended",
+                "on-turn-started",
+                "before-turn-complete",
+                "on-turn-ended",
+            ],
+            "restore={restore}"
+        );
         assert!(!session.has_continuation());
         assert!(session.resume().await.is_err());
-        let ids: Vec<_> = client.requests.lock().unwrap().iter().map(|r| r.turn_id).collect();
+        let ids: Vec<_> = client
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| r.turn_id)
+            .collect();
         assert_eq!(ids, [Some(1), Some(2)]);
         session.close().await.unwrap();
     }
@@ -1194,9 +1344,7 @@ async fn assert_suspended_request(failure: RequestFailure) {
             .execution_snapshots()
             .into_iter()
             .filter_map(|row| match row.subject {
-                InvocationSubject::AgentLifecycle { event, .. } => {
-                    Some((event, row.status))
-                }
+                InvocationSubject::AgentLifecycle { event, .. } => Some((event, row.status)),
                 _ => None,
             })
             .collect::<Vec<_>>()
@@ -1220,19 +1368,33 @@ async fn assert_suspended_request(failure: RequestFailure) {
     .expect("request must stop");
     assert!(matches!(
         (failure, result),
-        (RequestFailure::Interrupt, Err(microcrab_session::Error::Cancelled))
-            | (RequestFailure::Transport, Err(microcrab_session::Error::Transport))
+        (
+            RequestFailure::Interrupt,
+            Err(microcrab_session::Error::Cancelled)
+        ) | (
+            RequestFailure::Transport,
+            Err(microcrab_session::Error::Transport)
+        )
     ));
     assert!(session.retry_ready(), "{failure:?}");
     assert_eq!(client.calls.load(Ordering::SeqCst), 1);
-    assert_eq!(turn_events(), [("on-turn-started".to_owned(), ExecutionStatus::Succeeded)]);
+    assert_eq!(
+        turn_events(),
+        [("on-turn-started".to_owned(), ExecutionStatus::Succeeded)]
+    );
     assert_eq!(session.resume().await.unwrap().content, "next");
     assert_eq!(client.calls.load(Ordering::SeqCst), 2);
-    assert_eq!(turn_events(), [
-        ("on-turn-started".to_owned(), ExecutionStatus::Succeeded),
-        ("before-turn-complete".to_owned(), ExecutionStatus::Succeeded),
-        ("on-turn-ended".to_owned(), ExecutionStatus::Succeeded),
-    ]);
+    assert_eq!(
+        turn_events(),
+        [
+            ("on-turn-started".to_owned(), ExecutionStatus::Succeeded),
+            (
+                "before-turn-complete".to_owned(),
+                ExecutionStatus::Succeeded
+            ),
+            ("on-turn-ended".to_owned(), ExecutionStatus::Succeeded),
+        ]
+    );
     assert!(!session.has_continuation());
     {
         let requests = client.requests.lock().unwrap();
@@ -1265,15 +1427,26 @@ async fn rejected_notifications_do_not_veto_mode_or_completed_turn_or_retry_work
     assert_eq!(client.calls.load(Ordering::SeqCst), 2);
     let mut failed = Vec::new();
     for row in session.execution_snapshots() {
-        if let microcrab_session::policy::InvocationSubject::AgentLifecycle { event, .. } = row.subject {
-            assert_eq!(row.status, microcrab_session::runtime::execution::ExecutionStatus::Failed);
+        if let microcrab_session::policy::InvocationSubject::AgentLifecycle { event, .. } =
+            row.subject
+        {
+            assert_eq!(
+                row.status,
+                microcrab_session::runtime::execution::ExecutionStatus::Failed
+            );
             failed.push(event);
         }
     }
-    assert_eq!(failed, [
-        "on-mode-changed", "before-turn-complete", "on-turn-ended",
-        "before-turn-complete", "on-turn-ended",
-    ]);
+    assert_eq!(
+        failed,
+        [
+            "on-mode-changed",
+            "before-turn-complete",
+            "on-turn-ended",
+            "before-turn-complete",
+            "on-turn-ended",
+        ]
+    );
     session.close().await.unwrap();
 }
 
@@ -1286,45 +1459,67 @@ async fn registered_creation_runs_without_approval_and_unstarted_sessions_skip_c
 
 async fn assert_close_after_creation(start: bool) {
     let dir = tempfile::TempDir::new().unwrap();
-    let host: Arc<dyn Host> = Arc::new(
-        NativeHost::new_filesystem(dir.path(), Default::default()).unwrap(),
-    );
+    let host: Arc<dyn Host> =
+        Arc::new(NativeHost::new_filesystem(dir.path(), Default::default()).unwrap());
     let wat = lifecycle_component_wat(
-        &[LifecycleEventKind::BeforeSessionClose], HookMode::BoundariesAndCloseFail,
+        &[LifecycleEventKind::BeforeSessionClose],
+        HookMode::BoundariesAndCloseFail,
     );
     let agent = WasmAgent::load_selected(
-        &wat::parse_str(&wat).unwrap(), WasmLimits::default(), host.clone(), "hook-agent", "build",
-    ).unwrap();
+        &wat::parse_str(&wat).unwrap(),
+        WasmLimits::default(),
+        host.clone(),
+        "hook-agent",
+        "build",
+    )
+    .unwrap();
     let runtime = Runtime::new(
-        agent.tools().into_iter().map(ToolRegistration::Wasm).collect(),
+        agent
+            .tools()
+            .into_iter()
+            .map(ToolRegistration::Wasm)
+            .collect(),
         Arc::new(AllowTools::new(["ping"])),
-    ).unwrap().with_agent_binding(agent.lifecycle()).unwrap();
+    )
+    .unwrap()
+    .with_agent_binding(agent.lifecycle())
+    .unwrap();
     let session = Session::builder_arc(Arc::new(RecordingClient::new(vec![])), runtime)
         .host(host)
         .agent(agent.agents()[0].clone())
         .permissions(PermissionConfig {
-            agent: "hook-agent".into(), mode: "build".into(),
+            agent: "hook-agent".into(),
+            mode: "build".into(),
             ..Default::default()
-        }).build().unwrap();
+        })
+        .build()
+        .unwrap();
     if start {
         session.start().await.unwrap();
     }
     assert_eq!(session.agent_initialization_complete(), start);
     session.close().await.unwrap();
     assert_eq!(dir.path().join("CLOSED_MARKER.txt").exists(), start);
-    assert_eq!(session.execution_snapshots().iter().any(|row| matches!(
-        &row.subject, microcrab_session::policy::InvocationSubject::AgentLifecycle { event, .. }
-            if event == "before-session-close"
-    )), start);
+    assert_eq!(
+        session.execution_snapshots().iter().any(|row| matches!(
+            &row.subject, microcrab_session::policy::InvocationSubject::AgentLifecycle { event, .. }
+                if event == "before-session-close"
+        )),
+        start
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn rejected_live_restore_cannot_authorize_turns() {
     let dir = tempfile::TempDir::new().unwrap();
     let (session, client) = build_lifecycle_session(
-        &dir, &[LifecycleEventKind::OnSessionRestored], HookMode::RejectEvent,
-        vec!["must not run"], vec![],
-    ).await;
+        &dir,
+        &[LifecycleEventKind::OnSessionRestored],
+        HookMode::RejectEvent,
+        vec!["must not run"],
+        vec![],
+    )
+    .await;
     let saved = session.checkpoint().await.unwrap();
     let failure = session.recover(saved).await.unwrap_err();
     assert_eq!(failure.to_string(), "blocked by hook");
@@ -1340,31 +1535,48 @@ async fn fork_only_notifies_restore_after_destination_setup_has_settled() {
     let dir = tempfile::TempDir::new().unwrap();
     let ref_path = dir.path().join("FORK.md");
     std::fs::write(&ref_path, "initial reference").unwrap();
-    let host: Arc<dyn Host> = Arc::new(
-        NativeHost::new_filesystem(dir.path(), Default::default()).unwrap(),
-    );
+    let host: Arc<dyn Host> =
+        Arc::new(NativeHost::new_filesystem(dir.path(), Default::default()).unwrap());
     let wat = lifecycle_component_wat(
-        &[LifecycleEventKind::OnSessionRestored], HookMode::BoundariesAndCloseFail,
+        &[LifecycleEventKind::OnSessionRestored],
+        HookMode::BoundariesAndCloseFail,
     );
     let bytes = wat::parse_str(&wat).unwrap();
     let build = |id: &str| {
         let agent = WasmAgent::load_selected(
-            &bytes, WasmLimits::default(), host.clone(), "hook-agent", "build",
-        ).unwrap();
+            &bytes,
+            WasmLimits::default(),
+            host.clone(),
+            "hook-agent",
+            "build",
+        )
+        .unwrap();
         let runtime = Runtime::new(
-            agent.tools().into_iter().map(ToolRegistration::Wasm).collect(),
+            agent
+                .tools()
+                .into_iter()
+                .map(ToolRegistration::Wasm)
+                .collect(),
             Arc::new(AllowTools::new(["ping"])),
-        ).unwrap().with_agent_binding(agent.lifecycle()).unwrap();
+        )
+        .unwrap()
+        .with_agent_binding(agent.lifecycle())
+        .unwrap();
         Session::builder_arc(Arc::new(RecordingClient::new(vec![])), runtime)
             .session_id(id)
-            .references(vec![DynReference::new(FileBackedReadOnlyRef {
-                path: ref_path.clone(), loads: AtomicUsize::new(0),
-            }).unwrap()])
+            .references(vec![
+                DynReference::new(FileBackedReadOnlyRef {
+                    path: ref_path.clone(),
+                    loads: AtomicUsize::new(0),
+                })
+                .unwrap(),
+            ])
             .host(host.clone())
             .journal(MemoryJournal::default())
             .agent(agent.agents()[0].clone())
             .permissions(PermissionConfig {
-                agent: "hook-agent".into(), mode: "build".into(),
+                agent: "hook-agent".into(),
+                mode: "build".into(),
                 ..Default::default()
             })
     };
@@ -1393,7 +1605,10 @@ async fn fork_only_notifies_restore_after_destination_setup_has_settled() {
         fork.close().await.unwrap();
         let reopened = Session::restore(build(id), settled).await.unwrap();
         reopened.start().await.unwrap();
-        assert_eq!(reopened.state().variables.get("restored_seen"), Some(&json!("yes")));
+        assert_eq!(
+            reopened.state().variables.get("restored_seen"),
+            Some(&json!("yes"))
+        );
         reopened.close().await.unwrap();
     }
     source.close().await.unwrap();
@@ -1402,9 +1617,8 @@ async fn fork_only_notifies_restore_after_destination_setup_has_settled() {
 #[tokio::test(flavor = "multi_thread")]
 async fn turn_end_mode_change_restore_and_close_failure_behave_cleanly() {
     let dir = tempfile::TempDir::new().unwrap();
-    let host: Arc<dyn Host> = Arc::new(
-        NativeHost::new_filesystem(dir.path(), Default::default()).unwrap(),
-    );
+    let host: Arc<dyn Host> =
+        Arc::new(NativeHost::new_filesystem(dir.path(), Default::default()).unwrap());
     let wat = lifecycle_component_wat(
         &[
             LifecycleEventKind::OnSessionRestored,
@@ -1416,10 +1630,19 @@ async fn turn_end_mode_change_restore_and_close_failure_behave_cleanly() {
     );
     let bytes = wat::parse_str(&wat).expect("valid lifecycle WAT");
     let agent = WasmAgent::load_selected(
-        &bytes, WasmLimits::default(), host.clone(), "hook-agent", "build",
-    ).unwrap();
+        &bytes,
+        WasmLimits::default(),
+        host.clone(),
+        "hook-agent",
+        "build",
+    )
+    .unwrap();
     let runtime = Runtime::new(
-        agent.tools().into_iter().map(ToolRegistration::Wasm).collect(),
+        agent
+            .tools()
+            .into_iter()
+            .map(ToolRegistration::Wasm)
+            .collect(),
         Arc::new(AllowTools::new(["ping"])),
     )
     .unwrap()
@@ -1432,16 +1655,13 @@ async fn turn_end_mode_change_restore_and_close_failure_behave_cleanly() {
         ..Default::default()
     };
     let journal = Arc::new(MemoryJournal::default());
-    let session = Session::builder_arc(
-        Arc::new(RecordingClient::new(vec!["done"])),
-        runtime,
-    )
-    .journal_arc(journal.clone())
-    .host(host)
-    .agent(agent.agents()[0].clone())
-    .permissions(perms)
-    .build()
-    .unwrap();
+    let session = Session::builder_arc(Arc::new(RecordingClient::new(vec!["done"])), runtime)
+        .journal_arc(journal.clone())
+        .host(host)
+        .agent(agent.agents()[0].clone())
+        .permissions(perms)
+        .build()
+        .unwrap();
     session.select_mode("build").await.unwrap();
     session.start().await.unwrap();
     session.submit("trigger turn end").await.unwrap();
@@ -1472,14 +1692,20 @@ async fn turn_end_mode_change_restore_and_close_failure_behave_cleanly() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn creation_stages_vars_and_mounts_through_initial_epoch() {
-    use microcrab_protocol::{VariablePersistence, VariableRole, VariableVisibility, VariablesChange};
+    use microcrab_protocol::{
+        VariablePersistence, VariableRole, VariableVisibility, VariablesChange,
+    };
     for reject in [false, true] {
         let dir = tempfile::TempDir::new().unwrap();
         std::fs::write(dir.path().join("MEMORY.md"), "# staged memory").unwrap();
         let journal = Arc::new(MemoryJournal::default());
         let (session, _) = unstarted_with_journal(
-            &dir, &[LifecycleEventKind::BeforeEnterEpoch], HookMode::StageCreation { reject },
-            vec![], vec![], journal.clone(),
+            &dir,
+            &[LifecycleEventKind::BeforeEnterEpoch],
+            HookMode::StageCreation { reject },
+            vec![],
+            vec![],
+            journal.clone(),
         );
         let start = session.start().await;
         if reject {
@@ -1490,24 +1716,39 @@ async fn creation_stages_vars_and_mounts_through_initial_epoch() {
         }
         for snapshot in [session.state(), journal.latest().unwrap().state] {
             assert_eq!(snapshot.agent_initialization_pending, reject);
-            assert_eq!(snapshot.selected_mode.as_deref(), Some(if reject { "build" } else { "plan" }));
+            assert_eq!(
+                snapshot.selected_mode.as_deref(),
+                Some(if reject { "build" } else { "plan" })
+            );
             let metadata = snapshot.variables.metadata();
             for key in ["prepared", "hook_epoch_entered"] {
                 if reject {
                     assert!(snapshot.variables.get_all(key).is_none(), "{key}");
                     assert!(!metadata.contains_key(key), "{key}");
                 } else {
-                    assert_eq!(snapshot.variables.get(key), Some(&serde_json::json!("yes")), "{key}");
+                    assert_eq!(
+                        snapshot.variables.get(key),
+                        Some(&serde_json::json!("yes")),
+                        "{key}"
+                    );
                     let attributes = &metadata[key];
                     assert_eq!(attributes.owner, VariableRole::Agent, "{key}");
                     assert_eq!(attributes.editors, [VariableRole::Agent], "{key}");
                     assert_eq!(attributes.visibility, VariableVisibility::Visible, "{key}");
-                    assert_eq!(attributes.persistence, VariablePersistence::Persisted, "{key}");
+                    assert_eq!(
+                        attributes.persistence,
+                        VariablePersistence::Persisted,
+                        "{key}"
+                    );
                 }
             }
             let wire = serde_json::to_value(&snapshot).unwrap();
             let mounts = &wire["dynamic_reference_mounts"];
-            assert_eq!(mounts.as_array().map_or(0, Vec::len), usize::from(!reject), "{mounts}");
+            assert_eq!(
+                mounts.as_array().map_or(0, Vec::len),
+                usize::from(!reject),
+                "{mounts}"
+            );
         }
         if !reject {
             let state = session.state_handle();
@@ -1519,13 +1760,25 @@ async fn creation_stages_vars_and_mounts_through_initial_epoch() {
                 ]),
                 ..Default::default()
             };
-            assert!(matches!(state.change(change).await, Err(microcrab_session::Error::VariableForbidden(_))));
+            assert!(matches!(
+                state.change(change).await,
+                Err(microcrab_session::Error::VariableForbidden(_))
+            ));
             assert!(state.extract("client_partial").is_none());
             assert_eq!(state.extract("prepared"), Some(serde_json::json!("yes")));
-            state.inject("client_fact", serde_json::json!({"count": 4})).await.unwrap();
+            state
+                .inject("client_fact", serde_json::json!({"count": 4}))
+                .await
+                .unwrap();
             let checkpoint = session.checkpoint().await.unwrap();
-            assert_eq!(checkpoint.state.variables.metadata()["client_fact"].owner, VariableRole::Client);
-            assert_eq!(checkpoint.state.variables.get("client_fact"), Some(&serde_json::json!({"count": 4})));
+            assert_eq!(
+                checkpoint.state.variables.metadata()["client_fact"].owner,
+                VariableRole::Client
+            );
+            assert_eq!(
+                checkpoint.state.variables.get("client_fact"),
+                Some(&serde_json::json!({"count": 4}))
+            );
             assert_eq!(checkpoint.context.system, before.system);
             assert_eq!(checkpoint.context.tools, before.tools);
             assert_eq!(checkpoint.context.epoch, before.epoch);
@@ -1562,9 +1815,13 @@ impl Journal for PauseCreationCommit {
     async fn commit(&self, recover: Recover) -> Result<(), microcrab_session::Error> {
         use microcrab_session::runtime::journal::AgentInitStatus;
         if recover.state.agent_init.first().is_some_and(|record| {
-            record.attempt == 1 && matches!((self.pause_ready, &record.status),
-                (false, AgentInitStatus::Intent) | (true, AgentInitStatus::Ready))
-        }) && !self.paused.swap(true, Ordering::SeqCst) {
+            record.attempt == 1
+                && matches!(
+                    (self.pause_ready, &record.status),
+                    (false, AgentInitStatus::Intent) | (true, AgentInitStatus::Ready)
+                )
+        }) && !self.paused.swap(true, Ordering::SeqCst)
+        {
             if self.pause_ready {
                 assert_eq!(recover.state.selected_mode.as_deref(), Some("plan"));
                 assert!(!recover.state.agent_initialization_pending);
@@ -1580,34 +1837,75 @@ impl Journal for PauseCreationCommit {
 async fn creation_mode_and_policy_remain_private_until_ready_ack() {
     let dir = tempfile::TempDir::new().unwrap();
     std::fs::write(dir.path().join("MEMORY.md"), "# staged memory").unwrap();
-    let journal = Arc::new(PauseCreationCommit { pause_ready: true, ..Default::default() });
+    let journal = Arc::new(PauseCreationCommit {
+        pause_ready: true,
+        ..Default::default()
+    });
     let (session, _) = unstarted_with_journal(
-        &dir, &[LifecycleEventKind::BeforeEnterEpoch], HookMode::StageCreation { reject: false },
-        vec![], vec![], journal.clone(),
+        &dir,
+        &[LifecycleEventKind::BeforeEnterEpoch],
+        HookMode::StageCreation { reject: false },
+        vec![],
+        vec![],
+        journal.clone(),
     );
-    let policy_mode = || session.permission_controller().snapshot().unwrap().config.mode.clone();
+    let policy_mode = || {
+        session
+            .permission_controller()
+            .snapshot()
+            .unwrap()
+            .config
+            .mode
+            .clone()
+    };
     let observe = async {
         journal.entered.notified().await;
         assert_eq!(session.selected_mode().as_deref(), Some("build"));
         assert_eq!(policy_mode(), "build");
         assert_eq!(journal.initial_epochs.load(Ordering::SeqCst), 1);
         let concurrent = session.select_mode("build").await;
-        assert!(concurrent.is_err(), "mode selection raced a reserved creation: {concurrent:?}");
-        assert_eq!(journal.journal.latest().unwrap().state.selected_mode.as_deref(), Some("build"));
+        assert!(
+            concurrent.is_err(),
+            "mode selection raced a reserved creation: {concurrent:?}"
+        );
+        assert_eq!(
+            journal
+                .journal
+                .latest()
+                .unwrap()
+                .state
+                .selected_mode
+                .as_deref(),
+            Some("build")
+        );
         assert!(session.state().variables.get("prepared").is_none());
         journal.release.notify_one();
     };
     let (start, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         tokio::join!(session.start(), observe)
-    }).await.expect("creation must commit after the Journal releases Ready");
+    })
+    .await
+    .expect("creation must commit after the Journal releases Ready");
     start.unwrap();
     assert_eq!(session.selected_mode().as_deref(), Some("plan"));
     assert_eq!(policy_mode(), "plan");
     assert_eq!(journal.initial_epochs.load(Ordering::SeqCst), 1);
-    assert_eq!(journal.journal.latest().unwrap().state.selected_mode.as_deref(), Some("plan"));
+    assert_eq!(
+        journal
+            .journal
+            .latest()
+            .unwrap()
+            .state
+            .selected_mode
+            .as_deref(),
+        Some("plan")
+    );
     session.select_mode("build").await.unwrap();
     assert_eq!(policy_mode(), "build");
-    assert_eq!(session.state().variables.get("prepared"), Some(&json!("yes")));
+    assert_eq!(
+        session.state().variables.get("prepared"),
+        Some(&json!("yes"))
+    );
     session.close().await.unwrap();
 }
 
@@ -1617,9 +1915,15 @@ async fn creation_conflict_preserves_concurrent_write_and_requires_new_attempt()
     std::fs::write(dir.path().join("MEMORY.md"), "# staged memory").unwrap();
     let journal = Arc::new(PauseCreationCommit::default());
     let (session, _) = unstarted_with_journal(
-        &dir, &[LifecycleEventKind::BeforeEnterEpoch, LifecycleEventKind::OnModeChanged],
+        &dir,
+        &[
+            LifecycleEventKind::BeforeEnterEpoch,
+            LifecycleEventKind::OnModeChanged,
+        ],
         HookMode::StageCreation { reject: false },
-        vec![], vec![], journal.clone(),
+        vec![],
+        vec![],
+        journal.clone(),
     );
     let writer = session.state_handle();
     let concurrent = async {
@@ -1636,8 +1940,16 @@ async fn creation_conflict_preserves_concurrent_write_and_requires_new_attempt()
     };
     let (start, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
         tokio::join!(session.start(), concurrent)
-    }).await.expect("creation and concurrent write must settle");
-    assert!(matches!(start, Err(microcrab_session::Error::StateObservationConflict)), "{start:?}");
+    })
+    .await
+    .expect("creation and concurrent write must settle");
+    assert!(
+        matches!(
+            start,
+            Err(microcrab_session::Error::StateObservationConflict)
+        ),
+        "{start:?}"
+    );
     assert!(session.start().await.is_err());
     let failed = journal.journal.latest().unwrap().state;
     assert_eq!(failed.selected_mode.as_deref(), Some("build"));
@@ -1648,9 +1960,15 @@ async fn creation_conflict_preserves_concurrent_write_and_requires_new_attempt()
     assert_eq!(journal.initial_epochs.load(Ordering::SeqCst), 0);
     assert!(session.state().variables.get("mode_changed_seen").is_none());
     session.retry_agent_init().await.unwrap();
-    assert_eq!(session.state().variables.get("mode_changed_seen"), Some(&json!("yes")));
+    assert_eq!(
+        session.state().variables.get("mode_changed_seen"),
+        Some(&json!("yes"))
+    );
     session.start().await.unwrap();
-    assert_eq!(session.state().variables.get("mode_changed_seen"), Some(&json!("yes")));
+    assert_eq!(
+        session.state().variables.get("mode_changed_seen"),
+        Some(&json!("yes"))
+    );
     let ready = journal.journal.latest().unwrap().state;
     assert_eq!(journal.initial_epochs.load(Ordering::SeqCst), 1);
     assert_eq!(ready.agent_init[0].attempt, 2);
@@ -1659,7 +1977,13 @@ async fn creation_conflict_preserves_concurrent_write_and_requires_new_attempt()
     assert!(!ready.agent_initialization_pending);
     assert_eq!(ready.variables.get("concurrent"), Some(&json!(17)));
     assert_eq!(ready.variables.get("prepared"), Some(&json!("yes")));
-    assert_eq!(serde_json::to_value(&ready).unwrap()["dynamic_reference_mounts"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        serde_json::to_value(&ready).unwrap()["dynamic_reference_mounts"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
     session.close().await.unwrap();
 }
 
@@ -1679,7 +2003,9 @@ impl Journal for RejectCreationCommit {
         if boundary == microcrab_session::NavigationBoundary::EpochInitial {
             assert!(!recover.state.agent_initialization_pending);
             assert_eq!(recover.state.selected_mode.as_deref(), Some("plan"));
-            return Err(microcrab_session::Error::tool("injected creation commit failure"));
+            return Err(microcrab_session::Error::tool(
+                "injected creation commit failure",
+            ));
         }
         self.commit(recover).await
     }
@@ -1690,11 +2016,20 @@ async fn creation_commit_failure_never_publishes_ready() {
     let dir = tempfile::TempDir::new().unwrap();
     std::fs::write(dir.path().join("MEMORY.md"), "# staged memory").unwrap();
     let (session, _) = unstarted_with_journal(
-        &dir, &[LifecycleEventKind::BeforeEnterEpoch], HookMode::StageCreation { reject: false },
-        vec![], vec![], Arc::new(RejectCreationCommit),
+        &dir,
+        &[LifecycleEventKind::BeforeEnterEpoch],
+        HookMode::StageCreation { reject: false },
+        vec![],
+        vec![],
+        Arc::new(RejectCreationCommit),
     );
     let error = session.start().await.unwrap_err();
-    assert!(error.to_string().contains("injected creation commit failure"), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("injected creation commit failure"),
+        "{error}"
+    );
     assert_eq!(session.selected_mode().as_deref(), Some("build"));
     let retry = session.retry_agent_init().await.unwrap_err();
     assert!(retry.to_string().contains("session faulted"), "{retry}");
@@ -1702,8 +2037,16 @@ async fn creation_commit_failure_never_publishes_ready() {
     let state = session.state();
     assert!(state.agent_initialization_pending);
     assert!(state.variables.get("prepared").is_none());
-    assert!(serde_json::to_value(&state).unwrap().get("dynamic_reference_mounts").is_none());
-    assert!(matches!(state.agent_init[0].status, microcrab_session::runtime::journal::AgentInitStatus::Intent));
+    assert!(
+        serde_json::to_value(&state)
+            .unwrap()
+            .get("dynamic_reference_mounts")
+            .is_none()
+    );
+    assert!(matches!(
+        state.agent_init[0].status,
+        microcrab_session::runtime::journal::AgentInitStatus::Intent
+    ));
     assert!(!session.agent_initialization_complete());
 }
 
@@ -1712,8 +2055,12 @@ async fn rejected_initial_epoch_never_certifies_creation_or_runs_the_model() {
     let dir = tempfile::TempDir::new().unwrap();
     let journal = Arc::new(MemoryJournal::default());
     let (session, client) = unstarted_with_journal(
-        &dir, &[LifecycleEventKind::BeforeEnterEpoch], HookMode::RejectEvent,
-        vec![], vec![], journal.clone(),
+        &dir,
+        &[LifecycleEventKind::BeforeEnterEpoch],
+        HookMode::RejectEvent,
+        vec![],
+        vec![],
+        journal.clone(),
     );
     let error = session.start().await.unwrap_err();
     assert!(error.to_string().contains("blocked by hook"), "{error}");
@@ -1723,8 +2070,10 @@ async fn rejected_initial_epoch_never_certifies_creation_or_runs_the_model() {
     assert_eq!(client.calls.load(Ordering::SeqCst), 0);
     let checkpoint = journal.latest().unwrap();
     assert!(checkpoint.state.agent_initialization_pending);
-    assert!(matches!(checkpoint.state.agent_init[0].status,
-        microcrab_session::runtime::journal::AgentInitStatus::Failed { .. }));
+    assert!(matches!(
+        checkpoint.state.agent_init[0].status,
+        microcrab_session::runtime::journal::AgentInitStatus::Failed { .. }
+    ));
     assert!(session.checkpoint_navigation().await.is_err());
     assert_eq!(session.execution_snapshots().iter().filter(|row| matches!(
         &row.subject, microcrab_session::policy::InvocationSubject::AgentLifecycle { event, .. }
@@ -1753,12 +2102,25 @@ impl Journal for PauseCatalogWrite {
         boundary: microcrab_session::NavigationBoundary,
     ) -> Result<(), microcrab_session::Error> {
         if boundary == microcrab_session::NavigationBoundary::EpochInitial
-            && recover.context.tools.iter().any(|t| t.name == "client_echo")
+            && recover
+                .context
+                .tools
+                .iter()
+                .any(|t| t.name == "client_echo")
         {
             assert!(!recover.context.pending_epoch);
             assert_eq!(recover.context.epoch, recover.state.epoch_id);
-            assert_eq!(recover.state.variables.get("hook_epoch_entered"), Some(&json!("yes")));
-            assert_eq!(serde_json::to_value(&recover.state).unwrap()["dynamic_reference_mounts"].as_array().unwrap().len(), 1);
+            assert_eq!(
+                recover.state.variables.get("hook_epoch_entered"),
+                Some(&json!("yes"))
+            );
+            assert_eq!(
+                serde_json::to_value(&recover.state).unwrap()["dynamic_reference_mounts"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                1
+            );
             self.entered.notify_one();
             self.release.notified().await;
             if self.reject {
@@ -1774,22 +2136,51 @@ async fn environment_hook_writes_wait_for_catalog_ack() {
     for reject in [true, false] {
         let dir = tempfile::TempDir::new().unwrap();
         std::fs::write(dir.path().join("MEMORY.md"), "# staged environment").unwrap();
-        let journal = Arc::new(PauseCatalogWrite { reject, ..Default::default() });
+        let journal = Arc::new(PauseCatalogWrite {
+            reject,
+            ..Default::default()
+        });
         let (session, client) = unstarted_with_journal(
-            &dir, &[LifecycleEventKind::BeforeEnterEpoch], HookMode::StageOnBeforeEnterEpoch,
-            vec!["new catalog"], vec![], journal.clone(),
+            &dir,
+            &[LifecycleEventKind::BeforeEnterEpoch],
+            HookMode::StageOnBeforeEnterEpoch,
+            vec!["new catalog"],
+            vec![],
+            journal.clone(),
         );
         session.start().await.unwrap();
         let original = session.context_snapshot().unwrap();
         let revision = session.permission_controller().snapshot().unwrap().revision;
-        session.replace_external_tools(vec![Arc::new(super::wasm_hostless::ClientTool(Arc::default()))]).await.unwrap();
+        session
+            .replace_external_tools(vec![Arc::new(super::wasm_hostless::ClientTool(
+                Arc::default(),
+            ))])
+            .await
+            .unwrap();
         let check_private = || {
             assert_eq!(session.state().epoch_id, original.epoch);
-            assert_eq!(session.permission_controller().snapshot().unwrap().revision, revision);
-            assert!(session.state().variables.get("hook_epoch_entered").is_none());
-            assert!(serde_json::to_value(session.state()).unwrap().get("dynamic_reference_mounts").is_none());
+            assert_eq!(
+                session.permission_controller().snapshot().unwrap().revision,
+                revision
+            );
+            assert!(
+                session
+                    .state()
+                    .variables
+                    .get("hook_epoch_entered")
+                    .is_none()
+            );
+            assert!(
+                serde_json::to_value(session.state())
+                    .unwrap()
+                    .get("dynamic_reference_mounts")
+                    .is_none()
+            );
             assert_eq!(session.context_snapshot().unwrap().tools, original.tools);
-            assert_eq!(journal.memory.latest().unwrap().context.tools, original.tools);
+            assert_eq!(
+                journal.memory.latest().unwrap().context.tools,
+                original.tools
+            );
             assert_eq!(client.calls.load(Ordering::SeqCst), 0);
         };
         let observe = async {
@@ -1798,30 +2189,55 @@ async fn environment_hook_writes_wait_for_catalog_ack() {
             let mut edit = session.permission_controller().snapshot().unwrap().config;
             edit.review = !edit.review;
             let concurrent = session.replace_permissions(revision, edit);
-            assert!(matches!(concurrent, Err(microcrab_session::policy::PermissionError::StalePolicy)),
-                "a catalog commit must reserve its policy revision");
+            assert!(
+                matches!(
+                    concurrent,
+                    Err(microcrab_session::policy::PermissionError::StalePolicy)
+                ),
+                "a catalog commit must reserve its policy revision"
+            );
             check_private();
             journal.release.notify_one();
         };
         let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             tokio::join!(session.submit("refresh"), observe)
-        }).await.expect("catalog commit must settle");
+        })
+        .await
+        .expect("catalog commit must settle");
         if reject {
             let error = result.unwrap_err();
-            assert!(error.to_string().contains("catalog write rejected"), "{error}");
+            assert!(
+                error.to_string().contains("catalog write rejected"),
+                "{error}"
+            );
             check_private();
         } else {
             result.unwrap();
             assert_eq!(session.state().epoch_id, original.epoch + 1);
-            assert_eq!(journal.memory.latest().unwrap().context.epoch, original.epoch + 1);
-            assert_eq!(session.state().variables.get("hook_epoch_entered"), Some(&json!("yes")));
-            assert!(session.context_snapshot().unwrap().tools.iter().any(|t| t.name == "client_echo"));
+            assert_eq!(
+                journal.memory.latest().unwrap().context.epoch,
+                original.epoch + 1
+            );
+            assert_eq!(
+                session.state().variables.get("hook_epoch_entered"),
+                Some(&json!("yes"))
+            );
+            assert!(
+                session
+                    .context_snapshot()
+                    .unwrap()
+                    .tools
+                    .iter()
+                    .any(|t| t.name == "client_echo")
+            );
             assert_eq!(client.calls.load(Ordering::SeqCst), 1);
             let published = session.permission_controller().snapshot().unwrap();
             assert_eq!(published.revision, revision + 1);
             let mut edit = published.config;
             edit.review = !edit.review;
-            session.replace_permissions(published.revision, edit).unwrap();
+            session
+                .replace_permissions(published.revision, edit)
+                .unwrap();
             session.close().await.unwrap();
         }
     }
@@ -1833,26 +2249,46 @@ async fn rejected_environment_refresh_keeps_the_admitted_catalog_and_allows_retr
     std::fs::write(dir.path().join("MEMORY.md"), "# rejected memory").unwrap();
     let journal = Arc::new(MemoryJournal::default());
     let (session, client) = unstarted_with_journal(
-        &dir, &[LifecycleEventKind::BeforeEnterEpoch], HookMode::AbortOnBeforeEnterEpoch,
-        vec!["old catalog"], vec![], journal.clone(),
+        &dir,
+        &[LifecycleEventKind::BeforeEnterEpoch],
+        HookMode::AbortOnBeforeEnterEpoch,
+        vec!["old catalog"],
+        vec![],
+        journal.clone(),
     );
     session.start().await.unwrap();
     let original = session.context_snapshot().unwrap();
     let revision = session.permission_controller().snapshot().unwrap().revision;
     let calls = Arc::new(AtomicUsize::new(0));
-    session.replace_external_tools(vec![Arc::new(super::wasm_hostless::ClientTool(calls.clone()))])
-        .await.unwrap();
+    session
+        .replace_external_tools(vec![Arc::new(super::wasm_hostless::ClientTool(
+            calls.clone(),
+        ))])
+        .await
+        .unwrap();
     for _ in 0..2 {
         let error = session.submit("new environment").await.unwrap_err();
         assert!(error.to_string().contains("blocked by hook"), "{error}");
-        for snapshot in [session.context_snapshot().unwrap(), journal.latest().unwrap().context] {
+        for snapshot in [
+            session.context_snapshot().unwrap(),
+            journal.latest().unwrap().context,
+        ] {
             assert_eq!(snapshot.tools, original.tools);
             assert_eq!(snapshot.system, original.system);
             assert_eq!(snapshot.epoch, original.epoch);
             assert!(!snapshot.pending_epoch);
         }
-        assert_eq!(session.permission_controller().snapshot().unwrap().revision, revision);
-        assert!(session.state().variables.get("hook_epoch_entered").is_none());
+        assert_eq!(
+            session.permission_controller().snapshot().unwrap().revision,
+            revision
+        );
+        assert!(
+            session
+                .state()
+                .variables
+                .get("hook_epoch_entered")
+                .is_none()
+        );
         assert_eq!(client.calls.load(Ordering::SeqCst), 0);
         assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
@@ -1877,20 +2313,36 @@ async fn before_enter_epoch_error_aborts_cleanly_without_faulting_session() {
     session.start().await.unwrap();
     let rows = session.execution_snapshots();
     assert_eq!(rows.len(), 2);
-    assert!(matches!(&rows[0].subject, microcrab_session::policy::InvocationSubject::AgentInit { .. }));
-    assert!(matches!(&rows[1].subject, microcrab_session::policy::InvocationSubject::AgentLifecycle { event, .. }
-        if event == "before-enter-epoch"));
-    assert_eq!(rows[1].status, microcrab_session::runtime::execution::ExecutionStatus::Succeeded);
+    assert!(matches!(
+        &rows[0].subject,
+        microcrab_session::policy::InvocationSubject::AgentInit { .. }
+    ));
+    assert!(
+        matches!(&rows[1].subject, microcrab_session::policy::InvocationSubject::AgentLifecycle { event, .. }
+        if event == "before-enter-epoch")
+    );
+    assert_eq!(
+        rows[1].status,
+        microcrab_session::runtime::execution::ExecutionStatus::Succeeded
+    );
     session.submit("hello").await.unwrap();
     session.compact("manual compact", json!({})).await.unwrap();
     assert!(session.context_snapshot().unwrap().pending_epoch);
 
     let err = session.submit("enter epoch 1").await.unwrap_err();
-    assert!(err.to_string().contains("blocked by hook"), "unexpected err: {err}");
+    assert!(
+        err.to_string().contains("blocked by hook"),
+        "unexpected err: {err}"
+    );
     let assert_discarded = || {
         let state = session.state();
         assert!(state.variables.get("hook_epoch_entered").is_none());
-        assert!(serde_json::to_value(&state).unwrap().get("dynamic_reference_mounts").is_none());
+        assert!(
+            serde_json::to_value(&state)
+                .unwrap()
+                .get("dynamic_reference_mounts")
+                .is_none()
+        );
     };
     assert_discarded();
     // Pending epoch stays intact and Session is NOT faulted (subsequent retry hits the hook again, not "session faulted").

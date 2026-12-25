@@ -157,7 +157,9 @@ async fn hook_injection_is_visible_in_each_round_without_repeating_snapshot() {
                 .iter()
                 .filter(|item| matches!(
                     item,
-                    ContentItem::State(microcrab_generate_transport::StateFrame::StateSnapshot { .. })
+                    ContentItem::State(
+                        microcrab_generate_transport::StateFrame::StateSnapshot { .. }
+                    )
                 ))
                 .count(),
             1

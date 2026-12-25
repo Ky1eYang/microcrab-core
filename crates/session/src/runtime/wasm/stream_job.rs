@@ -3,11 +3,7 @@
 //! single Runtime-owned `BufferedOutput` (`BuiltinTool::Job`) with backpressure,
 //! cooperative cancellation, and bounded socket teardown.
 
-use super::{
-    RuntimeState,
-    microcrab::session::types as abi,
-    output::native_failure,
-};
+use super::{RuntimeState, microcrab::session::types as abi, output::native_failure};
 use crate::{
     Error,
     runtime::{
@@ -38,7 +34,10 @@ const CANCEL_SETTLE_TIMEOUT: Duration = Duration::from_secs(2);
 const RELEASE_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 type ReserveFuture = Pin<
-    Box<dyn Future<Output = Result<mpsc::OwnedPermit<abi::OutputChunk>, mpsc::error::SendError<()>>> + Send>,
+    Box<
+        dyn Future<Output = Result<mpsc::OwnedPermit<abi::OutputChunk>, mpsc::error::SendError<()>>>
+            + Send,
+    >,
 >;
 
 struct BoundedStreamConsumer {
@@ -173,7 +172,12 @@ impl ExecutionController for StreamJobController {
         ExecutionCapabilities { input: false }
     }
 
-    async fn write(&self, _data: String, _eof: bool, _cancel: CancellationToken) -> Result<(), Error> {
+    async fn write(
+        &self,
+        _data: String,
+        _eof: bool,
+        _cancel: CancellationToken,
+    ) -> Result<(), Error> {
         Err(Error::tool("stream execution does not support input"))
     }
 
@@ -209,7 +213,9 @@ pub(super) fn attach_stream_job(
     if !context.subject.is_tool() {
         let _ = job.events.close(access.as_context_mut());
         let _ = job.terminal.close(access.as_context_mut());
-        return Err(Error::denied("StreamJob requires an authorized tool invocation"));
+        return Err(Error::denied(
+            "StreamJob requires an authorized tool invocation",
+        ));
     }
     if let Err(err) = context.ensure_admitted(None) {
         let _ = job.events.close(access.as_context_mut());
@@ -283,10 +289,17 @@ pub(super) fn attach_stream_job(
             access.as_context_mut(),
             BoundedStreamConsumer::new(events_tx, job_cancel.clone()),
         )
-        .map_err(|e| Error::Wasm(format!("failed to attach StreamJob events consumer: {e}").into()))?;
+        .map_err(|e| {
+            Error::Wasm(format!("failed to attach StreamJob events consumer: {e}").into())
+        })?;
     job.terminal
-        .pipe(access.as_context_mut(), OneshotFutureConsumer::new(terminal_tx))
-        .map_err(|e| Error::Wasm(format!("failed to attach StreamJob terminal consumer: {e}").into()))?;
+        .pipe(
+            access.as_context_mut(),
+            OneshotFutureConsumer::new(terminal_tx),
+        )
+        .map_err(|e| {
+            Error::Wasm(format!("failed to attach StreamJob terminal consumer: {e}").into())
+        })?;
 
     let pump_cancel = job_cancel.clone();
     let pump_sockets = socket_cancels;

@@ -119,7 +119,8 @@ fn format_local_time_platform(unix_secs: u64) -> Option<String> {
     if !ok {
         return None;
     }
-    let local_ticks = (u64::from(local_ft.dwHighDateTime) << 32) | u64::from(local_ft.dwLowDateTime);
+    let local_ticks =
+        (u64::from(local_ft.dwHighDateTime) << 32) | u64::from(local_ft.dwLowDateTime);
     let delta_ticks = i128::from(local_ticks).checked_sub(i128::from(utc_ticks))?;
     let ticks_per_sec = i128::from(TICKS_PER_SECOND);
     if delta_ticks % ticks_per_sec != 0 {

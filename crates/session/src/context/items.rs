@@ -211,6 +211,7 @@ impl<'a> IntoIterator for &'a mut SnapshotItems {
 impl IntoIterator for SnapshotItems {
     type Item = ContentItem;
     type IntoIter = std::vec::IntoIter<ContentItem>;
+    #[allow(clippy::unnecessary_to_owned)]
     fn into_iter(self) -> Self::IntoIter {
         self.to_vec().into_iter()
     }

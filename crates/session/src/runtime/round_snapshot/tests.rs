@@ -97,7 +97,11 @@ fn chunked_streaming_scan_matches_whole_input_across_every_split() {
             assert!(per_char.releasable_prefix() <= buf.len());
         }
         per_char.scan_available(&pattern, &buf, true);
-        assert_eq!(per_char.matches(), expected.as_slice(), "1-char split parity for {pat_str}");
+        assert_eq!(
+            per_char.matches(),
+            expected.as_slice(),
+            "1-char split parity for {pat_str}"
+        );
         assert_eq!(per_char.releasable_prefix(), fixture.len());
 
         // Exercise every 2-chunk and 3-chunk split over the full fixture.
@@ -108,7 +112,11 @@ fn chunked_streaming_scan_matches_whole_input_across_every_split() {
             two.scan_available(&pattern, &b, false);
             b.push_str(&fixture[b1..]);
             two.scan_available(&pattern, &b, true);
-            assert_eq!(two.matches(), expected.as_slice(), "2-chunk split at {b1} for {pat_str}");
+            assert_eq!(
+                two.matches(),
+                expected.as_slice(),
+                "2-chunk split at {b1} for {pat_str}"
+            );
 
             for &b2 in &char_bounds {
                 if b2 < b1 {
@@ -138,7 +146,10 @@ fn streaming_rejects_unbounded_patterns_and_invalidates_after_patch() {
     limits.max_streaming_tail_bytes = 32;
 
     for bad in [r".*", r".+", r"a{1,}", r"[a-z]{40}"] {
-        assert!(StreamingPattern::compile(bad, &limits).is_err(), "{bad} must fail");
+        assert!(
+            StreamingPattern::compile(bad, &limits).is_err(),
+            "{bad} must fail"
+        );
     }
 
     let id = RoundSnapshotIdentity {
@@ -239,7 +250,10 @@ fn streaming_rejects_unbounded_patterns_and_invalidates_after_patch() {
     let kept = edge_handle
         .streaming_matches("redact", "items[0].parts[0].text")
         .unwrap();
-    assert_eq!(kept, vec![crate::runtime::round_snapshot::StreamingMatch { start: 4, end: 15 }]);
+    assert_eq!(
+        kept,
+        vec![crate::runtime::round_snapshot::StreamingMatch { start: 4, end: 15 }]
+    );
 }
 
 #[test]
@@ -393,7 +407,12 @@ fn snapshot_rejects_bad_scopes_overlaps_utf8_splits_and_protects_immutable_field
     assert_eq!(committed.system, base.system);
     assert_eq!(committed.epoch, base.epoch);
     assert_eq!(committed.items[0], base.items[0]);
-    if let ContentItem::User { parts, source, envelope } = &committed.items[1] {
+    if let ContentItem::User {
+        parts,
+        source,
+        envelope,
+    } = &committed.items[1]
+    {
         assert_eq!(source, &None);
         assert!(envelope.is_some());
         assert_eq!(

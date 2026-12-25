@@ -59,7 +59,9 @@ async fn textual_conversion_preserves_original_call_and_matches_model_feedback()
 
     struct Capture(Mutex<Vec<(Moment, HookPayload)>>);
     impl Auditor for Capture {
-        fn is_enabled(&self) -> bool { true }
+        fn is_enabled(&self) -> bool {
+            true
+        }
         fn publish(&self, moment: Moment, body: AuditBody) {
             if matches!(moment, Moment::ToolCall | Moment::ToolResult) {
                 self.0.lock().unwrap().push((moment, body.payload));
@@ -70,10 +72,15 @@ async fn textual_conversion_preserves_original_call_and_matches_model_feedback()
     #[async_trait]
     impl Tool for Exact {
         fn definition(&self) -> ToolDefinition {
-            ToolDefinition { attachment_types: Vec::new(), name:"exact".into(), description:"accept typed input".into(), parameters:json!({
-                "type":"object", "properties":{"count":{"type":"integer","x-microcrab-text-input":true},"ref":{"type":"string"}},
-                "required":["count","ref"],"additionalProperties":false
-            })}
+            ToolDefinition {
+                attachment_types: Vec::new(),
+                name: "exact".into(),
+                description: "accept typed input".into(),
+                parameters: json!({
+                    "type":"object", "properties":{"count":{"type":"integer","x-microcrab-text-input":true},"ref":{"type":"string"}},
+                    "required":["count","ref"],"additionalProperties":false
+                }),
+            }
         }
         async fn execute(&self, args: Value, _: ToolContext) -> Result<ToolOutput, Error> {
             self.0.lock().unwrap().push(args);
@@ -83,30 +90,73 @@ async fn textual_conversion_preserves_original_call_and_matches_model_feedback()
     let valid = json!({"count":"42","ref":"literal"});
     let invalid = json!({"count":"42","ref":9.42e90});
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let runtime = Runtime::new(vec![ToolRegistration::External(Arc::new(Exact(seen.clone())))], Arc::new(AllowTools::new(["exact"]))).unwrap();
+    let runtime = Runtime::new(
+        vec![ToolRegistration::External(Arc::new(Exact(seen.clone())))],
+        Arc::new(AllowTools::new(["exact"])),
+    )
+    .unwrap();
     let audit = Arc::new(Capture(Mutex::new(Vec::new())));
-    let model = Once { response: Mutex::new(vec![
-        Response {tool_calls: [(&valid,"valid"),(&invalid,"invalid")].into_iter().map(|(arguments,id)| ToolCall {
-            id:id.into(), name:"exact".into(), arguments:arguments.clone(), provider_metadata:None
-        }).collect(), content:String::new(),provider_metadata:None,usage:Usage::default()},
-        Response {tool_calls:vec![], content:"done".into(),provider_metadata:None,usage:Usage::default()},
-    ])};
-    let session = microcrab_session::Session::builder(model,runtime).auditor(audit.clone()).build().unwrap();
-    session.submit("exercise explicit conversion").await.unwrap();
-    assert_eq!(*seen.lock().unwrap(), vec![json!({"count":42,"ref":"literal"})]);
+    let model = Once {
+        response: Mutex::new(vec![
+            Response {
+                tool_calls: [(&valid, "valid"), (&invalid, "invalid")]
+                    .into_iter()
+                    .map(|(arguments, id)| ToolCall {
+                        id: id.into(),
+                        name: "exact".into(),
+                        arguments: arguments.clone(),
+                        provider_metadata: None,
+                    })
+                    .collect(),
+                content: String::new(),
+                provider_metadata: None,
+                usage: Usage::default(),
+            },
+            Response {
+                tool_calls: vec![],
+                content: "done".into(),
+                provider_metadata: None,
+                usage: Usage::default(),
+            },
+        ]),
+    };
+    let session = microcrab_session::Session::builder(model, runtime)
+        .auditor(audit.clone())
+        .build()
+        .unwrap();
+    session
+        .submit("exercise explicit conversion")
+        .await
+        .unwrap();
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![json!({"count":42,"ref":"literal"})]
+    );
     let messages = session.messages();
-    let feedback = messages.iter().filter_map(|item| match item {
-        ContentItem::Tool {content,..} => Some(content.as_str()), _ => None
-    }).collect::<Vec<_>>();
+    let feedback = messages
+        .iter()
+        .filter_map(|item| match item {
+            ContentItem::Tool { content, .. } => Some(content.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
     let audited = audit.0.lock().unwrap();
-    let authored = audited.iter().filter_map(|(_, payload)| match payload {
-        HookPayload::ToolCall {arguments,..} => Some(arguments), _ => None
-    }).collect::<Vec<_>>();
-    assert_eq!(authored, vec![&valid,&invalid]);
-    let results = audited.iter().filter_map(|(_,payload)| match payload {
-        HookPayload::ToolResult {result,error} => result.as_deref().or(error.as_deref()), _ => None
-    }).collect::<Vec<_>>();
-    assert_eq!(results,feedback);
+    let authored = audited
+        .iter()
+        .filter_map(|(_, payload)| match payload {
+            HookPayload::ToolCall { arguments, .. } => Some(arguments),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(authored, vec![&valid, &invalid]);
+    let results = audited
+        .iter()
+        .filter_map(|(_, payload)| match payload {
+            HookPayload::ToolResult { result, error } => result.as_deref().or(error.as_deref()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(results, feedback);
     assert!(feedback[0].contains("schema-opted-in"));
     assert!(feedback[1].contains("received JSON number"));
     assert!(feedback[1].contains("not_started"));
@@ -201,7 +251,10 @@ async fn exercise_cleanup_ack(exit: ToolExit, reply: CleanupReply) {
         }
     }
 
-    let owner = Arc::new(InvocationCleanup { reply, calls: Default::default() });
+    let owner = Arc::new(InvocationCleanup {
+        reply,
+        calls: Default::default(),
+    });
     let entered = Arc::new(tokio::sync::Notify::new());
     let runtime = Runtime::new(
         vec![
@@ -221,7 +274,10 @@ async fn exercise_cleanup_ack(exit: ToolExit, reply: CleanupReply) {
                 tool_calls: [("first", "cleanup_fixture"), ("sibling", "echo")]
                     .into_iter()
                     .map(|(id, name)| ToolCall {
-                        id: id.into(), name: name.into(), arguments: json!({}), provider_metadata: None,
+                        id: id.into(),
+                        name: name.into(),
+                        arguments: json!({}),
+                        provider_metadata: None,
                     })
                     .collect(),
                 content: String::new(),
@@ -245,15 +301,23 @@ async fn exercise_cleanup_ack(exit: ToolExit, reply: CleanupReply) {
     let audit = Arc::new(Audit::default());
     let session = microcrab_session::Session::builder_arc(client.clone(), runtime)
         .auditor(audit.clone())
-        .limits(Limits { lifecycle_timeout_ms: 100, ..Limits::default() })
+        .limits(Limits {
+            lifecycle_timeout_ms: 100,
+            ..Limits::default()
+        })
         .build()
         .unwrap();
     let cancelled = matches!(exit, ToolExit::Cancelled);
     let unacknowledged = !matches!(reply, CleanupReply::Ack);
     let outcome = if cancelled {
         let token = CancellationToken::new();
-        let mut stream = session.stream_with_cancellation("start a cancellable call", token.clone()).await.unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified()).await.unwrap();
+        let mut stream = session
+            .stream_with_cancellation("start a cancellable call", token.clone())
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+            .await
+            .unwrap();
         token.cancel();
         loop {
             match stream.recv().await.unwrap() {
@@ -274,7 +338,11 @@ async fn exercise_cleanup_ack(exit: ToolExit, reply: CleanupReply) {
         assert_eq!(rows.len(), 1);
         assert_eq!(client.response.lock().unwrap().len(), 2);
         assert_eq!(*audit.0.lock().unwrap(), ["first"]);
-        let expected = if unacknowledged { ExecutionStatus::Interrupted } else { ExecutionStatus::Cancelled };
+        let expected = if unacknowledged {
+            ExecutionStatus::Interrupted
+        } else {
+            ExecutionStatus::Cancelled
+        };
         assert_eq!(rows[0].status, expected);
     } else {
         assert_eq!(outcome.unwrap().content, "continued");
@@ -290,12 +358,19 @@ async fn exercise_cleanup_ack(exit: ToolExit, reply: CleanupReply) {
         session.submit("follow-up input").await.unwrap();
     }
     session.close().await.unwrap();
-    assert_eq!(owner.calls.load(Ordering::SeqCst), if unacknowledged { 2 } else { 1 });
+    assert_eq!(
+        owner.calls.load(Ordering::SeqCst),
+        if unacknowledged { 2 } else { 1 }
+    );
 }
 
 #[tokio::test]
 async fn failed_cleanup_fences_the_session_without_implicit_retry() {
-    for reply in [CleanupReply::FailOnce, CleanupReply::PanicOnce, CleanupReply::TimeoutOnce] {
+    for reply in [
+        CleanupReply::FailOnce,
+        CleanupReply::PanicOnce,
+        CleanupReply::TimeoutOnce,
+    ] {
         exercise_cleanup_ack(ToolExit::Io, reply).await;
     }
 }
@@ -409,7 +484,10 @@ fn builtin_catalog_is_only_the_defined_tools() {
         .into_iter()
         .map(|tool| tool.name)
         .collect();
-    assert_eq!(names, ["delegate", "job", "reference", "sleep", "switch_mode"]);
+    assert_eq!(
+        names,
+        ["delegate", "job", "reference", "sleep", "switch_mode"]
+    );
     for name in &names {
         assert_eq!(runtime.origin(name), Some(ToolOrigin::Builtin));
         assert!(BuiltinTool::from_name(name).is_some());
@@ -579,7 +657,9 @@ async fn invalid_delegate_schema_records_failed_call_without_dispatch() {
         let results: Vec<_> = messages
             .iter()
             .filter_map(|item| match item {
-                ContentItem::Tool { call_id, content, .. } if call_id == &call.id => Some(content),
+                ContentItem::Tool {
+                    call_id, content, ..
+                } if call_id == &call.id => Some(content),
                 _ => None,
             })
             .collect();
@@ -649,9 +729,9 @@ async fn permission_denial_is_a_tool_result_and_does_not_execute_the_tool() {
         .items()
         .iter()
         .find_map(|item| match item {
-            ContentItem::Tool { call_id, content, .. } if call_id == "call-one" => {
-                Some(serde_json::from_str::<Value>(content).unwrap())
-            }
+            ContentItem::Tool {
+                call_id, content, ..
+            } if call_id == "call-one" => Some(serde_json::from_str::<Value>(content).unwrap()),
             _ => None,
         })
         .expect("denied invocation has a tool result");

@@ -234,7 +234,11 @@ impl NativeAuditor {
         {
             let _admission = self.close_admission.lock().await;
             if !self.shared.is_closing() {
-                let _order = self.shared.ingress.lock().unwrap_or_else(|e| e.into_inner());
+                let _order = self
+                    .shared
+                    .ingress
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 self.shared.stop_accepting();
             }
         }
@@ -450,7 +454,11 @@ impl Auditor for NativeAuditor {
             };
             let (reply, result) = oneshot::channel();
             {
-                let mut ingress = self.shared.ingress.lock().unwrap_or_else(|e| e.into_inner());
+                let mut ingress = self
+                    .shared
+                    .ingress
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 self.shared.healthy()?;
                 if self.shared.is_closing() {
                     return Err(error("audit writer is closed"));
@@ -503,7 +511,11 @@ impl Auditor for NativeAuditor {
             };
             let (reply, result) = oneshot::channel();
             {
-                let mut ingress = self.shared.ingress.lock().unwrap_or_else(|e| e.into_inner());
+                let mut ingress = self
+                    .shared
+                    .ingress
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 if !self.shared.is_closing() && !reply.is_closed() {
                     ingress.enqueue(Command::Flush(reply), permit);
                     self.shared.ready.notify_one();

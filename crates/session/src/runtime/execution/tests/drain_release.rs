@@ -514,7 +514,10 @@ async fn replacement_notifies_for_interruption_but_not_for_unchanged_rows() {
         .unwrap();
     let admitted = registry.generation();
     registry.quiesce_for_restore().await.unwrap();
-    assert_eq!(registry.get(id).unwrap().status, ExecutionStatus::Interrupted);
+    assert_eq!(
+        registry.get(id).unwrap().status,
+        ExecutionStatus::Interrupted
+    );
     let interrupted = registry.generation();
     assert!(interrupted > admitted);
 

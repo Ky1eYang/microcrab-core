@@ -85,7 +85,9 @@ pub(super) fn call_travel_mutation(
     let func_idx = component_instance
         .get_export_index(&mut *store, Some(&export_idx), "travel-mutation")
         .ok_or_else(|| {
-            wasmtime::Error::msg(format!("Agent {interface} export is missing travel-mutation"))
+            wasmtime::Error::msg(format!(
+                "Agent {interface} export is missing travel-mutation"
+            ))
         })?;
     let func = component_instance
         .get_typed_func::<(TravelRequest,), (Result<(), TravelFailure>,)>(&mut *store, func_idx)?;

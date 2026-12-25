@@ -1,4 +1,7 @@
 use super::*;
+
+mod external_input;
+
 fn queued() -> DurableInbox {
     let carrier = AcceptedCarrier {
         operation_id: "operation".into(),
@@ -58,10 +61,16 @@ fn ordered_witness_is_incremental_and_never_serializes_or_trusts_mutable_rows() 
     let first = live.ordered_witness().unwrap().unwrap();
     assert_eq!(first.admissions, 1);
     assert_eq!(first.consumed, 0);
-    assert_eq!(first.digest, extend_admission_digest([0; 32], &live.receipts[0]).unwrap());
+    assert_eq!(
+        first.digest,
+        extend_admission_digest([0; 32], &live.receipts[0]).unwrap()
+    );
     let frozen = live.clone();
     assert!(std::ptr::eq(frozen.pending.as_ptr(), live.pending.as_ptr()));
-    assert!(std::ptr::eq(frozen.receipts.as_ptr(), live.receipts.as_ptr()));
+    assert!(std::ptr::eq(
+        frozen.receipts.as_ptr(),
+        live.receipts.as_ptr()
+    ));
     let mut index = ReceiptIndex::default();
     index.rebuild(&live);
     let mut carrier = live.pending[0].clone();
@@ -72,19 +81,28 @@ fn ordered_witness_is_incremental_and_never_serializes_or_trusts_mutable_rows() 
         &carrier,
         DurableInbox::digest(&carrier).unwrap(),
         Some(&ExternalCredentialIncarnation::new([12; 32])),
+        None,
     )
     .unwrap();
-    let (admission, delta) = live.prepare_admission(&index, carrier, receipt.clone(), 2).unwrap();
+    let (admission, delta) = live
+        .prepare_admission(&index, carrier, receipt.clone(), 2)
+        .unwrap();
     assert_eq!(live.ordered_witness().unwrap(), Some(first));
     admission.publish(&mut live);
     assert!(live.has_ordered_certificate());
     assert_eq!(delta.apply_to(Some(&frozen)).unwrap().0, live);
     let second = live.ordered_witness().unwrap().unwrap();
     assert_eq!(second.admissions, 2);
-    assert_eq!(second.digest, extend_admission_digest(first.digest, &receipt).unwrap());
+    assert_eq!(
+        second.digest,
+        extend_admission_digest(first.digest, &receipt).unwrap()
+    );
     let mut legacy = receipt;
     legacy.dialogue = None;
-    assert_ne!(second.digest, extend_admission_digest(first.digest, &legacy).unwrap());
+    assert_ne!(
+        second.digest,
+        extend_admission_digest(first.digest, &legacy).unwrap()
+    );
 
     let queued = live.clone();
     let mut consumed = DurableConsumption::default();
@@ -93,13 +111,25 @@ fn ordered_witness_is_incremental_and_never_serializes_or_trusts_mutable_rows() 
     assert!(live.has_ordered_certificate());
     consumed.remember(&live).unwrap();
     let after = live.ordered_witness().unwrap().unwrap();
-    assert_eq!(after, OrderedInboxWitness { consumed: 1, ..second });
-    assert_eq!(extend_admission_digest([0; 32], &live.receipts[0]).unwrap(), first.digest);
+    assert_eq!(
+        after,
+        OrderedInboxWitness {
+            consumed: 1,
+            ..second
+        }
+    );
+    assert_eq!(
+        extend_admission_digest([0; 32], &live.receipts[0]).unwrap(),
+        first.digest
+    );
     let committed = live.clone();
     live.consume_positions(&[0], &["operation"].into_iter().collect());
     live.revision += 1;
     assert!(live.has_ordered_certificate());
-    assert!(std::ptr::eq(committed.receipts.as_ptr(), live.receipts.as_ptr()));
+    assert!(std::ptr::eq(
+        committed.receipts.as_ptr(),
+        live.receipts.as_ptr()
+    ));
     consumed.remember(&live).unwrap();
     assert_eq!(consumed.rows.len(), 1);
     assert_eq!(live.ordered_witness().unwrap(), Some(after));
@@ -146,27 +176,25 @@ fn dialogue_alias_collision_checks_consumed_receipts_and_never_guesses() {
     let fresh = uuid::Uuid::parse_str("0212abcd-0000-4000-8000-000000000002").unwrap();
     let mut index = ReceiptIndex::default();
     inbox.receipts[0].dialogue =
-        Some(DialogueAdmission::allocate(&index, &carrier, &proof, || first).unwrap());
+        Some(DialogueAdmission::allocate(&index, &carrier, &proof, None, || first).unwrap());
     inbox.receipts[0].receipt.status = DeliveryStatus::Consumed;
     index.rebuild(&inbox);
     carrier.operation_id = "second".into();
     carrier.ordinal = 2;
     let mut ids = [first, collision, fresh].into_iter();
-    let next =
-        DialogueAdmission::allocate(&index, &carrier, &proof, || ids.next().unwrap()).unwrap();
+    let next = DialogueAdmission::allocate(&index, &carrier, &proof, None, || ids.next().unwrap())
+        .unwrap();
     assert_eq!(next.canonical_id, fresh);
     assert_eq!(next.alias, "0212abcd");
-    assert!(DialogueAdmission::allocate(&index, &carrier, &proof, || collision).is_err());
-    assert!(DialogueAdmission::allocate(&index, &carrier, &proof, || first).is_err());
+    assert!(DialogueAdmission::allocate(&index, &carrier, &proof, None, || collision).is_err());
+    assert!(DialogueAdmission::allocate(&index, &carrier, &proof, None, || first).is_err());
     carrier.operation_id = fresh.to_string();
-    assert!(DialogueAdmission::allocate(&index, &carrier, &proof, || fresh).is_err());
+    assert!(DialogueAdmission::allocate(&index, &carrier, &proof, None, || fresh).is_err());
 }
 
 #[test]
 fn dialogue_reply_key_matches_only_exact_admission_and_credential() {
-    use super::super::{
-        AgentId, reply::DialogueReplyBinding, turn::AdmittedDialogueTurn,
-    };
+    use super::super::{AgentId, reply::DialogueReplyBinding, turn::AdmittedDialogueTurn};
     let mut inbox = queued();
     let proof = ExternalCredentialIncarnation::new([7; 32]);
     let id = uuid::Uuid::parse_str("0112abcd-0000-4000-8000-000000000000").unwrap();
@@ -178,7 +206,7 @@ fn dialogue_reply_key_matches_only_exact_admission_and_credential() {
     );
     let index = ReceiptIndex::default();
     inbox.receipts[0].dialogue =
-        Some(DialogueAdmission::allocate(&index, &inbox.pending[0], &proof, || id).unwrap());
+        Some(DialogueAdmission::allocate(&index, &inbox.pending[0], &proof, None, || id).unwrap());
     let (_, key) = inbox
         .authenticated_external_dialogue("0112abcd", "speaker", &proof)
         .unwrap()

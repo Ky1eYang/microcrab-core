@@ -25,7 +25,14 @@ fn delivered_components_link_through_the_canonical_loader() {
         std::env::var_os("MICROCRAB_CODING_WASM").expect("set MICROCRAB_CODING_WASM"),
     )
     .unwrap();
-    let coding = WasmAgent::load_selected(&coding_bytes, WasmLimits::default(), host.clone(), "coding", "build").unwrap();
+    let coding = WasmAgent::load_selected(
+        &coding_bytes,
+        WasmLimits::default(),
+        host.clone(),
+        "coding",
+        "build",
+    )
+    .unwrap();
     assert!(!coding.agents().is_empty());
     assert!(!coding.tools().is_empty());
     let universal = load("MICROCRAB_UNIVERSAL_WASM");
@@ -57,17 +64,45 @@ fn delivered_components_link_through_the_canonical_loader() {
     assert_eq!(agent.agents()[0].modes, interaction.agents()[0].modes);
     assert_eq!(agent.agents()[0].name, "browser-use");
     assert_eq!(
-        agent.agents()[0].modes.iter().map(|mode| mode.name.as_str()).collect::<Vec<_>>(),
+        agent.agents()[0]
+            .modes
+            .iter()
+            .map(|mode| mode.name.as_str())
+            .collect::<Vec<_>>(),
         ["observe", "interaction"],
     );
     let expected = [
-        "connect", "status", "list_pages", "snapshot", "click", "type_text", "navigate",
-        "screenshot", "press_key", "new_tab", "select_tab", "history_navigation", "close_tab",
-        "scroll", "find", "set_checked", "select_option", "wait_for", "webmcp_list",
-        "webmcp_invoke", "configure_connection", "read_network_detail", "execute_js",
-    ].into_iter().map(str::to_owned).collect::<std::collections::BTreeSet<_>>();
+        "connect",
+        "status",
+        "list_pages",
+        "snapshot",
+        "click",
+        "type_text",
+        "navigate",
+        "screenshot",
+        "press_key",
+        "new_tab",
+        "select_tab",
+        "history_navigation",
+        "close_tab",
+        "scroll",
+        "find",
+        "set_checked",
+        "select_option",
+        "wait_for",
+        "webmcp_list",
+        "webmcp_invoke",
+        "configure_connection",
+        "read_network_detail",
+        "execute_js",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect::<std::collections::BTreeSet<_>>();
     assert_eq!(names, expected);
-    use microcrab_permission::{Action, PermissionConfig, PolicySnapshot, compile, evaluate_compiled};
+    use microcrab_permission::{
+        Action, PermissionConfig, PolicySnapshot, compile, evaluate_compiled,
+    };
     use serde_json::json;
     for mode in &agent.agents()[0].modes {
         let snapshot = PolicySnapshot {
@@ -85,12 +120,26 @@ fn delivered_components_link_through_the_canonical_loader() {
             (json!({"world":"isolated"}), Action::Allow),
             (json!({"world":"main"}), Action::Ask),
         ] {
-            assert_eq!(evaluate_compiled(&script, &args).unwrap(),
-                if mode.name == "observe" { Action::Deny } else { interaction_action });
+            assert_eq!(
+                evaluate_compiled(&script, &args).unwrap(),
+                if mode.name == "observe" {
+                    Action::Deny
+                } else {
+                    interaction_action
+                }
+            );
         }
         if mode.name == "observe" {
-            for name in ["connect", "screenshot", "configure_connection", "read_network_detail"] {
-                assert_eq!(evaluate_compiled(&compile(&snapshot, name).unwrap(), &json!({})).unwrap(), Action::Allow);
+            for name in [
+                "connect",
+                "screenshot",
+                "configure_connection",
+                "read_network_detail",
+            ] {
+                assert_eq!(
+                    evaluate_compiled(&compile(&snapshot, name).unwrap(), &json!({})).unwrap(),
+                    Action::Allow
+                );
             }
         }
     }
@@ -194,8 +243,14 @@ mod browser_net02 {
         })
         .unwrap();
 
-        let agent = WasmAgent::load_selected(&bytes, WasmLimits::default(), host.clone(), "browser-use", "observe")
-            .unwrap_or_else(|error| panic!("Browser Component did not link: {error:?}"));
+        let agent = WasmAgent::load_selected(
+            &bytes,
+            WasmLimits::default(),
+            host.clone(),
+            "browser-use",
+            "observe",
+        )
+        .unwrap_or_else(|error| panic!("Browser Component did not link: {error:?}"));
 
         let permission = Arc::new(AllowTools::new([
             "connect",
@@ -255,8 +310,7 @@ mod browser_net02 {
         )
         .await;
         assert!(
-            mismatch["failure"].is_object()
-                && mismatch["failure"]["code"] != "transport_failure",
+            mismatch["failure"].is_object() && mismatch["failure"]["code"] != "transport_failure",
             "expected authority mismatch rejection (not transport_failure): {mismatch}"
         );
 
@@ -310,7 +364,10 @@ mod browser_net02 {
         )
         .await;
         let pages_str = pages.to_string();
-        assert!(pages_str.contains("Mock Tab"), "expected Mock Tab in list_pages: {pages}");
+        assert!(
+            pages_str.contains("Mock Tab"),
+            "expected Mock Tab in list_pages: {pages}"
+        );
         let capture = invoke(
             &session,
             &model,
@@ -431,8 +488,14 @@ mod browser_net02 {
         })
         .unwrap();
 
-        let agent = WasmAgent::load_selected(&bytes, WasmLimits::default(), host.clone(), "browser-use", "observe")
-            .unwrap_or_else(|error| panic!("Browser Component did not link: {error:?}"));
+        let agent = WasmAgent::load_selected(
+            &bytes,
+            WasmLimits::default(),
+            host.clone(),
+            "browser-use",
+            "observe",
+        )
+        .unwrap_or_else(|error| panic!("Browser Component did not link: {error:?}"));
 
         let permission = Arc::new(AllowTools::new([
             "connect",
@@ -735,7 +798,9 @@ mod net_test_server {
                             }]
                         }
                     }),
-                    "Target.attachToTarget" => json!({"id": id, "result": {"sessionId": "fixture-session"}}),
+                    "Target.attachToTarget" => {
+                        json!({"id": id, "result": {"sessionId": "fixture-session"}})
+                    }
                     "Page.captureScreenshot" => json!({
                         "id": id,
                         "sessionId": val["sessionId"],
@@ -773,7 +838,9 @@ mod net_test_server {
 
         let body = if path == "/exact/../mismatch?signature=%2f&query=%E9%9B%AA" {
             let wrong_port = if port == u16::MAX { port - 1 } else { port + 1 };
-            format!(r#"{{"webSocketDebuggerUrl":"ws://127.0.0.1:{wrong_port}/devtools/browser/mock"}}"#)
+            format!(
+                r#"{{"webSocketDebuggerUrl":"ws://127.0.0.1:{wrong_port}/devtools/browser/mock"}}"#
+            )
         } else {
             format!(r#"{{"webSocketDebuggerUrl":"ws://127.0.0.1:{port}/devtools/browser/mock"}}"#)
         };
@@ -808,7 +875,8 @@ mod net_test_server {
                         if buf.len() < pos + 8 {
                             0
                         } else {
-                            let v = u64::from_be_bytes(buf[pos..pos + 8].try_into().unwrap()) as usize;
+                            let v =
+                                u64::from_be_bytes(buf[pos..pos + 8].try_into().unwrap()) as usize;
                             pos += 8;
                             v
                         }
@@ -846,7 +914,11 @@ mod net_test_server {
         }
     }
 
-    async fn write_server_frame(stream: &mut TcpStream, opcode: u8, payload: &[u8]) -> std::io::Result<()> {
+    async fn write_server_frame(
+        stream: &mut TcpStream,
+        opcode: u8,
+        payload: &[u8],
+    ) -> std::io::Result<()> {
         let mut out = Vec::with_capacity(10 + payload.len());
         out.push(0x80 | (opcode & 0x0f));
         if payload.len() <= 125 {
@@ -863,7 +935,13 @@ mod net_test_server {
     }
 
     fn sha1_digest(data: &[u8]) -> [u8; 20] {
-        let mut h = [0x67452301u32, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+        let mut h = [
+            0x67452301u32,
+            0xEFCDAB89,
+            0x98BADCFE,
+            0x10325476,
+            0xC3D2E1F0,
+        ];
         let bit_len = (data.len() as u64) * 8;
         let mut msg = data.to_vec();
         msg.push(0x80);

@@ -14,7 +14,9 @@ async fn protected_detail_keeps_tool_identities_and_suppresses_transport_evidenc
         .await
         .unwrap();
     recorder
-        .publish(json!({"event":"request_prepared", "call_id":"protected"})).await.unwrap();
+        .publish(json!({"event":"request_prepared", "call_id":"protected"}))
+        .await
+        .unwrap();
     recorder.publish(json!({
         "event":"round_completed", "call_id":"protected", "outcome":"accepted",
         "protected_tool_call_ids":["output-id"], "response":"private wire response",
@@ -26,14 +28,17 @@ async fn protected_detail_keeps_tool_identities_and_suppresses_transport_evidenc
             tool_call_id: Some("input-id".into()),
             ..selector()
         },
-    ).await
+    )
+    .await
     .unwrap();
     assert_eq!(detail.attempts.len(), 1);
     let attempt = &detail.attempts[0];
     assert_eq!(attempt.request_hash, hash);
     assert_eq!(attempt.protected_tool_call_ids, Some(json!(["output-id"])));
     assert_eq!(attempt.frozen_tools, Some(json!([])));
-    let metadata = query_selected_turn_metadata(&source, &hash, &[(2, 3)]).await.unwrap();
+    let metadata = query_selected_turn_metadata(&source, &hash, &[(2, 3)])
+        .await
+        .unwrap();
     assert_eq!(metadata.attempts.len(), 1);
     assert!(metadata.attempts[0].protected_tool_call_ids.is_none());
     assert!(metadata.attempts[0].frozen_tools.is_none());
@@ -107,12 +112,16 @@ async fn selected_detail_roundtrips_exact_sse_and_keeps_partial_and_binary_disti
             history_head: Some(history_head.clone()),
             subagent: Some("review".into()),
             ..effective("helper", None)
-        }).await
+        })
+        .await
         .unwrap();
     send(&mut recorder, "helper", sent).await;
     recorder.publish(json!({"event":"round_completed", "call_id":"helper", "outcome":"cancelled", "response":partial,
         "response_complete":false, "response_status":200, "response_content_type":content_type})).await.unwrap();
-    let off_branch = recorder.effective(effective("off-branch", None)).await.unwrap();
+    let off_branch = recorder
+        .effective(effective("off-branch", None))
+        .await
+        .unwrap();
     send(&mut recorder, "off-branch", sent).await;
     recorder
         .publish(json!({"event":"round_completed", "call_id":"off-branch", "outcome":"accepted", "response":"off-branch raw"})).await.unwrap();
@@ -128,7 +137,9 @@ async fn selected_detail_roundtrips_exact_sse_and_keeps_partial_and_binary_disti
         &selection,
         hashes.last().map(String::as_str),
         Some(&history_head),
-    ).await.unwrap();
+    )
+    .await
+    .unwrap();
     // Check both the serialized DTO and the exact encoded body.
     let wire: Value = serde_json::from_slice(&serde_json::to_vec(&result).unwrap()).unwrap();
     let attempts = wire["attempts"].as_array().unwrap();
@@ -169,7 +180,9 @@ async fn selected_detail_roundtrips_exact_sse_and_keeps_partial_and_binary_disti
             &off_branch_query,
             hashes.last().map(String::as_str),
             Some(&history_head)
-        ).await.unwrap()
+        )
+        .await
+        .unwrap()
         .attempts
         .is_empty()
     );
@@ -185,7 +198,9 @@ async fn selected_detail_roundtrips_exact_sse_and_keeps_partial_and_binary_disti
         hashes.last().map(String::as_str),
         Some(&history_head),
         std::slice::from_ref(&history_head),
-    ).await.unwrap();
+    )
+    .await
+    .unwrap();
     assert_eq!(summary.attempts.len(), 1);
     let helper = &summary.attempts[0];
     assert_eq!(helper.completion, "cancelled");
@@ -200,8 +215,9 @@ async fn selected_detail_roundtrips_exact_sse_and_keeps_partial_and_binary_disti
         ..selector()
     };
     let metadata = query_attempt_metadata(&source, &exact).await.unwrap();
-    let selected_usage =
-        query_selected_turn_metadata(&source, hashes.last().unwrap(), &[(2, 3)]).await.unwrap();
+    let selected_usage = query_selected_turn_metadata(&source, hashes.last().unwrap(), &[(2, 3)])
+        .await
+        .unwrap();
     assert_eq!(metadata.attempts.len(), 1);
     assert_eq!(selected_usage.attempts.len(), 5);
     for attempt in metadata.attempts.iter().chain(&selected_usage.attempts) {
@@ -226,10 +242,14 @@ async fn escaped_sse_detail_stays_exact_across_retries_and_absent_from_metadata(
             .publish(
                 json!({"event":"round_completed", "call_id":call, "outcome":"accepted",
             "response":raw, "response_complete":true, "payload":{"response":{"content":"ok"}}}),
-            ).await.unwrap();
+            )
+            .await
+            .unwrap();
     }
     let head = head.unwrap();
-    let full = query_selected(&source, &selector(), Some(&head), None).await.unwrap();
+    let full = query_selected(&source, &selector(), Some(&head), None)
+        .await
+        .unwrap();
     assert_eq!(full.attempts.len(), 3);
     assert!(
         full.attempts
@@ -241,13 +261,17 @@ async fn escaped_sse_detail_stays_exact_across_retries_and_absent_from_metadata(
         request_hash: Some(head.clone()),
         ..selector()
     };
-    let detail = query_selected(&source, &exact, Some(&head), None).await.unwrap();
+    let detail = query_selected(&source, &exact, Some(&head), None)
+        .await
+        .unwrap();
     assert_eq!(
         detail.attempts[0].response_raw.as_deref(),
         Some(raw.as_str())
     );
     drop(detail);
-    let metadata = query_selected_turn_metadata(&source, &head, &[(2, 3)]).await.unwrap();
+    let metadata = query_selected_turn_metadata(&source, &head, &[(2, 3)])
+        .await
+        .unwrap();
     assert_eq!(metadata.attempts.len(), 3);
     assert!(
         metadata

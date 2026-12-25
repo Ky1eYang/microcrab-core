@@ -30,10 +30,7 @@ use typed_agent_fixture::final_text;
 #[derive(Clone)]
 enum Operation {
     Info,
-    Script {
-        script: String,
-        args: Option<Value>,
-    },
+    Script { script: String, args: Option<Value> },
 }
 
 fn get(name: &str, key: &str) -> (String, Operation) {
@@ -516,7 +513,9 @@ fn obsolete_session_variables_and_references_imports_are_rejected_before_discove
         let bytes = component_with_extra_import(&operations, false, false, &obsolete);
         match WasmAgent::load(&bytes, WasmLimits::default(), host.clone()) {
             Err(Error::Wasm(message)) => assert!(
-                message.as_str().starts_with("unsupported component import;"),
+                message
+                    .as_str()
+                    .starts_with("unsupported component import;"),
                 "{version}: {message}"
             ),
             Err(error) => panic!("{version}: expected unsupported import, got {error:?}"),
@@ -528,7 +527,11 @@ fn obsolete_session_variables_and_references_imports_are_rejected_before_discove
         (export "create" (func (param "title" string) (param "media-type" string) (param "data" (list u8)) (result (result string (error string)))))))"#;
     let bytes = component_with_extra_import(&operations, false, false, obsolete_refs);
     match WasmAgent::load(&bytes, WasmLimits::default(), host) {
-        Err(Error::Wasm(message)) => assert!(message.as_str().starts_with("unsupported component import;")),
+        Err(Error::Wasm(message)) => assert!(
+            message
+                .as_str()
+                .starts_with("unsupported component import;")
+        ),
         Err(err) => panic!("expected obsolete references rejection, got {err}"),
         Ok(_) => panic!("expected obsolete references rejection, got Ok"),
     }
@@ -570,7 +573,10 @@ async fn host_info_is_available_during_start_discovery_and_invoke_with_actual_im
 
 #[tokio::test]
 async fn tool_call_facts_return_admitted_identity_to_invoke() {
-    let agent = load(&[call_facts("call_facts_probe")], Arc::new(RecordingHost::default()));
+    let agent = load(
+        &[call_facts("call_facts_probe")],
+        Arc::new(RecordingHost::default()),
+    );
     let unix_ms = || {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -585,7 +591,10 @@ async fn tool_call_facts_return_admitted_identity_to_invoke() {
         context.session_id = session_id.into();
         context.mode = mode.map(str::to_owned);
         let before = unix_ms();
-        let raw = agent.tools()[0].execute_initialized(json!({}), context).await.unwrap();
+        let raw = agent.tools()[0]
+            .execute_initialized(json!({}), context)
+            .await
+            .unwrap();
         let after = unix_ms();
         let output: Value = serde_json::from_str(&final_text(raw)).unwrap();
         let facts = value(&output);
@@ -626,7 +635,10 @@ async fn discovery_and_direct_execution_have_no_session_variable_binder() {
     let agent = load(
         &[
             get("read", "secret"),
-            change("write", json!({"set":{"secret":"must-not-exist"},"remove":[]})),
+            change(
+                "write",
+                json!({"set":{"secret":"must-not-exist"},"remove":[]}),
+            ),
         ],
         host.clone(),
     );
@@ -864,7 +876,10 @@ async fn acknowledged_set_remove_and_invalid_changes_are_atomic() {
     let session = session(&agent, script.clone(), false);
     let state = session.state_handle();
     agent_state(&session).inject("old", json!(1)).await.unwrap();
-    agent_state(&session).inject("kept", json!(1)).await.unwrap();
+    agent_state(&session)
+        .inject("kept", json!(1))
+        .await
+        .unwrap();
     session
         .submit("Apply atomic changes and reject invalid changes")
         .await

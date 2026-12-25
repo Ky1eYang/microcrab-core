@@ -1,8 +1,6 @@
 //! Joint conversation + guest-verified file mutation travel and compensation.
 use super::*;
-use crate::runtime::journal::{
-    AgentMutationRecord, MutationDirection, TravelFailureRecord,
-};
+use crate::runtime::journal::{AgentMutationRecord, MutationDirection, TravelFailureRecord};
 #[cfg(feature = "wasm")]
 use crate::runtime::journal::{
     EvidenceRef, HostEffectReceipt, HostEffectStatus, PendingMutationStatus, PendingTravelCommit,
@@ -14,7 +12,9 @@ use crate::runtime::wasm::{
     mutation_travel::{TravelEvidenceRef, TravelInvocation, TravelRequest},
 };
 #[cfg(feature = "wasm")]
-use microcrab_host_api::{CachePointRequest, Host, MAX_CACHE_POINT_BYTES, OpContext, tool_api::CachePointApi};
+use microcrab_host_api::{
+    CachePointRequest, Host, MAX_CACHE_POINT_BYTES, OpContext, tool_api::CachePointApi,
+};
 #[cfg(feature = "wasm")]
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(feature = "wasm")]
@@ -112,15 +112,15 @@ impl SessionInner {
                     .await?;
                 drop(fence);
                 drop(communication);
-                inner.finish_recovery_unlocked(model_changed, &token).await?;
+                inner
+                    .finish_recovery_unlocked(model_changed, &token)
+                    .await?;
                 return Ok(TravelOutcome::Committed);
             }
 
             #[cfg(feature = "wasm")]
             {
-                let outcome = inner
-                    .execute_travel_locked(&plan, &token)
-                    .await?;
+                let outcome = inner.execute_travel_locked(&plan, &token).await?;
                 match outcome {
                     TravelStepPlanResult::SkipCommit(outcome) => Ok(*outcome),
                     TravelStepPlanResult::ReadyToCommit { pending_clear } => {
@@ -137,7 +137,9 @@ impl SessionInner {
                         }
                         drop(fence);
                         drop(communication);
-                        inner.finish_recovery_unlocked(model_changed, &token).await?;
+                        inner
+                            .finish_recovery_unlocked(model_changed, &token)
+                            .await?;
                         Ok(TravelOutcome::Committed)
                     }
                 }
@@ -311,7 +313,12 @@ impl SessionInner {
                 ),
             };
         let step = lifecycle
-            .travel_mutation(&self.state, scope.clone(), request, env.cancel.child_token())
+            .travel_mutation(
+                &self.state,
+                scope.clone(),
+                request,
+                env.cancel.child_token(),
+            )
             .await;
         match step {
             Err(err) => {
@@ -364,8 +371,9 @@ impl SessionInner {
                 if has_bad_receipt {
                     return Ok(StepResult::Failed {
                         code: "host_effect_unverified".into(),
-                        message: "Host reported an incomplete or uncertain file effect during travel"
-                            .into(),
+                        message:
+                            "Host reported an incomplete or uncertain file effect during travel"
+                                .into(),
                         receipts,
                         uncertain_or_partial: true,
                         had_committed,
@@ -389,8 +397,9 @@ impl SessionInner {
                 {
                     return Ok(StepResult::Failed {
                         code: "travel_hash_mismatch".into(),
-                        message: "Agent travel checkpoint hash did not match recorded state transition"
-                            .into(),
+                        message:
+                            "Agent travel checkpoint hash did not match recorded state transition"
+                                .into(),
                         receipts,
                         uncertain_or_partial: had_committed,
                         had_committed,
@@ -557,7 +566,9 @@ impl SessionInner {
                     "file mutations belong to a different Host workspace authority",
                 )));
             }
-            let Some(lifecycle) = self.runtime.agent_binding()
+            let Some(lifecycle) = self
+                .runtime
+                .agent_binding()
                 .filter(|lc| lc.component() == record.component && lc.supports_mutation_travel())
                 .cloned()
             else {
@@ -650,16 +661,15 @@ impl SessionInner {
                 } => {
                     if committed.is_empty() && !uncertain_or_partial && !had_committed {
                         let mut guard = owner.lock_ledger().await?;
-                        if guard
-                            .ledger()
-                            .in_flight
-                            .as_ref()
-                            .is_some_and(|p| !matches!(p.status, PendingMutationStatus::Ambiguous { .. }))
-                        {
+                        if guard.ledger().in_flight.as_ref().is_some_and(|p| {
+                            !matches!(p.status, PendingMutationStatus::Ambiguous { .. })
+                        }) {
                             guard.ledger_mut().in_flight = None;
                             guard.commit().await?;
                         }
-                        return Ok(TravelStepPlanResult::SkipCommit(Box::new(rejected(message))));
+                        return Ok(TravelStepPlanResult::SkipCommit(Box::new(rejected(
+                            message,
+                        ))));
                     }
 
                     // Compensation phase.
@@ -716,7 +726,8 @@ impl SessionInner {
                             }
                         }
                         if compensation_ok
-                            && final_restored_digest.as_deref() == Some(initial_state_digest.as_str())
+                            && final_restored_digest.as_deref()
+                                == Some(initial_state_digest.as_str())
                         {
                             let mut guard = owner.lock_ledger().await?;
                             let ledger = guard.ledger_mut();
@@ -762,9 +773,9 @@ impl SessionInner {
                         ledger.travel_failure = Some(failure_record.clone());
                         guard.commit().await?;
                     }
-                    return Ok(TravelStepPlanResult::skip(
-                        TravelOutcome::FailedUnverified(failure_record),
-                    ));
+                    return Ok(TravelStepPlanResult::skip(TravelOutcome::FailedUnverified(
+                        failure_record,
+                    )));
                 }
             }
         }

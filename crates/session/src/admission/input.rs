@@ -160,7 +160,9 @@ fn require_meaningful(meaningful: bool) -> Result<(), Error> {
     if meaningful {
         Ok(())
     } else {
-        Err(Error::config("input must contain meaningful text or an image"))
+        Err(Error::config(
+            "input must contain meaningful text or an image",
+        ))
     }
 }
 
@@ -314,19 +316,34 @@ mod tests {
         };
         let mut input = SessionInput::text("first");
         input.parts.extend(std::iter::repeat_n(part, 21));
-        input.parts.push(InputPart::Text { text: "last".into() });
+        input.parts.push(InputPart::Text {
+            text: "last".into(),
+        });
         assert!(validate_resolved(&input).is_err());
         let cancellation = CancellationToken::new();
         cancellation.cancel();
         assert!(matches!(
-            prepare(input.clone(), None, Some(&resolver), "session", cancellation).await,
+            prepare(
+                input.clone(),
+                None,
+                Some(&resolver),
+                "session",
+                cancellation
+            )
+            .await,
             Err(Error::Cancelled)
         ));
         assert_eq!(resolver.0.load(Ordering::SeqCst), 0);
         assert!(
-            prepare(input.clone(), None, None, "session", CancellationToken::new())
-                .await
-                .is_err()
+            prepare(
+                input.clone(),
+                None,
+                None,
+                "session",
+                CancellationToken::new()
+            )
+            .await
+            .is_err()
         );
         let prepared = prepare(
             input,
@@ -338,8 +355,12 @@ mod tests {
         .await
         .unwrap();
         let mut expected = SessionInput::text("first");
-        expected.parts.extend(std::iter::repeat_n(data_part(png_raster(1, 1, 0)), 21));
-        expected.parts.push(InputPart::Text { text: "last".into() });
+        expected
+            .parts
+            .extend(std::iter::repeat_n(data_part(png_raster(1, 1, 0)), 21));
+        expected.parts.push(InputPart::Text {
+            text: "last".into(),
+        });
         assert_eq!(prepared, expected);
         assert_eq!(resolver.0.load(Ordering::SeqCst), 21);
     }
@@ -364,9 +385,15 @@ mod tests {
         input.parts.push(InputPart::Image {
             source: ImageSource::Url { url },
         });
-        let prepared = prepare(input.clone(), None, None, "session", CancellationToken::new())
-            .await
-            .unwrap();
+        let prepared = prepare(
+            input.clone(),
+            None,
+            None,
+            "session",
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         assert_eq!(prepared, input);
     }
 
@@ -390,9 +417,15 @@ mod tests {
             }],
             variables: Default::default(),
         };
-        let prepared = prepare(input, Some(&host), None, "session", CancellationToken::new())
-            .await
-            .unwrap();
+        let prepared = prepare(
+            input,
+            Some(&host),
+            None,
+            "session",
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         assert_eq!(prepared.parts, vec![data_part(image)]);
     }
 
@@ -414,7 +447,9 @@ mod tests {
             _: &mut (dyn tokio::io::AsyncWrite + Unpin + Send),
         ) -> Result<(), microcrab_host_api::HostError> {
             assert_eq!(ctx.principal, "exact-session");
-            Err(microcrab_host_api::HostError::unsupported_known("test file read"))
+            Err(microcrab_host_api::HostError::unsupported_known(
+                "test file read",
+            ))
         }
     }
     #[async_trait::async_trait]
@@ -431,7 +466,9 @@ mod tests {
 
     #[tokio::test]
     async fn advertised_bounded_read_failure_does_not_use_legacy_read() {
-        let mut source = ImageSource::Path { path: "picture.png".into() };
+        let mut source = ImageSource::Path {
+            path: "picture.png".into(),
+        };
         let original = source.clone();
         let result = resolve_image(
             &mut source,

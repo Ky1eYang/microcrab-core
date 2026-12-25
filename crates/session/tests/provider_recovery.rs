@@ -39,7 +39,9 @@ async fn typed_provider_failure_settles_input_and_allows_the_next_user_turn() {
     for failure in [
         microcrab_generate_transport::Error::provider_status(502),
         microcrab_generate_transport::Error::Transport,
-        microcrab_generate_transport::Error::TransportFailure("DNS lookup failed; token=secret".into()),
+        microcrab_generate_transport::Error::TransportFailure(
+            "DNS lookup failed; token=secret".into(),
+        ),
         microcrab_generate_transport::Error::Protocol("invalid SSE UTF-8 at offset 8".into()),
         microcrab_generate_transport::Error::ProviderTimeout,
         microcrab_generate_transport::Error::Provider("provider unavailable".into()),

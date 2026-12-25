@@ -111,7 +111,11 @@ fn component_text() -> String {
 }
 
 fn component() -> Vec<u8> {
-    typed_agent_fixture::resolved_component(&component_text(), typed_agent_fixture::READY_INIT_BODY, &epoch_catalog())
+    typed_agent_fixture::resolved_component(
+        &component_text(),
+        typed_agent_fixture::READY_INIT_BODY,
+        &epoch_catalog(),
+    )
 }
 
 fn fixture_agent() -> WasmAgent {
@@ -183,7 +187,9 @@ impl Client for Script {
         _: CancellationToken,
     ) -> Result<Response, microcrab_generate_transport::Error> {
         for item in &content.items {
-            if let ContentItem::Tool { call_id, content, .. } = item
+            if let ContentItem::Tool {
+                call_id, content, ..
+            } = item
                 && self.captured.lock().unwrap().insert(call_id.clone())
             {
                 self.outputs.lock().unwrap().push(
@@ -372,7 +378,10 @@ async fn actual_traps_replace_only_the_store_and_leave_context_epoch_unchanged()
     ]);
     let session = session(&agent, script.clone());
     session.submit("trap then try same epoch").await.unwrap();
-    session.submit("use the same replacement next turn").await.unwrap();
+    session
+        .submit("use the same replacement next turn")
+        .await
+        .unwrap();
     let outputs = script.results();
     assert_eq!(outputs.len(), 4);
     assert_eq!(outputs[0], json!(1));
@@ -541,17 +550,43 @@ async fn direct_trap_logs_error_with_typed_secret_free_evidence_and_rejects_repl
     invocation.call_id = "private-call-secret /private/call".into();
     invocation.session_id = "private-session-secret /private/session".into();
     let arguments = json!({"password":"private-body-secret", "path":"/private/guest"});
-    let admitted = trap.admitted_context(arguments.clone(), invocation)
-        .with_subscriber(capture.clone()).await.unwrap();
-    let first = trap.execute(arguments.clone(), admitted.clone())
-        .with_subscriber(capture.clone()).await.err().unwrap().tool_diagnostic();
-    let replay = trap.execute(arguments.clone(), admitted)
-        .with_subscriber(capture.clone()).await.err().unwrap().tool_diagnostic();
-    assert_eq!(first.code, microcrab_session::observation::diagnostics::DiagnosticCode::WasmTrap);
-    assert_eq!(first.effects, microcrab_session::observation::diagnostics::EffectKnowledge::Unknown);
+    let admitted = trap
+        .admitted_context(arguments.clone(), invocation)
+        .with_subscriber(capture.clone())
+        .await
+        .unwrap();
+    let first = trap
+        .execute(arguments.clone(), admitted.clone())
+        .with_subscriber(capture.clone())
+        .await
+        .err()
+        .unwrap()
+        .tool_diagnostic();
+    let replay = trap
+        .execute(arguments.clone(), admitted)
+        .with_subscriber(capture.clone())
+        .await
+        .err()
+        .unwrap()
+        .tool_diagnostic();
+    assert_eq!(
+        first.code,
+        microcrab_session::observation::diagnostics::DiagnosticCode::WasmTrap
+    );
+    assert_eq!(
+        first.effects,
+        microcrab_session::observation::diagnostics::EffectKnowledge::Unknown
+    );
     assert!(first.evidence_id.is_some());
-    assert_ne!(replay.code, microcrab_session::observation::diagnostics::DiagnosticCode::WasmTrap);
-    assert_eq!(capture.0.lock().unwrap().len(), 1, "a replay must not enter the guest");
+    assert_ne!(
+        replay.code,
+        microcrab_session::observation::diagnostics::DiagnosticCode::WasmTrap
+    );
+    assert_eq!(
+        capture.0.lock().unwrap().len(),
+        1,
+        "a replay must not enter the guest"
+    );
     let fresh = trap
         .execute_initialized(
             arguments,
@@ -608,17 +643,30 @@ fn compile_resolve_projection_and_instantiation_failures_log_safe_boundary_phase
         "i32.const 4096 global.set $heap) (func $private_start_secret unreachable) (start $private_start_secret))",
     );
     let project = typed_agent_fixture::resolved_text(
-        &component_text(), typed_agent_fixture::READY_INIT_BODY, &epoch_catalog(), 0, true,
-    ).replacen(
+        &component_text(),
+        typed_agent_fixture::READY_INIT_BODY,
+        &epoch_catalog(),
+        0,
+        true,
+    )
+    .replacen(
         r#"(func (export "project") (result i32)"#,
         r#"(func (export "project") (result i32) unreachable"#,
         1,
     );
     let bad_components = [
         b"invalid private-native-secret /private/component".to_vec(),
-        typed_agent_fixture::resolved_component(&resolve, typed_agent_fixture::READY_INIT_BODY, &epoch_catalog()),
+        typed_agent_fixture::resolved_component(
+            &resolve,
+            typed_agent_fixture::READY_INIT_BODY,
+            &epoch_catalog(),
+        ),
         wat::parse_str(project).unwrap(),
-        typed_agent_fixture::resolved_component(&instantiate, typed_agent_fixture::READY_INIT_BODY, &epoch_catalog()),
+        typed_agent_fixture::resolved_component(
+            &instantiate,
+            typed_agent_fixture::READY_INIT_BODY,
+            &epoch_catalog(),
+        ),
     ];
     let mut ids = BTreeSet::new();
     for bytes in bad_components {
@@ -637,7 +685,10 @@ fn compile_resolve_projection_and_instantiation_failures_log_safe_boundary_phase
     }
     let events = capture.0.lock().unwrap();
     assert_eq!(events.len(), 4);
-    for (event, phase) in events.iter().zip(["compile", "resolve", "project-tools", "instantiate"]) {
+    for (event, phase) in events
+        .iter()
+        .zip(["compile", "resolve", "project-tools", "instantiate"])
+    {
         assert_eq!(event.level, tracing::Level::ERROR);
         assert_eq!(event.fields["phase"], format!("{phase:?}"));
         assert!(!format!("{:?}", event.fields).contains("private"));

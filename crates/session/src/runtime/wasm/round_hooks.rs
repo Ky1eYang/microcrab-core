@@ -97,10 +97,7 @@ pub(super) fn discover(component: &Component, engine: &Engine) -> Result<Option<
     let ComponentItem::ComponentInstance(interface) = export.ty else {
         return Err(invalid(&matched));
     };
-    match interface
-        .get_export(engine, "on-round")
-        .map(|item| item.ty)
-    {
+    match interface.get_export(engine, "on-round").map(|item| item.ty) {
         Some(ComponentItem::ComponentFunc(function)) if matches_signature(&function) => {
             Ok(Some(matched))
         }
@@ -157,12 +154,24 @@ fn matches_signature(function: &ComponentFunc) -> bool {
         return false;
     };
     let mut fields = event.fields();
-    let Some(f0) = fields.next() else { return false };
-    let Some(f1) = fields.next() else { return false };
-    let Some(f2) = fields.next() else { return false };
-    let Some(f3) = fields.next() else { return false };
-    let Some(f4) = fields.next() else { return false };
-    let Some(f5) = fields.next() else { return false };
+    let Some(f0) = fields.next() else {
+        return false;
+    };
+    let Some(f1) = fields.next() else {
+        return false;
+    };
+    let Some(f2) = fields.next() else {
+        return false;
+    };
+    let Some(f3) = fields.next() else {
+        return false;
+    };
+    let Some(f4) = fields.next() else {
+        return false;
+    };
+    let Some(f5) = fields.next() else {
+        return false;
+    };
     if fields.next().is_some() {
         return false;
     }
@@ -193,7 +202,10 @@ fn matches_signature(function: &ComponentFunc) -> bool {
     let Some(Type::Record(failure)) = result.err() else {
         return false;
     };
-    record_fields(&failure, &[("code", Type::String), ("message", Type::String)])
+    record_fields(
+        &failure,
+        &[("code", Type::String), ("message", Type::String)],
+    )
 }
 
 fn record_fields(record: &Record, expected: &[(&str, Type)]) -> bool {

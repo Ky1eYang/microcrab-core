@@ -3,11 +3,11 @@ use crate::{Children, DeclarativePermission, UsageLedger, assemble};
 use async_trait::async_trait;
 use microcrab_agent_types::{AgentInfo, AgentMode, AgentRole, Variable};
 use microcrab_auditor::{AuditBody, Auditor, Moment, VariableView};
+use microcrab_generate_transport::Content;
 use microcrab_host_native::{NativeHost, ResourceLimits};
 use microcrab_protocol::{Response, Usage};
 use microcrab_session::runtime::{Runtime, tool::ToolContext};
 use microcrab_session::{Client, Error, Limits, Session, SessionState};
-use microcrab_generate_transport::Content;
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -47,7 +47,10 @@ impl TestJournals {
 
     pub(crate) async fn reopen(&self, id: &str) -> microcrab_storage::CreatorJournal {
         let memory = self.0.lock().unwrap()[id].clone();
-        microcrab_storage::CreatorJournal::open_memory(memory, id.to_owned(), true).await.unwrap().0
+        microcrab_storage::CreatorJournal::open_memory(memory, id.to_owned(), true)
+            .await
+            .unwrap()
+            .0
     }
 }
 #[async_trait]
@@ -57,11 +60,15 @@ impl crate::delegate::ChildJournalFactory for TestJournals {
         scope: &crate::delegate::ChildLineageScope,
     ) -> Result<microcrab_storage::CreatorJournal, Error> {
         let id = scope.child_session.as_str();
-        let memory = Arc::new(microcrab_storage::ir::MemoryStorageInstance::with_default_frame_cap(
-            "ephemeral",
-        ));
+        let memory = Arc::new(
+            microcrab_storage::ir::MemoryStorageInstance::with_default_frame_cap("ephemeral"),
+        );
         self.0.lock().unwrap().insert(id.to_owned(), memory.clone());
-        Ok(microcrab_storage::CreatorJournal::open_memory(memory, id.to_owned(), false).await?.0)
+        Ok(
+            microcrab_storage::CreatorJournal::open_memory(memory, id.to_owned(), false)
+                .await?
+                .0,
+        )
     }
 }
 
@@ -94,7 +101,7 @@ fn child_config(
             prompt_overrides: None,
             lifecycle_events: vec![],
             round_hooks: vec![],
-        collaboration_events: vec![],
+            collaboration_events: vec![],
         }],
         permissions: parent.permission_controller(),
         limits: Limits::default(),
@@ -174,9 +181,14 @@ async fn native_delegate_assembles_without_python_and_settles_before_close() {
     assert_eq!(receipt["subagent"], "reviewer");
     let id = receipt["child_id"].as_str().unwrap();
     assert_eq!(id.len(), 16);
-    assert!(id.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)));
-    assert!(!directory.path().join("sessions/subsessions").exists(),
-        "memory-only child allocation must not persist private state");
+    assert!(
+        id.bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    );
+    assert!(
+        !directory.path().join("sessions/subsessions").exists(),
+        "memory-only child allocation must not persist private state"
+    );
     children.close().await.unwrap();
     let context = ToolContext::detached(
         SessionState::new(Limits::default()),

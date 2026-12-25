@@ -238,25 +238,7 @@ impl Recover {
             barrier.validate()?;
         }
         self.state.limits.validate()?;
-        if let Some(communication) = &self.state.communication {
-            communication.validate()?;
-            let expected_depth = match self.state.session_kind {
-                Some(crate::SessionKind::Interactive) => 0,
-                Some(crate::SessionKind::Delegated) => 1,
-                _ => {
-                    return Err(Error::config(
-                        "communication identity requires a conversational Session kind",
-                    ));
-                }
-            };
-            if communication.identity.depth != expected_depth
-                || (expected_depth == 1 && communication.identity.parent_session_id.is_none())
-            {
-                return Err(Error::config(
-                    "recovered communication lineage disagrees with Session kind",
-                ));
-            }
-        }
+        self.state.validate_communication_scope()?;
         if let Some(witness) = &self.state.dialogue_turn {
             witness.validate(
                 self.state.communication.as_ref(),

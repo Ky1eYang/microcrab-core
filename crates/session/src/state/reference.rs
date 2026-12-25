@@ -495,9 +495,8 @@ mod tests {
         let mut inconsistent = catalog("skills", vec!["requested"]);
         inconsistent.body_id = Some("unexpected");
         let references = catalogs(vec![inconsistent]);
-        let message = reference_message(
-            expand_id(&references, "requested", CancellationToken::new()).await,
-        );
+        let message =
+            reference_message(expand_id(&references, "requested", CancellationToken::new()).await);
         assert!(message.contains("skills"));
         assert!(message.contains("requested"));
         assert!(message.contains("does not match"));
@@ -548,7 +547,9 @@ mod tests {
                     .await
                     .unwrap_err()
                     .to_string(),
-                Failure::List => reference_message(list_all(&References::new(vec![reference]).unwrap())),
+                Failure::List => {
+                    reference_message(list_all(&References::new(vec![reference]).unwrap()))
+                }
                 Failure::Expand => reference_message(
                     expand_id(
                         &References::new(vec![reference]).unwrap(),
@@ -654,7 +655,10 @@ mod tests {
         state
             .install_references(References::new(vec![reference]).unwrap())
             .unwrap();
-        state.load_references(CancellationToken::new()).await.unwrap();
+        state
+            .load_references(CancellationToken::new())
+            .await
+            .unwrap();
         assert_eq!(loads.load(Ordering::SeqCst), 1);
         state.refresh(Boundary::SessionCreated).unwrap();
         assert_eq!(
@@ -789,7 +793,10 @@ mod tests {
         state
             .install_references(References::new(vec![composite.clone()]).unwrap())
             .unwrap();
-        state.load_references(CancellationToken::new()).await.unwrap();
+        state
+            .load_references(CancellationToken::new())
+            .await
+            .unwrap();
         assert_eq!(rw_loads.load(Ordering::SeqCst), 1);
         assert_eq!(ro_loads.load(Ordering::SeqCst), 1);
         // Ordinary turn refresh skips read-only members completely.

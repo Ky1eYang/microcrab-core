@@ -40,13 +40,14 @@ fn current_mode_targeted_child_and_return_gates_are_independent_of_inspection() 
     assert!(child.inner.require_derivation().is_err());
     assert!(child.inner.require_user_input(false).is_err());
     assert!(child.inner.require_user_input(true).is_ok());
-    *child.inner.delegation.parent_relationship.lock().unwrap() = Some(crate::DelegationRelationship {
-        parent_session_id: root.process_control().session_id().into(),
-        parent_execution_id: crate::runtime::execution::ExecutionId(1),
-        issuer_epoch: 0,
-        target: "agent".into(),
-        mode: "both".into(),
-    });
+    *child.inner.delegation.parent_relationship.lock().unwrap() =
+        Some(crate::DelegationRelationship {
+            parent_session_id: root.process_control().session_id().into(),
+            parent_execution_id: crate::runtime::execution::ExecutionId(1),
+            issuer_epoch: 0,
+            target: "agent".into(),
+            mode: "both".into(),
+        });
     root.inner.delegation.children.lock().unwrap().insert(
         child.process_control().session_id().into(),
         crate::inner::delegation::ChildRecord {

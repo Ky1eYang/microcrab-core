@@ -286,7 +286,11 @@ impl FsHandles {
         }
     }
 
-    pub(super) fn cleanup(&mut self, runtime: Option<&tokio::runtime::Handle>, deadline: &mut Instant) -> Result<(), crate::Error> {
+    pub(super) fn cleanup(
+        &mut self,
+        runtime: Option<&tokio::runtime::Handle>,
+        deadline: &mut Instant,
+    ) -> Result<(), crate::Error> {
         let Some(owner) = self.owner.take() else {
             return Ok(());
         };
@@ -321,9 +325,7 @@ fn ensure_owner(state: &mut RuntimeState) -> Result<Arc<FsOwner>, ImportFailure<
         return Ok(owner.clone());
     }
     let init_mode = is_init_phase(state);
-    let travel_mode = state
-        .tool_context
-        .is_none()
+    let travel_mode = state.tool_context.is_none()
         && state.mutation_scope.as_ref().is_some_and(|s| s.is_travel());
     if !travel_mode && !init_mode && state.tool_context.is_none() {
         return Err(error(
@@ -512,7 +514,11 @@ impl<T: Send> fs_async::HostWithStore<T> for HostFsData {
         paths: Vec<String>,
         opts: fs_async::ListStreamOptions,
     ) -> Result<fs_async::ListStream, types::HostError> {
-        let total_bytes = paths.iter().map(|p| p.len()).sum::<usize>().saturating_add(32);
+        let total_bytes = paths
+            .iter()
+            .map(|p| p.len())
+            .sum::<usize>()
+            .saturating_add(32);
         let prep = accessor.with(|mut store| -> Result<_, types::HostError> {
             let state = store.get();
             let prep = begin_fs_op(state, total_bytes)
@@ -531,7 +537,10 @@ impl<T: Send> fs_async::HostWithStore<T> for HostFsData {
             }
             for path in &paths {
                 if let Err(err) = validate_path(path) {
-                    return Err(record_finish::<()>(state, prep.started.elapsed(), None, Err(err)).unwrap_err());
+                    return Err(
+                        record_finish::<()>(state, prep.started.elapsed(), None, Err(err))
+                            .unwrap_err(),
+                    );
                 }
             }
             Ok(prep)
@@ -583,7 +592,9 @@ impl<T: Send> fs_async::HostWithStore<T> for HostFsData {
             Ok(stream) => stream,
             Err(err) => {
                 return Err(accessor
-                    .with(|mut store| record_finish::<()>(store.get(), elapsed, norm_diag, Err(err)))
+                    .with(|mut store| {
+                        record_finish::<()>(store.get(), elapsed, norm_diag, Err(err))
+                    })
                     .unwrap_err());
             }
         };
@@ -633,7 +644,10 @@ impl fs::Host for RuntimeState {
                 self,
                 prep.started.elapsed(),
                 None,
-                Err(error(types::ErrorCategory::Unsupported, "Host runtime unavailable")),
+                Err(error(
+                    types::ErrorCategory::Unsupported,
+                    "Host runtime unavailable",
+                )),
             );
         };
         let _cancel_on_drop = prep.context.cancel.clone().drop_guard();
@@ -681,7 +695,10 @@ impl fs::Host for RuntimeState {
                 self,
                 prep.started.elapsed(),
                 None,
-                Err(error(types::ErrorCategory::Unsupported, "Host runtime unavailable")),
+                Err(error(
+                    types::ErrorCategory::Unsupported,
+                    "Host runtime unavailable",
+                )),
             );
         };
         let _cancel_on_drop = prep.context.cancel.clone().drop_guard();
@@ -720,7 +737,11 @@ impl fs::Host for RuntimeState {
         record_finish(self, prep.started.elapsed(), norm_diag, res)
     }
 
-    fn open(&mut self, path: String, flags: fs::OpenFlags) -> Result<fs::FileHandle, types::HostError> {
+    fn open(
+        &mut self,
+        path: String,
+        flags: fs::OpenFlags,
+    ) -> Result<fs::FileHandle, types::HostError> {
         let mut prep = begin_fs_op(self, path.len().saturating_add(16))
             .map_err(|e| record_failure_immediate::<()>(self, Err(e)).unwrap_err())?;
         if let Err(err) = validate_path(&path) {
@@ -742,7 +763,10 @@ impl fs::Host for RuntimeState {
                 self,
                 prep.started.elapsed(),
                 None,
-                Err(error(types::ErrorCategory::Io, "file handle identities exhausted")),
+                Err(error(
+                    types::ErrorCategory::Io,
+                    "file handle identities exhausted",
+                )),
             );
         };
         // Open handle lifetime outlives the individual open call's cancellation token.
@@ -809,7 +833,10 @@ impl fs::Host for RuntimeState {
                 self,
                 prep.started.elapsed(),
                 None,
-                Err(error(types::ErrorCategory::Io, "file read chunk exceeds single-batch limit")),
+                Err(error(
+                    types::ErrorCategory::Io,
+                    "file read chunk exceeds single-batch limit",
+                )),
             );
         }
         let owner = match self.fs_handles.owner.clone() {
@@ -869,7 +896,10 @@ impl fs::Host for RuntimeState {
                 self,
                 prep.started.elapsed(),
                 None,
-                Err(error(types::ErrorCategory::Io, "file write chunk exceeds single-batch limit")),
+                Err(error(
+                    types::ErrorCategory::Io,
+                    "file write chunk exceeds single-batch limit",
+                )),
             );
         }
         let owner = match self.fs_handles.owner.clone() {
@@ -911,9 +941,15 @@ impl fs::Host for RuntimeState {
                     .map_err(mutation_scope_error)?;
             }
             let write_res = if prep.mutation_scope.is_some() {
-                FsApi::write(entry.backend.as_ref(), &prep.context, entry.handle, offset, host::Bytes::from(data))
-                    .await
-                    .map_err(host_error)
+                FsApi::write(
+                    entry.backend.as_ref(),
+                    &prep.context,
+                    entry.handle,
+                    offset,
+                    host::Bytes::from(data),
+                )
+                .await
+                .map_err(host_error)
             } else {
                 tokio::select! { biased;
                     _ = prep.epoch.cancelled() => Err(error(types::ErrorCategory::Cancelled, "Host fs.write cancelled")),
@@ -926,7 +962,10 @@ impl fs::Host for RuntimeState {
             match write_res {
                 Ok(written) => {
                     let count = u32::try_from(written).map_err(|_| {
-                        error(types::ErrorCategory::Conflict, "file write count exceeds u32")
+                        error(
+                            types::ErrorCategory::Conflict,
+                            "file write count exceeds u32",
+                        )
                     })?;
                     if let Some(scope) = &prep.mutation_scope {
                         scope
@@ -1040,7 +1079,9 @@ impl fs::Host for RuntimeState {
         let _cancel_on_drop = prep.context.cancel.clone().drop_guard();
         let mut norm_diag = None;
         let res = super::block_on_host(&runtime, async {
-            let actual = prep.backend.normalize_resource(path.into(), prep.context.cancel.clone())
+            let actual = prep
+                .backend
+                .normalize_resource(path.into(), prep.context.cancel.clone())
                 .await
                 .map_err(|source| normalization_error(source, &mut norm_diag))?;
             if let Some(scope) = &prep.mutation_scope {
@@ -1049,9 +1090,14 @@ impl fs::Host for RuntimeState {
                     .map_err(mutation_scope_error)?;
             }
             let mkdir_res = if prep.mutation_scope.is_some() {
-                FsApi::mkdir(prep.backend.as_ref(), &prep.context, Path::new(&actual), recursive)
-                    .await
-                    .map_err(host_error)
+                FsApi::mkdir(
+                    prep.backend.as_ref(),
+                    &prep.context,
+                    Path::new(&actual),
+                    recursive,
+                )
+                .await
+                .map_err(host_error)
             } else {
                 tokio::select! { biased;
                     _ = prep.epoch.cancelled() => Err(error(types::ErrorCategory::Cancelled, "Host fs.mkdir cancelled")),
@@ -1119,10 +1165,14 @@ impl fs::Host for RuntimeState {
         let _cancel_on_drop = prep.context.cancel.clone().drop_guard();
         let mut norm_diag = None;
         let res = super::block_on_host(&runtime, async {
-            let actual_from = prep.backend.normalize_resource(from.into(), prep.context.cancel.clone())
+            let actual_from = prep
+                .backend
+                .normalize_resource(from.into(), prep.context.cancel.clone())
                 .await
                 .map_err(|source| normalization_error(source, &mut norm_diag))?;
-            let actual_to = prep.backend.normalize_resource(to.into(), prep.context.cancel.clone())
+            let actual_to = prep
+                .backend
+                .normalize_resource(to.into(), prep.context.cancel.clone())
                 .await
                 .map_err(|source| normalization_error(source, &mut norm_diag))?;
             if let Some(scope) = &prep.mutation_scope {
@@ -1208,7 +1258,9 @@ impl fs::Host for RuntimeState {
         let _cancel_on_drop = prep.context.cancel.clone().drop_guard();
         let mut norm_diag = None;
         let res = super::block_on_host(&runtime, async {
-            let actual = prep.backend.normalize_resource(path.into(), prep.context.cancel.clone())
+            let actual = prep
+                .backend
+                .normalize_resource(path.into(), prep.context.cancel.clone())
                 .await
                 .map_err(|source| normalization_error(source, &mut norm_diag))?;
             if let Some(scope) = &prep.mutation_scope {
@@ -1217,9 +1269,14 @@ impl fs::Host for RuntimeState {
                     .map_err(mutation_scope_error)?;
             }
             let remove_res = if prep.mutation_scope.is_some() {
-                FsApi::remove(prep.backend.as_ref(), &prep.context, Path::new(&actual), recursive)
-                    .await
-                    .map_err(host_error)
+                FsApi::remove(
+                    prep.backend.as_ref(),
+                    &prep.context,
+                    Path::new(&actual),
+                    recursive,
+                )
+                .await
+                .map_err(host_error)
             } else {
                 tokio::select! { biased;
                     _ = prep.epoch.cancelled() => Err(error(types::ErrorCategory::Cancelled, "Host fs.remove cancelled")),
@@ -1274,8 +1331,11 @@ impl fs::Host for RuntimeState {
     }
 
     fn atomic_write(&mut self, path: String, data: Vec<u8>) -> Result<(), types::HostError> {
-        let prep = begin_fs_op(self, path.len().saturating_add(data.len()).saturating_add(16))
-            .map_err(|e| record_failure_immediate::<()>(self, Err(e)).unwrap_err())?;
+        let prep = begin_fs_op(
+            self,
+            path.len().saturating_add(data.len()).saturating_add(16),
+        )
+        .map_err(|e| record_failure_immediate::<()>(self, Err(e)).unwrap_err())?;
         if let Err(err) = validate_path(&path) {
             return record_finish(self, prep.started.elapsed(), None, Err(err));
         }
@@ -1288,7 +1348,9 @@ impl fs::Host for RuntimeState {
         let version_hex = format!("{:x}", Sha256::digest(&data));
         let mut norm_diag = None;
         let res = super::block_on_host(&runtime, async {
-            let actual = prep.backend.normalize_resource(path.into(), prep.context.cancel.clone())
+            let actual = prep
+                .backend
+                .normalize_resource(path.into(), prep.context.cancel.clone())
                 .await
                 .map_err(|source| normalization_error(source, &mut norm_diag))?;
             if let Some(scope) = &prep.mutation_scope {
@@ -1297,9 +1359,14 @@ impl fs::Host for RuntimeState {
                     .map_err(mutation_scope_error)?;
             }
             let write_res = if prep.mutation_scope.is_some() {
-                FsApi::atomic_write(prep.backend.as_ref(), &prep.context, Path::new(&actual), host::Bytes::from(data))
-                    .await
-                    .map_err(host_error)
+                FsApi::atomic_write(
+                    prep.backend.as_ref(),
+                    &prep.context,
+                    Path::new(&actual),
+                    host::Bytes::from(data),
+                )
+                .await
+                .map_err(host_error)
             } else {
                 tokio::select! { biased;
                     _ = prep.epoch.cancelled() => Err(error(types::ErrorCategory::Cancelled, "Host fs.atomic-write cancelled")),
@@ -1400,15 +1467,26 @@ mod tests {
         let fh = FsWitHost::open(
             &mut state,
             "sub/dir/note.txt".into(),
-            fs::OpenFlags::READ | fs::OpenFlags::WRITE | fs::OpenFlags::CREATE | fs::OpenFlags::TRUNCATE,
+            fs::OpenFlags::READ
+                | fs::OpenFlags::WRITE
+                | fs::OpenFlags::CREATE
+                | fs::OpenFlags::TRUNCATE,
         )
         .unwrap();
-        assert_eq!(FsWitHost::write(&mut state, fh, 0, b"hello".to_vec()).unwrap(), 5);
+        assert_eq!(
+            FsWitHost::write(&mut state, fh, 0, b"hello".to_vec()).unwrap(),
+            5
+        );
         FsWitHost::fsync(&mut state, fh).unwrap();
         assert_eq!(FsWitHost::read(&mut state, fh, 1, 4).unwrap(), b"ello");
         FsWitHost::close(&mut state, fh).unwrap();
 
-        FsWitHost::rename(&mut state, "sub/dir/note.txt".into(), "sub/dir/moved.txt".into()).unwrap();
+        FsWitHost::rename(
+            &mut state,
+            "sub/dir/note.txt".into(),
+            "sub/dir/moved.txt".into(),
+        )
+        .unwrap();
         let entries = FsWitHost::list(
             &mut state,
             "sub".into(),
@@ -1480,7 +1558,8 @@ mod tests {
         state.mutation_scope = Some(scope.clone());
 
         // Write without registered intent must fail with Permission and leave no file.
-        let err = FsWitHost::atomic_write(&mut state, "note.txt".into(), b"hi".to_vec()).unwrap_err();
+        let err =
+            FsWitHost::atomic_write(&mut state, "note.txt".into(), b"hi".to_vec()).unwrap_err();
         assert_eq!(err.category, types::ErrorCategory::Permission);
         assert!(!dir.path().join("note.txt").exists());
 
@@ -1597,8 +1676,12 @@ mod tests {
         init_state.operation_calls_remaining = 32;
         init_state.input_bytes_remaining = 65_536;
 
-        let fh = FsWitHost::open(&mut init_state, ".gitignore".into(), fs::OpenFlags::READ).unwrap();
-        assert_eq!(FsWitHost::read(&mut init_state, fh, 0, 16).unwrap(), b"target/\n");
+        let fh =
+            FsWitHost::open(&mut init_state, ".gitignore".into(), fs::OpenFlags::READ).unwrap();
+        assert_eq!(
+            FsWitHost::read(&mut init_state, fh, 0, 16).unwrap(),
+            b"target/\n"
+        );
         FsWitHost::close(&mut init_state, fh).unwrap();
 
         let write_open = FsWitHost::open(
@@ -1607,7 +1690,10 @@ mod tests {
             fs::OpenFlags::WRITE | fs::OpenFlags::CREATE,
         )
         .unwrap();
-        assert_eq!(FsWitHost::write(&mut init_state, write_open, 0, b"init".to_vec()).unwrap(), 4);
+        assert_eq!(
+            FsWitHost::write(&mut init_state, write_open, 0, b"init".to_vec()).unwrap(),
+            4
+        );
         FsWitHost::close(&mut init_state, write_open).unwrap();
         assert_eq!(std::fs::read(dir.path().join("new.txt")).unwrap(), b"init");
         FsWitHost::atomic_write(&mut init_state, "new.txt".into(), b"hi".to_vec()).unwrap();

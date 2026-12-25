@@ -191,7 +191,8 @@ impl DelegateParent for SessionInner {
         let id = child.process_control().session_id().to_owned();
         let created = {
             let mut children = self
-                .delegation.children
+                .delegation
+                .children
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             self.ensure_open()?;
@@ -203,7 +204,8 @@ impl DelegateParent for SessionInner {
             )?;
             if children.contains_key(&id)
                 || self
-                    .delegation.closed_children
+                    .delegation
+                    .closed_children
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .iter()
@@ -262,7 +264,8 @@ impl DelegateParent for SessionInner {
                 .to_owned();
             *child
                 .inner
-                .delegation.parent_relationship
+                .delegation
+                .parent_relationship
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = Some(crate::DelegationRelationship {
                 parent_session_id: self.state.processes().session_id().to_owned(),
@@ -283,7 +286,12 @@ impl DelegateParent for SessionInner {
                     child: child.clone(),
                 },
             );
-            (created_target, created_mode, created_agent_id, created_interaction)
+            (
+                created_target,
+                created_mode,
+                created_agent_id,
+                created_interaction,
+            )
         };
         if let Some(parent) = self.self_weak.upgrade() {
             parent.enqueue_collaboration_event(
@@ -301,35 +309,32 @@ impl DelegateParent for SessionInner {
         }
         for spec in &options.peers {
             use crate::runtime::tool::delegate::PeerDirection;
-            let (source_child_id, source_agent_id, peer_agent_id, direction) =
-                match spec.direction {
-                    PeerDirection::Bidirectional => (
-                        Some(id.as_str()),
+            let (source_child_id, source_agent_id, peer_agent_id, direction) = match spec.direction
+            {
+                PeerDirection::Bidirectional => (
+                    Some(id.as_str()),
+                    None,
+                    spec.agent_id.as_str(),
+                    "bidirectional",
+                ),
+                PeerDirection::Outbound => {
+                    (Some(id.as_str()), None, spec.agent_id.as_str(), "directed")
+                }
+                PeerDirection::Inbound => {
+                    let child_agent_id = child
+                        .communication_identity()
+                        .ok_or_else(|| Error::denied("child lacks communication identity"))?
+                        .agent_id;
+                    self.apply_peer_link(
                         None,
-                        spec.agent_id.as_str(),
-                        "bidirectional",
-                    ),
-                    PeerDirection::Outbound => (
-                        Some(id.as_str()),
-                        None,
-                        spec.agent_id.as_str(),
+                        Some(spec.agent_id.as_str()),
+                        child_agent_id.as_str(),
                         "directed",
-                    ),
-                    PeerDirection::Inbound => {
-                        let child_agent_id = child
-                            .communication_identity()
-                            .ok_or_else(|| Error::denied("child lacks communication identity"))?
-                            .agent_id;
-                        self.apply_peer_link(
-                            None,
-                            Some(spec.agent_id.as_str()),
-                            child_agent_id.as_str(),
-                            "directed",
-                            true,
-                        )?;
-                        continue;
-                    }
-                };
+                        true,
+                    )?;
+                    continue;
+                }
+            };
             self.apply_peer_link(
                 source_child_id,
                 source_agent_id,
@@ -355,7 +360,9 @@ impl DelegateParent for SessionInner {
             .ensure_admitted(None)
             .map_err(|e| e.into_runtime_error())?;
         if invocation.session_id != self.state.processes().session_id() {
-            return Err(Error::denied("peer topology link belongs to another Session"));
+            return Err(Error::denied(
+                "peer topology link belongs to another Session",
+            ));
         }
         let link = match action {
             "link" => true,
@@ -393,7 +400,8 @@ impl DelegateParent for SessionInner {
             .remove(child_id);
         {
             let mut receipts = self
-                .delegation.closed_children
+                .delegation
+                .closed_children
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             receipts.push_back((child_id.to_owned(), target.to_owned(), result.clone()));
@@ -550,7 +558,8 @@ impl DelegateParent for SessionInner {
     }
     async fn close_child(&self, child_id: &str, target: &str) -> Result<(), Error> {
         let receipt = self
-            .delegation.closed_children
+            .delegation
+            .closed_children
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
@@ -572,7 +581,8 @@ impl DelegateParent for SessionInner {
         child.inner.publish_retired();
         let completion = child
             .inner
-            .delegation.completion
+            .delegation
+            .completion
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
@@ -595,7 +605,8 @@ impl DelegateParent for SessionInner {
 impl SessionInner {
     pub(crate) fn owned_child(&self, id: &str, target: &str) -> Result<crate::Session, Error> {
         let children = self
-            .delegation.children
+            .delegation
+            .children
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let child = children
@@ -640,9 +651,8 @@ impl SessionInner {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
             if let Some(mut completion) = completion {
-                let wait = tokio::time::timeout(
-                    std::time::Duration::from_millis(timeout_ms),
-                    async {
+                let wait =
+                    tokio::time::timeout(std::time::Duration::from_millis(timeout_ms), async {
                         loop {
                             if completion.borrow_and_update().is_some() {
                                 break;
@@ -651,9 +661,8 @@ impl SessionInner {
                                 break;
                             }
                         }
-                    },
-                )
-                .await;
+                    })
+                    .await;
                 if wait.is_err() {
                     self.child_settled(&id, &target, diag);
                 }

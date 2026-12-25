@@ -190,8 +190,11 @@ async fn human_allow_overrides_suggested_deny_and_deadline_races() {
             user_reason: None,
         })),
     });
-    let (action, elapsed, denial) =
-        resolve(Arc::new(BoundaryRaceAdapter(race_allow.clone())), Action::Deny).await;
+    let (action, elapsed, denial) = resolve(
+        Arc::new(BoundaryRaceAdapter(race_allow.clone())),
+        Action::Deny,
+    )
+    .await;
     assert_eq!(action, Action::Allow);
     assert!(denial.is_none());
     assert!(elapsed >= Duration::from_secs(5));
@@ -207,8 +210,11 @@ async fn human_allow_overrides_suggested_deny_and_deadline_races() {
             user_reason: Some("human boundary deny".into()),
         })),
     });
-    let (action, elapsed, denial) =
-        resolve(Arc::new(BoundaryRaceAdapter(race_deny.clone())), Action::Allow).await;
+    let (action, elapsed, denial) = resolve(
+        Arc::new(BoundaryRaceAdapter(race_deny.clone())),
+        Action::Allow,
+    )
+    .await;
     assert_eq!(action, Action::Deny);
     let denial = denial.unwrap();
     assert_eq!(
@@ -236,7 +242,9 @@ async fn delayed_review_publication_still_gets_full_five_seconds() {
 async fn settled_review_denial_reaches_model_diagnostic() {
     use crate::observation::diagnostics::{EffectKnowledge, PermissionDecisionSource};
     let port = timed(200, Action::Allow, 0);
-    let owner = Arc::new(PermissionController::new(Arc::new(TimedAdapter(Some(port)))));
+    let owner = Arc::new(PermissionController::new(Arc::new(TimedAdapter(Some(
+        port,
+    )))));
     owner
         .bind_decision_evaluator(
             review_probe(Action::Deny),
@@ -256,12 +264,20 @@ async fn settled_review_denial_reaches_model_diagnostic() {
     owner.replace(before.revision, config).unwrap();
     let context = invocation();
     let error = owner
-        .admit(&request(&owner, &context, json!({})), &context, &issuer(), None)
+        .admit(
+            &request(&owner, &context, json!({})),
+            &context,
+            &issuer(),
+            None,
+        )
         .await
         .err()
         .unwrap();
     let result = error.into_runtime_error().tool_diagnostic();
-    assert_eq!(result.decision_source, Some(PermissionDecisionSource::ActionReview));
+    assert_eq!(
+        result.decision_source,
+        Some(PermissionDecisionSource::ActionReview)
+    );
     assert_eq!(result.effects, EffectKnowledge::NotStarted);
     let expected = crate::policy::action_review_choice("deny_unexpected_mutation")
         .unwrap()
@@ -288,8 +304,7 @@ async fn review_ask_keeps_waiting_for_user_without_automatic_allow() {
 #[tokio::test(start_paused = true)]
 async fn no_final_reply_identifies_timeout() {
     let port = timed(200, Action::Deny, 0);
-    let (action, elapsed, denial) =
-        resolve(Arc::new(TimedAdapter(Some(port))), Action::Ask).await;
+    let (action, elapsed, denial) = resolve(Arc::new(TimedAdapter(Some(port))), Action::Ask).await;
     assert_eq!(action, Action::Deny);
     assert_eq!(elapsed, Duration::from_secs(120));
     assert_eq!(
@@ -316,9 +331,7 @@ async fn late_or_invalid_review_never_extends_deadline_and_review_disabled_skips
             if !self.delay.is_zero() {
                 tokio::time::sleep(self.delay).await;
             }
-            let code = self
-                .outcome
-                .map_err(crate::Error::protocol)?;
+            let code = self.outcome.map_err(crate::Error::protocol)?;
             Ok(microcrab_decision_transport::DecisionResponse {
                 model: None,
                 backend: None,
@@ -416,7 +429,10 @@ async fn missing_executor_prevents_even_valid_reviewer_from_starting() {
     let owner = PermissionController::new(Arc::new(TimedAdapter(None)));
     let probe = review_probe(Action::Allow);
     owner
-        .bind_decision_evaluator(probe.clone(), crate::context::system::PromptConfig::default())
+        .bind_decision_evaluator(
+            probe.clone(),
+            crate::context::system::PromptConfig::default(),
+        )
         .unwrap();
     let context = invocation();
     let p = owner.snapshot().unwrap();

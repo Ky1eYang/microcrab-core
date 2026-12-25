@@ -16,7 +16,6 @@ impl Drop for LiveMeasurementGuard<'_> {
     }
 }
 
-
 pub(crate) struct ReservationLocks {
     // Deferred Slash hands out the settlement guard before deciding to call a model.
     // Keep the witness until both the worker and receipt owner have finished.
@@ -26,7 +25,6 @@ pub(crate) struct ReservationLocks {
     _operation: tokio::sync::OwnedMutexGuard<()>,
     _foreground: tokio::sync::OwnedMutexGuard<()>,
 }
-
 
 pub(crate) struct OperationReservation {
     pub(crate) interrupt_reason: Arc<Mutex<Option<crate::InterruptReason>>>,
@@ -232,9 +230,13 @@ impl SessionInner {
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
             self.model_catalog_candidate(&mut context, &prepared, self.has_continuation())?;
-            reservation.locks.model_admission.set(prepared).map_err(|_| {
-                Error::lifecycle("model admission already prepared for this operation")
-            })?;
+            reservation
+                .locks
+                .model_admission
+                .set(prepared)
+                .map_err(|_| {
+                    Error::lifecycle("model admission already prepared for this operation")
+                })?;
         }
         Ok(())
     }
@@ -600,14 +602,15 @@ impl SessionInner {
         let worker_token = token.clone();
         let turn_end_token = token.clone();
         let pending_slash_initial = inbox_turn.operation.pending_slash.clone();
-        let staged_slash_control = inbox_turn
-            .operation
-            .staged_slash_control
-            .as_ref()
-            .map(|staged| StagedSlashControl {
-                original: staged.original.clone(),
-                candidate: staged.candidate.clone(),
-            });
+        let staged_slash_control =
+            inbox_turn
+                .operation
+                .staged_slash_control
+                .as_ref()
+                .map(|staged| StagedSlashControl {
+                    original: staged.original.clone(),
+                    candidate: staged.candidate.clone(),
+                });
         let turn_span = tracing::info_span!(
             "session_turn",
             session_id = %self.state.processes().session_id(),
@@ -932,7 +935,6 @@ impl SessionInner {
             .map_err(|_| Error::tool("session worker stopped unexpectedly"))?
     }
 
-
     #[cfg(feature = "wasm")]
     fn wake_budget_exceeded(&self, prompt: &str, snap: &crate::SessionState) -> bool {
         if snap.limits.max_rounds == 0 || snap.limits.max_context_bytes == 0 {
@@ -1166,7 +1168,8 @@ impl SessionInner {
                     %operation_id,
                     "Failed to enqueue post-settlement agent wake"
                 );
-                let veto = matches!(&error, Error::Limit(_)).then_some(WakeVetoReason::BudgetExceeded);
+                let veto =
+                    matches!(&error, Error::Limit(_)).then_some(WakeVetoReason::BudgetExceeded);
                 self.record_wake_evaluation(
                     facts,
                     true,
@@ -1836,16 +1839,17 @@ impl SessionInner {
                         None => "user",
                     }
                 };
-                let wake_parent = agent_wake.map(|wake| {
-                    crate::runtime::lifecycle::TurnWakeParentFact {
+                let wake_parent =
+                    agent_wake.map(|wake| crate::runtime::lifecycle::TurnWakeParentFact {
                         origin_epoch_id: wake.origin_epoch_id,
                         origin_turn_id: wake.origin_turn_id,
                         operation_id: wake.operation_id.clone(),
-                    }
-                });
+                    });
                 let baseline_generation = context.baseline_generation();
                 let (ctx_epoch, ctx_items) = context.admitted_items();
-                if let Some(ps) = pending_slash.as_ref().filter(|ps| ps.generated_part_count > 0)
+                if let Some(ps) = pending_slash
+                    .as_ref()
+                    .filter(|ps| ps.generated_part_count > 0)
                     && leading_origin == "user"
                     && let Some((
                         item_index,
@@ -2065,7 +2069,6 @@ impl SessionInner {
         outcome
     }
 
-
     pub(super) fn refresh_turn_ended_projection(&self) {
         let proj_guard = crate::observation::lifecycle::LifecycleSpanGuard::start(
             self.auditor.as_ref(),
@@ -2079,9 +2082,8 @@ impl SessionInner {
                 ..Default::default()
             },
         );
-        let projection = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            self.state.refresh(Boundary::TurnEnded)
-        }));
+        let projection =
+            std::panic::catch_unwind(AssertUnwindSafe(|| self.state.refresh(Boundary::TurnEnded)));
         let projection_error = match projection {
             Ok(Ok(())) => {
                 proj_guard.complete(microcrab_auditor::LifecycleSpanOutcome::Ok, None);

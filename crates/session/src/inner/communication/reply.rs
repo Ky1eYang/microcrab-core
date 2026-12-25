@@ -9,11 +9,11 @@ use crate::state::communication::{
     AgentId,
     reply::{
         DialogueAdmissionKey, DialogueReplyBinding, DialogueReplyMutation, DialogueReplyStore,
-        DialogueTerminalReason, DurableDialogueReply, ReplyWrite,
+        DialogueTerminalReason, DurableDialogueReply, ReplyWrite, close_bound_dialogue, now_ms,
+        settle_bound, uncertain,
     },
     turn::DialogueTurnWitness,
 };
-use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 #[async_trait::async_trait]
@@ -57,6 +57,26 @@ impl SessionInner {
         Ok(record)
     }
 
+    pub(crate) async fn close_bound_dialogue(
+        &self,
+        key: &DialogueAdmissionKey,
+    ) -> Result<Option<DurableDialogueReply>, Error> {
+        let store = self.communication.dialogue_reply_store.lock().await;
+        let store = store.as_deref().ok_or(Error::Closed)?;
+        let identity = self.communication_identity().ok_or(Error::Closed)?;
+        let outcome = close_bound_dialogue(store, &identity.agent_id, key).await?;
+        if let Some(winner) = &outcome {
+            self.state.update(|state| {
+                for entry in &mut state.active_external_dialogues {
+                    if &entry.binding == winner.binding() {
+                        entry.finalized = true;
+                    }
+                }
+            });
+        }
+        Ok(outcome)
+    }
+
     fn verify_reply_invocation_parts(
         &self,
         proof: &DialogueReplyInvocation,
@@ -73,8 +93,8 @@ impl SessionInner {
             .turn_id
             .filter(|current| Some(*current) == snapshot.turn_id)
             .ok_or_else(|| Error::denied("external dialogue reply requires an active Turn"))?;
-        let turn_matches = current_turn == turn.number()
-            || (allow_cross_turn && current_turn > turn.number());
+        let turn_matches =
+            current_turn == turn.number() || (allow_cross_turn && current_turn > turn.number());
         if self.kind != crate::SessionKind::Interactive
             || identity.is_none_or(|identity| {
                 identity.depth != 0
@@ -145,8 +165,8 @@ impl SessionInner {
                 let binding =
                     DialogueReplyBinding::from_admission(agent.clone(), admission, turn.clone())?
                         .ok_or_else(|| {
-                            Error::protocol("external dialogue admission lacks an exact binding")
-                        })?;
+                        Error::protocol("external dialogue admission lacks an exact binding")
+                    })?;
                 return Ok((binding, false));
             }
         }
@@ -238,19 +258,15 @@ impl SessionInner {
         let result = match written {
             Ok(Ok(ReplyWrite::Applied(written))) if &written == expected.record() => {
                 if is_final && is_cross_turn && written.terminal().is_none() {
-                    let settle_mutation = DialogueReplyMutation::Settle {
-                        binding: binding.clone(),
-                        expected_revision: written.revision(),
-                        reason: DialogueTerminalReason::Completed,
-                        at_ms: now_ms()?,
-                    };
-                    let _ = apply_exact(store, settle_mutation, Some(&written)).await?;
+                    // The chunk is durable. An unresolved terminal must quarantine
+                    // the Session even when the append itself was acknowledged.
+                    settle_bound(store, written, DialogueTerminalReason::Completed)
+                        .await
+                        .inspect_err(|_| self.faulted.store(true, Ordering::Release))?;
                 }
                 self.state.update(|snapshot| {
-                    if let Some(entry) = snapshot
-                        .active_external_dialogues
-                        .iter_mut()
-                        .find(|entry| {
+                    if let Some(entry) =
+                        snapshot.active_external_dialogues.iter_mut().find(|entry| {
                             entry.alias == request.dialogue_id
                                 && entry.admitted_epoch == snapshot.epoch_id
                         })
@@ -342,17 +358,7 @@ impl SessionInner {
             && let Some(record) = load_exact(store, &entry.binding).await?
             && record.terminal().is_none()
         {
-            apply_exact(
-                store,
-                DialogueReplyMutation::Settle {
-                    binding: entry.binding.clone(),
-                    expected_revision: record.revision(),
-                    reason,
-                    at_ms: now_ms()?,
-                },
-                Some(&record),
-            )
-            .await?;
+            settle_bound(store, record, reason).await?;
         }
         self.state.update(|state| {
             for row in &mut state.active_external_dialogues {
@@ -376,7 +382,6 @@ impl SessionInner {
                 let _ = settle(store, witness, DialogueTerminalReason::Interrupted, true).await?;
             }
             let snapshot = self.state();
-            let at_ms = now_ms()?;
             for entry in snapshot
                 .active_external_dialogues
                 .iter()
@@ -385,17 +390,7 @@ impl SessionInner {
                 if let Some(record) = load_exact(store, &entry.binding).await?
                     && record.terminal().is_none()
                 {
-                    let _ = apply_exact(
-                        store,
-                        DialogueReplyMutation::Settle {
-                            binding: entry.binding.clone(),
-                            expected_revision: record.revision(),
-                            reason: DialogueTerminalReason::Interrupted,
-                            at_ms,
-                        },
-                        Some(&record),
-                    )
-                    .await?;
+                    settle_bound(store, record, DialogueTerminalReason::Interrupted).await?;
                 }
             }
         }
@@ -416,6 +411,7 @@ fn bindings(witness: &DialogueTurnWitness) -> Result<Vec<DialogueReplyBinding>, 
     let (agent, _, turn, admissions) = witness.exact_parts();
     admissions
         .iter()
+        .filter(|admission| admission.dialogue_alias().is_some())
         .map(|admission| {
             DialogueReplyBinding::from_admission(agent.clone(), admission, turn.clone())?
                 .ok_or_else(|| Error::protocol("external dialogue witness lacks an exact binding"))
@@ -456,13 +452,18 @@ async fn settle(
     if !witness.expects_reply_store() {
         return Ok(Vec::new());
     }
-    let at_ms = now_ms()?;
     let mut failure = Ok(());
     let mut finalized = Vec::new();
     let (_, _, turn, admissions) = witness.exact_parts();
-    for admission in admissions {
-        let Some(binding) =
-            DialogueReplyBinding::from_admission(witness.exact_parts().0.clone(), admission, turn.clone())?
+    for admission in admissions
+        .iter()
+        .filter(|row| row.dialogue_alias().is_some())
+    {
+        let Some(binding) = DialogueReplyBinding::from_admission(
+            witness.exact_parts().0.clone(),
+            admission,
+            turn.clone(),
+        )?
         else {
             return Err(Error::protocol(
                 "external dialogue witness lacks an exact binding",
@@ -500,19 +501,12 @@ async fn settle(
             let should_settle = recovered
                 || reason != DialogueTerminalReason::Completed
                 || previous.chunks().is_empty()
-                || previous.chunks().last().is_some_and(|chunk| chunk.is_final());
+                || previous
+                    .chunks()
+                    .last()
+                    .is_some_and(|chunk| chunk.is_final());
             if should_settle {
-                apply_exact(
-                    store,
-                    DialogueReplyMutation::Settle {
-                        binding,
-                        expected_revision: previous.revision(),
-                        reason,
-                        at_ms,
-                    },
-                    Some(&previous),
-                )
-                .await?;
+                settle_bound(store, previous, reason).await?;
                 if let Some(alias) = &alias {
                     finalized.push(alias.clone());
                 }
@@ -547,19 +541,4 @@ fn before_append(error: Error) -> Error {
         Error::Limit(limit) => Error::Limit(limit.before_effects()),
         other => other,
     }
-}
-
-fn uncertain(error: Error) -> Error {
-    let mut diagnostic = error.tool_diagnostic();
-    diagnostic.effects = EffectKnowledge::MayHaveOccurred;
-    diagnostic.retryable = Some(false);
-    Error::diagnostic(diagnostic)
-}
-
-fn now_ms() -> Result<u64, Error> {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok())
-        .ok_or_else(|| Error::lifecycle("external dialogue timestamp is out of range"))
 }

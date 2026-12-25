@@ -312,7 +312,10 @@ impl SessionInner {
             cont.turn_start_item_index = Some(cursor.1);
         }
         self.persist(replacement, continuation).await?;
-        *self.turn_context_cursor.lock().unwrap_or_else(|e| e.into_inner()) = cursor;
+        *self
+            .turn_context_cursor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = cursor;
         Ok(())
     }
 

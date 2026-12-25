@@ -238,10 +238,7 @@ fn body(value: &Value) -> &Value {
 }
 
 impl Recorder {
-    pub async fn open(
-        handle: AuditHandle,
-        options: RecorderOptions,
-    ) -> Result<Self, AuditorError> {
+    pub async fn open(handle: AuditHandle, options: RecorderOptions) -> Result<Self, AuditorError> {
         Box::pin(Self::open_inner(handle, options)).await
     }
 

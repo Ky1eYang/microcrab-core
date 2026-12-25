@@ -1,9 +1,6 @@
 // Private Host source implementation shares registry ownership and admission checks.
 
-use super::{
-    launch::host_error,
-    registry::ProcessRegistry,
-};
+use super::{launch::host_error, registry::ProcessRegistry};
 use crate::Error;
 use microcrab_host_api::{Bytes, Host, OpContext, ProcessApi, ShellApi, process::ProcessHandle};
 use std::{

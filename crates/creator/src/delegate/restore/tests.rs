@@ -75,7 +75,9 @@ fn make_factory(
         agent_binding: guest.map(|guest| guest.lifecycle()),
         wasm: vec![],
         external: vec![],
-        catalog: guest.map(|guest| guest.selection_catalog()).unwrap_or_else(|| vec![agent()]),
+        catalog: guest
+            .map(|guest| guest.selection_catalog())
+            .unwrap_or_else(|| vec![agent()]),
         permissions: runtime.permission_controller(),
         limits: Limits::default(),
         lineage: ParentLineageScope::new("", "root-owner", "root-owner"),
@@ -99,8 +101,8 @@ async fn maintained_universal_child_reconciles_changed_host_after_parent_restart
 #[tokio::test]
 #[ignore = "requires delegation.wasm in MICROCRAB_TEST_SDK_COMPONENTS"]
 async fn packaged_sdk_delegation_resolves_only_the_child_tool_and_mode() {
-    use microcrab_session::runtime::wasm::{WasmAgent, WasmLimits};
     use microcrab_session::policy::PermissionConfig;
+    use microcrab_session::runtime::wasm::{WasmAgent, WasmLimits};
     let fixtures = PathBuf::from(std::env::var_os("MICROCRAB_TEST_SDK_COMPONENTS").unwrap());
     let bytes = std::fs::read(fixtures.join("delegation.wasm")).unwrap();
     let root = tempfile::tempdir().unwrap();
@@ -108,30 +110,56 @@ async fn packaged_sdk_delegation_resolves_only_the_child_tool_and_mode() {
         microcrab_host_native::NativeHost::new_filesystem(root.path(), Default::default()).unwrap(),
     );
     let guest = WasmAgent::load_selected(
-        &bytes, WasmLimits::default(), host.clone(), "coordinator", "talk",
-    ).unwrap();
+        &bytes,
+        WasmLimits::default(),
+        host.clone(),
+        "coordinator",
+        "talk",
+    )
+    .unwrap();
     assert!(guest.tools().is_empty());
     let children = Children::default();
     let runtime = Runtime::new(
         vec![ToolRegistration::Builtin(BuiltinTool::Delegate)],
-        Arc::new(microcrab_session::runtime::tool::AllowTools::new(["delegate"])),
-    ).unwrap().with_agent_binding(guest.lifecycle()).unwrap();
-    let factory = make_factory(root.path(), host.clone(), &runtime, children.clone(), Some(&guest));
+        Arc::new(microcrab_session::runtime::tool::AllowTools::new([
+            "delegate",
+        ])),
+    )
+    .unwrap()
+    .with_agent_binding(guest.lifecycle())
+    .unwrap();
+    let factory = make_factory(
+        root.path(),
+        host.clone(),
+        &runtime,
+        children.clone(),
+        Some(&guest),
+    );
     let catalog = guest.selection_catalog();
-    let target = catalog.iter().find(|agent| agent.name == "greeter").unwrap().clone();
+    let target = catalog
+        .iter()
+        .find(|agent| agent.name == "greeter")
+        .unwrap()
+        .clone();
     assert!(target.tools.is_empty());
     assert!(target.modes[0].permissions.is_empty());
     assert!(select_child(&catalog, None, "coordinator", Some("talk")).is_err());
     let parent = Session::builder(
         DelegateOnce(Mutex::new(true), target.clone()),
-        runtime.with_delegate_executor(Arc::new(OwnedDelegateExecutor::new(children.clone(), factory))),
+        runtime.with_delegate_executor(Arc::new(OwnedDelegateExecutor::new(
+            children.clone(),
+            factory,
+        ))),
     )
     .session_id("bound-parent")
     .host(host)
     .agent(guest.agents()[0].clone())
     .catalog(catalog)
-    .permissions(PermissionConfig { ..Default::default() })
-    .build().unwrap();
+    .permissions(PermissionConfig {
+        ..Default::default()
+    })
+    .build()
+    .unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
         let (_, child) = start_child(&parent, &target).await;
         assert_eq!(parent.selected_mode().as_deref(), Some("talk"));
@@ -141,15 +169,24 @@ async fn packaged_sdk_delegation_resolves_only_the_child_tool_and_mode() {
         assert!(!parent_view.tools.iter().any(|tool| tool.name == "greet"));
         assert!(child_view.tools.iter().any(|tool| tool.name == "greet"));
         assert!(!child_view.tools.iter().any(|tool| tool.name == "delegate"));
-        assert!(!parent.child_accepts_user_input(child.process_control().session_id()).unwrap());
+        assert!(
+            !parent
+                .child_accepts_user_input(child.process_control().session_id())
+                .unwrap()
+        );
         let checkpoint = child.checkpoint().await.unwrap();
         let resolved = checkpoint.agent.unwrap().current().unwrap();
         assert_eq!(resolved.name, "greeter");
         assert_eq!(resolved.modes[0].permissions.len(), 1);
-        assert_eq!(checkpoint.state.agent_component(), Some(guest.lifecycle().component()));
+        assert_eq!(
+            checkpoint.state.agent_component(),
+            Some(guest.lifecycle().component())
+        );
         children.close().await.unwrap();
         parent.close().await.unwrap();
-    }).await.expect("bound delegation must settle");
+    })
+    .await
+    .expect("bound delegation must settle");
 }
 
 async fn exercise_child_restore(component: Option<Vec<u8>>) {
@@ -359,14 +396,21 @@ async fn start_child(parent: &Session, target: &AgentInfo) -> (String, Session) 
     parent.submit("start child").await.unwrap();
     let mut registry_changes = parent.executions().subscribe();
     let (child_id, child) = loop {
-        let row = parent.execution_snapshots().into_iter()
-            .find(|row| row.tool == "delegate").expect("delegate execution admitted");
+        let row = parent
+            .execution_snapshots()
+            .into_iter()
+            .find(|row| row.tool == "delegate")
+            .expect("delegate execution admitted");
         if let Some(binding) = &row.delegate_child
             && let Ok(child) = parent.inspect_child(&binding.session_id, &target.name)
         {
             break (binding.session_id.clone(), child);
         }
-        assert!(row.status.is_pending(), "delegate settled before child publication: {:?}", row.failure);
+        assert!(
+            row.status.is_pending(),
+            "delegate settled before child publication: {:?}",
+            row.failure
+        );
         registry_changes.changed().await.unwrap();
     };
     let mut activity = child.subscribe_activity();
@@ -395,28 +439,59 @@ async fn maintained_universal_child_checks_embedding_before_journal_reservation(
     use microcrab_session::runtime::wasm::{WasmAgent, WasmLimits};
     let bytes = std::fs::read(std::env::var_os("MICROCRAB_UNIVERSAL_WASM").unwrap()).unwrap();
     let root = tempfile::tempdir().unwrap();
-    let host: Arc<dyn Host> = Arc::new(
-        microcrab_host_native::NativeHost::new(root.path(), Default::default()).unwrap(),
-    );
+    let host: Arc<dyn Host> =
+        Arc::new(microcrab_host_native::NativeHost::new(root.path(), Default::default()).unwrap());
     let guest = WasmAgent::load(&bytes, WasmLimits::default(), host.clone()).unwrap();
     let runtime = Runtime::new(vec![], Arc::new(DeclarativePermission)).unwrap();
     let journals = Arc::new(crate::tests::TestJournals::default());
-    let mut factory = make_factory(root.path(), host, &runtime, Children::default(), Some(&guest));
+    let mut factory = make_factory(
+        root.path(),
+        host,
+        &runtime,
+        Children::default(),
+        Some(&guest),
+    );
     Arc::get_mut(&mut factory).unwrap().config.journals = Some(journals.clone());
-    let mut factory = (*factory).clone().with_child_configuration(Arc::new(RejectGuest));
-    let parent = Session::builder_arc(Arc::new(Answer), runtime).build().unwrap();
+    let mut factory = (*factory)
+        .clone()
+        .with_child_configuration(Arc::new(RejectGuest));
+    let parent = Session::builder_arc(Arc::new(Answer), runtime)
+        .build()
+        .unwrap();
     let selected = &guest.agents()[0];
     let create = |factory: NativeChildFactory| {
         let processes = parent.process_control();
         async move {
-            factory.create(None, &selected.name, Some(&selected.modes[0].name), "isolated", processes)
-                .await.err().expect("child must be rejected")
+            factory
+                .create(
+                    None,
+                    &selected.name,
+                    Some(&selected.modes[0].name),
+                    "isolated",
+                    processes,
+                )
+                .await
+                .err()
+                .expect("child must be rejected")
         }
     };
-    assert!(create(factory.clone()).await.to_string().contains("rejected by embedding"));
+    assert!(
+        create(factory.clone())
+            .await
+            .to_string()
+            .contains("rejected by embedding")
+    );
     factory.config.wasm = guest.tools();
-    assert!(create(factory).await.to_string().contains("resolve their own Guest tools"));
-    assert!(journals.is_empty(), "rejected child must not reserve a journal");
+    assert!(
+        create(factory)
+            .await
+            .to_string()
+            .contains("resolve their own Guest tools")
+    );
+    assert!(
+        journals.is_empty(),
+        "rejected child must not reserve a journal"
+    );
     parent.close().await.unwrap();
 }
 

@@ -188,7 +188,10 @@ enum SelfCompactHookMode {
     AbortAfterCompact,
 }
 
-fn self_compact_component_wat(events: &[LifecycleEventKind], hook_mode: SelfCompactHookMode) -> String {
+fn self_compact_component_wat(
+    events: &[LifecycleEventKind],
+    hook_mode: SelfCompactHookMode,
+) -> String {
     let event_names: Vec<&'static str> = events.iter().map(|e| e.as_str()).collect();
     let catalog = json!([{
         "name": "self-compact-agent",
@@ -210,7 +213,8 @@ fn self_compact_component_wat(events: &[LifecycleEventKind], hook_mode: SelfComp
     let escaped_ping = hex_escape(ping_reply);
     let self_script = r#"let r = session::request_compact(#{ instructions: "keep ping result", hint: #{ memory_file: "SELF_MEM.md" } }); if r.scheduled != true { throw "expected scheduled=true"; } "scheduled""#;
     let escaped_self = hex_escape(self_script);
-    let dup_script = r#"let a = session::request_compact(); let b = session::request_compact(); "both""#;
+    let dup_script =
+        r#"let a = session::request_compact(); let b = session::request_compact(); "both""#;
     let escaped_dup = hex_escape(dup_script);
     let mount_script = r#"refs::mount_host([#{ path: "SELF_MEM.md", format: "markdown", target_kind: "references" }]); vars::set("before_enter_seen", "yes"); "ok""#;
     let escaped_mount = hex_escape(mount_script);
@@ -403,7 +407,8 @@ fn self_compact_component_wat(events: &[LifecycleEventKind], hook_mode: SelfComp
         ok_len = ok_str.len(),
     );
 
-    let mut wrapped = crate::typed_agent_fixture::resolved_text(&base, READY_INIT, &catalog, 0, true);
+    let mut wrapped =
+        crate::typed_agent_fixture::resolved_text(&base, READY_INIT, &catalog, 0, true);
     let export = format!(
         r#"
       (type $lc_trigger (enum "user" "auto" "self-triggered"))
@@ -504,15 +509,18 @@ async fn build_self_compact_session(
     refs: Vec<DynReference>,
     auto_compaction: Option<(AutoCompactionPolicy, Arc<dyn TokenEstimator>)>,
 ) -> (Session, Arc<ScriptedClient>, Arc<MemoryJournal>) {
-    let host: Arc<dyn Host> = Arc::new(
-        NativeHost::new_filesystem(dir.path(), Default::default()).unwrap(),
-    );
+    let host: Arc<dyn Host> =
+        Arc::new(NativeHost::new_filesystem(dir.path(), Default::default()).unwrap());
     let wat = self_compact_component_wat(events, hook_mode);
     let bytes = wat::parse_str(&wat).expect("valid self-compact WAT component");
     let agent = WasmAgent::load(&bytes, WasmLimits::default(), host.clone()).unwrap();
     let allowed = ["ping", "self_compact", "dup_compact"];
     let runtime = Runtime::new(
-        agent.tools().into_iter().map(ToolRegistration::Wasm).collect(),
+        agent
+            .tools()
+            .into_iter()
+            .map(ToolRegistration::Wasm)
+            .collect(),
         Arc::new(AllowTools::new(allowed)),
     )
     .unwrap()
@@ -610,17 +618,25 @@ async fn parallel_tool_and_self_compact_runs_unified_pipeline_and_refreshes_epoc
             "expected refreshed read-only REF.md=v2 in Round 2 request: {next_req_json}"
         );
         let next = serde_json::to_value(&requests[2]).unwrap();
-        let expected_path = if cfg!(windows) { "self_mem.md" } else { "SELF_MEM.md" };
+        let expected_path = if cfg!(windows) {
+            "self_mem.md"
+        } else {
+            "SELF_MEM.md"
+        };
         assert!(
             next["items"].as_array().unwrap().iter().any(|item| {
                 item.pointer("/State/state/references")
                     .and_then(serde_json::Value::as_array)
-                    .is_some_and(|references| references.iter().any(|reference| {
-                        reference["path"] == expected_path
-                            && reference["subjects"].as_array().is_some_and(|subjects| {
-                                subjects.iter().any(|subject| subject["title"] == "Self Compact Memory")
-                            })
-                    }))
+                    .is_some_and(|references| {
+                        references.iter().any(|reference| {
+                            reference["path"] == expected_path
+                                && reference["subjects"].as_array().is_some_and(|subjects| {
+                                    subjects
+                                        .iter()
+                                        .any(|subject| subject["title"] == "Self Compact Memory")
+                                })
+                        })
+                    })
             }),
             "expected hook-mounted {expected_path} with its markdown title in Round 2"
         );
@@ -644,12 +660,12 @@ async fn parallel_tool_and_self_compact_runs_unified_pipeline_and_refreshes_epoc
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn oneshot_denies_self_compact_while_delegated_child_allows_it_and_duplicate_in_round_hits_limit() {
+async fn oneshot_denies_self_compact_while_delegated_child_allows_it_and_duplicate_in_round_hits_limit()
+ {
     // 1. OneShot Session builder itself forbids installing an Agent/tool dispatch.
     let dir_one = tempfile::TempDir::new().unwrap();
-    let host_one: Arc<dyn Host> = Arc::new(
-        NativeHost::new_filesystem(dir_one.path(), Default::default()).unwrap(),
-    );
+    let host_one: Arc<dyn Host> =
+        Arc::new(NativeHost::new_filesystem(dir_one.path(), Default::default()).unwrap());
     let wat_one = self_compact_component_wat(
         &[LifecycleEventKind::AfterCompactSummary],
         SelfCompactHookMode::AckOnly,
@@ -699,7 +715,8 @@ async fn oneshot_denies_self_compact_while_delegated_child_allows_it_and_duplica
             _: &str,
             processes: Arc<dyn ProcessControl>,
         ) -> Result<ChildSession, Error> {
-            let agent = WasmAgent::load(&self.wasm_bytes, WasmLimits::default(), self.host.clone())?;
+            let agent =
+                WasmAgent::load(&self.wasm_bytes, WasmLimits::default(), self.host.clone())?;
             let info: AgentInfo = agent
                 .agents()
                 .iter()
@@ -711,7 +728,11 @@ async fn oneshot_denies_self_compact_while_delegated_child_allows_it_and_duplica
                 .unwrap_or_else(|| info.modes[0].name.clone());
             let allowed = ["ping", "self_compact", "dup_compact"];
             let runtime = Runtime::new(
-                agent.tools().into_iter().map(ToolRegistration::Wasm).collect(),
+                agent
+                    .tools()
+                    .into_iter()
+                    .map(ToolRegistration::Wasm)
+                    .collect(),
                 Arc::new(AllowTools::new(allowed)),
             )?
             .with_agent_binding(agent.lifecycle())?;
@@ -750,9 +771,8 @@ async fn oneshot_denies_self_compact_while_delegated_child_allows_it_and_duplica
     }
 
     let dir_del = tempfile::TempDir::new().unwrap();
-    let host_del: Arc<dyn Host> = Arc::new(
-        NativeHost::new_filesystem(dir_del.path(), Default::default()).unwrap(),
-    );
+    let host_del: Arc<dyn Host> =
+        Arc::new(NativeHost::new_filesystem(dir_del.path(), Default::default()).unwrap());
     let wat_del = self_compact_component_wat(
         &[LifecycleEventKind::AfterCompactSummary],
         SelfCompactHookMode::AckOnly,
@@ -786,7 +806,10 @@ async fn oneshot_denies_self_compact_while_delegated_child_allows_it_and_duplica
         child_client: child_client.clone(),
         spawned: Mutex::new(vec![]),
     });
-    let executor = Arc::new(OwnedDelegateExecutor::new(Children::default(), factory.clone()));
+    let executor = Arc::new(OwnedDelegateExecutor::new(
+        Children::default(),
+        factory.clone(),
+    ));
     let mut parent_tools: Vec<ToolRegistration> = parent_agent
         .tools()
         .into_iter()
@@ -795,7 +818,12 @@ async fn oneshot_denies_self_compact_while_delegated_child_allows_it_and_duplica
     parent_tools.push(ToolRegistration::Builtin(BuiltinTool::Delegate));
     let parent_runtime = Runtime::new(
         parent_tools,
-        Arc::new(AllowTools::new(["ping", "self_compact", "dup_compact", "delegate"])),
+        Arc::new(AllowTools::new([
+            "ping",
+            "self_compact",
+            "dup_compact",
+            "delegate",
+        ])),
     )
     .unwrap()
     .with_agent_binding(parent_agent.lifecycle())
@@ -1000,7 +1028,10 @@ async fn same_turn_second_self_compact_hits_limit_while_next_turn_and_recovery_a
     )
     .await;
 
-    assert_eq!(session.submit("warmup").await.unwrap().content, "WARMUP_DONE");
+    assert_eq!(
+        session.submit("warmup").await.unwrap().content,
+        "WARMUP_DONE"
+    );
     let pre_epoch0 = session.checkpoint().await.unwrap();
 
     let t1 = session.submit("turn 1").await.unwrap();

@@ -1,8 +1,8 @@
 //! Reusable payloads within one Session. References are kept outside the
 //! caller's JSON so user fields can never authorize a content lookup.
 use crate::ir::map_store_error;
-use microcrab_session::Error;
 use crate::ir::{ContentDomain, ContentPort, Digest32};
+use microcrab_session::Error;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, btree_map::Entry};
@@ -59,6 +59,10 @@ struct Envelope {
     newline: bool,
 }
 
+pub(crate) fn escape_json_pointer(segment: &str) -> String {
+    segment.replace('~', "~0").replace('/', "~1")
+}
+
 fn extract(
     value: &mut Value,
     field: &str,
@@ -85,7 +89,7 @@ fn extract(
             for (key, child) in map {
                 let offset = path.len();
                 path.push('/');
-                path.push_str(&key.replace('~', "~0").replace('/', "~1"));
+                path.push_str(&escape_json_pointer(key));
                 extract(child, key, path, refs, segments)?;
                 path.truncate(offset);
             }

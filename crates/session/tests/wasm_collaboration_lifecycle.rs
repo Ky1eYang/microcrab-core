@@ -183,7 +183,8 @@ fn collab_component_wat(spec: &CollabWatSpec) -> String {
         catalog_len = catalog.len(),
     );
 
-    let mut wrapped = crate::typed_agent_fixture::resolved_text(&base, READY_INIT, &catalog, 0, true);
+    let mut wrapped =
+        crate::typed_agent_fixture::resolved_text(&base, READY_INIT, &catalog, 0, true);
     if spec.omit_export {
         return wrapped;
     }
@@ -782,7 +783,13 @@ fn load_agent(
 ) -> Result<WasmAgent, Error> {
     let wat = collab_component_wat(spec);
     let bytes = wat::parse_str(&wat).expect("valid test WAT");
-    WasmAgent::load_selected(&bytes, WasmLimits::default(), host, selected_agent, selected_mode)
+    WasmAgent::load_selected(
+        &bytes,
+        WasmLimits::default(),
+        host,
+        selected_agent,
+        selected_mode,
+    )
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -796,9 +803,8 @@ async fn collaboration_parent_child_peer_full_lifecycle_and_sibling_isolation() 
 
 async fn collaboration_parent_child_peer_full_lifecycle_and_sibling_isolation_inner() {
     let dir = tempfile::TempDir::new().unwrap();
-    let host: Arc<dyn Host> = Arc::new(
-        NativeHost::new_filesystem(dir.path(), Default::default()).unwrap(),
-    );
+    let host: Arc<dyn Host> =
+        Arc::new(NativeHost::new_filesystem(dir.path(), Default::default()).unwrap());
     let (collector, mut lifecycle_rx) = LifecycleCollector::new(128);
     let auditor: Arc<dyn Auditor> = Arc::new(collector);
 
@@ -806,7 +812,8 @@ async fn collaboration_parent_child_peer_full_lifecycle_and_sibling_isolation_in
         agent_name: "collab-parent".into(),
         ..Default::default()
     };
-    let shared_bytes: Arc<[u8]> = Arc::from(wat::parse_str(collab_component_wat(&parent_spec)).unwrap());
+    let shared_bytes: Arc<[u8]> =
+        Arc::from(wat::parse_str(collab_component_wat(&parent_spec)).unwrap());
     let parent_agent = WasmAgent::load_selected(
         &shared_bytes,
         WasmLimits::default(),
@@ -846,7 +853,9 @@ async fn collaboration_parent_child_peer_full_lifecycle_and_sibling_isolation_in
         ChildBlueprint {
             session_id: "child-b".into(),
             journal: None,
-            client: Arc::new(ScriptedClient::new(vec![ClientStep::Reply("b-init".into())])),
+            client: Arc::new(ScriptedClient::new(vec![ClientStep::Reply(
+                "b-init".into(),
+            )])),
         },
         ChildBlueprint {
             session_id: "child-c".into(),
@@ -859,7 +868,9 @@ async fn collaboration_parent_child_peer_full_lifecycle_and_sibling_isolation_in
         ChildBlueprint {
             session_id: "child-r".into(),
             journal: None,
-            client: Arc::new(ScriptedClient::new(vec![ClientStep::Reply("r-return".into())])),
+            client: Arc::new(ScriptedClient::new(vec![ClientStep::Reply(
+                "r-return".into(),
+            )])),
         },
     ]);
     let factory = Arc::new(WasmChildFactory {
@@ -1102,7 +1113,14 @@ async fn collaboration_parent_child_peer_full_lifecycle_and_sibling_isolation_in
     })
     .await;
 
-    for prompt in ["self-link", "link", "dup-link", "msg-a-b", "unlink", "fail-a"] {
+    for prompt in [
+        "self-link",
+        "link",
+        "dup-link",
+        "msg-a-b",
+        "unlink",
+        "fail-a",
+    ] {
         submit_when_idle(&parent, prompt).await.unwrap();
     }
 
@@ -1138,17 +1156,27 @@ async fn collaboration_parent_child_peer_full_lifecycle_and_sibling_isolation_in
     wait_log_lines(&parent_log, |t| t.contains("outcome=1")).await;
 
     // Explicit close Child A -> ChildClosed(cleanup_ok=1).
-    parent.close_child("child-a", "collab-parent").await.unwrap();
-    wait_log_lines(&parent_log, |t| t.contains("child-closed:child-closed:child-a:ok=1")).await;
+    parent
+        .close_child("child-a", "collab-parent")
+        .await
+        .unwrap();
+    wait_log_lines(&parent_log, |t| {
+        t.contains("child-closed:child-closed:child-a:ok=1")
+    })
+    .await;
 
     let snapshot_text = read_log(&parent_log);
     assert_eq!(
-        snapshot_text.matches("peer-edge-changed:peer-edge:link:").count(),
+        snapshot_text
+            .matches("peer-edge-changed:peer-edge:link:")
+            .count(),
         1,
         "self-link failure & idempotent repeat link must emit exactly one link event:\n{snapshot_text}"
     );
     assert_eq!(
-        snapshot_text.matches("child-created:child-created:child-a").count(),
+        snapshot_text
+            .matches("child-created:child-created:child-a")
+            .count(),
         1
     );
 
@@ -1166,7 +1194,9 @@ async fn collaboration_parent_child_peer_full_lifecycle_and_sibling_isolation_in
         spans.iter().any(|s| {
             s.kind == LifecycleSpanKind::LifecycleCallback
                 && s.phase == LifecycleEventPhase::Completed
-                && s.hook_name.as_deref().is_some_and(|t| t.starts_with("collaboration:"))
+                && s.hook_name
+                    .as_deref()
+                    .is_some_and(|t| t.starts_with("collaboration:"))
         }),
         "LifecycleCollector must record completed collaboration callback spans"
     );
@@ -1175,9 +1205,8 @@ async fn collaboration_parent_child_peer_full_lifecycle_and_sibling_isolation_in
 #[tokio::test(flavor = "multi_thread")]
 async fn collaboration_reattach_restore_handler_failure_and_no_opt_in_safety() {
     let dir = tempfile::TempDir::new().unwrap();
-    let host: Arc<dyn Host> = Arc::new(
-        NativeHost::new_filesystem(dir.path(), Default::default()).unwrap(),
-    );
+    let host: Arc<dyn Host> =
+        Arc::new(NativeHost::new_filesystem(dir.path(), Default::default()).unwrap());
 
     // Parent uses FailMode::FirstOnly to prove a failing on-collaboration callback does NOT
     // revert committed delegation/peer state or prevent subsequent collaboration events.
@@ -1186,7 +1215,8 @@ async fn collaboration_reattach_restore_handler_failure_and_no_opt_in_safety() {
         fail_mode: FailMode::FirstOnly,
         ..Default::default()
     };
-    let shared_bytes: Arc<[u8]> = Arc::from(wat::parse_str(collab_component_wat(&parent_spec)).unwrap());
+    let shared_bytes: Arc<[u8]> =
+        Arc::from(wat::parse_str(collab_component_wat(&parent_spec)).unwrap());
     let parent_agent = WasmAgent::load_selected(
         &shared_bytes,
         WasmLimits::default(),
@@ -1211,7 +1241,9 @@ async fn collaboration_reattach_restore_handler_failure_and_no_opt_in_safety() {
         ChildBlueprint {
             session_id: "msg-sender".into(),
             journal: None,
-            client: Arc::new(ScriptedClient::new(vec![ClientStep::Reply("sender-init".into())])),
+            client: Arc::new(ScriptedClient::new(vec![ClientStep::Reply(
+                "sender-init".into(),
+            )])),
         },
     ]);
     let factory = Arc::new(WasmChildFactory {
@@ -1313,7 +1345,10 @@ async fn collaboration_reattach_restore_handler_failure_and_no_opt_in_safety() {
     })
     .await;
     submit_when_idle(&parent, "3").await.unwrap();
-    wait_log_lines(&parent_log, |t| t.contains("peer-edge-changed:peer-edge:link:")).await;
+    wait_log_lines(&parent_log, |t| {
+        t.contains("peer-edge-changed:peer-edge:link:")
+    })
+    .await;
 
     let recover_child = created_map.lock().unwrap()["recover-child"].clone();
     recover_child
@@ -1329,7 +1364,10 @@ async fn collaboration_reattach_restore_handler_failure_and_no_opt_in_safety() {
         .unwrap();
 
     let child_log = dir.path().join("recover-child.log");
-    wait_log_lines(&child_log, |t| t.contains("message-received:ext-op-1:ord=1")).await;
+    wait_log_lines(&child_log, |t| {
+        t.contains("message-received:ext-op-1:ord=1")
+    })
+    .await;
     // MessageReceived witnesses admission. The Inbox consumes the carrier on its own Turn.
     let turn = tokio::time::timeout(Duration::from_secs(5), turns.recv())
         .await
@@ -1432,9 +1470,15 @@ async fn collaboration_reattach_restore_handler_failure_and_no_opt_in_safety() {
     )
     .await
     .unwrap();
-    restored_parent.attach_recovered_child(&restored_child).await.unwrap();
+    restored_parent
+        .attach_recovered_child(&restored_child)
+        .await
+        .unwrap();
     assert_eq!(
-        restored_child.delivery_receipt(&receipt.operation_id).await.unwrap(),
+        restored_child
+            .delivery_receipt(&receipt.operation_id)
+            .await
+            .unwrap(),
         Some(consumed)
     );
     assert_eq!(read_log(&parent_log), parent_log_before);
@@ -1477,11 +1521,18 @@ async fn collaboration_reattach_restore_handler_failure_and_no_opt_in_safety() {
         .await
         .unwrap();
     let receipt = fail_session
-        .enqueue_external("op-keep-inbox".into(), "ext".into(), "must stay deliverable".into())
+        .enqueue_external(
+            "op-keep-inbox".into(),
+            "ext".into(),
+            "must stay deliverable".into(),
+        )
         .await
         .unwrap();
     assert_eq!(receipt.ordinal, 1);
-    wait_log_lines(&dir.path().join("fail-inbox-sess.log"), |t| t.contains("message-received:")).await;
+    wait_log_lines(&dir.path().join("fail-inbox-sess.log"), |t| {
+        t.contains("message-received:")
+    })
+    .await;
     // Failing MessageReceived hook must NOT ack or drop the inbox carrier: verify it reaches the model.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
@@ -1527,7 +1578,10 @@ async fn collaboration_reattach_restore_handler_failure_and_no_opt_in_safety() {
     .unwrap();
     no_opt_session.select_mode("build").await.unwrap();
     no_opt_session.start().await.unwrap();
-    assert_eq!(no_opt_session.submit("hello").await.unwrap().content, "plain ok");
+    assert_eq!(
+        no_opt_session.submit("hello").await.unwrap().content,
+        "plain ok"
+    );
     no_opt_session.close().await.unwrap();
     assert!(
         !dir.path()
@@ -1540,9 +1594,8 @@ async fn collaboration_reattach_restore_handler_failure_and_no_opt_in_safety() {
 #[tokio::test(flavor = "multi_thread")]
 async fn collaboration_compatibility_fixtures_and_version_signature_diagnostics() {
     let dir = tempfile::TempDir::new().unwrap();
-    let host: Arc<dyn Host> = Arc::new(
-        NativeHost::new_filesystem(dir.path(), Default::default()).unwrap(),
-    );
+    let host: Arc<dyn Host> =
+        Arc::new(NativeHost::new_filesystem(dir.path(), Default::default()).unwrap());
 
     // 1. Pre-extension 0.13.0 and 0.13.1 Guests (no collaboration export) load & run cleanly,
     // and Journal checkpoints remain readable.
@@ -1606,7 +1659,14 @@ async fn collaboration_compatibility_fixtures_and_version_signature_diagnostics(
         true,
     ))
     .unwrap();
-    let legacy_agent = WasmAgent::load_selected(&pre_ext_bytes, WasmLimits::default(), host.clone(), "legacy-013", "build").unwrap();
+    let legacy_agent = WasmAgent::load_selected(
+        &pre_ext_bytes,
+        WasmLimits::default(),
+        host.clone(),
+        "legacy-013",
+        "build",
+    )
+    .unwrap();
     let legacy_rt = Runtime::new(vec![], Arc::new(AllowTools::new(Vec::<String>::new())))
         .unwrap()
         .with_agent_binding(legacy_agent.lifecycle())
@@ -1623,7 +1683,10 @@ async fn collaboration_compatibility_fixtures_and_version_signature_diagnostics(
     .unwrap();
     legacy_session.select_mode("build").await.unwrap();
     legacy_session.start().await.unwrap();
-    assert_eq!(legacy_session.submit("hi").await.unwrap().content, "legacy-ok");
+    assert_eq!(
+        legacy_session.submit("hi").await.unwrap().content,
+        "legacy-ok"
+    );
     let recover: Recover = legacy_session.checkpoint().await.unwrap();
     legacy_session.close().await.unwrap();
     assert!(journal.latest().is_some());
@@ -1687,7 +1750,10 @@ async fn collaboration_compatibility_fixtures_and_version_signature_diagnostics(
         let err = load_agent(host.clone(), &ver_spec, "bad-ver", "build")
             .err()
             .expect("unsupported version must fail");
-        assert!(matches!(err, Error::Wasm(_)), "expected Wasm error for {bad_ver}, got {err:?}");
+        assert!(
+            matches!(err, Error::Wasm(_)),
+            "expected Wasm error for {bad_ver}, got {err:?}"
+        );
         assert!(
             err.to_string().contains("collaboration"),
             "diagnostic should explain collaboration interface issue for {bad_ver}: {err}"

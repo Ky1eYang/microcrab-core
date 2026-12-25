@@ -207,12 +207,19 @@ async fn slash_turn_cursor_rebases_after_compaction_with_existing_history() {
     let session = builder(model, log.clone(), true, true).build().unwrap();
     session.submit("prior turn").await.unwrap();
     session.submit("start").await.unwrap();
-    let checkpoint = log.rows.lock().unwrap().iter()
+    let checkpoint = log
+        .rows
+        .lock()
+        .unwrap()
+        .iter()
         .find(|r| r.context.baseline_generation == 1 && r.continuation.is_some())
-        .unwrap().clone();
+        .unwrap()
+        .clone();
     checkpoint.validate().unwrap();
-    assert_eq!(checkpoint.continuation.unwrap().turn_start_item_index,
-        Some(checkpoint.context.items.len()));
+    assert_eq!(
+        checkpoint.continuation.unwrap().turn_start_item_index,
+        Some(checkpoint.context.items.len())
+    );
     session.close().await.unwrap();
 }
 

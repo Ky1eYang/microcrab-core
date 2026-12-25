@@ -185,7 +185,8 @@ fn round_component_wat(spec: &RoundHookSpec) -> String {
         catalog_len = catalog.len(),
     );
 
-    let mut wrapped = crate::typed_agent_fixture::resolved_text(&base, READY_INIT, &catalog, 0, true);
+    let mut wrapped =
+        crate::typed_agent_fixture::resolved_text(&base, READY_INIT, &catalog, 0, true);
 
     let round_body = if spec.trap_on_round {
         "unreachable".to_owned()
@@ -364,7 +365,9 @@ fn round_component_wat(spec: &RoundHookSpec) -> String {
         p6 = hex_escape(json_p6),
     );
 
-    let lifecycle_export = if spec.declared_lifecycle.is_empty() && spec.on_turn_ended_script.is_none() {
+    let lifecycle_export = if spec.declared_lifecycle.is_empty()
+        && spec.on_turn_ended_script.is_none()
+    {
         String::new()
     } else {
         format!(
@@ -674,9 +677,8 @@ async fn build_round_session(
     client: Arc<DeterministicClient>,
     auditor: Arc<dyn Auditor>,
 ) -> Session {
-    let host: Arc<dyn Host> = Arc::new(
-        NativeHost::new_filesystem(dir.path(), Default::default()).unwrap(),
-    );
+    let host: Arc<dyn Host> =
+        Arc::new(NativeHost::new_filesystem(dir.path(), Default::default()).unwrap());
     let wat = round_component_wat(&spec);
     let bytes = wat::parse_str(&wat).expect("valid round WAT component");
     let agent = WasmAgent::load_selected(
@@ -688,7 +690,11 @@ async fn build_round_session(
     )
     .unwrap();
     let runtime = Runtime::new(
-        agent.tools().into_iter().map(ToolRegistration::Wasm).collect(),
+        agent
+            .tools()
+            .into_iter()
+            .map(ToolRegistration::Wasm)
+            .collect(),
         Arc::new(AllowTools::new(["ping"])),
     )
     .unwrap()
@@ -812,9 +818,8 @@ fn content_user_text(content: &Content) -> String {
 #[test]
 fn missing_round_export_rejects_declared_round_hooks() {
     let dir = tempfile::TempDir::new().unwrap();
-    let host: Arc<dyn Host> = Arc::new(
-        NativeHost::new_filesystem(dir.path(), Default::default()).unwrap(),
-    );
+    let host: Arc<dyn Host> =
+        Arc::new(NativeHost::new_filesystem(dir.path(), Default::default()).unwrap());
     let catalog = json!([{
         "name": "no-round-export",
         "modes": [{"name": "build", "role": "both"}],
@@ -882,7 +887,8 @@ fn missing_round_export_rejects_declared_round_hooks() {
         Err(err) => err,
     };
     assert!(
-        err.to_string().contains(microcrab_agent_wit::ROUND_INTERFACE),
+        err.to_string()
+            .contains(microcrab_agent_wit::ROUND_INTERFACE),
         "unexpected error: {err}"
     );
     let probe = WasmAgent::probe(&bytes, WasmLimits::default(), host);
@@ -911,7 +917,9 @@ async fn opt_in_matrix_neither_before_only_after_only_and_both() {
     // 1. Neither subscribed -> trapping `on-round` export is never invoked.
     {
         let dir = tempfile::TempDir::new().unwrap();
-        let client = Arc::new(DeterministicClient::new(vec![PlannedReply::text("RAW_OUT")]));
+        let client = Arc::new(DeterministicClient::new(vec![PlannedReply::text(
+            "RAW_OUT",
+        )]));
         let session = build_round_session(
             &dir,
             RoundHookSpec {
@@ -935,7 +943,9 @@ async fn opt_in_matrix_neither_before_only_after_only_and_both() {
     // 2. Before-only
     {
         let dir = tempfile::TempDir::new().unwrap();
-        let client = Arc::new(DeterministicClient::new(vec![PlannedReply::text("RAW_OUT")]));
+        let client = Arc::new(DeterministicClient::new(vec![PlannedReply::text(
+            "RAW_OUT",
+        )]));
         let session = build_round_session(
             &dir,
             RoundHookSpec {
@@ -954,7 +964,10 @@ async fn opt_in_matrix_neither_before_only_after_only_and_both() {
             content_user_text(&client.seen_contents.lock().unwrap()[0]),
             "BEFORE_IN"
         );
-        assert_eq!(session.state().variables.get("before_ran"), Some(&json!("yes")));
+        assert_eq!(
+            session.state().variables.get("before_ran"),
+            Some(&json!("yes"))
+        );
         assert_eq!(session.state().variables.get("after_ran"), None);
         session.close().await.unwrap();
     }
@@ -962,7 +975,9 @@ async fn opt_in_matrix_neither_before_only_after_only_and_both() {
     // 3. After-only
     {
         let dir = tempfile::TempDir::new().unwrap();
-        let client = Arc::new(DeterministicClient::new(vec![PlannedReply::text("RAW_OUT")]));
+        let client = Arc::new(DeterministicClient::new(vec![PlannedReply::text(
+            "RAW_OUT",
+        )]));
         let session = build_round_session(
             &dir,
             RoundHookSpec {
@@ -982,14 +997,19 @@ async fn opt_in_matrix_neither_before_only_after_only_and_both() {
             "RAW_IN"
         );
         assert_eq!(session.state().variables.get("before_ran"), None);
-        assert_eq!(session.state().variables.get("after_ran"), Some(&json!("yes")));
+        assert_eq!(
+            session.state().variables.get("after_ran"),
+            Some(&json!("yes"))
+        );
         session.close().await.unwrap();
     }
 
     // 4. Both
     {
         let dir = tempfile::TempDir::new().unwrap();
-        let client = Arc::new(DeterministicClient::new(vec![PlannedReply::text("RAW_OUT")]));
+        let client = Arc::new(DeterministicClient::new(vec![PlannedReply::text(
+            "RAW_OUT",
+        )]));
         let session = build_round_session(
             &dir,
             RoundHookSpec {
@@ -1008,8 +1028,14 @@ async fn opt_in_matrix_neither_before_only_after_only_and_both() {
             content_user_text(&client.seen_contents.lock().unwrap()[0]),
             "BEFORE_IN"
         );
-        assert_eq!(session.state().variables.get("before_ran"), Some(&json!("yes")));
-        assert_eq!(session.state().variables.get("after_ran"), Some(&json!("yes")));
+        assert_eq!(
+            session.state().variables.get("before_ran"),
+            Some(&json!("yes"))
+        );
+        assert_eq!(
+            session.state().variables.get("after_ran"),
+            Some(&json!("yes"))
+        );
         session.close().await.unwrap();
     }
 }
@@ -1094,11 +1120,26 @@ async fn deterministic_transport_retry_and_tool_call_response() {
 
         // Round 2 request must contain the patched assistant content, immutable id/name, and echoed patched tool arg.
         let round2_items_json = serde_json::to_string(&reqs[2].items).unwrap();
-        assert!(round2_items_json.contains("CALL_REDACTED"), "{round2_items_json}");
-        assert!(round2_items_json.contains("tc-immutable-1"), "{round2_items_json}");
-        assert!(round2_items_json.contains("\"ping\""), "{round2_items_json}");
-        assert!(round2_items_json.contains("SAFE_ARG"), "{round2_items_json}");
-        assert!(!round2_items_json.contains("SECRET_ARG"), "{round2_items_json}");
+        assert!(
+            round2_items_json.contains("CALL_REDACTED"),
+            "{round2_items_json}"
+        );
+        assert!(
+            round2_items_json.contains("tc-immutable-1"),
+            "{round2_items_json}"
+        );
+        assert!(
+            round2_items_json.contains("\"ping\""),
+            "{round2_items_json}"
+        );
+        assert!(
+            round2_items_json.contains("SAFE_ARG"),
+            "{round2_items_json}"
+        );
+        assert!(
+            !round2_items_json.contains("SECRET_ARG"),
+            "{round2_items_json}"
+        );
 
         // Original user input in Context remains untouched by before-round rewrites.
         let raw_context = serde_json::to_string(&session.state()).unwrap();
@@ -1150,7 +1191,10 @@ async fn after_only_final_round_stages_var_for_turn_ended_and_failure_rolls_back
         let mut stream = session.stream("hello").await.unwrap();
         let mut streamed_text = String::new();
         let mut finished = None;
-        while let Some(ev) = tokio::time::timeout(std::time::Duration::from_secs(10), stream.recv()).await.expect("timed out waiting for stream event") {
+        while let Some(ev) = tokio::time::timeout(std::time::Duration::from_secs(10), stream.recv())
+            .await
+            .expect("timed out waiting for stream event")
+        {
             match ev.unwrap() {
                 SessionEvent::Model {
                     event: ModelEvent::TextDelta { text },
@@ -1166,7 +1210,11 @@ async fn after_only_final_round_stages_var_for_turn_ended_and_failure_rolls_back
             &[Some(json!("from_after_round"))]
         );
         assert_eq!(
-            auditor.seen_round_completed_responses.lock().unwrap().as_slice(),
+            auditor
+                .seen_round_completed_responses
+                .lock()
+                .unwrap()
+                .as_slice(),
             &[Some("PATCHED_FINAL".to_owned())]
         );
         assert_eq!(
@@ -1205,14 +1253,20 @@ async fn after_only_final_round_stages_var_for_turn_ended_and_failure_rolls_back
         let mut stream = session.stream("hello").await.unwrap();
         let mut model_events = Vec::new();
         let mut errs = Vec::new();
-        while let Some(ev) = tokio::time::timeout(std::time::Duration::from_secs(10), stream.recv()).await.expect("timed out waiting for stream event") {
+        while let Some(ev) = tokio::time::timeout(std::time::Duration::from_secs(10), stream.recv())
+            .await
+            .expect("timed out waiting for stream event")
+        {
             match ev {
                 Ok(SessionEvent::Model { event }) => model_events.push(event),
                 Ok(SessionEvent::Finished { .. }) => panic!("failed hook must not finish turn"),
                 Err(err) => errs.push(err),
             }
         }
-        assert!(model_events.is_empty(), "gated preview must emit nothing on failure: {model_events:?}");
+        assert!(
+            model_events.is_empty(),
+            "gated preview must emit nothing on failure: {model_events:?}"
+        );
         assert!(!errs.is_empty());
         assert_eq!(session.state().variables.get("aborted_var"), None);
         session.close().await.unwrap();
@@ -1294,7 +1348,10 @@ async fn auditor_intervenes_on_guest_candidate_and_rejects_invalid_replacement()
         .await;
 
         let err = session.submit("RAW_USER").await.unwrap_err();
-        assert!(err.to_string().contains("frozen system") || err.to_string().contains("protocol"), "{err}");
+        assert!(
+            err.to_string().contains("frozen system") || err.to_string().contains("protocol"),
+            "{err}"
+        );
         assert_eq!(client.sends.load(Ordering::SeqCst), 0);
         assert!(client.sent_wire_bodies.lock().unwrap().is_empty());
         assert_eq!(session.state().variables.get("before_staged"), None);
@@ -1381,14 +1438,23 @@ async fn round_hook_rejection_matrix_and_midstream_cancel() {
 
     let out1 = session.submit("AéB").await.unwrap();
     assert_eq!(out1.content, "T1_OK");
-    assert_eq!(session.state().variables.get("matrix_passed"), Some(&json!("yes")));
-    assert_eq!(content_user_text(&client.seen_contents.lock().unwrap()[0]), "AeB");
+    assert_eq!(
+        session.state().variables.get("matrix_passed"),
+        Some(&json!("yes"))
+    );
+    assert_eq!(
+        content_user_text(&client.seen_contents.lock().unwrap()[0]),
+        "AeB"
+    );
 
     // Turn 2 mid-stream cancel leaves no partial response admitted in Context and frees resources.
     let cancel_err = tokio::join!(session.submit("interrupt me"), async {
-        tokio::time::timeout(std::time::Duration::from_secs(10), client.blocked.notified())
-            .await
-            .expect("timed out waiting for client blocked notification");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            client.blocked.notified(),
+        )
+        .await
+        .expect("timed out waiting for client blocked notification");
         session.interrupt();
     })
     .0
@@ -1465,7 +1531,10 @@ async fn unsubscribed_noop_and_patch_only_avoid_implicit_copies() {
         )
         .await;
         session.submit(payload.as_str()).await.unwrap();
-        assert_eq!(content_user_text(&client.seen_contents.lock().unwrap()[0]), payload);
+        assert_eq!(
+            content_user_text(&client.seen_contents.lock().unwrap()[0]),
+            payload
+        );
         session.close().await.unwrap();
     }
     let unsub_elapsed = t0.elapsed();
@@ -1486,7 +1555,10 @@ async fn unsubscribed_noop_and_patch_only_avoid_implicit_copies() {
         )
         .await;
         session.submit(payload.as_str()).await.unwrap();
-        assert_eq!(content_user_text(&client.seen_contents.lock().unwrap()[0]), payload);
+        assert_eq!(
+            content_user_text(&client.seen_contents.lock().unwrap()[0]),
+            payload
+        );
         session.close().await.unwrap();
     }
     let noop_elapsed = t1.elapsed();

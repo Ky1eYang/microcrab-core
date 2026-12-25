@@ -29,7 +29,9 @@ trait UsageBackend: Send + 'static {
 
     async fn save_checkpoint(&mut self, cursor: u64, payload: &[u8]) -> Result<(), Error>;
 
-    async fn recover_entries(&mut self) -> Result<(Option<(u64, Vec<u8>)>, Vec<(u64, Vec<u8>)>), Error>;
+    async fn recover_entries(
+        &mut self,
+    ) -> Result<(Option<(u64, Vec<u8>)>, Vec<(u64, Vec<u8>)>), Error>;
 }
 
 #[async_trait::async_trait]
@@ -51,14 +53,20 @@ impl UsageBackend for UsageStreamHandle {
         UsageStreamHandle::save_checkpoint(self, cursor, payload).await
     }
 
-    async fn recover_entries(&mut self) -> Result<(Option<(u64, Vec<u8>)>, Vec<(u64, Vec<u8>)>), Error> {
+    async fn recover_entries(
+        &mut self,
+    ) -> Result<(Option<(u64, Vec<u8>)>, Vec<(u64, Vec<u8>)>), Error> {
         UsageStreamHandle::recover_entries(self).await
     }
 }
 
 struct Persistence(Box<dyn UsageBackend>);
 impl Persistence {
-    async fn save_checkpoint(&mut self, consumption: &Consumption, cursor: u64) -> Result<(), Error> {
+    async fn save_checkpoint(
+        &mut self,
+        consumption: &Consumption,
+        cursor: u64,
+    ) -> Result<(), Error> {
         let payload = serde_json::to_vec(consumption)?;
         let store = &mut *self.0;
         let mut last_error = None;
@@ -141,7 +149,8 @@ async fn drain_pending_usage(
         *last_cursor = cursor;
         *since_checkpoint += 1;
         if *since_checkpoint >= 16 {
-            file.save_checkpoint(worker_consumption, *last_cursor).await?;
+            file.save_checkpoint(worker_consumption, *last_cursor)
+                .await?;
             *since_checkpoint = 0;
         }
     }
@@ -158,7 +167,8 @@ async fn checkpoint_pending_usage(
         return Ok(());
     }
     if let Some(file) = file {
-        file.save_checkpoint(worker_consumption, last_cursor).await?;
+        file.save_checkpoint(worker_consumption, last_cursor)
+            .await?;
         *since_checkpoint = 0;
     }
     Ok(())
@@ -172,6 +182,7 @@ struct Sample {
     group: Option<Arc<Mutex<Consumption>>>,
 }
 
+#[allow(clippy::large_enum_variant)]
 enum Command {
     Add(Sample),
     Flush(oneshot::Sender<Result<(), String>>),
@@ -994,7 +1005,11 @@ mod tests {
         assert_eq!(snapshot.total.input_tokens, Some(150));
         assert_eq!(snapshot.cache.cache_read_tokens, Some(37));
         assert_eq!(
-            UsageLedger::recover(&mut durable).await.unwrap().0.snapshot(),
+            UsageLedger::recover(&mut durable)
+                .await
+                .unwrap()
+                .0
+                .snapshot(),
             snapshot
         );
         let state = state.lock().unwrap();

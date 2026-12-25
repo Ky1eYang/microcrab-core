@@ -42,7 +42,10 @@ impl State {
     }
 
     pub(crate) fn default_writable_kind(&self) -> Option<String> {
-        lock_unpoisoned(&self.inner).references.default_writable.clone()
+        lock_unpoisoned(&self.inner)
+            .references
+            .default_writable
+            .clone()
     }
 
     pub(crate) async fn refresh_references_async(
@@ -222,10 +225,7 @@ impl State {
         let title = match title {
             Some(raw) => {
                 let trimmed = raw.trim();
-                if trimmed.is_empty()
-                    || trimmed.chars().count() > 256
-                    || trimmed.contains('\0')
-                {
+                if trimmed.is_empty() || trimmed.chars().count() > 256 || trimmed.contains('\0') {
                     return Err(Error::config(
                         "job redirect title must be 1..=256 non-NUL characters",
                     ));
@@ -501,12 +501,13 @@ impl State {
             }
             state.references.installed = true;
             state.references.dynamic_mounts_applied = true;
-            state.references.revision = state.references.revision.checked_add(1).ok_or_else(|| {
-                crate::budget::reject(
-                    crate::LimitKind::Arithmetic,
-                    "reference generation overflow",
-                )
-            })?;
+            state.references.revision =
+                state.references.revision.checked_add(1).ok_or_else(|| {
+                    crate::budget::reject(
+                        crate::LimitKind::Arithmetic,
+                        "reference generation overflow",
+                    )
+                })?;
             grouped
         };
         for (_, members) in grouped {
@@ -678,8 +679,10 @@ fn attach_reference_members_locked(
     }
     match state.snapshot.references.get(target_kind) {
         None => {
-            let composite =
-                reference::DynReference::new(reference::CompositeReference::new(target_kind, members))?;
+            let composite = reference::DynReference::new(reference::CompositeReference::new(
+                target_kind,
+                members,
+            ))?;
             state.snapshot.references.upsert(composite);
         }
         Some(existing) => {
@@ -688,9 +691,10 @@ fn attach_reference_members_locked(
             } else {
                 let mut combined = vec![existing.clone()];
                 combined.extend(members);
-                let composite = reference::DynReference::new(
-                    reference::CompositeReference::new(target_kind, combined),
-                )?;
+                let composite = reference::DynReference::new(reference::CompositeReference::new(
+                    target_kind,
+                    combined,
+                ))?;
                 state.snapshot.references.upsert(composite);
             }
         }
@@ -702,7 +706,9 @@ fn build_dynamic_reference_members(
     host: Option<&Arc<dyn microcrab_host_api::Host>>,
     mounts: &[reference::DynamicReferenceMount],
 ) -> Result<Vec<(String, Vec<reference::DynReference>)>, Error> {
-    use reference::{DynReference, DynamicReferenceMount, HostMarkdownReference, HostReferenceSpec};
+    use reference::{
+        DynReference, DynamicReferenceMount, HostMarkdownReference, HostReferenceSpec,
+    };
     use sha2::{Digest, Sha256};
     let mut host_groups: BTreeMap<String, Vec<HostReferenceSpec>> = BTreeMap::new();
     let mut inline_groups: BTreeMap<String, Vec<(HostReferenceSpec, String)>> = BTreeMap::new();
@@ -738,25 +744,21 @@ fn build_dynamic_reference_members(
                 hasher.update(content.as_bytes());
                 let digest = format!("{:x}", hasher.finalize());
                 let synthetic_path = format!("inline/{}", &digest[..16]);
-                inline_groups
-                    .entry(target_kind.clone())
-                    .or_default()
-                    .push((
-                        HostReferenceSpec {
-                            path: synthetic_path,
-                            title: Some(title.clone()),
-                            plain_text: *plain_text,
-                        },
-                        content.clone(),
-                    ));
+                inline_groups.entry(target_kind.clone()).or_default().push((
+                    HostReferenceSpec {
+                        path: synthetic_path,
+                        title: Some(title.clone()),
+                        plain_text: *plain_text,
+                    },
+                    content.clone(),
+                ));
             }
         }
     }
     let mut by_kind: BTreeMap<String, Vec<DynReference>> = BTreeMap::new();
     for (target_kind, specs) in host_groups {
-        let host = host.ok_or_else(|| {
-            Error::tool("Host is unavailable for mounting workspace references")
-        })?;
+        let host = host
+            .ok_or_else(|| Error::tool("Host is unavailable for mounting workspace references"))?;
         let member = DynReference::new(HostMarkdownReference::from_host_specs(
             "host_markdown",
             host.clone(),

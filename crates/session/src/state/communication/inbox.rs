@@ -6,9 +6,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 mod dialogue;
+mod input;
 mod ordered;
 use dialogue::DialogueAdmission;
 pub use dialogue::{ExternalCredentialIncarnation, ExternalDialogueReceipt};
+pub use input::{ExternalInputBinding, ExternalOperation, ExternalOperationMode};
 pub(crate) use ordered::DurableConsumption;
 pub use ordered::{InboxRows, OrderedInboxWitness, extend_admission_digest};
 
@@ -39,19 +41,47 @@ impl OperationReceipt {
         carrier: &AcceptedCarrier,
         digest: String,
         incarnation: Option<&ExternalCredentialIncarnation>,
+        binding: Option<&ExternalInputBinding>,
     ) -> Result<Self, Error> {
-        let dialogue = incarnation
-            .map(|proof| DialogueAdmission::allocate(index, carrier, proof, uuid::Uuid::new_v4))
-            .transpose()?;
+        let receipt = QueuedReceipt {
+            operation_id: carrier.operation_id.clone(),
+            ordinal: carrier.ordinal,
+            status: DeliveryStatus::Queued,
+        };
+        let dialogue = match (incarnation, binding) {
+            (Some(proof), binding) => Some(DialogueAdmission::allocate(
+                index,
+                carrier,
+                proof,
+                binding.map(|input| (input, &receipt, digest.as_str())),
+                uuid::Uuid::new_v4,
+            )?),
+            (None, None) => None,
+            (None, Some(_)) => {
+                return Err(Error::config("external input requires a proven admission"));
+            }
+        };
         Ok(Self {
-            receipt: QueuedReceipt {
-                operation_id: carrier.operation_id.clone(),
-                ordinal: carrier.ordinal,
-                status: DeliveryStatus::Queued,
-            },
+            receipt,
             digest,
             dialogue,
         })
+    }
+
+    /// Validate retained evidence independently of a body. A keyed observation
+    /// must enforce the same metadata invariants as a full inbox restore.
+    pub fn validate_metadata(&self) -> Result<(), Error> {
+        validate_operation(&self.receipt.operation_id)?;
+        if let Some(dialogue) = &self.dialogue {
+            dialogue.validate(&self.receipt.operation_id)?;
+        }
+        if self.receipt.ordinal == 0
+            || self.digest.len() != 64
+            || !self.digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err(Error::config("invalid durable inbox receipt"));
+        }
+        Ok(())
     }
 
     /// An exact consumption witness may advance status, but no admission facts.
@@ -67,11 +97,16 @@ impl OperationReceipt {
         digest: &str,
         identity: Option<&str>,
         incarnation: Option<&ExternalCredentialIncarnation>,
+        binding: Option<&ExternalInputBinding>,
     ) -> bool {
         self.digest == digest
             && match (&self.dialogue, identity, incarnation) {
-                (Some(dialogue), Some(identity), Some(proof)) => dialogue.matches(identity, proof),
-                (None, _, None) => true,
+                (Some(dialogue), Some(identity), Some(proof)) => {
+                    !dialogue.alias.is_empty()
+                        && dialogue.binding.as_ref() == binding
+                        && dialogue.matches(self, identity, proof)
+                }
+                (None, _, None) => binding.is_none(),
                 _ => false,
             }
     }
@@ -81,6 +116,7 @@ impl OperationReceipt {
     ) -> Result<Option<super::reply::DialogueAdmissionKey>, Error> {
         self.dialogue
             .as_ref()
+            .filter(|admission| !admission.alias.is_empty())
             .map(|admission| {
                 admission.validate(&self.receipt.operation_id)?;
                 // The exact commitment remains stable when a queued receipt is
@@ -102,10 +138,20 @@ impl OperationReceipt {
             .transpose()
     }
 
-    pub(crate) fn dialogue_alias(&self) -> Option<&str> {
+    /// A presentation identifier only. Authenticate before exposing it.
+    pub fn dialogue_alias(&self) -> Option<&str> {
         self.dialogue
             .as_ref()
             .map(|dialogue| dialogue.alias.as_str())
+            .filter(|alias| !alias.is_empty())
+    }
+
+    /// A retained credential witness may predate the reply alias. Such a row
+    /// participates in consumption evidence but cannot create reply authority.
+    /// Presence does not authorize a caller. Always verify the credential via
+    /// authenticated_external_operation before exposing any receipt data.
+    pub fn has_external_admission(&self) -> bool {
+        self.dialogue.is_some()
     }
 
     pub(crate) fn legacy_receipt(&self) -> Option<QueuedReceipt> {
@@ -119,7 +165,7 @@ impl OperationReceipt {
     ) -> Option<ExternalDialogueReceipt> {
         self.dialogue
             .as_ref()
-            .filter(|row| row.matches(identity, incarnation))
+            .filter(|row| !row.alias.is_empty() && row.matches(self, identity, incarnation))
             .map(|row| ExternalDialogueReceipt {
                 receipt: self.receipt.clone(),
                 dialogue_id: row.alias.clone(),
@@ -184,7 +230,8 @@ impl ReceiptIndex {
     }
 
     pub(crate) fn record(&mut self, row: &OperationReceipt, position: usize) {
-        self.positions.insert(row.receipt.operation_id.clone(), position);
+        self.positions
+            .insert(row.receipt.operation_id.clone(), position);
         if let Some(dialogue) = &row.dialogue {
             self.aliases.insert(dialogue.canonical_id.as_fields().0);
         }
@@ -228,16 +275,10 @@ impl InboxDelta {
         let mut seen_ords = std::collections::HashSet::with_capacity(self.changes.len());
         for change in &self.changes {
             let receipt = &change.receipt;
-            validate_operation(&receipt.receipt.operation_id)?;
-            if let Some(dialogue) = &receipt.dialogue {
-                dialogue.validate(&receipt.receipt.operation_id)?;
-            }
-            if receipt.receipt.ordinal == 0
-                || receipt.receipt.ordinal > self.next_ordinal
+            receipt.validate_metadata()?;
+            if receipt.receipt.ordinal > self.next_ordinal
                 || !seen_ops.insert(receipt.receipt.operation_id.as_str())
                 || !seen_ords.insert(receipt.receipt.ordinal)
-                || receipt.digest.len() != 64
-                || !receipt.digest.bytes().all(|byte| byte.is_ascii_hexdigit())
             {
                 return Err(Error::config("invalid durable inbox receipt"));
             }
@@ -274,7 +315,9 @@ impl InboxDelta {
                         }
                         UserSource::External { identity } => {
                             let speaker = carrier.speaker.as_ref().ok_or_else(|| {
-                                Error::config("external carrier lacks authenticated speaker witness")
+                                Error::config(
+                                    "external carrier lacks authenticated speaker witness",
+                                )
                             })?;
                             speaker.validate()?;
                             if &speaker.identity != identity || carrier.correspondent.is_some() {
@@ -476,12 +519,12 @@ impl DurableInbox {
         let carrier = AcceptedCarrier::external(operation_id.into(), identity.into(), body.into())?;
         let digest = Self::digest(&carrier)?;
         if let Some(receipt) = row.legacy_receipt()
-            && row.matches_enqueue(&digest, None, None)
+            && row.matches_enqueue(&digest, None, None, None)
         {
             return Ok(Some(ExternalReplay::Legacy(receipt)));
         }
         if let Some(incarnation) = incarnation
-            && row.matches_enqueue(&digest, Some(identity), Some(incarnation))
+            && row.matches_enqueue(&digest, Some(identity), Some(incarnation), None)
             && let Some(receipt) = row.authenticated_external_receipt(identity, incarnation)
         {
             return Ok(Some(ExternalReplay::Dialogue(receipt)));
@@ -550,30 +593,25 @@ impl DurableInbox {
         let mut dialogue_ids = std::collections::HashSet::new();
         let mut dialogue_aliases = std::collections::HashSet::new();
         for receipt in &self.receipts {
-            validate_operation(&receipt.receipt.operation_id)?;
-            if let Some(dialogue) = &receipt.dialogue {
-                dialogue.validate(&receipt.receipt.operation_id)?;
-                if !dialogue_ids.insert(dialogue.canonical_id)
-                    || !dialogue_aliases.insert(&dialogue.alias)
-                {
-                    return Err(Error::config(
-                        "duplicate external dialogue identity or alias",
-                    ));
-                }
+            receipt.validate_metadata()?;
+            if let Some(dialogue) = &receipt.dialogue
+                && (!dialogue_ids.insert(dialogue.canonical_id)
+                    || (!dialogue.alias.is_empty() && !dialogue_aliases.insert(&dialogue.alias)))
+            {
+                return Err(Error::config(
+                    "duplicate external dialogue identity or alias",
+                ));
             }
             if receipt.receipt.status == DeliveryStatus::Queued
                 && !pending_ops.contains(receipt.receipt.operation_id.as_str())
             {
                 return Err(Error::config("queued receipt has no retained carrier"));
             }
-            if receipt.receipt.ordinal == 0
-                || receipt.receipt.ordinal > self.next_ordinal
+            if receipt.receipt.ordinal > self.next_ordinal
                 || operations
                     .insert(receipt.receipt.operation_id.as_str(), receipt)
                     .is_some()
                 || !receipt_ordinals.insert(receipt.receipt.ordinal)
-                || receipt.digest.len() != 64
-                || !receipt.digest.bytes().all(|byte| byte.is_ascii_hexdigit())
             {
                 return Err(Error::config("invalid durable inbox receipt"));
             }
@@ -628,7 +666,7 @@ impl DurableInbox {
         Ok(())
     }
 }
-pub(crate) fn validate_operation(id: &str) -> Result<(), Error> {
+pub fn validate_operation(id: &str) -> Result<(), Error> {
     if id.is_empty() || id.len() > 128 || id.chars().any(|character| character.is_control()) {
         return Err(Error::config(
             "carrier operation id must contain 1..128 non-control bytes",

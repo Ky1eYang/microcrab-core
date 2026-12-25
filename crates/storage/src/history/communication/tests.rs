@@ -1,3 +1,5 @@
+mod observation;
+
 use super::*;
 use microcrab_session::state::communication::{
     AgentId,
@@ -56,38 +58,6 @@ fn selected_consumption(inbox: DurableInbox, agent_id: &AgentId) -> Recover {
         prompt_config: None,
     }
 }
-#[test]
-fn inspected_consumption_requires_exact_digest_and_ordinal() {
-    let id = AgentId::try_from("agt_0123456789abcdef".to_owned()).unwrap();
-    let stored = StoredInbox {
-        session_id: "session".into(),
-        agent_id: id.clone(),
-        inbox: inbox(),
-    };
-    let mut consumed = stored.inbox.clone();
-    consumed.pending.clear();
-    consumed.receipts[0].receipt.status = DeliveryStatus::Consumed;
-    let selected = selected_consumption(consumed.clone(), &id);
-    let inspected = reconcile_inspected(stored.clone(), "session", &id, Some(&selected)).unwrap();
-    assert!(inspected.pending.is_empty());
-    assert_eq!(
-        inspected.receipts[0].receipt.status,
-        DeliveryStatus::Consumed
-    );
-
-    let mut wrong_digest = consumed.clone();
-    wrong_digest.receipts[0].digest = "0".repeat(64);
-    let mut wrong_ordinal = consumed;
-    wrong_ordinal.next_ordinal = 2;
-    wrong_ordinal.receipts[0].receipt.ordinal = 2;
-    for conflicting in [wrong_digest, wrong_ordinal] {
-        conflicting.validate().unwrap();
-        let selected = selected_consumption(conflicting, &id);
-        let error = reconcile_inspected(stored.clone(), "session", &id, Some(&selected))
-            .expect_err("conflicting selected consumption must not report a receipt");
-        assert!(error.to_string().contains("consumption witness mismatch"));
-    }
-}
 const DIALOGUE_ID: &str = "0123abcd-0000-4000-8000-000000000001";
 const DIALOGUE_ALIAS: &str = "0123abcd";
 
@@ -107,55 +77,6 @@ fn dialogue_inbox() -> DurableInbox {
     let result: DurableInbox = serde_json::from_value(value).unwrap();
     result.validate().unwrap();
     result
-}
-
-fn assert_dialogue(inbox: &DurableInbox, status: DeliveryStatus) {
-    assert!(inbox.receipt("accepted").is_none());
-    let proof = ExternalCredentialIncarnation::new([7; 32]);
-    let public = inbox
-        .authenticated_external_receipt("accepted", "speaker", &proof)
-        .unwrap()
-        .unwrap();
-    assert_eq!(public.dialogue_id, DIALOGUE_ALIAS);
-    assert_eq!(public.receipt.status, status);
-    assert!(
-        inbox
-            .authenticated_external_receipt("accepted", "other", &proof)
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        inbox
-            .authenticated_external_receipt(
-                "accepted",
-                "speaker",
-                &ExternalCredentialIncarnation::new([8; 32])
-            )
-            .unwrap()
-            .is_none()
-    );
-}
-
-#[test]
-fn dialogue_inspection_rejects_conflicting_selected_admission() {
-    let id = AgentId::try_from("agt_0123456789abcdef".to_owned()).unwrap();
-    let stored = StoredInbox {
-        session_id: "session".into(),
-        agent_id: id.clone(),
-        inbox: dialogue_inbox(),
-    };
-    let mut consumed = stored.inbox.clone();
-    consumed.pending.clear();
-    consumed.receipts[0].receipt.status = DeliveryStatus::Consumed;
-    let selected = selected_consumption(consumed.clone(), &id);
-    let reconciled = reconcile_inspected(stored.clone(), "session", &id, Some(&selected)).unwrap();
-    assert!(reconciled.pending.is_empty());
-    assert_dialogue(&reconciled, DeliveryStatus::Consumed);
-    let mut legacy = inbox();
-    legacy.pending.clear();
-    legacy.receipts[0].receipt.status = DeliveryStatus::Consumed;
-    let selected = selected_consumption(legacy, &id);
-    assert!(reconcile_inspected(stored, "session", &id, Some(&selected)).is_err());
 }
 
 #[test]

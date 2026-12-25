@@ -168,7 +168,9 @@ impl CommunicationState {
     pub(crate) fn validate_role(role: &str) -> Result<(), Error> {
         let trimmed = role.trim();
         if trimmed.is_empty() || role.len() > 64 || role.chars().any(|ch| ch.is_control()) {
-            return Err(Error::config("communication role must be 1..=64 non-control bytes"));
+            return Err(Error::config(
+                "communication role must be 1..=64 non-control bytes",
+            ));
         }
         Ok(())
     }

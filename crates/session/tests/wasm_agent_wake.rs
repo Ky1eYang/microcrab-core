@@ -16,8 +16,8 @@ use microcrab_session::{
         Runtime, ToolRegistration,
         execution::{ExecutionController, ToolFailure, ToolFailureKind, ToolOutput},
         journal::{
-            AdmissionCheckpoint, AgentMutationRecord, Journal, MemoryJournal,
-            NavigationBoundary, Recover,
+            AdmissionCheckpoint, AgentMutationRecord, Journal, MemoryJournal, NavigationBoundary,
+            Recover,
         },
         tool::{AllowTools, Tool, ToolContext},
         wasm::{WasmAgent, WasmLimits},
@@ -426,7 +426,8 @@ fn wake_component_wat(behavior: WakeBehavior) -> String {
         cat_len = catalog.len(),
     );
 
-    let mut wrapped = crate::typed_agent_fixture::resolved_text(&base, READY_INIT, &catalog, 0, true);
+    let mut wrapped =
+        crate::typed_agent_fixture::resolved_text(&base, READY_INIT, &catalog, 0, true);
     let export = format!(
         r#"
       (type $lc_trigger (enum "user" "auto" "self-triggered"))
@@ -594,17 +595,23 @@ fn wake_builder(
     extra_tools: Vec<ToolRegistration>,
     allow_names: &[&str],
 ) -> microcrab_session::SessionBuilder {
-    let host: Arc<dyn Host> = Arc::new(
-        NativeHost::new_filesystem(dir.path(), Default::default()).unwrap(),
-    );
+    let host: Arc<dyn Host> =
+        Arc::new(NativeHost::new_filesystem(dir.path(), Default::default()).unwrap());
     let wat = wake_component_wat(behavior);
     let bytes = wat::parse_str(&wat).expect("valid wake WAT component");
     let agent = WasmAgent::load_selected(
-        &bytes, WasmLimits::default(), host.clone(), "wake-agent", "build",
+        &bytes,
+        WasmLimits::default(),
+        host.clone(),
+        "wake-agent",
+        "build",
     )
     .unwrap();
-    let mut regs: Vec<ToolRegistration> =
-        agent.tools().into_iter().map(ToolRegistration::Wasm).collect();
+    let mut regs: Vec<ToolRegistration> = agent
+        .tools()
+        .into_iter()
+        .map(ToolRegistration::Wasm)
+        .collect();
     regs.extend(extra_tools);
     let allow = AllowTools::new(allow_names.iter().copied());
     let perms = PermissionConfig {
@@ -633,9 +640,17 @@ async fn start_wake_session(
     journal: Arc<dyn Journal>,
 ) -> (Session, Arc<WakeTestClient>) {
     let client = Arc::new(WakeTestClient::new(replies));
-    let session = wake_builder(dir, behavior, limits, client.clone(), journal, vec![], &["ping"])
-        .build()
-        .unwrap();
+    let session = wake_builder(
+        dir,
+        behavior,
+        limits,
+        client.clone(),
+        journal,
+        vec![],
+        &["ping"],
+    )
+    .build()
+    .unwrap();
     session.select_mode("build").await.unwrap();
     session.start().await.unwrap();
     (session, client)
@@ -646,7 +661,9 @@ async fn expect_direct_turn(
     turn: u64,
 ) {
     let completed = tokio::time::timeout(std::time::Duration::from_secs(5), turns.recv())
-        .await.expect("missing direct turn").unwrap();
+        .await
+        .expect("missing direct turn")
+        .unwrap();
     assert!(!completed.autonomous);
     assert_eq!(completed.turn, turn);
 }
@@ -671,7 +688,10 @@ async fn assert_no_more_turns(
     turns: &mut tokio::sync::broadcast::Receiver<microcrab_session::CompletedTurn>,
 ) {
     let extra = tokio::time::timeout(std::time::Duration::from_millis(120), turns.recv()).await;
-    assert!(extra.is_err(), "unexpected extra Agent Wake turn: {extra:?}");
+    assert!(
+        extra.is_err(),
+        "unexpected extra Agent Wake turn: {extra:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -695,7 +715,11 @@ async fn wake_budget_sweep_and_live_limit_and_non_completed_settlement() {
         assert_no_more_turns(&mut turns).await;
         assert_eq!(client.calls.load(Ordering::SeqCst), 4);
         assert_eq!(
-            session.state().variables.get("origins").and_then(|v| v.as_str()),
+            session
+                .state()
+                .variables
+                .get("origins")
+                .and_then(|v| v.as_str()),
             Some("u,a,a,a,")
         );
         let state = session.state();
@@ -837,7 +861,11 @@ async fn wake_duplicates_priority_retry_external_and_fork() {
         assert_eq!(wait_for_completed_turns(&mut turns, 1).await, vec![2]);
         assert_no_more_turns(&mut turns).await;
         assert_eq!(
-            session.state().variables.get("coalesced_pair").and_then(|v| v.as_str()),
+            session
+                .state()
+                .variables
+                .get("coalesced_pair")
+                .and_then(|v| v.as_str()),
             Some("ok")
         );
         assert_eq!(client.calls.load(Ordering::SeqCst), 2);
@@ -846,7 +874,10 @@ async fn wake_duplicates_priority_retry_external_and_fork() {
 
     // 2. Conflicting duplicate rejects hook (preserves Turn outcome, discards wake),
     // and request_wake outside before-turn-complete is rejected.
-    for behavior in [WakeBehavior::ConflictOnTurn1, WakeBehavior::IllegalInOnTurnEnded] {
+    for behavior in [
+        WakeBehavior::ConflictOnTurn1,
+        WakeBehavior::IllegalInOnTurnEnded,
+    ] {
         let dir = tempfile::TempDir::new().unwrap();
         let (session, client) = start_wake_session(
             &dir,
@@ -888,7 +919,8 @@ async fn wake_duplicates_priority_retry_external_and_fork() {
         let submit_fut = session.submit("turn 1");
         tokio::join!(submit_fut, async {
             tokio::time::timeout(std::time::Duration::from_secs(5), client.blocked.notified())
-            .await.expect("provider did not reach the requested call");
+                .await
+                .expect("provider did not reach the requested call");
             session.queue("queued human").unwrap();
             client.release.notify_one();
         })
@@ -900,7 +932,11 @@ async fn wake_duplicates_priority_retry_external_and_fork() {
         assert_eq!(completed, vec![2, 3]);
         assert_no_more_turns(&mut turns).await;
         assert_eq!(
-            session.state().variables.get("origins").and_then(|v| v.as_str()),
+            session
+                .state()
+                .variables
+                .get("origins")
+                .and_then(|v| v.as_str()),
             Some("u,u,a,")
         );
         assert_eq!(session.state().consecutive_agent_wakes, 1);
@@ -936,7 +972,11 @@ async fn wake_duplicates_priority_retry_external_and_fork() {
         .expect("Turn 2 should leave retry_ready after Transport fault");
         assert_eq!(session.state().consecutive_agent_wakes, 1);
         assert_eq!(
-            session.state().last_agent_wake.as_ref().map(|r| r.operation_id.as_str()),
+            session
+                .state()
+                .last_agent_wake
+                .as_ref()
+                .map(|r| r.operation_id.as_str()),
             Some("agent-wake:0:1")
         );
         let resumed = session.resume().await.unwrap();
@@ -959,7 +999,9 @@ async fn wake_duplicates_priority_retry_external_and_fork() {
         let tool = Arc::new(DeferredWakeTool {
             release: Mutex::new(Some(rx)),
         });
-        let client = Arc::new(WakeTestClient::new(vec!["r1", "r2-agent", "r3-ext", "r4-fw"]));
+        let client = Arc::new(WakeTestClient::new(vec![
+            "r1", "r2-agent", "r3-ext", "r4-fw",
+        ]));
         let session = wake_builder(
             &dir,
             WakeBehavior::Always { max_turn: Some(1) },
@@ -1004,7 +1046,11 @@ async fn wake_duplicates_priority_retry_external_and_fork() {
         assert_eq!(wait_for_completed_turns(&mut turns, 1).await, vec![4]);
         assert_eq!(session.state().consecutive_agent_wakes, 1);
         assert_eq!(
-            session.state().variables.get("origins").and_then(|v| v.as_str()),
+            session
+                .state()
+                .variables
+                .get("origins")
+                .and_then(|v| v.as_str()),
             Some("u,a,e,f,")
         );
 
@@ -1058,7 +1104,8 @@ async fn wake_interruption_before_dispatch_and_after_admission_double_restore() 
         session.submit("turn 1").await.unwrap();
         // Wait until Turn 2 starts blocking in provider (Turn 1 checkpoint is the prior entry before Turn 2's persist).
         tokio::time::timeout(std::time::Duration::from_secs(5), client.blocked.notified())
-            .await.expect("provider did not reach the requested call");
+            .await
+            .expect("provider did not reach the requested call");
         session.interrupt();
         let pre_dispatch_checkpoint = journal
             .entries()
@@ -1126,7 +1173,8 @@ async fn wake_interruption_before_dispatch_and_after_admission_double_restore() 
         *client.fault.lock().unwrap() = Some(ClientFault::InterruptOnCall(2));
         session.submit("turn 1").await.unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(5), client.blocked.notified())
-            .await.expect("provider did not reach the requested call");
+            .await
+            .expect("provider did not reach the requested call");
         session.interrupt();
         // Wait for interrupted Turn 2 worker to finish persisting and clear foreground.
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -1137,7 +1185,9 @@ async fn wake_interruption_before_dispatch_and_after_admission_double_restore() 
         .await
         .expect("Turn 2 interrupt must leave retry_ready");
 
-        let post_admit = journal.latest().expect("Turn 2 admission must be persisted");
+        let post_admit = journal
+            .latest()
+            .expect("Turn 2 admission must be persisted");
         assert_eq!(post_admit.state.consecutive_agent_wakes, 1);
         assert_eq!(
             post_admit.state.last_agent_wake,
@@ -1176,8 +1226,15 @@ async fn wake_interruption_before_dispatch_and_after_admission_double_restore() 
                 .iter()
                 .filter(|item| matches!(item, ContentItem::User { parts, source, .. } if matches!(source, Some(UserSource::Agent { .. })) && serde_json::to_string(parts).unwrap().contains("agent follow-up")))
                 .count();
-            assert_eq!(wake_msgs, 1, "must retain at most 1 admitted successor on restore #{pass}");
-            assert_eq!(restored.state().consecutive_agent_wakes, 1, "restore #{pass}");
+            assert_eq!(
+                wake_msgs, 1,
+                "must retain at most 1 admitted successor on restore #{pass}"
+            );
+            assert_eq!(
+                restored.state().consecutive_agent_wakes,
+                1,
+                "restore #{pass}"
+            );
             assert_eq!(
                 restored.state().last_agent_wake,
                 Some(AgentWakeReceipt {
@@ -1320,8 +1377,14 @@ vars::set("last_facts_text", f.last_assistant_text);
         session.start().await.unwrap();
         session.submit("try denied tool").await.unwrap();
         let vars = session.state().variables;
-        assert_eq!(vars.get("last_facts_tools").and_then(|v| v.as_str()), Some("0"));
-        assert_eq!(session.last_wake_evaluation().unwrap().tool_calls_executed, 0);
+        assert_eq!(
+            vars.get("last_facts_tools").and_then(|v| v.as_str()),
+            Some("0")
+        );
+        assert_eq!(
+            session.last_wake_evaluation().unwrap().tool_calls_executed,
+            0
+        );
         session.close().await.unwrap();
     }
 
@@ -1347,7 +1410,11 @@ vars::set("last_facts_text", f.last_assistant_text);
 
         session.submit("run tool in t1").await.unwrap();
         assert_eq!(
-            session.state().variables.get("last_facts_tools").and_then(|v| v.as_str()),
+            session
+                .state()
+                .variables
+                .get("last_facts_tools")
+                .and_then(|v| v.as_str()),
             Some("1")
         );
 
@@ -1356,9 +1423,27 @@ vars::set("last_facts_text", f.last_assistant_text);
         let err = session.submit("turn 2 no tool").await.unwrap_err();
         assert!(matches!(err, Error::Transport), "{err:?}");
 
-        let recover = journal.entries().last().cloned().expect("suspended Recover");
-        assert_eq!(recover.continuation.as_ref().unwrap().turn_tool_calls_executed, 0);
-        assert!(recover.continuation.as_ref().unwrap().turn_start_item_index.is_some());
+        let recover = journal
+            .entries()
+            .last()
+            .cloned()
+            .expect("suspended Recover");
+        assert_eq!(
+            recover
+                .continuation
+                .as_ref()
+                .unwrap()
+                .turn_tool_calls_executed,
+            0
+        );
+        assert!(
+            recover
+                .continuation
+                .as_ref()
+                .unwrap()
+                .turn_start_item_index
+                .is_some()
+        );
 
         // Restore current Recover with turn_start_item_index -> Turn 2 sees 0 tools & "t2-resumed".
         {
@@ -1376,9 +1461,18 @@ vars::set("last_facts_text", f.last_assistant_text);
             let outcome = restored.resume().await.unwrap();
             assert_eq!(outcome.content, "t2-resumed");
             let vars = restored.state().variables;
-            assert_eq!(vars.get("last_facts_turn").and_then(|v| v.as_str()), Some("2"));
-            assert_eq!(vars.get("last_facts_tools").and_then(|v| v.as_str()), Some("0"));
-            assert_eq!(vars.get("last_facts_text").and_then(|v| v.as_str()), Some("t2-resumed"));
+            assert_eq!(
+                vars.get("last_facts_turn").and_then(|v| v.as_str()),
+                Some("2")
+            );
+            assert_eq!(
+                vars.get("last_facts_tools").and_then(|v| v.as_str()),
+                Some("0")
+            );
+            assert_eq!(
+                vars.get("last_facts_text").and_then(|v| v.as_str()),
+                Some("t2-resumed")
+            );
             restored.close().await.unwrap();
         }
 
@@ -1403,8 +1497,14 @@ vars::set("last_facts_text", f.last_assistant_text);
         let outcome = restored_legacy.resume().await.unwrap();
         assert_eq!(outcome.content, "t2-legacy");
         let vars = restored_legacy.state().variables;
-        assert_eq!(vars.get("last_facts_tools").and_then(|v| v.as_str()), Some("0"));
-        assert_eq!(vars.get("last_facts_text").and_then(|v| v.as_str()), Some("t2-legacy"));
+        assert_eq!(
+            vars.get("last_facts_tools").and_then(|v| v.as_str()),
+            Some("0")
+        );
+        assert_eq!(
+            vars.get("last_facts_text").and_then(|v| v.as_str()),
+            Some("t2-legacy")
+        );
         restored_legacy.close().await.unwrap();
         session.close().await.unwrap();
     }

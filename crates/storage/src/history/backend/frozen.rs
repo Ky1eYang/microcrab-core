@@ -1,13 +1,15 @@
 //! Frozen checkpoints refer to immutable, scoped inbox admissions. Live delivery
 //! may clear the carrier pointer. The input digest still names the original
 //! content until the entire Session (including its history) is purged.
-use super::{RuntimeJournalBackend, CarrierPayload, Error, decode_and_verify_receipt, map_store_error};
-use microcrab_session::state::communication::inbox::{
-    DeliveryStatus, DurableInbox, OrderedInboxWitness, extend_admission_digest,
+use super::{
+    CarrierPayload, Error, RuntimeJournalBackend, decode_and_verify_receipt, map_store_error,
 };
 use crate::{
     history::InboxBatch,
     ir::{Digest32, InboxHeadEntry, InboxMessageEntry, InboxPort, InboxStatus},
+};
+use microcrab_session::state::communication::inbox::{
+    DeliveryStatus, DurableInbox, OrderedInboxWitness, extend_admission_digest,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -19,6 +21,19 @@ pub(super) struct FrozenInbox {
     admissions: usize,
     consumed: usize,
     digest: Digest32,
+}
+
+impl FrozenInbox {
+    pub(super) fn witness(&self, agent: &str) -> Result<OrderedInboxWitness, Error> {
+        if agent != self.agent || self.admissions == 0 || self.consumed > self.admissions {
+            return Err(Error::audit("invalid frozen inbox identity or bounds"));
+        }
+        Ok(OrderedInboxWitness {
+            admissions: self.admissions,
+            consumed: self.consumed,
+            digest: self.digest.0,
+        })
+    }
 }
 
 // A cache of prefix hashes, never payloads or live inbox snapshots. Older
@@ -123,10 +138,9 @@ impl RuntimeJournalBackend {
         let Some(seal) = seal else {
             // Explicit imports remain subject to the same sidecar scope check.
             let scope = self.owner_scope()?;
-            if let Some(head) =
-                InboxPort::get_head(self.storage.as_ref(), &scope, &self.session_id)
-                    .await
-                    .map_err(map_store_error)?
+            if let Some(head) = InboxPort::get_head(self.storage.as_ref(), &scope, &self.session_id)
+                .await
+                .map_err(map_store_error)?
                 && (head.owner != self.owner
                     || head.session_id != self.session_id
                     || head.agent != agent)
@@ -231,9 +245,7 @@ impl RuntimeJournalBackend {
         shell: &DurableInbox,
         frozen: &FrozenInbox,
     ) -> Result<DurableInbox, Error> {
-        if agent != frozen.agent || frozen.admissions == 0 || frozen.consumed > frozen.admissions {
-            return Err(Error::audit("invalid frozen inbox identity or bounds"));
-        }
+        frozen.witness(agent)?;
         // Only the selected checkpoint needs hydration. New admissions may
         // follow this prefix. No current delivery status defines its past.
         let rows = self

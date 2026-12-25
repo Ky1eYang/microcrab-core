@@ -272,8 +272,10 @@ pub(super) fn begin_state(
             "WASM wall deadline exceeded",
         ));
     }
-    let (context, invocation) =
-        invocation_context(state.tool_context.as_ref(), state.cancellation.child_token())?;
+    let (context, invocation) = invocation_context(
+        state.tool_context.as_ref(),
+        state.cancellation.child_token(),
+    )?;
     if state.operation_scope.is_none() {
         return Err(error(
             types::ErrorCategory::Permission,
@@ -484,8 +486,8 @@ impl<T: Send> process::HostWithStore<T> for HostProcessData {
         spec: process::ProcessSpec,
     ) -> Result<process::ProcessHandle, types::HostError> {
         let is_private = matches!(spec.capture, process::CaptureMode::PrivateBytes);
-        let (prep, private_mime, cwd_str, native_spec) = accessor.with(
-            |mut store| -> Result<_, types::HostError> {
+        let (prep, private_mime, cwd_str, native_spec) =
+            accessor.with(|mut store| -> Result<_, types::HostError> {
                 let state = store.get();
                 let fail = |state: &mut RuntimeState, f: ImportFailure<types::HostError>| {
                     record_failure_immediate::<()>(state, Err(f)).unwrap_err()
@@ -589,8 +591,7 @@ impl<T: Send> process::HostWithStore<T> for HostProcessData {
                     detach_descendants: spec.detach_descendants,
                 };
                 Ok((prep, private_mime, cwd_str, native_spec))
-            },
-        )?;
+            })?;
 
         let _cancel_on_drop = prep.context.cancel.clone().drop_guard();
         let mut normalization_diagnostic = None;
@@ -645,7 +646,10 @@ impl<T: Send> process::HostWithStore<T> for HostProcessData {
                     } else {
                         state.process_grants.insert(
                             handle.0.0,
-                            (vec![cwd_str], serde_json::json!({"operation": "process.spawn"})),
+                            (
+                                vec![cwd_str],
+                                serde_json::json!({"operation": "process.spawn"}),
+                            ),
                         );
                         let pid = prep
                             .invocation
@@ -700,9 +704,7 @@ impl<T: Send> process::HostWithStore<T> for HostProcessData {
             work = prep.backend.wait(&prep.context, native) => work.map_err(host_error),
         };
         let elapsed = prep.started.elapsed();
-        accessor.with(|mut store| {
-            record_finish(store.get(), elapsed, None, res.map(exit_status))
-        })
+        accessor.with(|mut store| record_finish(store.get(), elapsed, None, res.map(exit_status)))
     }
 
     async fn release(
@@ -972,8 +974,7 @@ async fn read_pipe<T: Send>(
     accessor.with(|mut store| {
         let state = store.get();
         if let Ok(Some(bytes)) = &res {
-            state.output_bytes_remaining =
-                state.output_bytes_remaining.saturating_sub(bytes.len());
+            state.output_bytes_remaining = state.output_bytes_remaining.saturating_sub(bytes.len());
         }
         record_finish(state, elapsed, None, res)
     })

@@ -15,6 +15,8 @@ fn webp_url() -> String {
     format!("data:image/webp;base64,{}", STANDARD.encode(bytes))
 }
 use microcrab_auditor::{Auditor, ChannelAuditor};
+use microcrab_generate_transport::{Client, render_ast};
+use microcrab_generate_transport::{OpenAiCompatible, OpenAiCompatibleConfig};
 use microcrab_host_api::{Host, ToolError};
 use microcrab_protocol::{
     ImageSource, InputPart, Message, Response, SessionInput, Usage, VariablesChange,
@@ -22,8 +24,6 @@ use microcrab_protocol::{
 use microcrab_session::context::{Content, ContentItem, Context};
 use microcrab_session::runtime::{Runtime, tool::AllowTools};
 use microcrab_session::{Error, Session};
-use microcrab_generate_transport::{Client, render_ast};
-use microcrab_generate_transport::{OpenAiCompatible, OpenAiCompatibleConfig};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -182,7 +182,9 @@ async fn session_round_state_precedes_image_input_in_one_framed_user_carrier() {
             state_suffix.push_str(&rendered);
         }
         match frame {
-            microcrab_generate_transport::StateFrame::StateSnapshot { state } => projected = state.clone(),
+            microcrab_generate_transport::StateFrame::StateSnapshot { state } => {
+                projected = state.clone()
+            }
             _ => microcrab_generate_transport::apply_state_patch(&mut projected, frame).unwrap(),
         }
     }

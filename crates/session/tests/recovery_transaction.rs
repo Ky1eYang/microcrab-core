@@ -228,8 +228,9 @@ async fn finished_stream_releases_admission_before_the_next_turn() {
 }
 
 struct ScriptedClient {
-    responses:
-        std::sync::Mutex<std::collections::VecDeque<Result<Response, microcrab_generate_transport::Error>>>,
+    responses: std::sync::Mutex<
+        std::collections::VecDeque<Result<Response, microcrab_generate_transport::Error>>,
+    >,
 }
 impl ScriptedClient {
     fn new(responses: Vec<Result<Response, microcrab_generate_transport::Error>>) -> Self {

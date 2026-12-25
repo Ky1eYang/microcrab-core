@@ -440,7 +440,9 @@ pub fn compose_slash_batch(
     validate_slash_inputs(&all_invocations, user_input.as_ref())?;
     for entry in &resolved {
         match &entry.directive {
-            SlashTurnDirective::SettleDirect { output, rejected, .. } => {
+            SlashTurnDirective::SettleDirect {
+                output, rejected, ..
+            } => {
                 if output.contains('\0') {
                     return Err(crate::Error::config("slash output cannot contain NUL"));
                 }

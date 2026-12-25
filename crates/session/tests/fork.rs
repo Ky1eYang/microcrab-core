@@ -86,8 +86,10 @@ fn snapshot_value(session: &Session) -> Value {
 }
 fn request(snapshot: microcrab_session::context::ContextSnapshot) -> Value {
     let context = Context::from_snapshot(snapshot).unwrap();
-    serde_json::to_value(microcrab_generate_transport::render_ast(&context.content(1024).unwrap()).unwrap())
-        .unwrap()
+    serde_json::to_value(
+        microcrab_generate_transport::render_ast(&context.content(1024).unwrap()).unwrap(),
+    )
+    .unwrap()
 }
 
 #[tokio::test]
@@ -190,7 +192,8 @@ async fn fork_preserves_complete_frozen_prefix_with_old_epoch_tool_witnesses() {
     target.submit("new branch input").await.unwrap();
     let sent = observer.requests.lock().unwrap()[0].clone();
     let baseline = request(source.context_snapshot().unwrap());
-    let actual = serde_json::to_value(microcrab_generate_transport::render_ast(&sent).unwrap()).unwrap();
+    let actual =
+        serde_json::to_value(microcrab_generate_transport::render_ast(&sent).unwrap()).unwrap();
     assert_eq!(actual["tools"], baseline["tools"]);
     let prefix = baseline["messages"].as_array().unwrap();
     assert_eq!(
@@ -270,15 +273,16 @@ async fn fork_preserves_actual_openai_request_body_with_identical_model_settings
     });
     // One transport instance fixes model/settings. These calls examine the exact
     // frozen prefix before new input; they do not admit another Session turn.
-    let provider =
-        microcrab_generate_transport::OpenAiCompatible::new(microcrab_generate_transport::OpenAiCompatibleConfig {
+    let provider = microcrab_generate_transport::OpenAiCompatible::new(
+        microcrab_generate_transport::OpenAiCompatibleConfig {
             endpoint,
             model: "same-fork-model".into(),
             api_key: None,
             timeout_ms: 5_000,
             max_request_bytes: None,
-        })
-        .unwrap();
+        },
+    )
+    .unwrap();
     for session in [&source, &target] {
         let content = Context::from_snapshot(session.context_snapshot().unwrap())
             .unwrap()
@@ -476,10 +480,15 @@ impl microcrab_session::Reference for StaticSkills {
     fn capabilities(&self) -> microcrab_session::ReferenceCapabilities {
         microcrab_session::ReferenceCapabilities::read_only()
     }
-    async fn load(&self, _cancel: CancellationToken) -> Result<(), microcrab_session::ReferenceError> {
+    async fn load(
+        &self,
+        _cancel: CancellationToken,
+    ) -> Result<(), microcrab_session::ReferenceError> {
         Ok(())
     }
-    fn list(&self) -> Result<Vec<microcrab_session::ReferenceEntry>, microcrab_session::ReferenceError> {
+    fn list(
+        &self,
+    ) -> Result<Vec<microcrab_session::ReferenceEntry>, microcrab_session::ReferenceError> {
         Ok(vec![microcrab_session::ReferenceEntry {
             id: "skill#fork".into(),
             node_kind: microcrab_session::ReferenceNodeKind::File,
@@ -493,7 +502,9 @@ impl microcrab_session::Reference for StaticSkills {
             metadata: None,
         }])
     }
-    fn projections(&self) -> Result<microcrab_session::ReferenceProjection, microcrab_session::ReferenceError> {
+    fn projections(
+        &self,
+    ) -> Result<microcrab_session::ReferenceProjection, microcrab_session::ReferenceError> {
         Ok(microcrab_session::ReferenceProjection {
             exact: Some(json!({"catalog": self.list()?})),
             short_model: None,
@@ -503,10 +514,10 @@ impl microcrab_session::Reference for StaticSkills {
         &self,
         id: &str,
         _cancel: CancellationToken,
-    ) -> Result<Option<microcrab_session::ReferenceContent>, microcrab_session::ReferenceError> {
-        Ok((id == "skill#fork").then(|| {
-            microcrab_session::ReferenceContent::text(id, "Inherited reference body ✓")
-        }))
+    ) -> Result<Option<microcrab_session::ReferenceContent>, microcrab_session::ReferenceError>
+    {
+        Ok((id == "skill#fork")
+            .then(|| microcrab_session::ReferenceContent::text(id, "Inherited reference body ✓")))
     }
 }
 struct ExpandInherited(AtomicUsize);

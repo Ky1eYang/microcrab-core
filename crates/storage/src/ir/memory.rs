@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
-/// Deterministic failure injection points corresponding to §4 crash/fault matrix.
+/// Deterministic failure injection points for crash/fault matrix tests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FaultPoint {
     PreAdmission,
@@ -104,7 +104,9 @@ impl Inner {
     ) -> StoreResult<ContentRef> {
         domain.validate()?;
         if self.frame_cap == 0 {
-            return Err(StoreError::InvalidInput("frame cap must be positive".into()));
+            return Err(StoreError::InvalidInput(
+                "frame cap must be positive".into(),
+            ));
         }
         let digest = Digest32::of_bytes(bytes);
         let key = (
@@ -219,11 +221,21 @@ impl Inner {
     }
 }
 
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct ReadCounts {
+    pub(crate) messages: std::sync::atomic::AtomicUsize,
+    pub(crate) listings: std::sync::atomic::AtomicUsize,
+    pub(crate) contents: std::sync::atomic::AtomicUsize,
+}
+
 /// Reference volatile storage instance over `RuntimeStateKernel`.
 #[derive(Clone)]
 pub struct MemoryStorageInstance {
     inner: Arc<Mutex<Inner>>,
     faults: FaultInjector,
+    #[cfg(test)]
+    pub(crate) reads: Arc<ReadCounts>,
 }
 
 impl MemoryStorageInstance {
@@ -243,6 +255,8 @@ impl MemoryStorageInstance {
                 contents: HashMap::new(),
             })),
             faults: FaultInjector::new(),
+            #[cfg(test)]
+            reads: Arc::default(),
         }
     }
 
@@ -279,6 +293,19 @@ impl MemoryStorageInstance {
             state: SessionStateKind::Ready,
         });
         Ok(())
+    }
+
+    /// Create a fresh volatile instance pre-seeded with one `"ephemeral"` `Ready` session.
+    pub(crate) fn ephemeral_session(session_id: &str) -> StoreResult<Arc<Self>> {
+        let memory = Arc::new(Self::with_default_frame_cap("ephemeral"));
+        memory.ensure_ephemeral_session(SessionScope {
+            owner: "ephemeral".into(),
+            root_session: session_id.into(),
+            session_id: session_id.into(),
+            parent_session: None,
+            project_id: None,
+        })?;
+        Ok(memory)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -349,6 +376,10 @@ impl ContentPort for MemoryStorageInstance {
         domain: &ContentDomain,
         digest: Digest32,
     ) -> StoreResult<Option<Vec<u8>>> {
+        #[cfg(test)]
+        self.reads
+            .contents
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         domain.validate()?;
         let g = self.lock();
         Ok(g.get_content_inner(domain, digest))
@@ -545,9 +576,9 @@ impl InboxPort for MemoryStorageInstance {
         expected_rev: u64,
     ) -> StoreResult<CommitOutcome<(InboxHeadEntry, InboxMessageEntry)>> {
         let mut g = self.lock();
-        let prepared = g
-            .kernel
-            .prepare_consume_message(owner, session_id, message_op, expected_rev)?;
+        let prepared =
+            g.kernel
+                .prepare_consume_message(owner, session_id, message_op, expected_rev)?;
         g.commit_prepared(prepared)
     }
 
@@ -557,6 +588,10 @@ impl InboxPort for MemoryStorageInstance {
         session_id: &str,
         message_op: &str,
     ) -> StoreResult<Option<InboxMessageEntry>> {
+        #[cfg(test)]
+        self.reads
+            .messages
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.lock()
             .kernel
             .get_inbox_message(owner, session_id, message_op)
@@ -567,6 +602,10 @@ impl InboxPort for MemoryStorageInstance {
         owner: &OwnerScope,
         session_id: &str,
     ) -> StoreResult<Vec<InboxMessageEntry>> {
+        #[cfg(test)]
+        self.reads
+            .listings
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.lock().kernel.list_queued(owner, session_id)
     }
 
@@ -577,6 +616,10 @@ impl InboxPort for MemoryStorageInstance {
         agent: &str,
         limit: Option<usize>,
     ) -> StoreResult<Vec<InboxMessageEntry>> {
+        #[cfg(test)]
+        self.reads
+            .listings
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.lock()
             .kernel
             .list_inbox_messages(owner, session_id, agent, limit)

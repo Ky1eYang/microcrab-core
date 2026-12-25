@@ -15,7 +15,7 @@ mod graph;
 #[async_trait::async_trait]
 trait WriterSink: Send {
     async fn append(&mut self, expected_sequence: u64, record: &ArchiveRecord)
-        -> Result<(), Error>;
+    -> Result<(), Error>;
     async fn flush(&mut self) -> Result<(), Error>;
 }
 
@@ -122,9 +122,7 @@ impl DisplayRecorder {
                 HashMap::new(),
             ),
             None => {
-                return Err(Error::audit(
-                    "display archive disappeared during reopen",
-                ));
+                return Err(Error::audit("display archive disappeared during reopen"));
             }
         };
         let (sender, receiver) = mpsc::channel(16);
@@ -556,7 +554,10 @@ impl Writer {
         {
             return Err(error);
         }
-        self.store.flush().await.map_err(|e| self.failure(e.to_string()))
+        self.store
+            .flush()
+            .await
+            .map_err(|e| self.failure(e.to_string()))
     }
     async fn run(mut self, mut receiver: mpsc::Receiver<Command>) {
         while let Some(command) = receiver.recv().await {

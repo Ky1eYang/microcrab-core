@@ -235,7 +235,10 @@ async fn universal_has_no_slash_export_and_rejects_removed_commands_before_admis
 async fn historical_goal_var_restore_and_fork_without_framework_interpretation() {
     let dir = tempfile::tempdir().unwrap();
     let bytes = universal_wasm_bytes();
-    let client = Arc::new(ScriptedSlashClient::new(vec!["baseline reply", "after restore"]));
+    let client = Arc::new(ScriptedSlashClient::new(vec![
+        "baseline reply",
+        "after restore",
+    ]));
     let decision = Arc::new(RecordingDecisionClient::new());
     let (source, _) = build_universal_session(
         dir.path(),

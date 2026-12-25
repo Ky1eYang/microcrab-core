@@ -1,12 +1,12 @@
 //! Only Session's actual Context append can promote normalized attempt evidence.
 use microcrab_auditor::{AuditBody, AuditOutcome, Auditor, Moment, VariableView};
+use microcrab_generate_transport::{
+    Content, ContentItem, ModelAttempt, ModelEvent, ResponseCompletedAt, ResponseOutcome,
+};
 use microcrab_protocol::{Response, Usage};
 use microcrab_session::{
     Client, Error, Session,
     runtime::{Runtime, tool::DenyAll},
-};
-use microcrab_generate_transport::{
-    Content, ContentItem, ModelAttempt, ModelEvent, ResponseCompletedAt, ResponseOutcome,
 };
 use std::{
     collections::VecDeque,

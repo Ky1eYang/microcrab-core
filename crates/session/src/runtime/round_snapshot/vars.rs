@@ -54,7 +54,8 @@ impl StagedRoundVars {
     pub(crate) fn get_all(&self) -> Result<Value, Error> {
         self.ensure_live_open()?;
         let mut combined = self.shadow.view_all()?;
-        let live_all = crate::state::wasm::SessionBinding::from_state(self.live.clone()).get_all()?;
+        let live_all =
+            crate::state::wasm::SessionBinding::from_state(self.live.clone()).get_all()?;
         if let (Value::Object(dst), Value::Object(src)) = (&mut combined, live_all) {
             let live_binding = crate::state::wasm::SessionBinding::from_state(self.live.clone());
             for (k, v) in src {

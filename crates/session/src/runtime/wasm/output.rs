@@ -146,7 +146,9 @@ pub(super) fn lift(
                 .tool_context
                 .clone()
                 .filter(|ctx| ctx.subject.is_tool())
-                .ok_or_else(|| Error::denied("ProcessJob requires an authorized tool invocation"))?;
+                .ok_or_else(|| {
+                    Error::denied("ProcessJob requires an authorized tool invocation")
+                })?;
             context
                 .ensure_admitted(None)
                 .map_err(|err| Error::denied(err.public_reason()))?;
@@ -160,7 +162,10 @@ pub(super) fn lift(
             let controller = Arc::new(Controller::new());
             if let Some(mime) = job.private_media_type {
                 if job.process.pid.is_some()
-                    || state.private_process_grants.remove(&job.process.id).as_deref()
+                    || state
+                        .private_process_grants
+                        .remove(&job.process.id)
+                        .as_deref()
                         != Some(mime.as_str())
                     || !context.processes.owns_private_process(handle)
                 {
@@ -286,15 +291,27 @@ mod tests {
             (abi::AttachmentType::Image, "image/png", png()),
             (abi::AttachmentType::Audio, "audio/mpeg", b"audio".to_vec()),
             (abi::AttachmentType::Video, "video/mp4", b"video".to_vec()),
-            (abi::AttachmentType::Binary, "application/octet-stream", vec![0, 255]),
+            (
+                abi::AttachmentType::Binary,
+                "application/octet-stream",
+                vec![0, 255],
+            ),
         ];
-        let prepared = lift(&mut state, final_media(attachments.iter().map(|(kind, mime, bytes)| {
-            abi::MediaAttachment {
-                attachment_type: *kind,
-                media_type: (*mime).into(),
-                data: bytes.clone(),
-            }
-        }).collect()), false).unwrap();
+        let prepared = lift(
+            &mut state,
+            final_media(
+                attachments
+                    .iter()
+                    .map(|(kind, mime, bytes)| abi::MediaAttachment {
+                        attachment_type: *kind,
+                        media_type: (*mime).into(),
+                        data: bytes.clone(),
+                    })
+                    .collect(),
+            ),
+            false,
+        )
+        .unwrap();
         let ToolOutput::Final(output) = prepared.outcome else {
             panic!("media must remain Final")
         };
@@ -303,11 +320,18 @@ mod tests {
             assert_eq!(actual.media_type, *mime);
             assert_eq!(&actual.data, bytes);
         }
-        assert!(lift(&mut state, final_media(vec![abi::MediaAttachment {
-            attachment_type: abi::AttachmentType::Image,
-            media_type: "image/jpeg".into(),
-            data: png(),
-        }]), false).is_err());
+        assert!(
+            lift(
+                &mut state,
+                final_media(vec![abi::MediaAttachment {
+                    attachment_type: abi::AttachmentType::Image,
+                    media_type: "image/jpeg".into(),
+                    data: png(),
+                }]),
+                false
+            )
+            .is_err()
+        );
     }
 
     #[test]

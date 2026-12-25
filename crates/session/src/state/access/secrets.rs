@@ -40,9 +40,7 @@ impl PreparedSecretWrite {
         // Shutdown and replacement may invalidate a prepared candidate. An ordinary
         // queued variable write cannot pass the retained fence.
         self.endpoint.ensure_open()?;
-        if live.witness() != self.expected
-            || live.references.revision != self.references_revision
-        {
+        if live.witness() != self.expected || live.references.revision != self.references_revision {
             return Err(Error::VariableConflict);
         }
         let changed = live.snapshot.variables != self.candidate;

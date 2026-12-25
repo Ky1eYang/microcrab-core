@@ -2,9 +2,9 @@
 use super::*;
 use crate::policy::{
     CurrentPermissionList, CurrentToolPermission, ListBudget, Matcher, PermissionConfig,
-    PermissionController, PermissionError, PermissionInventory,
-    PermissionInventoryMode, PermissionInventoryRule, PermissionInventoryTool, PermissionList,
-    PermissionListError, PermissionListView, PolicySnapshot,
+    PermissionController, PermissionError, PermissionInventory, PermissionInventoryMode,
+    PermissionInventoryRule, PermissionInventoryTool, PermissionList, PermissionListError,
+    PermissionListView, PolicySnapshot,
 };
 use crate::runtime::handler::permissions::AppliedCatalog;
 
@@ -105,7 +105,8 @@ impl SessionInner {
         self.ensure_open()
             .map_err(|_| PermissionListError::Unavailable)?;
         let mode = self
-            .mode_config.configured_mode
+            .mode_config
+            .configured_mode
             .try_lock()
             .map_err(|error| match error {
                 std::sync::TryLockError::WouldBlock => PermissionListError::Busy,
@@ -241,7 +242,11 @@ impl SessionInner {
         if let Some(owner) = &self.model_admission {
             registry.validate_model_owner(owner.as_ref())?;
         }
-        let mut configured = self.mode_config.pending_tools.lock().unwrap_or_else(|e| e.into_inner());
+        let mut configured = self
+            .mode_config
+            .pending_tools
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let generation = configured
             .as_ref()
             .map_or(Some(1), |(generation, _)| generation.checked_add(1))
@@ -274,11 +279,19 @@ impl SessionInner {
         &self,
         catalog: &mut (Arc<crate::runtime::tool::ToolRegistry>, Context),
     ) -> Result<Option<(ProjectionGuard<'_>, AgentRefresh)>, Error> {
-        let Some(binding) = self.runtime.agent_binding() else { return Ok(None) };
+        let Some(binding) = self.runtime.agent_binding() else {
+            return Ok(None);
+        };
         let (guard, mode) = {
             let _configured = lock_unpoisoned(&self.mode_config.configured_mode);
-            let Some(mode) = self.state().selected_mode else { return Ok(None) };
-            if self.mode_config.refreshing_agent.swap(true, Ordering::AcqRel) {
+            let Some(mode) = self.state().selected_mode else {
+                return Ok(None);
+            };
+            if self
+                .mode_config
+                .refreshing_agent
+                .swap(true, Ordering::AcqRel)
+            {
                 return Err(Error::StateObservationConflict);
             }
             (ProjectionGuard(&self.mode_config.refreshing_agent), mode)
@@ -298,8 +311,12 @@ impl SessionInner {
         }
         let bootstrap = crate::runtime::wasm::ResolveBootstrap::from_recover(&recover)?;
         let owner = binding.clone();
-        let (agent, mut tools, host_info) = tokio::task::spawn_blocking(move || owner.refresh_projection(bootstrap))
-            .await.map_err(|error| Error::config_with_private("Agent refresh worker failed", error.to_string()))??;
+        let (agent, mut tools, host_info) =
+            tokio::task::spawn_blocking(move || owner.refresh_projection(bootstrap))
+                .await
+                .map_err(|error| {
+                    Error::config_with_private("Agent refresh worker failed", error.to_string())
+                })??;
         self.runtime.retain_provisioned_tools(&mut tools);
         let registry = Arc::new(catalog.0.replacing_agent(binding.identity(), tools)?);
         if let Some(owner) = &self.model_admission {
@@ -307,11 +324,21 @@ impl SessionInner {
         }
         recover.context = catalog.1.snapshot()?;
         use super::recovery::ProjectionChange;
-        if let ProjectionChange::Prefix = self.compare_agent_projection(&mut recover, &registry, Some(&agent))? {
+        if let ProjectionChange::Prefix =
+            self.compare_agent_projection(&mut recover, &registry, Some(&agent))?
+        {
             *catalog = (registry.clone(), Context::from_snapshot(recover.context)?);
         }
         let owned = registry.agent_tool_names(binding.identity());
-        Ok(Some((guard, AgentRefresh { mode, agent, owned, host_info })))
+        Ok(Some((
+            guard,
+            AgentRefresh {
+                mode,
+                agent,
+                owned,
+                host_info,
+            },
+        )))
     }
 
     pub(super) async fn apply_catalog(
@@ -326,7 +353,9 @@ impl SessionInner {
         let mut state = self.state.recovery_snapshot();
         state.turn_id = None;
         state.round_id = None;
-        let agent = refresh.map(|entry| entry.agent.clone()).or_else(|| self.state.agent_metadata());
+        let agent = refresh
+            .map(|entry| entry.agent.clone())
+            .or_else(|| self.state.agent_metadata());
         if let Some(entry) = refresh {
             if state.selected_mode.as_deref() != Some(&entry.mode) {
                 return Err(Error::StateObservationConflict);
@@ -343,7 +372,8 @@ impl SessionInner {
             })
             .map(|mode| mode.permissions.as_slice())
             .unwrap_or(&[]);
-        let reserved = self.runtime
+        let reserved = self
+            .runtime
             .reserve_catalog(registry, provider, guest, state.selected_mode.as_deref())
             .map_err(|error| {
                 Error::config_with_private(error.public_reason(), error.to_string())
@@ -353,7 +383,8 @@ impl SessionInner {
             armed: true,
         };
         if context.epoch() != state.epoch_id {
-            self.commit_epoch_entry_fenced(&context, state, hook, agent.clone()).await?;
+            self.commit_epoch_entry_fenced(&context, state, hook, agent.clone())
+                .await?;
         } else {
             // Explicit reconciliation can publish a pending catalog before input.
             let task_generation = self.state.executions().generation();
@@ -374,10 +405,13 @@ impl SessionInner {
         if let Some(entry) = refresh {
             #[cfg(feature = "wasm")]
             if let Some(binding) = self.runtime.agent_binding() {
-                self.state.wasm_instances().publish_host_info(binding.admission_identity(), entry.host_info.clone());
+                self.state
+                    .wasm_instances()
+                    .publish_host_info(binding.admission_identity(), entry.host_info.clone());
             }
             self.state.install_agent_metadata(Some(entry.agent.clone()));
-            self.state.update(|state| state.agent_tools = Some(entry.owned.clone()));
+            self.state
+                .update(|state| state.agent_tools = Some(entry.owned.clone()));
         }
         self.state
             .set_model_permission_names(context.frozen_tools());
@@ -411,7 +445,11 @@ impl SessionInner {
     /// Late completions serialize behind active turns. A weak observer cannot keep
     /// the Session alive; close cancels waits but never drops an in-flight commit.
     pub(super) fn start_task_persistence(&self) {
-        if self.navigation.task_persistence_started.swap(true, Ordering::SeqCst) {
+        if self
+            .navigation
+            .task_persistence_started
+            .swap(true, Ordering::SeqCst)
+        {
             return;
         }
         let mut changed = self.state.executions().subscribe();
@@ -442,7 +480,12 @@ impl SessionInner {
                 }
                 // Consume coalesced notifications after admission has settled.
                 let generation = *changed.borrow_and_update();
-                if generation <= inner.navigation.task_persisted_generation.load(Ordering::SeqCst) {
+                if generation
+                    <= inner
+                        .navigation
+                        .task_persisted_generation
+                        .load(Ordering::SeqCst)
+                {
                     continue;
                 }
                 let context = inner
@@ -451,7 +494,8 @@ impl SessionInner {
                     .unwrap_or_else(|error| error.into_inner())
                     .clone();
                 let continuation = inner
-                    .navigation.continuation
+                    .navigation
+                    .continuation
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
                     .clone();

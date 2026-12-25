@@ -99,7 +99,9 @@ impl EpochInstances {
 
     pub(super) fn host_info(&self, compiled: &Compiled) -> Arc<Result<String, String>> {
         let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        state.host_info.as_ref()
+        state
+            .host_info
+            .as_ref()
             .filter(|(binding, _)| binding == &compiled.admission_identity)
             .map_or_else(|| compiled.host_info_json.clone(), |(_, info)| info.clone())
     }
@@ -283,8 +285,9 @@ impl Slot {
         worker.failure_evidence = meta
             .failure_evidence
             .or_else(|| result.as_ref().err().and_then(FailureEvidence::from_error));
-        worker.poisoned =
-            meta.poisoned || worker.failure_evidence.is_some() || matches!(&result, Err(Error::Wasm(_)));
+        worker.poisoned = meta.poisoned
+            || worker.failure_evidence.is_some()
+            || matches!(&result, Err(Error::Wasm(_)));
         if worker.poisoned {
             self.failed.store(true, Ordering::Release);
             self.cancellation.cancel();

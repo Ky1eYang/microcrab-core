@@ -11,8 +11,8 @@ mod source_registry;
 pub use control::ProcessControl;
 use microcrab_host_api::ShellPosition;
 pub use registry::ProcessRegistry;
-pub(crate) use source_registry::ProcessJobOutputAttachment;
 use serde::{Deserialize, Serialize};
+pub(crate) use source_registry::ProcessJobOutputAttachment;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "lowercase")]

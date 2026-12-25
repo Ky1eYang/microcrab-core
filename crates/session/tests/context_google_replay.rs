@@ -1,10 +1,10 @@
 //! Google replay evidence must survive the real Context and snapshot boundary.
+use microcrab_generate_transport::render_ast;
+use microcrab_generate_transport::{Google, GoogleConfig};
 use microcrab_protocol::{
     AssistantProviderMetadata, Response, ToolCall, ToolCallProviderMetadata, ToolDefinition, Usage,
 };
 use microcrab_session::context::{ContentItem, Context};
-use microcrab_generate_transport::render_ast;
-use microcrab_generate_transport::{Google, GoogleConfig};
 use serde_json::{Value, json};
 
 #[test]

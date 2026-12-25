@@ -141,7 +141,9 @@ impl ToolContext {
             .is_some_and(|id| writer.belongs_to(&self.state.executions(), id))
             || !self.processes.owns_private_process(handle)
         {
-            return Err(Error::tool("private process output is not owned by this execution"));
+            return Err(Error::tool(
+                "private process output is not owned by this execution",
+            ));
         }
         self.processes
             .registry()

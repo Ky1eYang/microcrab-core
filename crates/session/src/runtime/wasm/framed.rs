@@ -95,10 +95,7 @@ pub(super) fn discover(
         (Some(tool_content), Some(framed_invoke)) => {
             let input = component.get_import(engine, &tool_content);
             let output = component.get_export(engine, &framed_invoke);
-            if let (
-                Some(input),
-                Some(output),
-            ) = (input, output)
+            if let (Some(input), Some(output)) = (input, output)
                 && let (
                     ComponentItem::ComponentInstance(_),
                     ComponentItem::ComponentInstance(interface),

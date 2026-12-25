@@ -19,8 +19,17 @@ pub fn process_component_source(
         for byte in arg.bytes() {
             write!(args_data, "\\{byte:02x}").unwrap();
         }
-        writeln!(args_stores, "i32.const {base} i32.const {address} i32.store").unwrap();
-        writeln!(args_stores, "i32.const {} i32.const {len} i32.store", base + 4).unwrap();
+        writeln!(
+            args_stores,
+            "i32.const {base} i32.const {address} i32.store"
+        )
+        .unwrap();
+        writeln!(
+            args_stores,
+            "i32.const {} i32.const {len} i32.store",
+            base + 4
+        )
+        .unwrap();
         address += len;
     }
     let discovery = if discovery_calls_host {

@@ -1,9 +1,10 @@
 //! Complete display-only observation bytes. No model-facing history authority.
 //! Page limits bound record counts, never the size or cumulative retained body.
+use crate::bodies::escape_json_pointer;
 use crate::ir::{
-    ContentDomain, DEFAULT_CONTENT_FRAME_BYTES, Digest32, DisplayBlockEntry, DisplayLinkEntry,
-    DisplayLinkKind, MemoryStorageInstance, OwnerScope, RuntimeStoragePort, SessionScope,
-    SessionStateKind, StreamKey, StreamKind, map_store_error, map_stream_write_error, now_ms,
+    ContentDomain, Digest32, DisplayBlockEntry, DisplayLinkEntry, DisplayLinkKind, EventDetails,
+    MemoryStorageInstance, OwnerScope, RuntimeStoragePort, SegmentedEvent, SessionStateKind,
+    StreamKey, StreamKind, map_store_error, map_stream_write_error, now_ms,
 };
 use microcrab_session::Error;
 use serde::{Deserialize, Serialize};
@@ -11,9 +12,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 mod graph;
-pub use graph::{
-    DisplayBlock, DisplayChunk, DisplayGraph, DisplayHeadTransition, GraphDelta, GraphMeta,
-};
+use graph::GraphMeta;
+pub use graph::{DisplayBlock, DisplayGraph, DisplayHeadTransition};
 #[cfg(test)]
 mod tests;
 
@@ -81,10 +81,6 @@ struct DisplayEventEnvelope {
     body_refs: Vec<(String, String)>,
 }
 
-fn escape_json_pointer(segment: &str) -> String {
-    segment.replace('~', "~0").replace('/', "~1")
-}
-
 fn display_origin(record: &ArchiveRecord, digest: Digest32) -> String {
     format!("display:{}:{}", record.attempt_id, digest.to_hex())
 }
@@ -143,16 +139,8 @@ impl DisplayArchive {
     }
 
     pub fn ephemeral(session_id: &str) -> Self {
-        let memory = Arc::new(MemoryStorageInstance::new(
-            "ephemeral",
-            DEFAULT_CONTENT_FRAME_BYTES,
-        ));
-        let _ = memory.ensure_ephemeral_session(SessionScope {
-            owner: "ephemeral".into(),
-            root_session: session_id.into(),
-            session_id: session_id.into(),
-            parent_session: None,
-            project_id: None,
+        let memory = MemoryStorageInstance::ephemeral_session(session_id).unwrap_or_else(|_| {
+            Arc::new(MemoryStorageInstance::with_default_frame_cap("ephemeral"))
         });
         Self::new(
             memory,
@@ -199,7 +187,12 @@ impl DisplayArchive {
                 "display owner, root or session differs from the directory",
             ));
         }
-        if require_live && matches!(state, SessionStateKind::Retiring | SessionStateKind::Retired) {
+        if require_live
+            && matches!(
+                state,
+                SessionStateKind::Retiring | SessionStateKind::Retired
+            )
+        {
             return Err(Error::Closed);
         }
         Ok(())
@@ -210,11 +203,17 @@ impl DisplayArchive {
             .await
     }
 
-    pub async fn open_with_frame_bytes(&self, max_frame_bytes: usize) -> Result<DisplayWriter, Error> {
+    pub async fn open_with_frame_bytes(
+        &self,
+        max_frame_bytes: usize,
+    ) -> Result<DisplayWriter, Error> {
         Box::pin(self.open_with_frame_bytes_inner(max_frame_bytes)).await
     }
 
-    async fn open_with_frame_bytes_inner(&self, max_frame_bytes: usize) -> Result<DisplayWriter, Error> {
+    async fn open_with_frame_bytes_inner(
+        &self,
+        max_frame_bytes: usize,
+    ) -> Result<DisplayWriter, Error> {
         if max_frame_bytes < 1024 {
             return Err(Error::config(
                 "display max_frame_bytes must be at least 1024",
@@ -232,7 +231,8 @@ impl DisplayArchive {
             };
             self.check_scope(false).await?;
             let hw = head_before.seq;
-            if let (Some(cp_seq), Some(cp_digest)) = (head_before.checkpoint_seq, head_before.checkpoint)
+            if let (Some(cp_seq), Some(cp_digest)) =
+                (head_before.checkpoint_seq, head_before.checkpoint)
                 && let Some(meta_bytes) = self
                     .storage
                     .get_bytes(&domain, cp_digest)
@@ -242,7 +242,9 @@ impl DisplayArchive {
                 && meta.sequence == cp_seq
             {
                 if meta.scope != self.scope || meta.high_water != cp_seq || cp_seq > hw {
-                    return Err(Error::audit("display checkpoint scope or sequence mismatch"));
+                    return Err(Error::audit(
+                        "display checkpoint scope or sequence mismatch",
+                    ));
                 }
                 let owner_scope = OwnerScope::new(&self.scope.owner).map_err(map_store_error)?;
                 let block_rows = self
@@ -261,7 +263,11 @@ impl DisplayArchive {
                 if head_after
                     .as_ref()
                     .map(|h| (h.seq, h.checkpoint_seq, h.checkpoint))
-                    != Some((head_before.seq, head_before.checkpoint_seq, head_before.checkpoint))
+                    != Some((
+                        head_before.seq,
+                        head_before.checkpoint_seq,
+                        head_before.checkpoint,
+                    ))
                 {
                     attempt += 1;
                     if attempt >= 8 {
@@ -723,19 +729,21 @@ impl DisplayWriter {
         let outcome = self
             .archive
             .storage
-            .append_display_event(
+            .append_segmented_event(SegmentedEvent {
                 key,
-                expected_sequence,
+                expected_seq: expected_sequence,
                 origin,
                 input_hash,
-                &env_bytes,
+                envelope_bytes: &env_bytes,
                 extra_blobs,
-                attempt,
                 occurred_ms,
-                blocks,
-                links,
-                Some(meta),
-            )
+                details: EventDetails::Display {
+                    attempt,
+                    blocks,
+                    links,
+                    checkpoint: Some(meta),
+                },
+            })
             .await
             .map_err(map_stream_write_error)?;
         if outcome.replayed {

@@ -189,7 +189,12 @@ impl ExecutionRegistry {
     fn record_cleanup_failure(entry: &mut super::registry::Entry, diagnostic: &ToolDiagnostic) {
         entry.row.status = ExecutionStatus::Interrupted;
         entry.row.failure = None;
-        if !entry.row.diagnostic.as_ref().is_some_and(|prior| prior.code == DiagnosticCode::WasmTrap) {
+        if !entry
+            .row
+            .diagnostic
+            .as_ref()
+            .is_some_and(|prior| prior.code == DiagnosticCode::WasmTrap)
+        {
             entry.row.diagnostic = Some(diagnostic.clone());
         }
         if let Some(buffer) = &mut entry.buffer {

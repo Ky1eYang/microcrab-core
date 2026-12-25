@@ -230,8 +230,8 @@ impl SessionInner {
                 veto_reason.as_str(),
             );
         }
-        self.last_wake_evaluation
-            .send_replace(Some(crate::runtime::lifecycle::TurnWakeEvaluated {
+        self.last_wake_evaluation.send_replace(Some(
+            crate::runtime::lifecycle::TurnWakeEvaluated {
                 epoch_id: facts.epoch_id,
                 turn_id: facts.turn_id,
                 requested,
@@ -240,6 +240,7 @@ impl SessionInner {
                 reason,
                 consecutive_agent_wakes: facts.consecutive_agent_wakes,
                 tool_calls_executed: facts.tool_calls_executed,
-            }));
+            },
+        ));
     }
 }

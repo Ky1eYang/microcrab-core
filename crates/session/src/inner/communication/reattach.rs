@@ -9,7 +9,8 @@ impl SessionInner {
         agent_id: &crate::state::communication::AgentId,
     ) {
         let mut pending = self
-            .communication.recovered_child_reservations
+            .communication
+            .recovered_child_reservations
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         if pending.get(session_id) == Some(agent_id) {
@@ -40,14 +41,16 @@ impl SessionInner {
             return Err(Error::denied("invalid restored child session identity"));
         }
         let mut pending = self
-            .communication.recovered_child_reservations
+            .communication
+            .recovered_child_reservations
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         if pending.contains_key(session_id) || pending.values().any(|value| value == agent_id) {
             return Err(Error::Busy);
         }
         let children = self
-            .delegation.children
+            .delegation
+            .children
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         if children.contains_key(session_id)
@@ -188,7 +191,8 @@ impl SessionInner {
             .ensure_parent(self.permission_controller())
             .map_err(|error| error.into_runtime_error())?;
         let mut children = self
-            .delegation.children
+            .delegation
+            .children
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         self.ensure_model_open()?;
@@ -230,7 +234,11 @@ impl SessionInner {
                     && row.interaction == SessionInteraction::Persistent
             });
             if child_knows_sibling && sibling_knows_child {
-                directory.link_peers(derived.identity.agent_id.clone(), sibling_id.clone(), true)?;
+                directory.link_peers(
+                    derived.identity.agent_id.clone(),
+                    sibling_id.clone(),
+                    true,
+                )?;
                 child
                     .inner
                     .state

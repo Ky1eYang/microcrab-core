@@ -225,9 +225,7 @@ pub(super) fn bind(
         })?;
     let export = instance
         .get_export_index(&mut *store, Some(&interface), "on-collaboration")
-        .ok_or_else(|| {
-            wasmtime::Error::msg("missing collaboration on-collaboration export")
-        })?;
+        .ok_or_else(|| wasmtime::Error::msg("missing collaboration on-collaboration export"))?;
     instance.get_typed_func(store, export)
 }
 

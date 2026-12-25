@@ -451,34 +451,40 @@ static SHARED_ENGINE: LazyLock<Arc<Engine>> = LazyLock::new(|| {
     engine.register_fn("utf8_byte_len", |text: &str| -> i64 {
         i64::try_from(text.len()).unwrap_or(i64::MAX)
     });
-    engine.register_fn("utf8_truncate_prefix", |text: &str, max_bytes: i64| -> String {
-        if max_bytes <= 0 {
-            return String::new();
-        }
-        let max = usize::try_from(max_bytes).unwrap_or(usize::MAX);
-        if text.len() <= max {
-            return text.to_owned();
-        }
-        let mut end = max;
-        while end > 0 && !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        text[..end].to_owned()
-    });
-    engine.register_fn("utf8_truncate_tail", |text: &str, max_bytes: i64| -> String {
-        if max_bytes <= 0 {
-            return String::new();
-        }
-        let max = usize::try_from(max_bytes).unwrap_or(usize::MAX);
-        if text.len() <= max {
-            return text.to_owned();
-        }
-        let mut start = text.len().saturating_sub(max);
-        while start < text.len() && !text.is_char_boundary(start) {
-            start += 1;
-        }
-        text[start..].to_owned()
-    });
+    engine.register_fn(
+        "utf8_truncate_prefix",
+        |text: &str, max_bytes: i64| -> String {
+            if max_bytes <= 0 {
+                return String::new();
+            }
+            let max = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+            if text.len() <= max {
+                return text.to_owned();
+            }
+            let mut end = max;
+            while end > 0 && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text[..end].to_owned()
+        },
+    );
+    engine.register_fn(
+        "utf8_truncate_tail",
+        |text: &str, max_bytes: i64| -> String {
+            if max_bytes <= 0 {
+                return String::new();
+            }
+            let max = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+            if text.len() <= max {
+                return text.to_owned();
+            }
+            let mut start = text.len().saturating_sub(max);
+            while start < text.len() && !text.is_char_boundary(start) {
+                start += 1;
+            }
+            text[start..].to_owned()
+        },
+    );
 
     let mut vars = Module::new();
     builtins::register_vars(&mut vars);

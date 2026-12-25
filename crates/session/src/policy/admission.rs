@@ -419,7 +419,8 @@ impl PermissionController {
         issuer: &crate::context::Content,
         component: Option<String>,
     ) -> Result<Arc<AdmittedInvocation>, PermissionError> {
-        if !request.subject.is_tool() || request.session_id != invocation.session_id
+        if !request.subject.is_tool()
+            || request.session_id != invocation.session_id
             || request.call_id != invocation.call_id
             || request.subject != invocation.subject
             || request.tool != invocation.tool
@@ -468,9 +469,7 @@ impl PermissionController {
                         witness,
                         subordinate: false,
                         owners,
-                        confirmation_cache: std::sync::Mutex::new(
-                            std::collections::BTreeMap::new(),
-                        ),
+                        confirmation_cache: std::sync::Mutex::new(std::collections::BTreeMap::new()),
                     }));
                 }
             }
@@ -485,8 +484,10 @@ impl PermissionController {
         invocation: &ToolContext,
         component: String,
     ) -> Result<Arc<AdmittedInvocation>, PermissionError> {
-        if !matches!(invocation.subject, InvocationSubject::AgentInit { .. } | InvocationSubject::AgentLifecycle { .. })
-            || !invocation.tool.is_empty()
+        if !matches!(
+            invocation.subject,
+            InvocationSubject::AgentInit { .. } | InvocationSubject::AgentLifecycle { .. }
+        ) || !invocation.tool.is_empty()
             || invocation.call_id.is_empty()
         {
             return Err(PermissionError::InvalidConfiguration(
@@ -596,18 +597,18 @@ impl PermissionController {
             (actions, sources)
         };
         if (request.tool == "escalate"
-                || (request.tool == "send_message"
-                    && request
-                        .arguments
-                        .get("intent")
-                        .and_then(serde_json::Value::as_str)
-                        == Some("send"))
-                || (request.tool == "delegate"
-                    && request
-                        .arguments
-                        .get("auto_allow")
-                        .and_then(serde_json::Value::as_array)
-                        .is_some_and(|rules| !rules.is_empty())))
+            || (request.tool == "send_message"
+                && request
+                    .arguments
+                    .get("intent")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("send"))
+            || (request.tool == "delegate"
+                && request
+                    .arguments
+                    .get("auto_allow")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|rules| !rules.is_empty())))
             && let Some(action) = actions.first_mut()
         {
             *action = action.strictest(Action::Ask);
@@ -623,9 +624,7 @@ impl PermissionController {
                 revision: snapshot.revision,
                 reason: format!(
                     "compiled tool policy for agent {:?}, mode {:?}, tool {:?} resolved Deny",
-                    snapshot.config.agent,
-                    snapshot.config.mode,
-                    request.tool
+                    snapshot.config.agent, snapshot.config.mode, request.tool
                 ),
             });
         }
@@ -657,7 +656,8 @@ impl PermissionController {
             }
             if granted
                 && microcrab_permission::matching_override(&local.config, &request.tool, eval_args)
-                    .map_err(configuration)? != Some(Action::Ask)
+                    .map_err(configuration)?
+                    != Some(Action::Ask)
             {
                 for (action, source) in actions.iter_mut().zip(sources.iter_mut()).take(2) {
                     if *action == Action::Ask {

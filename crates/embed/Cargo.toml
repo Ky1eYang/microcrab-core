@@ -1,6 +1,6 @@
 [package]
 name = "microcrab-embed"
-version = "0.7.3"
+version = "0.7.4"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -40,7 +40,7 @@ microcrab-host-api.workspace = true
 microcrab-host-native = { workspace = true, optional = true }
 microcrab-permission.workspace = true
 microcrab-protocol.workspace = true
-microcrab-session = { version = "0.7.1", path = "../session", default-features = false, features = ["wasm"] }
+microcrab-session = { version = "0.7.2", path = "../session", default-features = false, features = ["wasm"] }
 microcrab-storage.workspace = true
 microcrab-transport-common.workspace = true
 serde.workspace = true

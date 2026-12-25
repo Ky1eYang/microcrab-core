@@ -23,10 +23,7 @@ pub struct ActiveExternalDialogue {
 }
 
 impl ActiveExternalDialogue {
-    pub(crate) fn upsert_into(
-        list: &mut Vec<Self>,
-        entry: Self,
-    ) {
+    pub(crate) fn upsert_into(list: &mut Vec<Self>, entry: Self) {
         if let Some(existing) = list.iter_mut().find(|row| row.alias == entry.alias) {
             *existing = entry;
         } else {
@@ -157,6 +154,31 @@ impl DialogueTurnWitness {
         epoch: u64,
         last_turn: u64,
     ) -> Result<(), Error> {
+        self.validate_scope(communication, epoch, last_turn)?;
+        let communication =
+            communication.ok_or_else(|| Error::config("missing external dialogue owner"))?;
+        for admitted in &self.admissions {
+            if !communication
+                .inbox
+                .operation(&admitted.receipt.operation_id)
+                .is_some_and(|row| {
+                    row.receipt.status == DeliveryStatus::Consumed && row.same_admission(admitted)
+                })
+            {
+                return Err(Error::config(
+                    "external dialogue consumption receipt mismatch",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_scope(
+        &self,
+        communication: Option<&CommunicationState>,
+        epoch: u64,
+        last_turn: u64,
+    ) -> Result<(), Error> {
         self.turn.validate()?;
         if self.epoch > epoch || self.admissions.is_empty() {
             return Err(Error::config(
@@ -184,16 +206,11 @@ impl DialogueTurnWitness {
         };
         let mut prior_ordinal = 0;
         for admitted in &self.admissions {
+            admitted.validate_metadata()?;
             if admitted.receipt.ordinal <= prior_ordinal
-                || admitted.dialogue_alias().is_none()
+                || admitted.receipt.ordinal > communication.inbox.next_ordinal
+                || !admitted.has_external_admission()
                 || admitted.receipt.status != DeliveryStatus::Consumed
-                || !communication
-                    .inbox
-                    .operation(&admitted.receipt.operation_id)
-                    .is_some_and(|row| {
-                        row.receipt.status == DeliveryStatus::Consumed
-                            && row.same_admission(admitted)
-                    })
             {
                 return Err(Error::config(
                     "external dialogue consumption receipt mismatch",
@@ -202,5 +219,47 @@ impl DialogueTurnWitness {
             prior_ordinal = admitted.receipt.ordinal;
         }
         Ok(())
+    }
+}
+
+impl crate::SessionState {
+    pub(crate) fn validate_communication_scope(&self) -> Result<(), Error> {
+        if let Some(communication) = &self.communication {
+            communication.validate()?;
+            let expected_depth = match self.session_kind {
+                Some(crate::SessionKind::Interactive) => 0,
+                Some(crate::SessionKind::Delegated) => 1,
+                _ => {
+                    return Err(Error::config(
+                        "communication identity requires a conversational Session kind",
+                    ));
+                }
+            };
+            if communication.identity.depth != expected_depth
+                || (expected_depth == 1 && communication.identity.parent_session_id.is_none())
+            {
+                return Err(Error::config(
+                    "recovered communication lineage disagrees with Session kind",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Bounded evidence retained by a checkpoint after admission but possibly
+    /// before the sidecar acknowledgment. The storage reader must additionally
+    /// match each selected receipt to the exact durable admission. This alone
+    /// never grants live dialogue or tool authority.
+    pub fn external_consumption_witness(&self) -> Result<&[OperationReceipt], Error> {
+        self.validate_communication_scope()?;
+        let Some(witness) = &self.dialogue_turn else {
+            return Ok(&[]);
+        };
+        witness.validate_scope(
+            self.communication.as_ref(),
+            self.epoch_id,
+            self.last_turn_id(),
+        )?;
+        Ok(&witness.admissions)
     }
 }

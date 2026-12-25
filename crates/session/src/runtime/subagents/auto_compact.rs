@@ -163,9 +163,16 @@ mod tests {
             },
         };
         assert!(
-            run(&default_exec, client.clone(), auditor.clone(), vars.clone(), &issuer, &cancel)
-                .await
-                .is_err()
+            run(
+                &default_exec,
+                client.clone(),
+                auditor.clone(),
+                vars.clone(),
+                &issuer,
+                &cancel
+            )
+            .await
+            .is_err()
         );
 
         // Custom template accepts custom headings.
@@ -182,9 +189,16 @@ mod tests {
                 provider_metadata: None,
             },
         };
-        let ok = run(&custom_exec, client.clone(), auditor.clone(), vars.clone(), &issuer, &cancel)
-            .await
-            .unwrap();
+        let ok = run(
+            &custom_exec,
+            client.clone(),
+            auditor.clone(),
+            vars.clone(),
+            &issuer,
+            &cancel,
+        )
+        .await
+        .unwrap();
         assert!(ok.content.contains("## Memory"));
 
         // Custom template still rejects MAX_TOKENS truncation, output token limit, empty text, and tool calls.
@@ -201,9 +215,16 @@ mod tests {
             },
         };
         assert!(
-            run(&truncated_exec, client.clone(), auditor.clone(), vars.clone(), &issuer, &cancel)
-                .await
-                .is_err()
+            run(
+                &truncated_exec,
+                client.clone(),
+                auditor.clone(),
+                vars.clone(),
+                &issuer,
+                &cancel
+            )
+            .await
+            .is_err()
         );
 
         let finish_reason_exec = StubExecutor {
@@ -219,9 +240,16 @@ mod tests {
             },
         };
         assert!(
-            run(&finish_reason_exec, client.clone(), auditor.clone(), vars.clone(), &issuer, &cancel)
-                .await
-                .is_err()
+            run(
+                &finish_reason_exec,
+                client.clone(),
+                auditor.clone(),
+                vars.clone(),
+                &issuer,
+                &cancel
+            )
+            .await
+            .is_err()
         );
 
         let token_cap_exec = StubExecutor {
@@ -237,9 +265,16 @@ mod tests {
             },
         };
         assert!(
-            run(&token_cap_exec, client.clone(), auditor.clone(), vars.clone(), &issuer, &cancel)
-                .await
-                .is_err()
+            run(
+                &token_cap_exec,
+                client.clone(),
+                auditor.clone(),
+                vars.clone(),
+                &issuer,
+                &cancel
+            )
+            .await
+            .is_err()
         );
 
         let empty_exec = StubExecutor {
@@ -252,9 +287,16 @@ mod tests {
             },
         };
         assert!(
-            run(&empty_exec, client.clone(), auditor.clone(), vars.clone(), &issuer, &cancel)
-                .await
-                .is_err()
+            run(
+                &empty_exec,
+                client.clone(),
+                auditor.clone(),
+                vars.clone(),
+                &issuer,
+                &cancel
+            )
+            .await
+            .is_err()
         );
 
         let tool_call_exec = StubExecutor {

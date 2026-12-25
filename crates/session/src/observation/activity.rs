@@ -323,9 +323,7 @@ fn inbox_failure(error: &Error) -> InboxFailureKind {
         Error::StateObservationConflict
         | Error::ExpiredResult(_)
         | Error::VariableConflict
-        | Error::VariableForbidden(_) => {
-            InboxFailureKind::Diagnostic(error.tool_diagnostic())
-        }
+        | Error::VariableForbidden(_) => InboxFailureKind::Diagnostic(error.tool_diagnostic()),
         Error::Busy => InboxFailureKind::Busy,
         Error::Closed => InboxFailureKind::Closed,
         Error::ExecutionInterrupted => InboxFailureKind::ExecutionInterrupted,

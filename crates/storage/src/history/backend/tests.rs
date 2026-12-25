@@ -17,7 +17,10 @@ async fn request_ancestry_reaches_the_root_past_4096_nodes() {
     .await
     .unwrap();
     assert_eq!(rows.len(), nodes.len());
-    assert_eq!(rows.last().unwrap(), &(nodes[0].to_hex(), Some(request.to_hex())));
+    assert_eq!(
+        rows.last().unwrap(),
+        &(nodes[0].to_hex(), Some(request.to_hex()))
+    );
 }
 
 #[tokio::test]

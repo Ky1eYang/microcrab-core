@@ -2,10 +2,9 @@
 //! over `RuntimeStoragePort` (`Memory`, `File`, `Sqlite`, `Postgres`).
 use crate::bodies;
 use crate::ir::{
-    AUDIT_BODIES, ContentDomain, DEFAULT_CONTENT_FRAME_BYTES, Digest32, EventDetails,
-    MemoryStorageInstance, OwnerScope, RuntimeStoragePort, SegmentedEvent, SessionScope,
-    SessionStateKind, StoreError, StreamKey, StreamKind, map_store_error, map_stream_write_error,
-    now_ms,
+    AUDIT_BODIES, ContentDomain, Digest32, EventDetails, MemoryStorageInstance, OwnerScope,
+    RuntimeStoragePort, SegmentedEvent, SessionStateKind, StoreError, StreamKey, StreamKind,
+    map_store_error, map_stream_write_error, now_ms,
 };
 use microcrab_session::Error;
 use std::sync::Arc;
@@ -63,30 +62,10 @@ impl AuditHandle {
         }
     }
 
-    pub fn with_ledger(
-        storage: Arc<dyn RuntimeStoragePort>,
-        scope: AuditScope,
-        ledger: impl Into<String>,
-    ) -> Self {
-        Self {
-            storage,
-            scope,
-            ledger: ledger.into(),
-        }
-    }
-
     /// Create an ephemeral in-memory audit handle backed by a fresh `MemoryStorageInstance`.
     pub fn ephemeral(session_id: &str) -> Self {
-        let memory = Arc::new(MemoryStorageInstance::new(
-            "ephemeral",
-            DEFAULT_CONTENT_FRAME_BYTES,
-        ));
-        let _ = memory.ensure_ephemeral_session(SessionScope {
-            owner: "ephemeral".into(),
-            root_session: session_id.into(),
-            session_id: session_id.into(),
-            parent_session: None,
-            project_id: None,
+        let memory = MemoryStorageInstance::ephemeral_session(session_id).unwrap_or_else(|_| {
+            Arc::new(MemoryStorageInstance::with_default_frame_cap("ephemeral"))
         });
         Self::new(memory, AuditScope::new("ephemeral", session_id, session_id))
     }

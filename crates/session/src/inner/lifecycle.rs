@@ -17,7 +17,9 @@ pub(super) struct PreparedEpochHook {
 pub(super) struct CollaborationQueue {
     seen: std::collections::VecDeque<String>,
     sealed: bool,
-    sender: Option<tokio::sync::mpsc::UnboundedSender<crate::runtime::collaboration::CollaborationEvent>>,
+    sender: Option<
+        tokio::sync::mpsc::UnboundedSender<crate::runtime::collaboration::CollaborationEvent>,
+    >,
     worker: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -247,7 +249,10 @@ impl SessionInner {
         #[cfg(feature = "wasm")]
         {
             self.runtime.agent_binding().is_some_and(|binding| {
-                binding.agents().iter().any(|agent| agent.lifecycle_events.contains(&kind))
+                binding
+                    .agents()
+                    .iter()
+                    .any(|agent| agent.lifecycle_events.contains(&kind))
             })
         }
         #[cfg(not(feature = "wasm"))]
@@ -277,12 +282,16 @@ impl SessionInner {
         timeout_override_ms: Option<u64>,
     ) -> Result<LifecycleOutcome, Error> {
         if let LifecycleEvent::BeforeEnterEpoch(event) = event {
-            if let Some(hook) = self.prepare_epoch_hook(event, cancel, timeout_override_ms).await? {
+            if let Some(hook) = self
+                .prepare_epoch_hook(event, cancel, timeout_override_ms)
+                .await?
+            {
                 self.publish_epoch_hook(hook, cancel).await?;
             }
             return Ok(LifecycleOutcome::Ack);
         }
-        self.dispatch_lifecycle_on(&self.state, event, cancel, timeout_override_ms).await
+        self.dispatch_lifecycle_on(&self.state, event, cancel, timeout_override_ms)
+            .await
     }
 
     pub(super) async fn prepare_epoch_hook(
@@ -294,18 +303,26 @@ impl SessionInner {
         if !self.has_lifecycle_subscriber(LifecycleEventKind::BeforeEnterEpoch) {
             return Ok(None);
         }
-        let (original, candidate, endpoint) = self.state.lifecycle_candidate(
-            self.closed.clone(), self.faulted.clone(),
-        );
+        let (original, candidate, endpoint) = self
+            .state
+            .lifecycle_candidate(self.closed.clone(), self.faulted.clone());
         self.dispatch_lifecycle_on(
-            &candidate, LifecycleEvent::BeforeEnterEpoch(event), cancel, timeout_override_ms,
-        ).await?;
+            &candidate,
+            LifecycleEvent::BeforeEnterEpoch(event),
+            cancel,
+            timeout_override_ms,
+        )
+        .await?;
         let fence = endpoint.fence().await?;
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
         self.state.validate_preparation(&original)?;
-        Ok(Some(PreparedEpochHook { original, candidate, _fence: fence }))
+        Ok(Some(PreparedEpochHook {
+            original,
+            candidate,
+            _fence: fence,
+        }))
     }
 
     pub(super) async fn publish_epoch_hook(
@@ -317,7 +334,8 @@ impl SessionInner {
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        self.state.commit_epoch_hook(&hook.original, &hook.candidate)
+        self.state
+            .commit_epoch_hook(&hook.original, &hook.candidate)
     }
 
     pub(super) async fn dispatch_lifecycle_on(

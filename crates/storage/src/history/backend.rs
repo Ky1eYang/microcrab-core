@@ -1,4 +1,4 @@
-//! `HistoryBackend` adapter over `AppStorage`'s `JournalPort` + `ContentPort`.
+//! Durable journal adapter over `RuntimeStoragePort`'s `JournalPort` + `ContentPort`.
 //!
 //! Invariants:
 //! - Ordinary commits write 1 `history_nodes` row, 1 `journal_commits` witness and
@@ -7,24 +7,25 @@
 //! - Undo/Redo uses the persistent linked redo stack inside `contents` (~70 bytes/push).
 
 mod delta;
+pub use delta::{SelectedInbox, read_selected_inbox};
 mod frozen;
+mod observation;
 mod recovery;
 #[cfg(test)]
 mod tests;
-use crate::ir::map_store_error;
-use crate::ir::RuntimeStoragePort;
-use std::sync::Arc;
-use microcrab_session::Error;
-use microcrab_session::runtime::journal::AgentMutationRecord;
 use crate::history::{
-    CreatorEnvelope, JournalCursor, RestorePoint, RestoreTarget, Travel,
-    TravelCommit,
+    CreatorEnvelope, JournalCursor, RestorePoint, RestoreTarget, Travel, TravelCommit,
 };
+use crate::ir::RuntimeStoragePort;
+use crate::ir::map_store_error;
 use crate::ir::{
     ContentDomain, Digest32, HistoryCommit, HistoryNodeEntry, HistoryNodeKind, OwnerScope,
     RedoUpdate, TravelIntent,
 };
+use microcrab_session::Error;
+use microcrab_session::runtime::journal::AgentMutationRecord;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use tokio::sync::Mutex;
 
 #[derive(Serialize, Deserialize)]
@@ -94,8 +95,8 @@ fn decode_and_verify_receipt(
     row: &crate::ir::InboxMessageEntry,
     agent_id: &str,
 ) -> Result<microcrab_session::state::communication::inbox::OperationReceipt, Error> {
-    use microcrab_session::state::communication::inbox::{DeliveryStatus, OperationReceipt};
     use crate::ir::InboxStatus;
+    use microcrab_session::state::communication::inbox::{DeliveryStatus, OperationReceipt};
     if row.agent != agent_id {
         return Err(Error::config("communication sidecar identity mismatch"));
     }
@@ -104,6 +105,15 @@ fn decode_and_verify_receipt(
         .as_deref()
         .ok_or_else(|| Error::audit("missing inbox receipt metadata"))?;
     let mut receipt: OperationReceipt = serde_json::from_slice(raw)?;
+    receipt.validate_metadata()?;
+    if row.receipt_seq == 0
+        || row.receipt_seq > row.ordinal
+        || receipt.receipt.status != DeliveryStatus::Queued
+        || (row.status == InboxStatus::Queued && row.carrier != Some(row.input_hash))
+        || (row.status == InboxStatus::Consumed && row.carrier.is_some())
+    {
+        return Err(Error::audit("corrupted inbox receipt sequence or status"));
+    }
     if receipt.receipt.operation_id != row.message_op || receipt.receipt.ordinal != row.ordinal {
         return Err(Error::audit("corrupted inbox receipt identity"));
     }
@@ -163,13 +173,10 @@ impl RuntimeJournalBackend {
 
     pub(super) async fn current_head(&self) -> Result<(u64, Option<Digest32>), Error> {
         let scope = self.owner_scope()?;
-        let head = crate::ir::JournalPort::get_head(
-            self.storage.as_ref(),
-            &scope,
-            &self.session_id,
-        )
-        .await
-        .map_err(map_store_error)?;
+        let head =
+            crate::ir::JournalPort::get_head(self.storage.as_ref(), &scope, &self.session_id)
+                .await
+                .map_err(map_store_error)?;
         Ok(match head {
             Some(h) => (h.rev, h.selected),
             None => (0, None),
@@ -234,22 +241,24 @@ where
 }
 
 impl RuntimeJournalBackend {
-    pub async fn load_file_versions(&self)->Result<Option<microcrab_session::runtime::journal::FileVersions>,Error>{self.read_versions().await}
-    pub async fn store_file_versions(&self,session:&str,next:microcrab_session::runtime::journal::FileVersions)->Result<(),Error>{self.persist_versions(session,next).await}
-    pub async fn load_mutation_ledger(&self)->Result<Option<microcrab_session::runtime::journal::MutationLedger>,Error>{self.read_ledger().await}
-    pub async fn store_mutation_ledger(&self,session:&str,next:microcrab_session::runtime::journal::MutationLedger)->Result<(),Error>{self.persist_ledger(session,next).await}
-    pub async fn reserve_evidence(&self,bytes:u64)->Result<(),Error>{
+    pub async fn reserve_evidence(&self, bytes: u64) -> Result<(), Error> {
         use std::sync::atomic::Ordering;
-        self.reserved_evidence.try_update(Ordering::Relaxed,Ordering::Relaxed,|v|v.checked_add(bytes))
-            .map_err(|_|Error::Limit("mutation evidence quota exceeded".into()))?;
+        self.reserved_evidence
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                v.checked_add(bytes)
+            })
+            .map_err(|_| Error::Limit("mutation evidence quota exceeded".into()))?;
         Ok(())
     }
-    pub async fn put_evidence(&self,data:Vec<u8>)->Result<microcrab_session::runtime::journal::EvidenceRef,Error>{self.save_evidence(data).await}
-    pub async fn get_evidence(&self,sha256:&str)->Result<Vec<u8>,Error>{self.read_evidence(sha256).await}
-    pub async fn verify_evidence(&self,refs:&[microcrab_session::runtime::journal::EvidenceRef])->Result<(),Error>{
-        for reference in refs{
+    pub async fn verify_evidence(
+        &self,
+        refs: &[microcrab_session::runtime::journal::EvidenceRef],
+    ) -> Result<(), Error> {
+        for reference in refs {
             reference.validate()?;
-            if self.read_evidence(&reference.sha256).await?.len() as u64!=reference.length{return Err(Error::audit("declared evidence length mismatch"));}
+            if self.get_evidence(&reference.sha256).await?.len() as u64 != reference.length {
+                return Err(Error::audit("declared evidence length mismatch"));
+            }
         }
         Ok(())
     }
@@ -259,20 +268,25 @@ impl RuntimeJournalBackend {
     }
 
     #[allow(dead_code)]
-    pub async fn commit(&self, expected: Option<JournalCursor>, checkpoint: CreatorEnvelope) -> Result<JournalCursor, Error> {
-        Box::pin(self.publish(expected, checkpoint, Vec::new())).await
+    pub async fn commit(
+        &self,
+        expected: Option<JournalCursor>,
+        checkpoint: CreatorEnvelope,
+    ) -> Result<JournalCursor, Error> {
+        Box::pin(self.commit_with_mutations(expected, checkpoint, Vec::new())).await
     }
 
-    pub async fn commit_with_mutations(&self, expected: Option<JournalCursor>, checkpoint: CreatorEnvelope, mutations: Vec<AgentMutationRecord>) -> Result<JournalCursor, Error> {
-        Box::pin(self.publish(expected, checkpoint, mutations)).await
-    }
-
-    pub async fn collect_mutations(&self, descendant: &str, ancestor: &str, session: &str, barriers: &std::collections::BTreeSet<String>) -> Result<(Vec<AgentMutationRecord>, bool), Error> {
-        self.walk_mutations(descendant, ancestor, session, barriers).await
-    }
-
-    pub async fn crosses_barrier(&self, descendant: &str, ancestor: &str, session: &str, barriers: &std::collections::BTreeSet<String>) -> Result<bool, Error> {
-        Ok(self.walk_mutations(descendant, ancestor, session, barriers).await?.1)
+    pub async fn crosses_barrier(
+        &self,
+        descendant: &str,
+        ancestor: &str,
+        session: &str,
+        barriers: &std::collections::BTreeSet<String>,
+    ) -> Result<bool, Error> {
+        Ok(self
+            .collect_mutations(descendant, ancestor, session, barriers)
+            .await?
+            .1)
     }
 
     pub async fn restore(&self, target: RestoreTarget) -> Result<RestorePoint, Error> {
@@ -319,15 +333,16 @@ impl RuntimeJournalBackend {
         Box::pin(self.move_head_inner(expected, target, via)).await
     }
 
-    async fn move_head_inner(
+    async fn commit_travel_head(
         &self,
-        expected: JournalCursor,
-        target: JournalCursor,
-        via: Travel,
-    ) -> Result<JournalCursor, Error> {
+        expected_digest: Digest32,
+        target_digest: Digest32,
+        via: &Travel,
+        commit_id: Option<String>,
+        op_id: Option<String>,
+        travel: Option<TravelIntent>,
+    ) -> Result<(), Error> {
         let scope = self.owner_scope()?;
-        let expected_digest = Self::parse_digest(&expected.checkpoint_id)?;
-        let target_digest = Self::parse_digest(&target.checkpoint_id)?;
         let (expected_rev, current_selected) = self.current_head().await?;
         if current_selected != Some(expected_digest) {
             return Err(Error::protocol("journal head moved before travel"));
@@ -344,19 +359,24 @@ impl RuntimeJournalBackend {
             .await
             .map_err(map_store_error)?
             .ok_or_else(|| Error::audit("travel target payload missing"))?;
-        let (redo_update, action) = match &via {
+        let (redo_update, action) = match via {
             Travel::Undo | Travel::UndoTo { .. } => (RedoUpdate::Push(expected_digest), "undo"),
             Travel::Redo => (RedoUpdate::Pop, "redo"),
             Travel::To { .. } => (RedoUpdate::Clear, "travel_to"),
         };
-        let step = expected_rev;
-        let commit_id = format!("move:{expected_rev}:{}:{}", action, target_digest.to_hex());
+        let (commit_id, step) = match commit_id {
+            Some(id) => (id, 0),
+            None => (
+                format!("move:{expected_rev}:{}:{}", action, target_digest.to_hex()),
+                expected_rev,
+            ),
+        };
         let commit = HistoryCommit {
             segments: Vec::new(),
             owner: self.owner.clone(),
             session_id: self.session_id.clone(),
             commit_id,
-            op_id: None,
+            op_id,
             step,
             input_hash: target_digest,
             expected_rev,
@@ -364,13 +384,26 @@ impl RuntimeJournalBackend {
             node: target_node,
             payload_bytes,
             action: action.into(),
-            travel: None,
+            travel,
             redo_update,
         };
         self.storage
             .commit_history(commit)
             .await
             .map_err(map_store_error)?;
+        Ok(())
+    }
+
+    async fn move_head_inner(
+        &self,
+        expected: JournalCursor,
+        target: JournalCursor,
+        via: Travel,
+    ) -> Result<JournalCursor, Error> {
+        let expected_digest = Self::parse_digest(&expected.checkpoint_id)?;
+        let target_digest = Self::parse_digest(&target.checkpoint_id)?;
+        self.commit_travel_head(expected_digest, target_digest, &via, None, None, None)
+            .await?;
         Ok(target)
     }
 
@@ -409,7 +442,9 @@ impl RuntimeJournalBackend {
                 || existing.target != target_digest
                 || existing.prior != Some(expected_digest)
             {
-                return Err(Error::protocol("travel operation id already names a different commit"));
+                return Err(Error::protocol(
+                    "travel operation id already names a different commit",
+                ));
             }
             let stored_intent = existing
                 .travel
@@ -418,57 +453,26 @@ impl RuntimeJournalBackend {
             let stored_witness: TravelCommit = serde_json::from_str(&stored_intent.direction)
                 .map_err(|_| Error::audit("travel witness direction invalid"))?;
             if stored_witness != witness {
-                return Err(Error::protocol("travel operation id already names a different commit"));
+                return Err(Error::protocol(
+                    "travel operation id already names a different commit",
+                ));
             }
             *self.last_travel.lock().await = Some(stored_witness.clone());
             return Ok(stored_witness.target);
         }
-        let (expected_rev, current_selected) = self.current_head().await?;
-        if current_selected != Some(expected_digest) {
-            return Err(Error::protocol("journal head moved before travel"));
-        }
-        let target_node = self
-            .storage
-            .get_node(&scope, &self.session_id, target_digest)
-            .await
-            .map_err(map_store_error)?
-            .ok_or_else(|| Error::protocol("travel target node not found"))?;
-        let payload_bytes = self
-            .storage
-            .get_bytes(&self.domain(), target_node.payload)
-            .await
-            .map_err(map_store_error)?
-            .ok_or_else(|| Error::audit("travel target payload missing"))?;
-        let (redo_update, action) = match &witness.travel {
-            Travel::Undo | Travel::UndoTo { .. } => (RedoUpdate::Push(expected_digest), "undo"),
-            Travel::Redo => (RedoUpdate::Pop, "redo"),
-            Travel::To { .. } => (RedoUpdate::Clear, "travel_to"),
-        };
         let encoded = serde_json::to_string(&witness)?;
-        let step = 0;
-        let commit = HistoryCommit {
-            segments: Vec::new(),
-            owner: self.owner.clone(),
-            session_id: self.session_id.clone(),
-            commit_id,
-            op_id: Some(witness.operation_id.to_string()),
-            step,
-            input_hash: target_digest,
-            expected_rev,
-            expected_selected: Some(expected_digest),
-            node: target_node,
-            payload_bytes,
-            action: action.into(),
-            travel: Some(TravelIntent {
+        self.commit_travel_head(
+            expected_digest,
+            target_digest,
+            &witness.travel,
+            Some(commit_id),
+            Some(witness.operation_id.to_string()),
+            Some(TravelIntent {
                 direction: encoded,
                 target_node: target_digest,
             }),
-            redo_update,
-        };
-        self.storage
-            .commit_history(commit)
-            .await
-            .map_err(map_store_error)?;
+        )
+        .await?;
         *self.last_travel.lock().await = Some(witness.clone());
         Ok(witness.target)
     }
@@ -492,37 +496,12 @@ impl RuntimeJournalBackend {
         Ok(Some((head.rev, next_ordinal)))
     }
 
-    pub(super) async fn load_inbox_op(
-        &self,
-        agent_id: &str,
-        operation_id: &str,
-    ) -> Result<Option<Vec<u8>>, Error> {
-        use crate::ir::InboxPort;
-        let scope = self.owner_scope()?;
-        let Some(row) = InboxPort::get_message(
-            self.storage.as_ref(),
-            &scope,
-            &self.session_id,
-            operation_id,
-        )
-        .await
-        .map_err(map_store_error)?
-        else {
-            return Ok(None);
-        };
-        if row.message_op != operation_id {
-            return Err(Error::audit("corrupted inbox receipt operation identity"));
-        }
-        let receipt = decode_and_verify_receipt(&row, agent_id)?;
-        Ok(Some(serde_json::to_vec(&receipt)?))
-    }
-
     pub(super) async fn apply_inbox_batch(
         &self,
         batch: &crate::history::InboxBatch,
     ) -> Result<(), Error> {
-        use microcrab_session::state::communication::inbox::{DeliveryStatus, OperationReceipt};
         use crate::ir::InboxStatus;
+        use microcrab_session::state::communication::inbox::{DeliveryStatus, OperationReceipt};
         if batch.session_id != self.session_id {
             return Err(Error::config("communication inbox identity mismatch"));
         }
@@ -582,17 +561,19 @@ impl RuntimeJournalBackend {
                 crate::ir::StoreError::Conflict(_) => Error::StateObservationConflict,
                 other => map_store_error(other),
             })?;
-        frozen::AdmissionIndex::publish(&mut index, extension, batch.complete || batch.expected_revision == Some(0));
+        frozen::AdmissionIndex::publish(
+            &mut index,
+            extension,
+            batch.complete || batch.expected_revision == Some(0),
+        );
         Ok(())
     }
 
     #[allow(dead_code)]
     pub async fn store_inbox_bytes(&self, agent_id: &str, bytes: Vec<u8>) -> Result<(), Error> {
+        use crate::history::InboxBatch;
         use microcrab_session::state::communication::AgentId;
-        use microcrab_session::state::communication::inbox::{
-            AcceptedCarrier, DeliveryStatus, DurableInbox,
-        };
-        use crate::history::{InboxBatch, InboxReceiptChange};
+        use microcrab_session::state::communication::inbox::DurableInbox;
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct RawStoredInbox {
@@ -600,43 +581,13 @@ impl RuntimeJournalBackend {
             agent_id: AgentId,
             inbox: DurableInbox,
         }
-        let stored: RawStoredInbox = serde_json::from_slice(&bytes)
-            .map_err(|_| Error::config("invalid inbox payload"))?;
+        let stored: RawStoredInbox =
+            serde_json::from_slice(&bytes).map_err(|_| Error::config("invalid inbox payload"))?;
         if stored.session_id != self.session_id || stored.agent_id.as_str() != agent_id {
             return Err(Error::config("communication inbox identity mismatch"));
         }
         stored.inbox.validate()?;
-        let pending_by_op: std::collections::HashMap<&str, &AcceptedCarrier> = stored
-            .inbox
-            .pending
-            .iter()
-            .map(|c| (c.operation_id.as_str(), c))
-            .collect();
-        let changes = stored
-            .inbox
-            .receipts
-            .into_iter()
-            .map(|receipt| {
-                let carrier = if receipt.receipt.status == DeliveryStatus::Queued {
-                    pending_by_op
-                        .get(receipt.receipt.operation_id.as_str())
-                        .copied()
-                        .cloned()
-                } else {
-                    None
-                };
-                InboxReceiptChange { receipt, carrier }
-            })
-            .collect();
-        let batch = InboxBatch {
-            session_id: stored.session_id,
-            agent_id: stored.agent_id,
-            expected_revision: None,
-            next_revision: stored.inbox.revision,
-            next_ordinal: stored.inbox.next_ordinal,
-            complete: true,
-            changes,
-        };
+        let batch = InboxBatch::from_complete(stored.session_id, stored.agent_id, stored.inbox);
         self.apply_inbox_batch(&batch).await
     }
 

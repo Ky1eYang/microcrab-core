@@ -306,7 +306,10 @@ async fn permanent_http_failure_is_not_retried() {
             CancellationToken::new(),
         )
         .await;
-    assert!(matches!(result, Err(Error::ProviderStatus { status: 401, .. })));
+    assert!(matches!(
+        result,
+        Err(Error::ProviderStatus { status: 401, .. })
+    ));
     server.await.unwrap();
 }
 

@@ -399,7 +399,13 @@ impl SessionInner {
             struct HandoffCleanup<'a>(&'a SessionInner);
             impl Drop for HandoffCleanup<'_> {
                 fn drop(&mut self) {
-                    if self.0.active.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+                    if self
+                        .0
+                        .active
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_none()
+                    {
                         self.0.publish_activity();
                         self.0.inbox.changed.notify_one();
                     }
@@ -666,7 +672,9 @@ impl SessionInner {
             .clone();
         let entered_epoch = context.pending_epoch();
         if entered_epoch && self.has_continuation() {
-            return Err(Error::config("resolve the prepared retry before changing epoch"));
+            return Err(Error::config(
+                "resolve the prepared retry before changing epoch",
+            ));
         }
         if entered_epoch {
             guard.fault_armed = true;

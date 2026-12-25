@@ -45,7 +45,9 @@ fn context(cancel: CancellationToken) -> ToolContext {
 
 fn component(invoke: &str, pages: u32) -> Vec<u8> {
     typed_agent_fixture::resolved_component(
-        &component_source(invoke, pages), typed_agent_fixture::READY_INIT_BODY, &fixture_catalog(),
+        &component_source(invoke, pages),
+        typed_agent_fixture::READY_INIT_BODY,
+        &fixture_catalog(),
     )
 }
 
@@ -95,9 +97,12 @@ fn component_source(invoke: &str, pages: u32) -> String {
 
 #[test]
 fn old_execution_abi_is_rejected_with_migration_reason() {
-    let historical = wat::parse_str(r#"(component
+    let historical = wat::parse_str(
+        r#"(component
         (import "microcrab:agent/execution@0.9.0" (instance))
-    )"#).unwrap();
+    )"#,
+    )
+    .unwrap();
     let result = load_component(&historical, WasmLimits::default());
     let Err(error) = result else {
         panic!("historical ABI must not execute")
@@ -351,13 +356,11 @@ fn process_component_metadata_calls(
     catalog: &str,
     repeat: usize,
 ) -> Vec<u8> {
-    typed_agent_fixture::resolved_component(&process_component_source(
-        discovery_calls_host,
+    typed_agent_fixture::resolved_component(
+        &process_component_source(discovery_calls_host, catalog, repeat, "typed-fixture", &[]),
+        typed_agent_fixture::READY_INIT_BODY,
         catalog,
-        repeat,
-        "typed-fixture",
-        &[],
-    ), typed_agent_fixture::READY_INIT_BODY, catalog)
+    )
 }
 
 #[path = "support/host_process_fixture.rs"]
@@ -502,7 +505,9 @@ impl microcrab_host_api::ShellApi for RecordingHost {
         _: &microcrab_host_api::OpContext,
         _: microcrab_host_api::shell::ShellRequest,
     ) -> Result<microcrab_host_api::process::ProcessHandle, microcrab_host_api::HostError> {
-        Err(microcrab_host_api::HostError::unsupported_known("shell.launch"))
+        Err(microcrab_host_api::HostError::unsupported_known(
+            "shell.launch",
+        ))
     }
     async fn capture_status(
         &self,
@@ -720,8 +725,12 @@ impl microcrab_host_api::Host for WindowsHost {
 async fn process_import_requires_runtime_admission_on_each_host() {
     use std::sync::{Arc, atomic::Ordering};
     let host = Arc::new(WindowsHost(RecordingHost::default()));
-    let wrong =
-        WasmAgent::load(&process_component(false), WasmLimits::default(), host.clone()).unwrap();
+    let wrong = WasmAgent::load(
+        &process_component(false),
+        WasmLimits::default(),
+        host.clone(),
+    )
+    .unwrap();
     assert!(
         wrong.tools()[0]
             .execute(
@@ -763,21 +772,39 @@ fn resolve_without_session_authority_never_launches_a_host_process() {
     let host = Arc::new(RecordingHost::default());
     let bytes = process_component(true);
     let prepared = WasmAgent::prepare_selected(
-        &bytes, WasmLimits::default(), host.clone(), "universal", "execute",
-    ).expect("compilation must not execute the failing Resolve export");
+        &bytes,
+        WasmLimits::default(),
+        host.clone(),
+        "universal",
+        "execute",
+    )
+    .expect("compilation must not execute the failing Resolve export");
     assert_eq!(host.0.load(Ordering::SeqCst), 0);
     assert!(prepared.discover().is_err());
     assert_eq!(host.0.load(Ordering::SeqCst), 0);
     let report = WasmAgent::probe(&bytes, WasmLimits::default(), host.clone());
     assert!(!report.healthy);
-    assert_eq!(report.failure_phase.as_deref(), Some("resolve"), "{report:?}");
+    assert_eq!(
+        report.failure_phase.as_deref(),
+        Some("resolve"),
+        "{report:?}"
+    );
     assert!(report.agents.is_empty());
     assert_eq!(host.0.load(Ordering::SeqCst), 0);
     for loaded in [
-        WasmAgent::load_selected(&bytes, WasmLimits::default(), host.clone(), "universal", "execute"),
+        WasmAgent::load_selected(
+            &bytes,
+            WasmLimits::default(),
+            host.clone(),
+            "universal",
+            "execute",
+        ),
         WasmAgent::load(&bytes, WasmLimits::default(), host.clone()),
     ] {
-        assert!(loaded.is_err(), "discovery cannot authorize a process import");
+        assert!(
+            loaded.is_err(),
+            "discovery cannot authorize a process import"
+        );
         assert_eq!(host.0.load(Ordering::SeqCst), 0);
     }
 }
@@ -788,9 +815,16 @@ async fn admitted_resolve_requires_an_exact_unspent_execution() {
     use std::sync::{Arc, atomic::Ordering};
     let bytes = process_component(true);
     let host = Arc::new(RecordingHost::default());
-    let prepare = || WasmAgent::prepare_selected(
-        &bytes, WasmLimits::default(), host.clone(), "universal", "execute",
-    ).unwrap();
+    let prepare = || {
+        WasmAgent::prepare_selected(
+            &bytes,
+            WasmLimits::default(),
+            host.clone(),
+            "universal",
+            "execute",
+        )
+        .unwrap()
+    };
     let runtime = Runtime::new(vec![], Arc::new(DenyAll)).unwrap();
     let mut ctx = context_with_host(host.clone(), CancellationToken::new());
     ctx.session_id = "fixture".into();
@@ -800,12 +834,16 @@ async fn admitted_resolve_requires_an_exact_unspent_execution() {
     ctx.subject = prepare().resolution_subject();
     assert!(prepare().resolve(&runtime, ctx.clone()).await.is_err());
     ctx.ensure_detached_execution().unwrap();
-    for change in ["host", "session", "agent", "mode", "call", "subject", "cancel"] {
+    for change in [
+        "host", "session", "agent", "mode", "call", "subject", "cancel",
+    ] {
         let mut other = ctx.clone();
         match change {
-            "host" => other.processes = context_with_host(
-                Arc::new(RecordingHost::default()), CancellationToken::new(),
-            ).processes,
+            "host" => {
+                other.processes =
+                    context_with_host(Arc::new(RecordingHost::default()), CancellationToken::new())
+                        .processes
+            }
             "session" => other.session_id = "other".into(),
             "agent" => other.agent = "other".into(),
             "mode" => other.mode = Some("other".into()),
@@ -816,7 +854,10 @@ async fn admitted_resolve_requires_an_exact_unspent_execution() {
                 other.cancellation.cancel();
             }
         }
-        assert!(prepare().resolve(&runtime, other).await.is_err(), "{change}");
+        assert!(
+            prepare().resolve(&runtime, other).await.is_err(),
+            "{change}"
+        );
     }
     assert_eq!(host.0.load(Ordering::SeqCst), 0);
     let agent = prepare().resolve(&runtime, ctx.clone()).await.unwrap();
@@ -825,8 +866,11 @@ async fn admitted_resolve_requires_an_exact_unspent_execution() {
     assert!(!ctx.processes.has_unclosed());
     assert!(prepare().resolve(&runtime, ctx.clone()).await.is_err());
     assert_eq!(host.0.load(Ordering::SeqCst), 1);
-    ctx.complete_detached_output(&microcrab_session::runtime::execution::ToolOutput::text("resolved"))
-        .await.unwrap();
+    ctx.complete_detached_output(&microcrab_session::runtime::execution::ToolOutput::text(
+        "resolved",
+    ))
+    .await
+    .unwrap();
 }
 
 fn resolve_process_fixture(program: &str, args: &[&str], trap: bool) -> Vec<u8> {
@@ -846,7 +890,8 @@ async fn admitted_resolve_releases_real_process_on_success_and_trap() {
     use microcrab_session::runtime::{Runtime, execution::ToolOutput, tool::DenyAll};
     use std::sync::Arc;
     let root = tempfile::tempdir().unwrap();
-    let host = Arc::new(microcrab_host_native::NativeHost::new(root.path(), Default::default()).unwrap());
+    let host =
+        Arc::new(microcrab_host_native::NativeHost::new(root.path(), Default::default()).unwrap());
     let runtime = Runtime::new(vec![], Arc::new(DenyAll)).unwrap();
     let (program, args): (&str, &[&str]) = if cfg!(windows) {
         ("cmd.exe", &["/d", "/c", "exit", "0"])
@@ -861,8 +906,13 @@ async fn admitted_resolve_releases_real_process_on_success_and_trap() {
     ] {
         let bytes = resolve_process_fixture(program, args, trap);
         let prepared = WasmAgent::prepare_selected(
-            &bytes, WasmLimits::default(), backend.clone(), "fixture", "execute",
-        ).unwrap();
+            &bytes,
+            WasmLimits::default(),
+            backend.clone(),
+            "fixture",
+            "execute",
+        )
+        .unwrap();
         let mut ctx = context_with_host(backend, CancellationToken::new());
         ctx.session_id = "fixture".into();
         ctx.agent = "fixture".into();
@@ -878,7 +928,9 @@ async fn admitted_resolve_releases_real_process_on_success_and_trap() {
             ctx.fail_detached_execution(&err).await.unwrap();
         } else {
             assert_eq!(result.unwrap().agents()[0].name, "fixture");
-            ctx.complete_detached_output(&ToolOutput::text("resolved")).await.unwrap();
+            ctx.complete_detached_output(&ToolOutput::text("resolved"))
+                .await
+                .unwrap();
         }
     }
     assert_eq!(counted.0.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -889,8 +941,12 @@ async fn narrow_process_import_uses_injected_host_and_is_disabled_for_discovery(
     use std::sync::{Arc, atomic::Ordering};
     let host = Arc::new(RecordingHost::default());
     assert_eq!(host.0.load(Ordering::SeqCst), 0);
-    let agent =
-        WasmAgent::load(&process_component(false), WasmLimits::default(), host.clone()).unwrap();
+    let agent = WasmAgent::load(
+        &process_component(false),
+        WasmLimits::default(),
+        host.clone(),
+    )
+    .unwrap();
     assert_eq!(agent.modes(), ["execute"]);
     let metadata = &agent.agents()[0];
     assert_eq!(metadata.name, "universal");
@@ -1027,8 +1083,12 @@ async fn typed_imports_share_a_bounded_reusable_invocation_budget() {
 #[tokio::test]
 async fn cancelled_tool_admission_remains_cancellation() {
     let host = std::sync::Arc::new(RecordingHost::default());
-    let agent =
-        WasmAgent::load(&process_component(false), WasmLimits::default(), host.clone()).unwrap();
+    let agent = WasmAgent::load(
+        &process_component(false),
+        WasmLimits::default(),
+        host.clone(),
+    )
+    .unwrap();
     let cancel = CancellationToken::new();
     cancel.cancel();
     let result = agent.tools()[0]
@@ -1101,8 +1161,12 @@ async fn session_permission_denial_never_reaches_wasm_host() {
         }
     }
     let host = Arc::new(RecordingHost::default());
-    let agent =
-        WasmAgent::load(&process_component(false), WasmLimits::default(), host.clone()).unwrap();
+    let agent = WasmAgent::load(
+        &process_component(false),
+        WasmLimits::default(),
+        host.clone(),
+    )
+    .unwrap();
     let runtime = Runtime::new(
         agent
             .tools()

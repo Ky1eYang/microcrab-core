@@ -1,9 +1,9 @@
 //! Step-boundary resampling and exhaustion tests for v0.5.9 recovery.
+use microcrab_generate_transport::{DegenerateLoopFacts, ProviderError};
 use microcrab_protocol::{Response, Usage};
 use microcrab_session::context::Content;
 use microcrab_session::runtime::{Runtime, journal::MemoryJournal, tool::DenyAll};
 use microcrab_session::{Auditor, Client, Error, Session};
-use microcrab_generate_transport::{DegenerateLoopFacts, ProviderError};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicUsize, Ordering},
@@ -101,7 +101,10 @@ async fn degenerate_loop_budget_exhaustion_preserves_continuation_for_manual_ret
     assert!(settled.continuation.as_ref().unwrap().request_prepared);
 
     // Subsequent manual retry invokes a 4th call and succeeds.
-    assert_eq!(session.resume().await.unwrap().content, "resampled clean output");
+    assert_eq!(
+        session.resume().await.unwrap().content,
+        "resampled clean output"
+    );
     assert!(!session.retry_ready());
     session.close().await.unwrap();
 }

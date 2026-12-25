@@ -8,9 +8,9 @@ mod profiles;
 mod projection;
 pub(crate) use list::ListBudget;
 pub use list::{
-    CurrentPermissionList, CurrentToolPermission,
-    PermissionInventory, PermissionInventoryMode, PermissionInventoryRule, PermissionInventoryTool,
-    PermissionList, PermissionListError, PermissionListView, PermissionOwner,
+    CurrentPermissionList, CurrentToolPermission, PermissionInventory, PermissionInventoryMode,
+    PermissionInventoryRule, PermissionInventoryTool, PermissionList, PermissionListError,
+    PermissionListView, PermissionOwner,
 };
 #[cfg(test)]
 mod tests;
@@ -64,7 +64,12 @@ impl PermissionError {
             DiagnosticCode, DiagnosticLayer, DiagnosticPhase, SafeDiagnosticReason, ToolDiagnostic,
         };
         match self {
-            Self::SettledDenied { source_kind, reason, user_reason, .. } => {
+            Self::SettledDenied {
+                source_kind,
+                reason,
+                user_reason,
+                ..
+            } => {
                 use crate::observation::diagnostics::EffectKnowledge;
                 let mut diagnostic = ToolDiagnostic::new(
                     DiagnosticCode::PermissionDenied,
@@ -106,7 +111,9 @@ impl PermissionError {
             Self::AlreadyDispatched => "admitted invocation has already entered tool execution",
             Self::StalePolicy => "permission policy changed",
             Self::ProofMismatch(reason) => reason,
-            Self::Denied | Self::PolicyDenied { .. } | Self::SettledDenied { .. } => "permission denied by Session policy",
+            Self::Denied | Self::PolicyDenied { .. } | Self::SettledDenied { .. } => {
+                "permission denied by Session policy"
+            }
         }
     }
 }
@@ -178,13 +185,20 @@ impl ReservedPolicy {
         let controller = self.controller.clone();
         self.publish(|| {
             *controller.tools.write().unwrap_or_else(|e| e.into_inner()) = tools;
-            *controller.provider_defaults.write().unwrap_or_else(|e| e.into_inner()) = provider;
+            *controller
+                .provider_defaults
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = provider;
             publish_registry();
         });
     }
 
     pub(crate) fn publish(self, publish_state: impl FnOnce()) {
-        let mut policy = self.controller.policy.write().unwrap_or_else(|e| e.into_inner());
+        let mut policy = self
+            .controller
+            .policy
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
         *policy = self.next.clone();
         publish_state();
         self.controller.changed.send_replace(());
@@ -428,7 +442,11 @@ impl PermissionController {
         mode: &str,
         guest: &[Permission],
     ) -> Result<ReservedPolicy, PermissionError> {
-        let tools = self.tools.read().map_err(|_| PermissionError::Denied)?.clone();
+        let tools = self
+            .tools
+            .read()
+            .map_err(|_| PermissionError::Denied)?
+            .clone();
         let next = self.inventory_mode(&tools, guest, agent, mode)?;
         self.reserve_policy(expected_revision, next)
     }
@@ -445,7 +463,11 @@ impl PermissionController {
             return Err(PermissionError::StalePolicy);
         }
         let next = self.tool_config_for_mode(
-            tools, provider, guest, &current.config.agent, &current.config.mode,
+            tools,
+            provider,
+            guest,
+            &current.config.agent,
+            &current.config.mode,
         )?;
         self.reserve_policy(current.revision, next)
     }
@@ -459,16 +481,19 @@ impl PermissionController {
         if next.revision != expected_revision || policy.revision != expected_revision {
             return Err(PermissionError::StalePolicy);
         }
-        next.revision = expected_revision.checked_add(1).ok_or_else(|| {
-            PermissionError::InvalidConfiguration("revision exhausted".into())
-        })?;
+        next.revision = expected_revision
+            .checked_add(1)
+            .ok_or_else(|| PermissionError::InvalidConfiguration("revision exhausted".into()))?;
         if self
             .policy_reserved
             .swap(true, std::sync::atomic::Ordering::AcqRel)
         {
             return Err(PermissionError::StalePolicy);
         }
-        Ok(ReservedPolicy { controller: self.clone(), next })
+        Ok(ReservedPolicy {
+            controller: self.clone(),
+            next,
+        })
     }
 
     pub(crate) fn configure_mode_at(
@@ -556,7 +581,10 @@ impl PermissionController {
             .map(|g| g.clone())
             .map_err(|_| PermissionError::Unavailable)
     }
-    pub fn install_delegated_grant(&self, grant: DelegatedGrant) -> Result<PolicySnapshot, PermissionError> {
+    pub fn install_delegated_grant(
+        &self,
+        grant: DelegatedGrant,
+    ) -> Result<PolicySnapshot, PermissionError> {
         validate_delegated_grant(&grant)
             .map_err(|e| PermissionError::InvalidConfiguration(e.to_string()))?;
         let mut policy = self

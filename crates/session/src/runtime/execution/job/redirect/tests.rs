@@ -218,7 +218,9 @@ async fn library_quota_limit_blocks_overflow_without_lru() {
         .unwrap();
     let registry = state.executions();
     let id = source(&state).await.unwrap();
-    let lease = registry.private_output(id, "owner", "stdout", MIME).unwrap();
+    let lease = registry
+        .private_output(id, "owner", "stdout", MIME)
+        .unwrap();
     let signal = CancellationToken::new();
     for index in 0..2 {
         let dest = state
@@ -252,12 +254,7 @@ async fn redirect_reserves_its_full_receipt_budget_before_publication() {
         super::super::Job.execute(arguments, context).await,
         Err(Error::Limit(limit)) if limit.kind == LimitKind::ToolOutput
     ));
-    assert!(
-        state
-            .list_references()
-            .unwrap()
-            .is_empty()
-    );
+    assert!(state.list_references().unwrap().is_empty());
     state.executions().close().await.unwrap();
 }
 

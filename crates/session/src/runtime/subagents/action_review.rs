@@ -191,7 +191,8 @@ pub(crate) fn build_decision_request(
     preview: Option<&serde_json::Value>,
 ) -> Result<DecisionRequest, PermissionError> {
     let tool_arguments = review_arguments_value(permission, preview, state.short_model_refs())?;
-    let tool_args_json = serde_json::to_string(&tool_arguments).map_err(|_| PermissionError::Review)?;
+    let tool_args_json =
+        serde_json::to_string(&tool_arguments).map_err(|_| PermissionError::Review)?;
     let user_input = latest_user_text(issuer);
     let (mode, mode_prompt) = state.selected_mode_instructions();
     let operation_kind = match &permission.subject {
@@ -338,24 +339,25 @@ pub(crate) async fn run(
         tool_description,
         preview,
     )?;
-    let response = evaluator
-        .evaluate(&request, cancellation)
-        .await
-        .map_err(|error| match error {
-            Error::Cancelled => PermissionError::Cancelled,
-            Error::ProviderTimeout => PermissionError::Deadline,
-            Error::Config(_) => PermissionError::InvalidConfiguration(format!(
-                "action review configuration failed: {}",
-                error.diagnostic_reason()
-            )),
-            other => {
-                tracing::warn!(
-                    reason = %other.diagnostic_reason(),
-                    "action review evaluation failed"
-                );
-                PermissionError::Review
-            }
-        })?;
+    let response =
+        evaluator
+            .evaluate(&request, cancellation)
+            .await
+            .map_err(|error| match error {
+                Error::Cancelled => PermissionError::Cancelled,
+                Error::ProviderTimeout => PermissionError::Deadline,
+                Error::Config(_) => PermissionError::InvalidConfiguration(format!(
+                    "action review configuration failed: {}",
+                    error.diagnostic_reason()
+                )),
+                other => {
+                    tracing::warn!(
+                        reason = %other.diagnostic_reason(),
+                        "action review evaluation failed"
+                    );
+                    PermissionError::Review
+                }
+            })?;
     if cancellation.is_cancelled() {
         return Err(PermissionError::Cancelled);
     }
@@ -375,9 +377,9 @@ mod tests {
             request: &DecisionRequest,
             _: &CancellationToken,
         ) -> Result<DecisionResponse, Error> {
-            request
-                .validate()
-                .map_err(|e| Error::config_with_private("invalid decision request", e.to_string()))?;
+            request.validate().map_err(|e| {
+                Error::config_with_private("invalid decision request", e.to_string())
+            })?;
             let encoded = serde_json::to_string(request).unwrap();
             assert!(!encoded.contains("private invocation identity"));
             assert!(!encoded.contains("original-call"));
@@ -505,7 +507,10 @@ mod tests {
             json!({"component": "a1a1a1a1a1a1a1a1…", "imports": exact["imports"], "trust": exact["trust"]})
         );
         assert_eq!(request.arguments, exact);
-        assert_eq!(review_arguments_value(&request, None, false).unwrap(), exact);
+        assert_eq!(
+            review_arguments_value(&request, None, false).unwrap(),
+            exact
+        );
         request.subject = InvocationSubject::Tool;
         assert_eq!(review_arguments_value(&request, None, true).unwrap(), exact);
     }
@@ -547,8 +552,13 @@ mod tests {
         context.compact("summary".into(), &state).unwrap();
         assert_eq!(latest_user_text(&context.review_issuer(128, &[])), "");
         context.admit_user("direct intent", &state).unwrap();
-        context.admit_framework("framework notice".into(), &state).unwrap();
-        assert_eq!(latest_user_text(&context.review_issuer(128, &[])), "direct intent");
+        context
+            .admit_framework("framework notice".into(), &state)
+            .unwrap();
+        assert_eq!(
+            latest_user_text(&context.review_issuer(128, &[])),
+            "direct intent"
+        );
     }
 
     #[test]

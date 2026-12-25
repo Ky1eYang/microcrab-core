@@ -5,8 +5,10 @@ mod commit_observer_tests;
 mod communication;
 #[doc(hidden)]
 pub use backend::RuntimeJournalBackend;
-pub use backend::{inspect_request_heads, load_history_point, read_inbox_bytes};
-pub use communication::{InboxBatch, InboxReceiptChange, inspect_inbox_bytes};
+pub use backend::{
+    SelectedInbox, inspect_request_heads, load_history_point, read_inbox_bytes, read_selected_inbox,
+};
+use communication::InboxBatch;
 mod file_versions;
 mod mutations;
 mod types;
@@ -14,7 +16,7 @@ mod undo;
 #[cfg(test)]
 mod undo_tests;
 
-use crate::ir::{DEFAULT_CONTENT_FRAME_BYTES, MemoryStorageInstance, RuntimeStoragePort, SessionScope};
+use crate::ir::{MemoryStorageInstance, RuntimeStoragePort, SessionScope};
 use microcrab_session::runtime::journal::{
     AdmissionCheckpoint, AgentMutationRecord, EvidenceRef, MutationDirection, MutationLedger,
 };
@@ -22,45 +24,6 @@ use microcrab_session::{Error, Journal, Recover};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 pub use types::*;
-
-#[allow(dead_code)]
-fn undo_boundary(
-    head: &str,
-    mut node: impl FnMut(
-        &str,
-    ) -> Result<
-        (
-            Option<String>,
-            Option<microcrab_session::NavigationBoundary>,
-        ),
-        Error,
-    >,
-) -> Result<Option<String>, Error> {
-    use microcrab_session::NavigationBoundary;
-    let (parent, boundary) = node(head)?;
-    let Some(mut id) = parent else {
-        return Ok(None);
-    };
-    let skip_internal = matches!(
-        boundary,
-        Some(NavigationBoundary::EpochInitial | NavigationBoundary::InterTurn)
-    );
-    let mut seen = std::collections::HashSet::from([head.to_owned()]);
-    for _ in 0..1024 {
-        if !seen.insert(id.clone()) {
-            return Err(Error::protocol("checkpoint navigation ancestry cycle"));
-        }
-        let (parent, boundary) = node(&id)?;
-        if !skip_internal || boundary != Some(NavigationBoundary::Internal) {
-            return Ok(Some(id));
-        }
-        let Some(parent) = parent else {
-            return Ok(None);
-        };
-        id = parent;
-    }
-    Err(Error::Limit("checkpoint navigation ancestry budget".into()))
-}
 
 struct Pending {
     // Dropping the proposal wakes late execution checkpoints on every exit path.
@@ -158,12 +121,13 @@ impl CreatorJournal {
     }
 
     /// Convenience constructor backed by a fresh volatile `MemoryStorageInstance`.
-    pub async fn ephemeral(session_id: impl Into<String>) -> Result<(Self, Option<Recover>), Error> {
-        let memory = Arc::new(MemoryStorageInstance::new(
-            "ephemeral",
-            DEFAULT_CONTENT_FRAME_BYTES,
-        ));
-        Self::open_memory(memory, session_id.into(), false).await
+    pub async fn ephemeral(
+        session_id: impl Into<String>,
+    ) -> Result<(Self, Option<Recover>), Error> {
+        let session_id = session_id.into();
+        let memory = MemoryStorageInstance::ephemeral_session(&session_id)
+            .map_err(crate::ir::map_store_error)?;
+        Self::open(memory, "ephemeral", session_id, false).await
     }
 
     async fn from_backend(
@@ -268,11 +232,7 @@ impl CreatorJournal {
     }
     /// The caller owns Session admission. This stages no durable mutation; the
     /// next checkpoint includes the route and Context in one immutable envelope.
-    pub async fn prepare_model_route(
-        &self,
-        model: ModelSelection,
-        witness: Option<String>,
-    ) {
+    pub async fn prepare_model_route(&self, model: ModelSelection, witness: Option<String>) {
         let mut selection = self.selection.lock().await;
         selection.prepared_model_selection = Some(model);
         selection.prepared_route_witness = Some(witness);
@@ -281,11 +241,7 @@ impl CreatorJournal {
     /// a witness for old history; callers explicitly rebuild an unwitnessed route.
     pub async fn restore_model_route(
         &self,
-    ) -> Option<(
-        JournalCursor,
-        Option<ModelSelection>,
-        Option<String>,
-    )> {
+    ) -> Option<(JournalCursor, Option<ModelSelection>, Option<String>)> {
         let selection = self.selection.lock().await;
         if let Some(pending) = &selection.pending {
             Some((
@@ -355,7 +311,10 @@ impl CreatorJournal {
     }
     fn acknowledge(&self, cursor: &JournalCursor, lineage: &str) {
         // Publish both fields while the durable selection is still locked.
-        let mut anchor = self.anchor.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut anchor = self
+            .anchor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         anchor.history_head = Some(cursor.checkpoint_id.clone());
         anchor.display_lineage = lineage.to_owned();
     }
@@ -862,7 +821,8 @@ impl Journal for CreatorJournal {
         &self,
         agent_id: &microcrab_session::state::communication::AgentId,
         operation_id: &str,
-    ) -> Result<Option<microcrab_session::state::communication::inbox::OperationReceipt>, Error> {
+    ) -> Result<Option<microcrab_session::state::communication::inbox::OperationReceipt>, Error>
+    {
         self.read_inbox_op(agent_id, operation_id).await
     }
     async fn load_communication(

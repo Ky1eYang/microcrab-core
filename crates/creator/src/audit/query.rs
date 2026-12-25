@@ -1,7 +1,5 @@
 //! Read-only projections of the verified durable audit chain.
-use super::recorder::{
-    FORMAT, canonical, error, hash, json_error, storage_error, valid_hash,
-};
+use super::recorder::{FORMAT, canonical, error, hash, json_error, storage_error, valid_hash};
 use microcrab_auditor::AuditorError;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -698,150 +696,156 @@ async fn query_mode_inner(
             }
             let mut row: Value =
                 serde_json::from_slice(&bytes).map_err(|_| error("invalid audit JSON"))?;
-        let digest = row
-            .as_object_mut()
-            .and_then(|row| row.remove("sha256"))
-            .and_then(|v| v.as_str().map(str::to_owned))
-            .ok_or_else(|| error("missing audit digest"))?;
-        valid_hash(&digest)?;
-        if row["sequence"].as_u64() != sequence.checked_add(1)
-            || row["previous"] != serde_json::json!(previous)
-            || hash(canonical(&row)?) != digest
-        {
-            return Err(error("audit query integrity mismatch"));
-        }
-        let data = &row["data"];
-        if sequence == 0 && (data["kind"] != "format" || data["format"] != FORMAT) {
-            return Err(error("unsupported audit format"));
-        }
-        sequence += 1;
-        previous = Some(digest.clone());
-        match data["kind"].as_str() {
-            Some("effective") => {
-                if let Some(call) = legacy_call
-                    && data["call_id"].as_str() == Some(call)
-                {
-                    legacy.different_authority = true;
-                }
-                let mut effective_data = data.clone();
-                if display_metadata && let Some(data) = effective_data.as_object_mut() {
-                    let _ = data.remove("request_body");
-                }
-                effective.push((digest, sequence, effective_data));
+            let digest = row
+                .as_object_mut()
+                .and_then(|row| row.remove("sha256"))
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .ok_or_else(|| error("missing audit digest"))?;
+            valid_hash(&digest)?;
+            if row["sequence"].as_u64() != sequence.checked_add(1)
+                || row["previous"] != serde_json::json!(previous)
+                || hash(canonical(&row)?) != digest
+            {
+                return Err(error("audit query integrity mismatch"));
             }
-            Some("published") => {
-                if internal {
-                    project_stage(
-                        body(&data["record"]),
-                        sequence,
-                        selector,
-                        &mut stages,
-                        &mut stage_index,
-                    )?;
-                }
-                let record = body(&data["record"]);
-                if let Some(call) = legacy_call
-                    && record["call_id"].as_str() == Some(call)
-                {
-                    legacy.observe(sequence, data, record, selector);
-                }
-                if let Some(((turn, round), tool_call_id)) = authored_selector
-                    && record["event"] == "tool_call"
-                    && record["subagent"].is_null()
-                    && record["epoch"].as_u64() == Some(selector.epoch)
-                    && record["turn_id"].as_u64() == Some(turn)
-                    && record["round"].as_u64() == Some(round)
-                    && record["tool_call_id"].as_str() == Some(tool_call_id)
-                    && let Some(head) = text(record, "history_head")
-                    && selector
-                        .history_head
-                        .as_ref()
-                        .is_none_or(|selected| *selected == head)
-                {
-                    let arguments = if record["authored_image_arguments"] == true
-                        && record["payload"]["type"] == "tool_call"
-                        && record["payload"]["name"] == "view_image"
-                        && record["tool_execution_id"]
-                            .as_u64()
-                            .is_some_and(|id| id > 0)
+            let data = &row["data"];
+            if sequence == 0 && (data["kind"] != "format" || data["format"] != FORMAT) {
+                return Err(error("unsupported audit format"));
+            }
+            sequence += 1;
+            previous = Some(digest.clone());
+            match data["kind"].as_str() {
+                Some("effective") => {
+                    if let Some(call) = legacy_call
+                        && data["call_id"].as_str() == Some(call)
                     {
-                        record["payload"]["arguments"]
-                            .as_object()
-                            .map(|_| record["payload"]["arguments"].clone())
-                    } else {
-                        None
-                    };
-                    if authored_candidates.len() >= 256 {
-                        return Err(error("authored arguments occurrence budget exceeded"));
+                        legacy.different_authority = true;
                     }
-                    authored_candidates.push((
-                        head,
-                        text(record, "producer_request_head"),
-                        arguments,
-                    ));
+                    let mut effective_data = data.clone();
+                    if display_metadata && let Some(data) = effective_data.as_object_mut() {
+                        let _ = data.remove("request_body");
+                    }
+                    effective.push((digest, sequence, effective_data));
                 }
-                if let Some(id) = text(data, "request_hash") {
-                    if let Some(decision) = record.get("decision").filter(|v| !v.is_null()) {
-                        decisions.insert(
-                            id.clone(),
-                            serde_json::from_value(decision.clone()).map_err(json_error)?,
-                        );
+                Some("published") => {
+                    if internal {
+                        project_stage(
+                            body(&data["record"]),
+                            sequence,
+                            selector,
+                            &mut stages,
+                            &mut stage_index,
+                        )?;
                     }
-                    if record["event"] == "request_prepared" || record["sent_request"].is_string() {
-                        transmitted.insert(id.clone());
-                        transmitted_sequences.entry(id.clone()).or_insert(sequence);
-                        if let Some(started) = record["started_at_unix_ms"].as_u64() {
-                            timing.entry(id.clone()).or_default().0 = Some(started);
-                        }
+                    let record = body(&data["record"]);
+                    if let Some(call) = legacy_call
+                        && record["call_id"].as_str() == Some(call)
+                    {
+                        legacy.observe(sequence, data, record, selector);
                     }
-                    if !display_metadata && let Some(wire) = text(record, "sent_request") {
-                        sent.insert(id.clone(), wire);
-                    }
-                    if record["event"] == "round_completed" || !record["outcome"].is_null() {
-                        let entry = timing.entry(id.clone()).or_default();
-                        // Terminal transport records normally retain the same start.
-                        // A pending preparation start is usable when terminal start
-                        // is absent; an end requires an actual terminal duration.
-                        entry.0 = record["started_at_unix_ms"].as_u64().or(entry.0);
-                        entry.1 = entry
-                            .0
-                            .zip(record["elapsed_ms"].as_u64())
-                            .and_then(|(started, elapsed)| started.checked_add(elapsed));
-                        let sample = persisted_response_completion(record);
-                        retain_response_completion(&mut response_completion, id.clone(), sample);
-                        let terminal = if display_metadata {
-                            // Completion and usage remain canonical; provider text
-                            // is never needed for this projection.
-                            serde_json::json!({
-                                "event": record["event"],
-                                "outcome": record["outcome"],
-                                "usage": record.get("usage").unwrap_or(&record["payload"]["usage"]),
-                            })
-                        } else {
-                            record.clone()
-                        };
-                        if let Some(previous) = completed.insert(id.clone(), terminal.clone())
-                            && display_metadata
-                            && previous != terminal
+                    if let Some(((turn, round), tool_call_id)) = authored_selector
+                        && record["event"] == "tool_call"
+                        && record["subagent"].is_null()
+                        && record["epoch"].as_u64() == Some(selector.epoch)
+                        && record["turn_id"].as_u64() == Some(turn)
+                        && record["round"].as_u64() == Some(round)
+                        && record["tool_call_id"].as_str() == Some(tool_call_id)
+                        && let Some(head) = text(record, "history_head")
+                        && selector
+                            .history_head
+                            .as_ref()
+                            .is_none_or(|selected| *selected == head)
+                    {
+                        let arguments = if record["authored_image_arguments"] == true
+                            && record["payload"]["type"] == "tool_call"
+                            && record["payload"]["name"] == "view_image"
+                            && record["tool_execution_id"]
+                                .as_u64()
+                                .is_some_and(|id| id > 0)
                         {
-                            ambiguous_completed.insert(id.clone());
+                            record["payload"]["arguments"]
+                                .as_object()
+                                .map(|_| record["payload"]["arguments"].clone())
+                        } else {
+                            None
+                        };
+                        if authored_candidates.len() >= 256 {
+                            return Err(error("authored arguments occurrence budget exceeded"));
                         }
+                        authored_candidates.push((
+                            head,
+                            text(record, "producer_request_head"),
+                            arguments,
+                        ));
                     }
-                    if !record["outcome"].is_null() {
-                        outcomes.insert(id, record["outcome"].clone());
+                    if let Some(id) = text(data, "request_hash") {
+                        if let Some(decision) = record.get("decision").filter(|v| !v.is_null()) {
+                            decisions.insert(
+                                id.clone(),
+                                serde_json::from_value(decision.clone()).map_err(json_error)?,
+                            );
+                        }
+                        if record["event"] == "request_prepared"
+                            || record["sent_request"].is_string()
+                        {
+                            transmitted.insert(id.clone());
+                            transmitted_sequences.entry(id.clone()).or_insert(sequence);
+                            if let Some(started) = record["started_at_unix_ms"].as_u64() {
+                                timing.entry(id.clone()).or_default().0 = Some(started);
+                            }
+                        }
+                        if !display_metadata && let Some(wire) = text(record, "sent_request") {
+                            sent.insert(id.clone(), wire);
+                        }
+                        if record["event"] == "round_completed" || !record["outcome"].is_null() {
+                            let entry = timing.entry(id.clone()).or_default();
+                            // Terminal transport records normally retain the same start.
+                            // A pending preparation start is usable when terminal start
+                            // is absent; an end requires an actual terminal duration.
+                            entry.0 = record["started_at_unix_ms"].as_u64().or(entry.0);
+                            entry.1 = entry
+                                .0
+                                .zip(record["elapsed_ms"].as_u64())
+                                .and_then(|(started, elapsed)| started.checked_add(elapsed));
+                            let sample = persisted_response_completion(record);
+                            retain_response_completion(
+                                &mut response_completion,
+                                id.clone(),
+                                sample,
+                            );
+                            let terminal = if display_metadata {
+                                // Completion and usage remain canonical; provider text
+                                // is never needed for this projection.
+                                serde_json::json!({
+                                    "event": record["event"],
+                                    "outcome": record["outcome"],
+                                    "usage": record.get("usage").unwrap_or(&record["payload"]["usage"]),
+                                })
+                            } else {
+                                record.clone()
+                            };
+                            if let Some(previous) = completed.insert(id.clone(), terminal.clone())
+                                && display_metadata
+                                && previous != terminal
+                            {
+                                ambiguous_completed.insert(id.clone());
+                            }
+                        }
+                        if !record["outcome"].is_null() {
+                            outcomes.insert(id, record["outcome"].clone());
+                        }
+                    } else if (record["event"] == "round_completed" || !record["outcome"].is_null())
+                        && let Some(call) = text(record, "call_id")
+                    {
+                        // The recorder forgets the in-flight association after a
+                        // terminal. Detect late conflicting terminal publications
+                        // without using them as evidence or moving them to a branch.
+                        let sample = persisted_response_completion(record);
+                        retain_response_completion(&mut unbound_terminals, call, sample);
                     }
-                } else if (record["event"] == "round_completed" || !record["outcome"].is_null())
-                    && let Some(call) = text(record, "call_id")
-                {
-                    // The recorder forgets the in-flight association after a
-                    // terminal. Detect late conflicting terminal publications
-                    // without using them as evidence or moving them to a branch.
-                    let sample = persisted_response_completion(record);
-                    retain_response_completion(&mut unbound_terminals, call, sample);
                 }
+                _ => {}
             }
-            _ => {}
-        }
         }
     }
     if sequence == 0 && !incomplete_tail {

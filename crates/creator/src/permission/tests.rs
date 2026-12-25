@@ -1,13 +1,13 @@
 //! Real shared-adapter permissions inspect and control generic owned executions.
 use super::*;
 use microcrab_auditor::{Auditor, VariableView};
+use microcrab_generate_transport::Content;
 use microcrab_host_native::{NativeHost, ResourceLimits};
 use microcrab_protocol::{Response, ToolCall, Usage};
 use microcrab_session::{
     Client, Session,
     runtime::{BuiltinTool, Runtime, ToolRegistration},
 };
-use microcrab_generate_transport::Content;
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
@@ -51,11 +51,9 @@ impl Script {
             .rev()
             .find_map(|request| {
                 request.items.iter().find_map(|item| match item {
-                    microcrab_session::context::ContentItem::Tool { call_id, content, .. }
-                        if call_id == id =>
-                    {
-                        Some(content.clone())
-                    }
+                    microcrab_session::context::ContentItem::Tool {
+                        call_id, content, ..
+                    } if call_id == id => Some(content.clone()),
                     _ => None,
                 })
             })

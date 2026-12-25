@@ -2342,9 +2342,10 @@ impl Compiled {
             None,
             None,
             |instance, boundary| {
-                let funcs = instance.bindings.slash.clone().ok_or_else(|| {
-                    Error::config("active Agent does not export slash commands")
-                })?;
+                let funcs =
+                    instance.bindings.slash.clone().ok_or_else(|| {
+                        Error::config("active Agent does not export slash commands")
+                    })?;
                 let store = &mut instance.store;
                 store.data_mut().script_profile = script::ScriptProfile::Slash;
                 store.data_mut().slash_read_only = true;
@@ -2384,9 +2385,10 @@ impl Compiled {
             None,
             None,
             |instance, boundary| {
-                let funcs = instance.bindings.slash.clone().ok_or_else(|| {
-                    Error::config("active Agent does not export slash commands")
-                })?;
+                let funcs =
+                    instance.bindings.slash.clone().ok_or_else(|| {
+                        Error::config("active Agent does not export slash commands")
+                    })?;
                 let store = &mut instance.store;
                 store.data_mut().script_profile = script::ScriptProfile::Slash;
                 store.data_mut().slash_read_only = true;

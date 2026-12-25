@@ -1,8 +1,6 @@
 //! Creator-owned mutation ledger, evidence store, and traversal collection.
 use super::{CreatorJournal, Error};
-use microcrab_session::runtime::journal::{
-    MutationLedger, TravelFailureRecord,
-};
+use microcrab_session::runtime::journal::{MutationLedger, TravelFailureRecord};
 
 impl CreatorJournal {
     pub(super) async fn read_mutation_ledger(

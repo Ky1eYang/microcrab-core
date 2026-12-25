@@ -9,13 +9,13 @@ use serde::{Deserialize, Serialize};
 /// One immutable receipt admission or queued->consumed transition in an atomic batch.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct InboxReceiptChange {
+pub(super) struct InboxReceiptChange {
     pub receipt: OperationReceipt,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub carrier: Option<AcceptedCarrier>,
 }
 
-/// Typed atomic inbox batch transmitted across `HistoryBackend`.
+/// Typed atomic inbox batch transmitted to the durable journal backend.
 ///
 /// When `complete` is `false`, `changes` is an incremental delta applied on top
 /// of `expected_revision`. When `complete` is `true`, `changes` covers the full
@@ -23,7 +23,7 @@ pub struct InboxReceiptChange {
 /// against durable state in one transaction.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct InboxBatch {
+pub(super) struct InboxBatch {
     pub session_id: String,
     pub agent_id: AgentId,
     pub expected_revision: Option<u64>,
@@ -34,67 +34,21 @@ pub struct InboxBatch {
 }
 
 impl InboxBatch {
-    pub(super) fn from_diff(
-        previous: Option<&StoredInbox>,
-        next: &StoredInbox,
-    ) -> Result<Option<Self>, Error> {
-        if let Some(prev) = previous {
-            if prev.session_id == next.session_id && prev.agent_id == next.agent_id {
-                if !next.check_next(Some(prev))? {
-                    return Ok(None);
-                }
-                let prev_by_op: std::collections::HashMap<&str, &OperationReceipt> = prev
-                    .inbox
-                    .receipts
-                    .iter()
-                    .map(|row| (row.receipt.operation_id.as_str(), row))
-                    .collect();
-                let pending_by_op: std::collections::HashMap<&str, &AcceptedCarrier> = next
-                    .inbox
-                    .pending
-                    .iter()
-                    .map(|row| (row.operation_id.as_str(), row))
-                    .collect();
-                let mut changes = Vec::new();
-                for receipt in &next.inbox.receipts {
-                    let op = receipt.receipt.operation_id.as_str();
-                    let unchanged = prev_by_op
-                        .get(op)
-                        .is_some_and(|prior| prior.receipt.status == receipt.receipt.status);
-                    if unchanged {
-                        continue;
-                    }
-                    let carrier = if receipt.receipt.status == DeliveryStatus::Queued {
-                        pending_by_op.get(op).copied().cloned()
-                    } else {
-                        None
-                    };
-                    changes.push(InboxReceiptChange {
-                        receipt: receipt.clone(),
-                        carrier,
-                    });
-                }
-                return Ok(Some(Self {
-                    session_id: next.session_id.clone(),
-                    agent_id: next.agent_id.clone(),
-                    expected_revision: Some(prev.inbox.revision),
-                    next_revision: next.inbox.revision,
-                    next_ordinal: next.inbox.next_ordinal,
-                    complete: false,
-                    changes,
-                }));
-            }
-        }
-        let pending_by_op: std::collections::HashMap<&str, &AcceptedCarrier> = next
-            .inbox
+    pub(super) fn from_complete(
+        session_id: String,
+        agent_id: AgentId,
+        inbox: DurableInbox,
+    ) -> Self {
+        let pending_by_op: std::collections::HashMap<&str, &AcceptedCarrier> = inbox
             .pending
             .iter()
             .map(|row| (row.operation_id.as_str(), row))
             .collect();
-        let changes = next
-            .inbox
+        let next_revision = inbox.revision;
+        let next_ordinal = inbox.next_ordinal;
+        let changes = inbox
             .receipts
-            .iter()
+            .into_iter()
             .map(|receipt| {
                 let carrier = if receipt.receipt.status == DeliveryStatus::Queued {
                     pending_by_op
@@ -104,21 +58,77 @@ impl InboxBatch {
                 } else {
                     None
                 };
-                InboxReceiptChange {
-                    receipt: receipt.clone(),
-                    carrier,
-                }
+                InboxReceiptChange { receipt, carrier }
             })
             .collect();
-        Ok(Some(Self {
-            session_id: next.session_id.clone(),
-            agent_id: next.agent_id.clone(),
+        Self {
+            session_id,
+            agent_id,
             expected_revision: None,
-            next_revision: next.inbox.revision,
-            next_ordinal: next.inbox.next_ordinal,
+            next_revision,
+            next_ordinal,
             complete: true,
             changes,
-        }))
+        }
+    }
+
+    pub(super) fn from_diff(
+        previous: Option<&StoredInbox>,
+        next: &StoredInbox,
+    ) -> Result<Option<Self>, Error> {
+        if let Some(prev) = previous
+            && prev.session_id == next.session_id
+            && prev.agent_id == next.agent_id
+        {
+            if !next.check_next(Some(prev))? {
+                return Ok(None);
+            }
+            let prev_by_op: std::collections::HashMap<&str, &OperationReceipt> = prev
+                .inbox
+                .receipts
+                .iter()
+                .map(|row| (row.receipt.operation_id.as_str(), row))
+                .collect();
+            let pending_by_op: std::collections::HashMap<&str, &AcceptedCarrier> = next
+                .inbox
+                .pending
+                .iter()
+                .map(|row| (row.operation_id.as_str(), row))
+                .collect();
+            let mut changes = Vec::new();
+            for receipt in &next.inbox.receipts {
+                let op = receipt.receipt.operation_id.as_str();
+                let unchanged = prev_by_op
+                    .get(op)
+                    .is_some_and(|prior| prior.receipt.status == receipt.receipt.status);
+                if unchanged {
+                    continue;
+                }
+                let carrier = if receipt.receipt.status == DeliveryStatus::Queued {
+                    pending_by_op.get(op).copied().cloned()
+                } else {
+                    None
+                };
+                changes.push(InboxReceiptChange {
+                    receipt: receipt.clone(),
+                    carrier,
+                });
+            }
+            return Ok(Some(Self {
+                session_id: next.session_id.clone(),
+                agent_id: next.agent_id.clone(),
+                expected_revision: Some(prev.inbox.revision),
+                next_revision: next.inbox.revision,
+                next_ordinal: next.inbox.next_ordinal,
+                complete: false,
+                changes,
+            }));
+        }
+        Ok(Some(Self::from_complete(
+            next.session_id.clone(),
+            next.agent_id.clone(),
+            next.inbox.clone(),
+        )))
     }
 }
 
@@ -146,76 +156,23 @@ impl StoredInbox {
     }
 }
 
-/// Project an inbox read against the selected checkpoint without opening a
-/// writer. Carrier consumption can reach the checkpoint before the inbox ACK.
-/// Only the exact admission may advance, and the stored revision stays intact.
-pub fn inspect_inbox_bytes(bytes: &[u8], selected: &CreatorEnvelope) -> Result<DurableInbox, Error> {
-    let communication = selected
-        .recover
-        .state
-        .communication
-        .as_ref()
-        .ok_or_else(|| Error::config("selected checkpoint has no communication identity"))?;
-    reconcile_inspected(
-        serde_json::from_slice(bytes)?,
-        &selected.session_id,
-        &communication.identity.agent_id,
-        Some(&selected.recover),
-    )
-}
-
-fn reconcile_inspected(
-    mut stored: StoredInbox,
-    session_id: &str,
-    agent_id: &AgentId,
-    recover: Option<&Recover>,
-) -> Result<DurableInbox, Error> {
-    stored.validate(session_id, agent_id)?;
-    if let Some(communication) = recover.and_then(|value| value.state.communication.as_ref()) {
-        if &communication.identity.agent_id != agent_id {
+pub(super) fn reconcile_receipt(
+    receipt: &mut OperationReceipt,
+    prior: Option<&OperationReceipt>,
+) -> Result<(), Error> {
+    if let Some(prior) = prior
+        && prior.receipt.status == DeliveryStatus::Consumed
+    {
+        if !receipt.same_admission(prior) {
             return Err(Error::config(
-                "selected Recover communication identity mismatch",
+                "durable carrier consumption witness mismatch",
             ));
         }
-        let by_op: std::collections::HashMap<String, usize> = stored
-            .inbox
-            .receipts
-            .iter()
-            .enumerate()
-            .map(|(index, row)| (row.receipt.operation_id.clone(), index))
-            .collect();
-        for selected in &communication.inbox.receipts {
-            if selected.receipt.status
-                == microcrab_session::state::communication::inbox::DeliveryStatus::Consumed
-                && let Some(&idx) = by_op.get(selected.receipt.operation_id.as_str())
-            {
-                let receipt = &mut stored.inbox.receipts[idx];
-                if !receipt.same_admission(selected) {
-                    return Err(Error::config(
-                        "durable carrier consumption witness mismatch",
-                    ));
-                }
-                receipt.receipt.status = selected.receipt.status.clone();
-            }
-        }
-        let queued_ops: std::collections::HashSet<&str> = stored
-            .inbox
-            .receipts
-            .iter()
-            .filter(|row| {
-                row.receipt.status
-                    == microcrab_session::state::communication::inbox::DeliveryStatus::Queued
-            })
-            .map(|row| row.receipt.operation_id.as_str())
-            .collect();
-        stored
-            .inbox
-            .pending
-            .retain(|entry| queued_ops.contains(entry.operation_id.as_str()));
+        receipt.receipt.status = DeliveryStatus::Consumed;
     }
-    stored.inbox.validate()?;
-    Ok(stored.inbox)
+    Ok(())
 }
+
 impl CreatorJournal {
     pub(super) async fn store_inbox(
         &self,
@@ -235,8 +192,7 @@ impl CreatorJournal {
                 // head has not moved ahead of the cached revision.
                 if let Some((dur_rev, dur_ord)) =
                     self.backend.inbox_head_rev(agent_id.as_str()).await?
-                    && (dur_rev != stored.inbox.revision
-                        || dur_ord != stored.inbox.next_ordinal)
+                    && (dur_rev != stored.inbox.revision || dur_ord != stored.inbox.next_ordinal)
                 {
                     *self.inbox_cache.lock().await = None;
                     return Err(Error::StateObservationConflict);
@@ -320,18 +276,11 @@ impl CreatorJournal {
         agent_id: &AgentId,
         operation_id: &str,
     ) -> Result<Option<OperationReceipt>, Error> {
-        if operation_id.is_empty()
-            || operation_id.len() > 128
-            || operation_id.chars().any(|character| character.is_control())
-        {
-            return Err(Error::config(
-                "carrier operation id must contain 1..128 non-control bytes",
-            ));
-        }
-        let Some(bytes) = self.backend.load_inbox_op(agent_id.as_str(), operation_id).await? else {
-            return Ok(None);
-        };
-        Ok(Some(serde_json::from_slice(&bytes)?))
+        Ok(self
+            .backend
+            .load_inbox_op(agent_id, operation_id)
+            .await?
+            .map(|(receipt, _)| receipt))
     }
 
     pub(super) async fn read_inbox(

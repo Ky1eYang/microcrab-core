@@ -9,7 +9,6 @@ mod slash;
 #[cfg(test)]
 pub(crate) use slash::DirectSlashSettlement;
 pub(crate) use slash::{PreparedAgentSlash, StagedSlashControl};
-mod turn_facts;
 mod communication;
 mod configuration;
 mod fork;
@@ -19,6 +18,7 @@ pub(crate) mod lifecycle;
 mod model_admission;
 mod permissions;
 mod recovery;
+mod turn_facts;
 use crate::boundary::Boundary;
 use crate::context::Context;
 use crate::runtime::{Runtime, TurnOutcome};
@@ -829,7 +829,10 @@ impl SessionInner {
     }
 
     fn main_at(&self, epoch: u64) -> Arc<dyn Client> {
-        self.route.as_ref().map(|route| route.client(epoch)).unwrap_or_else(|| self.client.clone())
+        self.route
+            .as_ref()
+            .map(|route| route.client(epoch))
+            .unwrap_or_else(|| self.client.clone())
     }
 
     fn main_identity_at(&self, epoch: u64) -> Option<crate::ModelIdentity> {
@@ -852,14 +855,20 @@ impl SessionInner {
         self.ensure_open()?;
         let session_id = self.state.processes().session_id().to_owned();
         let roles = self.model_roles();
-        let epoch = self.context.lock().unwrap_or_else(|e| e.into_inner()).epoch();
+        let epoch = self
+            .context
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .epoch();
         if let Some(crate::DecisionModel::Native(model)) = roles.functional_decision {
-            return Ok(crate::runtime::control_model::PreparedControlDecision::Native {
-                client: model.client(),
-                model_hint: model.identity().map(|id| id.model.clone()),
-                session_id,
-                epoch,
-            });
+            return Ok(
+                crate::runtime::control_model::PreparedControlDecision::Native {
+                    client: model.client(),
+                    model_hint: model.identity().map(|id| id.model.clone()),
+                    session_id,
+                    epoch,
+                },
+            );
         }
         let max_bytes = {
             let context = self.context.lock().unwrap_or_else(|e| e.into_inner());
@@ -889,17 +898,19 @@ impl SessionInner {
                 ),
             },
         };
-        Ok(crate::runtime::control_model::PreparedControlDecision::Generated {
-            client,
-            model_hint,
-            model_max_output_tokens,
-            variables_visible,
-            variables_all,
-            session_id,
-            epoch,
-            max_bytes,
-            default_max_output_tokens: limits.max_output_tokens,
-        })
+        Ok(
+            crate::runtime::control_model::PreparedControlDecision::Generated {
+                client,
+                model_hint,
+                model_max_output_tokens,
+                variables_visible,
+                variables_all,
+                session_id,
+                epoch,
+                max_bytes,
+                default_max_output_tokens: limits.max_output_tokens,
+            },
+        )
     }
 
     pub(crate) async fn execute_prepared_decision(

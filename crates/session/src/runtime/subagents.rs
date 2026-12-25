@@ -60,7 +60,11 @@ pub(crate) fn prepare_configured(
         "compact" => &config.compact_template,
         "auto_compact" => &config.auto_compact_template,
         "rename" => &config.rename_template,
-        "action_review" => return Err(Error::config("action_review uses Decision evaluation directly")),
+        "action_review" => {
+            return Err(Error::config(
+                "action_review uses Decision evaluation directly",
+            ));
+        }
         _ => return Err(Error::config("unknown configured helper")),
     };
     entry.definition().prepare_markdown(

@@ -371,11 +371,20 @@ impl SessionState {
     pub fn agent_startup(&self) -> AgentStartup {
         use crate::runtime::journal::AgentInitStatus;
         if self.agent_initialization_pending && self.agent_init.is_empty() {
-            if self.agent_fork_pending { AgentStartup::PendingFork } else { AgentStartup::PendingCreate }
-        } else if self.agent_initialization_pending || self.agent_init.iter().any(|record| {
-            !matches!(record.status, AgentInitStatus::Ready)
-        }) {
-            AgentStartup::Interrupted { fork: self.agent_fork_pending }
+            if self.agent_fork_pending {
+                AgentStartup::PendingFork
+            } else {
+                AgentStartup::PendingCreate
+            }
+        } else if self.agent_initialization_pending
+            || self
+                .agent_init
+                .iter()
+                .any(|record| !matches!(record.status, AgentInitStatus::Ready))
+        {
+            AgentStartup::Interrupted {
+                fork: self.agent_fork_pending,
+            }
         } else {
             AgentStartup::Published
         }

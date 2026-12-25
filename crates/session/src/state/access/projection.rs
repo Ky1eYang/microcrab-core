@@ -134,7 +134,10 @@ pub(crate) fn projection_error(error: crate::policy::PermissionError) -> Error {
     }
 }
 
-pub(super) fn current_view(model: bool, mut capture: impl FnMut() -> LiveState) -> Result<Value, Error> {
+pub(super) fn current_view(
+    model: bool,
+    mut capture: impl FnMut() -> LiveState,
+) -> Result<Value, Error> {
     for _ in 0..3 {
         match current_projection(&capture(), model) {
             Ok(value) => return Ok(value),
@@ -314,9 +317,7 @@ pub(super) fn current_projection(
             .snapshot
             .active_external_dialogues
             .iter()
-            .filter(|entry| {
-                !entry.finalized && entry.admitted_epoch == live.snapshot.epoch_id
-            })
+            .filter(|entry| !entry.finalized && entry.admitted_epoch == live.snapshot.epoch_id)
             .map(|entry| {
                 let same_turn = live.snapshot.turn_id == Some(entry.admitted_turn);
                 let cross_turn_remaining = u8::from(entry.cross_turn_replies < 1);
