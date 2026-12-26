@@ -23,15 +23,31 @@ impl SessionInner {
         if let Some(parent) = self.runtime.agent_binding() {
             use microcrab_agent_types::catalog::AgentIdentity;
             // Embeddings may register their own delegates alongside a bound
-            // parent, but cannot substitute one for a component declaration.
+            // parent, including separate bound WASM components, as long as they
+            // never substitute for an identity declared by the parent component.
             if !parent.declares_agent(&expected.name) {
-                return child.inner.runtime.agent_binding().is_none() && expected == actual;
+                return match child.inner.runtime.agent_binding() {
+                    None => expected == actual,
+                    Some(binding) => {
+                        !parent.declares_agent(&actual.name)
+                            && binding.declares_agent(&actual.name)
+                            && AgentIdentity::from(expected) == AgentIdentity::from(actual)
+                            && child.selected_mode().as_deref() == Some(binding.resolved_mode())
+                    }
+                };
             }
             return child.inner.runtime.agent_binding().is_some_and(|binding| {
                 binding.component() == parent.component()
                     && AgentIdentity::from(expected) == AgentIdentity::from(actual)
                     && child.selected_mode().as_deref() == Some(binding.resolved_mode())
             });
+        }
+        #[cfg(feature = "wasm")]
+        if let Some(binding) = child.inner.runtime.agent_binding() {
+            use microcrab_agent_types::catalog::AgentIdentity;
+            return binding.declares_agent(&actual.name)
+                && AgentIdentity::from(expected) == AgentIdentity::from(actual)
+                && child.selected_mode().as_deref() == Some(binding.resolved_mode());
         }
         expected == actual
     }

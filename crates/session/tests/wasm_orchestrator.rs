@@ -237,17 +237,156 @@ fn eval_rhai_wat_component(script: &str, declare_child: bool) -> Vec<u8> {
     )
 }
 
+fn bound_child_wat_component(info: &AgentInfo) -> Vec<u8> {
+    let mut entry = serde_json::to_value(info).unwrap();
+    entry["tools"] = json!([{
+        "name": format!("{}_noop", info.name),
+        "description": "No-op tool for cross-component binding test",
+        "parameters": {"type": "object"}
+    }]);
+    let catalog = json!([entry]).to_string();
+    let esc_cat: String = catalog.bytes().map(|b| format!("\\{b:02x}")).collect();
+    let ok_json = r#"{"ok":true}"#;
+    let esc_ok: String = ok_json.bytes().map(|b| format!("\\{b:02x}")).collect();
+    crate::typed_agent_fixture::resolved_component(
+        &format!(
+            r#"(component
+      (core module $storage
+        (memory (export "memory") 1)
+        (global $heap (mut i32) (i32.const 16384))
+        (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+          (local $p i32)
+          global.get $heap local.get 2 i32.const 1 i32.sub i32.add
+          i32.const 0 local.get 2 i32.sub i32.and local.tee $p
+          local.get 3 i32.add global.set $heap
+          local.get $p))
+      (core instance $memory (instantiate $storage))
+      (core module $code
+        (import "memory" "memory" (memory 1))
+        (data (i32.const 1024) "{esc_cat}")
+        (data (i32.const 4096) "{esc_ok}")
+        (func (export "describe") (param i32 i32) (result i32)
+          i32.const 0 i32.const 0 i32.store8
+          i32.const 4 i32.const 1024 i32.store
+          i32.const 8 i32.const {cat_len} i32.store
+          i32.const 0)
+        (func (export "invoke") (param i32 i32 i32 i32 i32 i32) (result i32)
+          i32.const 16 i32.const 0 i32.store8
+          i32.const 20 i32.const 4096 i32.store
+          i32.const 24 i32.const {ok_len} i32.store
+          i32.const 16))
+      (core instance $instance (instantiate $code (with "memory" (instance $memory))))
+      (func (export "describe") (param "host-info" string) (result (result string (error string)))
+        (canon lift (core func $instance "describe") (memory (core memory $memory "memory")) (realloc (core func $memory "realloc"))))
+      (func (export "invoke") (param "host-info" string) (param "name" string) (param "arguments" string)
+        (result (result string (error string)))
+        (canon lift (core func $instance "invoke") (memory (core memory $memory "memory")) (realloc (core func $memory "realloc")))))"#,
+            cat_len = catalog.len(),
+            ok_len = ok_json.len(),
+        ),
+        crate::typed_agent_fixture::READY_INIT_BODY,
+        &catalog,
+    )
+}
+
 #[tokio::test]
 async fn rhai_delegate_start_and_peer_link_subordinate_execution() {
-    exercise_rhai_delegation(false).await;
+    exercise_rhai_delegation(false, false).await;
 }
 
 #[tokio::test]
 async fn rhai_delegate_rejects_application_substitution_for_a_declared_child() {
-    exercise_rhai_delegation(true).await;
+    exercise_rhai_delegation(true, false).await;
 }
 
-async fn exercise_rhai_delegation(declare_child: bool) {
+#[tokio::test]
+async fn rhai_delegate_admits_separate_bound_wasm_child_when_undeclared_by_parent() {
+    exercise_rhai_delegation(false, true).await;
+}
+
+#[tokio::test]
+async fn rhai_delegate_rejects_separate_bound_wasm_substitution_for_declared_child() {
+    exercise_rhai_delegation(true, true).await;
+}
+
+struct BoundWasmChildFactory {
+    seq: Arc<AtomicUsize>,
+    catalog: Vec<AgentInfo>,
+    host: Arc<dyn microcrab_host_api::Host>,
+    spawned: Mutex<Vec<Session>>,
+}
+
+#[async_trait]
+impl ChildFactory for BoundWasmChildFactory {
+    async fn create(
+        &self,
+        _: Option<&str>,
+        target: &str,
+        requested_mode: Option<&str>,
+        _: &str,
+        processes: Arc<dyn ProcessControl>,
+    ) -> Result<ChildSession, Error> {
+        let idx = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let id = format!("orch-child-{idx}");
+        let info = self
+            .catalog
+            .iter()
+            .find(|a| a.name == target)
+            .cloned()
+            .ok_or_else(|| Error::config("unknown child target"))?;
+        let mode = requested_mode
+            .map(str::to_owned)
+            .unwrap_or_else(|| info.modes[0].name.clone());
+
+        let child_wasm = bound_child_wat_component(&info);
+        let child_guest = WasmAgent::load_selected(
+            &child_wasm,
+            WasmLimits::default(),
+            self.host.clone(),
+            &info.name,
+            &mode,
+        )?;
+        let resolved_info = child_guest.agents()[0].clone();
+        let tools: Vec<ToolRegistration> = child_guest
+            .tools()
+            .into_iter()
+            .map(ToolRegistration::Wasm)
+            .collect();
+        let tool_names: Vec<String> = tools
+            .iter()
+            .filter_map(|reg| match reg {
+                ToolRegistration::Wasm(t) => Some(t.definition().name),
+                _ => None,
+            })
+            .collect();
+        let runtime = Runtime::new(tools, Arc::new(AllowTools::new(tool_names)))?
+            .with_agent_binding(child_guest.lifecycle())?;
+        let session = Session::builder(ScriptedClient::new(vec![]), runtime)
+            .session_id(id.clone())
+            .is_main(false)
+            .agent(resolved_info)
+            .processes_parent(processes)
+            .host(self.host.clone())
+            .build()?;
+        self.spawned.lock().unwrap().push(session.clone());
+
+        struct NoopUsage;
+        impl DelegateUsage for NoopUsage {
+            fn total(&self) -> Usage {
+                Usage::default()
+            }
+        }
+        Ok(ChildSession {
+            id,
+            session,
+            mode,
+            ledger: Arc::new(NoopUsage),
+            auditor: Arc::new(NoopAuditor),
+        })
+    }
+}
+
+async fn exercise_rhai_delegation(declare_child: bool, bound_children: bool) {
     let dir = tempfile::tempdir().unwrap();
     let host = Arc::new(NativeHost::new(dir.path(), ResourceLimits::default()).unwrap());
     let dyn_host: Arc<dyn microcrab_host_api::Host> = host.clone();
@@ -292,12 +431,25 @@ let linked = session::delegate(#{
     catalog.insert(0, fixture_info.clone());
 
     let children = Children::default();
-    let factory = Arc::new(StubChildFactory {
-        seq: AtomicUsize::new(0),
-        catalog: catalog.clone(),
-        host: dyn_host,
-        spawned: Mutex::new(vec![]),
-    });
+    let factory_seq = Arc::new(AtomicUsize::new(0));
+    let mut stub_ref: Option<Arc<StubChildFactory>> = None;
+    let factory: Arc<dyn ChildFactory> = if bound_children {
+        Arc::new(BoundWasmChildFactory {
+            seq: factory_seq.clone(),
+            catalog: catalog.clone(),
+            host: dyn_host,
+            spawned: Mutex::new(vec![]),
+        })
+    } else {
+        let f = Arc::new(StubChildFactory {
+            seq: AtomicUsize::new(0),
+            catalog: catalog.clone(),
+            host: dyn_host,
+            spawned: Mutex::new(vec![]),
+        });
+        stub_ref = Some(f.clone());
+        f
+    };
     let executor = Arc::new(OwnedDelegateExecutor::new(children, factory.clone()));
 
     let mut tools: Vec<ToolRegistration> = wasm_agent
@@ -368,7 +520,11 @@ let linked = session::delegate(#{
         .expect("deploy_pair tool result recorded");
 
     if declare_child {
-        assert_eq!(factory.seq.load(Ordering::SeqCst), 1);
+        let attempts = match &stub_ref {
+            Some(stub) => stub.seq.load(Ordering::SeqCst),
+            None => factory_seq.load(Ordering::SeqCst),
+        };
+        assert_eq!(attempts, 1);
         assert!(session.inspect_child("orch-child-1", "coding").is_err());
         assert!(tool_out.get("c1").is_none(), "{tool_out}");
         // The attempt is recorded before adoption, even when no endpoint is published.
