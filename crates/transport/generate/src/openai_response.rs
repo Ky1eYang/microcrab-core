@@ -751,7 +751,12 @@ impl OpenAiResponsesSseDecoder {
         }
         Ok(ordered)
     }
-    fn reconcile_item(&mut self, index: u32, item: &Value) -> Result<(), Error> {
+    fn reconcile_item(
+        &mut self,
+        index: u32,
+        item: &Value,
+        allow_reminted_id: bool,
+    ) -> Result<(), Error> {
         let started = self
             .items
             .get(&index)
@@ -759,10 +764,23 @@ impl OpenAiResponsesSseDecoder {
         if started.get("type") != item.get("type") {
             return Err(Error::protocol("Responses final item type changed"));
         }
-        for key in ["id", "call_id", "name"] {
+        for key in ["call_id", "name"] {
             if let Some(old) = started.get(key).filter(|v| !v.is_null())
                 && item.get(key) != Some(old)
             {
+                return Err(Error::protocol("Responses final item identity changed"));
+            }
+        }
+        if let Some(old) = started.get("id").filter(|v| !v.is_null())
+            && item.get("id") != Some(old)
+        {
+            let reminted_string_id = allow_reminted_id
+                && old.is_string()
+                && item
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| !id.is_empty());
+            if !reminted_string_id {
                 return Err(Error::protocol("Responses final item identity changed"));
             }
         }
@@ -822,9 +840,17 @@ impl OpenAiResponsesSseDecoder {
             frame.event.as_deref(),
         ) && a != b
         {
-            return Err(Error::protocol(
-                "Responses event name differs from payload type",
-            ));
+            // Some upstream gateways mislabel the SSE `event:` header (for
+            // example `event: response.output_text.delta` carrying a
+            // `response.function_call_arguments.delta` payload). When both
+            // names are Responses event names, the JSON payload `type` is
+            // authoritative and is already selected as `kind` above.
+            let gateway_mislabeled = a.starts_with("response.") && b.starts_with("response.");
+            if !gateway_mislabeled {
+                return Err(Error::protocol(
+                    "Responses event name differs from payload type",
+                ));
+            }
         }
         if self.completed {
             return Err(Error::protocol("Responses event received after completion"));
@@ -1098,7 +1124,7 @@ impl OpenAiResponsesSseDecoder {
                 let item = value
                     .get("item")
                     .ok_or_else(|| Error::protocol("Responses final item missing"))?;
-                self.reconcile_item(index, item)?;
+                self.reconcile_item(index, item, false)?;
             }
             "response.metadata" => {
                 if value.get("type").and_then(Value::as_str) != Some(kind) {
@@ -1149,7 +1175,7 @@ impl OpenAiResponsesSseDecoder {
                         let index = u32::try_from(index)
                             .map_err(|_| Error::Limit("tool index budget".into()))?;
                         if self.items.contains_key(&index) {
-                            self.reconcile_item(index, item)?;
+                            self.reconcile_item(index, item, true)?;
                         } else if !self.items.is_empty() || item["type"] == "function_call" {
                             return Err(Error::protocol(
                                 "Responses terminal item has no matching output-item start",
@@ -1960,6 +1986,305 @@ mod tests {
                 "terminal {terminal}"
             );
         }
+    }
+    fn push_named(
+        decoder: &mut OpenAiResponsesSseDecoder,
+        event: &str,
+        value: Value,
+    ) -> Result<Vec<ModelEvent>, Error> {
+        decoder.push_frame(crate::sse::SseFrame {
+            event: Some(event.to_owned()),
+            data: value.to_string(),
+        })
+    }
+
+    #[test]
+    fn sse_mislabeled_event_header_trusts_responses_payload_type() {
+        // BUG-S3: upstream sends `event: response.output_text.delta` while the
+        // JSON payload type is `response.function_call_arguments.delta`.
+        let mut decoder = OpenAiResponsesSseDecoder::default();
+        push_named(
+            &mut decoder,
+            "response.output_item.added",
+            json!({
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": {
+                    "id": "fc_1",
+                    "type": "function_call",
+                    "call_id": "call_1",
+                    "name": "echo",
+                    "arguments": ""
+                }
+            }),
+        )
+        .expect("fc added");
+        let events = push_named(
+            &mut decoder,
+            "response.output_text.delta",
+            json!({
+                "type": "response.function_call_arguments.delta",
+                "output_index": 0,
+                "item_id": "fc_1",
+                "delta": "{\"path\":\"a.txt\"}"
+            }),
+        )
+        .expect("mislabeled arguments delta accepted");
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                ModelEvent::ToolCallDelta { arguments, .. } if arguments == "{\"path\":\"a.txt\"}"
+            )),
+            "payload type must drive decoding: {events:?}"
+        );
+        push_named(
+            &mut decoder,
+            "response.output_text.done",
+            json!({
+                "type": "response.function_call_arguments.done",
+                "output_index": 0,
+                "item_id": "fc_1",
+                "arguments": "{\"path\":\"a.txt\"}"
+            }),
+        )
+        .expect("mislabeled arguments done accepted");
+        push(
+            &mut decoder,
+            json!({
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": {
+                    "id": "fc_1",
+                    "type": "function_call",
+                    "call_id": "call_1",
+                    "name": "echo",
+                    "arguments": "{\"path\":\"a.txt\"}"
+                }
+            }),
+        )
+        .expect("fc done");
+        push(
+            &mut decoder,
+            json!({
+                "type": "response.completed",
+                "response": {
+                    "status": "completed",
+                    "output": [{
+                        "id": "fc_1",
+                        "type": "function_call",
+                        "call_id": "call_1",
+                        "name": "echo",
+                        "arguments": "{\"path\":\"a.txt\"}"
+                    }]
+                }
+            }),
+        )
+        .expect("completed");
+        let resp = decoder.finish(&request()).expect("finish");
+        assert_eq!(resp.tool_calls.len(), 1);
+        assert_eq!(resp.tool_calls[0].name, "echo");
+
+        // Non-Responses event names that disagree with the payload still fail.
+        for (event, payload_type) in [
+            ("message", "response.output_text.delta"),
+            ("response.output_text.delta", "chat.completion.chunk"),
+            ("error", "response.failed"),
+        ] {
+            let mut decoder = OpenAiResponsesSseDecoder::default();
+            let error = push_named(
+                &mut decoder,
+                event,
+                json!({"type": payload_type, "output_index": 0, "delta": "x"}),
+            )
+            .expect_err("mismatched non-Responses event name must be rejected");
+            assert_eq!(
+                error.public_protocol_reason(),
+                Some("Responses event name differs from payload type"),
+                "{event} vs {payload_type}"
+            );
+        }
+
+        // Malformed JSON payloads are still rejected.
+        let mut decoder = OpenAiResponsesSseDecoder::default();
+        assert!(
+            decoder
+                .push_frame(crate::sse::SseFrame {
+                    event: Some("response.output_text.delta".into()),
+                    data: "{not json".into(),
+                })
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn sse_completed_allows_reminted_item_ids_when_content_and_calls_match() {
+        let mut decoder = OpenAiResponsesSseDecoder::default();
+        push(
+            &mut decoder,
+            json!({
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": {"id": "msg_4d29122cc3592f50dfca5b86", "type": "message", "role": "assistant", "content": []}
+            }),
+        )
+        .expect("message added");
+        push(
+            &mut decoder,
+            json!({
+                "type": "response.output_text.delta",
+                "output_index": 0,
+                "content_index": 0,
+                "delta": "Creating file"
+            }),
+        )
+        .expect("text delta");
+        push(
+            &mut decoder,
+            json!({
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": {
+                    "id": "msg_4d29122cc3592f50dfca5b86",
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "Creating file"}]
+                }
+            }),
+        )
+        .expect("message done");
+        push(
+            &mut decoder,
+            json!({
+                "type": "response.output_item.added",
+                "output_index": 1,
+                "item": {
+                    "id": "fc_a2615521671e66d9b0a088c8",
+                    "type": "function_call",
+                    "call_id": "exec-51ceadb6",
+                    "name": "echo",
+                    "arguments": ""
+                }
+            }),
+        )
+        .expect("fc added");
+        push(
+            &mut decoder,
+            json!({
+                "type": "response.function_call_arguments.delta",
+                "output_index": 1,
+                "item_id": "fc_a2615521671e66d9b0a088c8",
+                "delta": "{\"path\":\"a.txt\"}"
+            }),
+        )
+        .expect("fc args delta");
+        push(
+            &mut decoder,
+            json!({
+                "type": "response.function_call_arguments.done",
+                "output_index": 1,
+                "item_id": "fc_a2615521671e66d9b0a088c8",
+                "arguments": "{\"path\":\"a.txt\"}"
+            }),
+        )
+        .expect("fc args done");
+        push(
+            &mut decoder,
+            json!({
+                "type": "response.output_item.done",
+                "output_index": 1,
+                "item": {
+                    "id": "fc_a2615521671e66d9b0a088c8",
+                    "type": "function_call",
+                    "call_id": "exec-51ceadb6",
+                    "name": "echo",
+                    "arguments": "{\"path\":\"a.txt\"}"
+                }
+            }),
+        )
+        .expect("fc done");
+        // Terminal snapshot re-mints synthetic item ids while keeping type, call_id, name, content, and args intact.
+        push(
+            &mut decoder,
+            json!({
+                "type": "response.completed",
+                "response": {
+                    "status": "completed",
+                    "output": [
+                        {
+                            "id": "msg_8d80a99f2307824709990fcd01d19fa9bf46ba2b5b0fc53b",
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{"type": "output_text", "text": "Creating file"}]
+                        },
+                        {
+                            "id": "fc_d1dfb6b29aedb28a89029036a3482a69c9601d1c4422ef28",
+                            "type": "function_call",
+                            "call_id": "exec-51ceadb6",
+                            "name": "echo",
+                            "arguments": "{\"path\":\"a.txt\"}"
+                        }
+                    ]
+                }
+            }),
+        )
+        .expect("completed with reminted ids");
+        let resp = decoder.finish(&request()).expect("finish");
+        assert_eq!(resp.content, "Creating file");
+        assert_eq!(resp.tool_calls.len(), 1);
+        assert_eq!(resp.tool_calls[0].id, "exec-51ceadb6");
+        assert_eq!(resp.tool_calls[0].name, "echo");
+
+        // Changing call_id in response.completed must still be rejected.
+        let mut bad = OpenAiResponsesSseDecoder::default();
+        push(
+            &mut bad,
+            json!({
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": {
+                    "id": "fc_1",
+                    "type": "function_call",
+                    "call_id": "call_orig",
+                    "name": "echo",
+                    "arguments": "{}"
+                }
+            }),
+        )
+        .unwrap();
+        push(
+            &mut bad,
+            json!({
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": {
+                    "id": "fc_1",
+                    "type": "function_call",
+                    "call_id": "call_orig",
+                    "name": "echo",
+                    "arguments": "{}"
+                }
+            }),
+        )
+        .unwrap();
+        assert!(matches!(
+            push(
+                &mut bad,
+                json!({
+                    "type": "response.completed",
+                    "response": {
+                        "status": "completed",
+                        "output": [{
+                            "id": "fc_2",
+                            "type": "function_call",
+                            "call_id": "call_changed",
+                            "name": "echo",
+                            "arguments": "{}"
+                        }]
+                    }
+                })
+            ),
+            Err(Error::Protocol(_))
+        ));
     }
 }
 

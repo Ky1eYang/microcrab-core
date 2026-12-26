@@ -1378,6 +1378,7 @@ impl SessionInner {
                     .clone(),
             };
             if self.has_continuation()
+                && !self.retry_ready()
                 && (catalog.is_some() || route_changed || preview_context.pending_epoch())
             {
                 return Err(Error::config(

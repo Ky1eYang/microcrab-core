@@ -272,3 +272,113 @@ async fn pending_epoch_overflow_rejects_before_host_input_reads_or_journal_publi
     assert_eq!(session.state().epoch_id, u64::MAX);
     session.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn switching_model_after_failed_turn_supersedes_prepared_retry() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct FailThenSucceed {
+        fail: AtomicBool,
+        calls: Mutex<Vec<u64>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Client for FailThenSucceed {
+        async fn complete(
+            &self,
+            content: &Content,
+            _: &dyn Auditor,
+            _: &dyn microcrab_auditor::VariableView,
+            _: CancellationToken,
+        ) -> Result<Response, microcrab_generate_transport::Error> {
+            self.calls.lock().unwrap().push(content.epoch);
+            if self.fail.load(Ordering::Acquire) {
+                return Err(microcrab_generate_transport::Error::protocol(
+                    "simulated provider protocol failure",
+                ));
+            }
+            Ok(Response {
+                provider_metadata: None,
+                content: "switched-model-ok".into(),
+                tool_calls: vec![],
+                usage: Default::default(),
+            })
+        }
+    }
+
+    struct SwitchRoute {
+        client: Arc<dyn Client>,
+        pending_switch: AtomicBool,
+        applied: Mutex<Vec<u64>>,
+    }
+
+    #[async_trait::async_trait]
+    impl microcrab_session::TurnRouting for SwitchRoute {
+        async fn prepare(&self) -> Result<Option<microcrab_session::ConfigurationEffect>, Error> {
+            if self.pending_switch.load(Ordering::Acquire) {
+                Ok(Some(
+                    microcrab_session::ConfigurationEffect::MODEL_SELECTION,
+                ))
+            } else {
+                Ok(None)
+            }
+        }
+        fn apply(&self, epoch: u64) -> Result<(), Error> {
+            self.pending_switch.store(false, Ordering::Release);
+            self.applied.lock().unwrap().push(epoch);
+            Ok(())
+        }
+        fn client(&self, _: u64) -> Arc<dyn Client> {
+            self.client.clone()
+        }
+        async fn before_checkpoint(
+            &self,
+            _: &microcrab_session::runtime::journal::Recover,
+        ) -> Result<(), Error> {
+            Ok(())
+        }
+        async fn checkpoint_committed(
+            &self,
+            _: &microcrab_session::runtime::journal::Recover,
+        ) -> Result<(), Error> {
+            Ok(())
+        }
+        async fn restore(
+            &self,
+            _: &microcrab_session::runtime::journal::Recover,
+        ) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+
+    let client = Arc::new(FailThenSucceed {
+        fail: AtomicBool::new(true),
+        calls: Mutex::new(Vec::new()),
+    });
+    let route = Arc::new(SwitchRoute {
+        client: client.clone(),
+        pending_switch: AtomicBool::new(false),
+        applied: Mutex::new(Vec::new()),
+    });
+    let session = Session::builder_arc(client.clone(), runtime())
+        .turn_routing(route.clone())
+        .build()
+        .unwrap();
+    session.start().await.unwrap();
+
+    // Turn 1 fails with a protocol error, leaving a prepared retry continuation.
+    let err = session.submit("first prompt").await;
+    assert!(err.is_err(), "expected first turn to fail");
+    assert!(session.has_continuation());
+    assert!(session.retry_ready());
+
+    // User switches models (simulated by pending_switch=true) and submits a new turn.
+    client.fail.store(false, Ordering::Release);
+    route.pending_switch.store(true, Ordering::Release);
+    let outcome = session.submit("second prompt on new model").await.unwrap();
+    assert_eq!(outcome.content, "switched-model-ok");
+    assert!(!session.has_continuation());
+    assert_eq!(*route.applied.lock().unwrap(), vec![1]);
+    assert_eq!(session.state().epoch_id, 1);
+    session.close().await.unwrap();
+}
