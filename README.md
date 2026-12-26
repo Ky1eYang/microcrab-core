@@ -1,84 +1,100 @@
 # microcrab-core
 
-An embeddable agent session runtime written in Rust. It provides session-owned
-execution, permissions, conversation state, storage IR and contracts, model transport,
-and WebAssembly agents. Core includes in-memory storage implementations. Applications
-own durable database selection and adapters.
+Embeddable deterministic agent session runtime written in Rust. It provides
+session-owned execution, declarative tool permissions (`Allow` / `Ask` / `Deny`),
+conversation context and hard budgets, Sans-FS storage IR and contracts (with an
+in-memory runtime backend), dual model transports (`generate` and `decision`),
+Host traits and `NativeHost`, and WebAssembly Component Model agent execution.
+
+Durable database adapters, authenticated servers, and client UIs live in
+[`microcrab-apps`](https://github.com/Ky1eYang/microcrab-apps).
 
 ## Workspace
 
 | Area | Responsibility |
 | --- | --- |
 | [`microcrab`](crates/microcrab) | Thin public facade crate re-exporting the minimal embedder loop, WASM loader, and dual transports |
-| [`embed`](crates/embed) | FFI-ready narrow embedder layer (`microcrab-embed`) with owned-DTO async bridges for Python/TypeScript |
-| [`session`](crates/session) | Session lifecycle, context, budgets, execution and policy |
-| [`creator`](crates/creator), [`storage`](crates/storage) | Session assembly, storage contracts and in-memory behavior |
-| [`transport`](crates/transport) | Shared HTTP/TLS (`common`), System 2 streaming (`generate`), and System 1 decision (`decision`) model transports |
-| [`host`](crates/host) | Host interfaces and cross-platform native OS implementation (`microcrab-host-api`, `microcrab-host-native`) |
-| [`agent`](crates/agent) | Shared agent types, canonical WIT (`microcrab-agent-wit`), Rust guest SDK (`microcrab-agent-sdk`), and Universal WASM agent ([WIT compatibility](docs/agent-wit-compatibility.md)) |
-| [`shared`](crates/shared), [`auditor`](crates/auditor) | Protocol, permission and audit contracts |
-| [`xtask`](crates/xtask) | Architecture checks and WASM agent builds |
+| [`embed`](crates/embed) | FFI-ready narrow embedder layer (`microcrab-embed`) with owned-DTO async bridges for external languages |
+| [`session`](crates/session) | Session lifecycle, context epochs, hard budgets, tool execution, slash control plane, and policy |
+| [`creator`](crates/creator), [`storage`](crates/storage) | Session assembly, Sans-FS `RuntimeStoragePort` contracts, and in-memory state kernel |
+| [`transport`](crates/transport) | Shared HTTP/TLS (`common`), System 2 streaming (`generate`), and System 1 calibrated (`decision`) model transports |
+| [`host`](crates/host) | Host capability traits (`microcrab-host-api`) and cross-platform native workspace authority (`microcrab-host-native`) |
+| [`agent`](crates/agent) | Shared agent types, canonical WIT (`microcrab-agent-wit`), Rust guest SDK (`microcrab-agent-sdk`), and Universal WASM agent |
+| [`shared`](crates/shared), [`auditor`](crates/auditor) | Provider-neutral protocol AST, permission evaluation, and observation/intervention contracts |
 
-Server applications, the web UI and Python bindings are maintained separately.
+## Quick Use
 
-## Use
-
-Add the `microcrab` facade crate (from `crates.io` once published, or via Git while tracking unreleased commits):
+Add the `microcrab` facade crate to `Cargo.toml` (from `crates.io` or tracking `main`)
+and select `tls-rustls` or `tls-native` for your certificate store:
 
 ```toml
 [dependencies]
-microcrab = { version = "0.7.1", features = ["tls-rustls"] }
-# Or while tracking unreleased commits:
-# microcrab = { git = "https://github.com/Ky1eYang/microcrab-core", branch = "main", features = ["tls-rustls"] }
+microcrab = { git = "https://github.com/Ky1eYang/microcrab-core", branch = "main", features = ["tls-rustls"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
 
-Select `tls-rustls` or `tls-native` depending on your certificate store requirements. Core supplies storage IR, contracts and in-memory implementations. Apps chooses durable database instances and implements the adapters. Advanced consumers can also depend on individual sub-crates (`microcrab-embed`, `microcrab-session`, `microcrab-generate-transport`, `microcrab-decision-transport`, etc.) using the exact same revision or published `0.7.1` series. See [docs/releasing.md](docs/releasing.md) for the topological `crates.io` release order.
+Run an in-process session over a scoped local workspace:
 
-## Development
+```rust
+use std::sync::Arc;
+use microcrab::{
+    AuthMode, DeclarativePermission, NativeHost, PermissionConfig, Protocol,
+    ResourceLimits, Runtime, Session, SessionEvent, TransportConfig, assemble,
+    builtin_tools, create_client,
+};
 
-Use a recent stable Rust toolchain supporting edition 2024 and a native build
-environment for your platform. The Windows configuration expects `rust-lld.exe`
-on `PATH`.
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let host = Arc::new(NativeHost::new(".", ResourceLimits::default())?);
+    let runtime = Runtime::new(
+        builtin_tools().into_iter().collect(),
+        Arc::new(DeclarativePermission),
+    )?;
+    let client = create_client(TransportConfig {
+        protocol: Protocol::OpenaiCompatible,
+        endpoint: "https://api.openai.com/v1".into(),
+        model: "gpt-4o-mini".into(),
+        api_key: std::env::var("OPENAI_API_KEY").ok(),
+        auth: AuthMode::Bearer,
+        timeout_ms: 60_000,
+        max_request_bytes: None,
+        headers: Default::default(),
+    })?;
 
-```sh
-git clone git@github.com:Ky1eYang/microcrab-core.git
-cd microcrab-core
-cargo fetch --locked
-cargo fmt --all -- --check
-cargo xtask check-session
-cargo test --workspace --all-features --locked --offline -- --test-threads=1
+    let session = assemble(
+        Session::builder_arc(client, runtime)
+            .host(host)
+            .permissions(PermissionConfig::default()),
+        None,
+        None,
+    )
+    .await?;
+
+    let mut stream = session.stream("Summarize this workspace.").await?;
+    while let Some(event) = stream.recv().await {
+        if let SessionEvent::Finished { outcome } = event? {
+            println!("Stop reason: {:?}", outcome.stop_reason);
+        }
+    }
+    Ok(())
+}
 ```
 
-Routine checks use the committed lockfile and cached dependencies. Tests that
-explicitly require prepared guest components identify their prerequisites in their
-ignore messages or artifact loader errors. Use `MICROCRAB_CODING_WASM` with the
-current Zig Coding component from the sibling `microcrab-agents` repository.
-Set `MICROCRAB_UNIVERSAL_WASM`, `MICROCRAB_BROWSER_WASM`, `MICROCRAB_COMUX_WASM` and
-`MICROCRAB_ORCHESTRATOR_WASM` to the corresponding prepared components. The callback
-probe uses `MICROCRAB_ASYNC_PROBE_WASM` and the packaged SDK fixtures use the
-`MICROCRAB_TEST_SDK_COMPONENTS` directory. Use absolute paths and run
-`cargo xtask test core --all-features -p microcrab-session --include-ignored`
-from the superproject root to exercise the prepared Session suites.
-`NativeHost` provides authenticated
-file-version authority on Linux. The Coding catalog fixture uses the real Host
-on every platform, and the buffered read fixture supplies an isolated test
-identity if the Host has no such authority.
+### Build the bundled Universal WASM Agent
 
-To build and validate WASM agents, first install `wasm-tools` and the
-`wasm32-unknown-unknown` Rust target, then run:
+With the `wasm32-unknown-unknown` target and `wasm-tools` installed:
 
 ```sh
 cargo xtask build-wasm --release --validate --install
 ```
 
-Components are installed under `.microcrab/agents` relative to the calling working
-directory. Use `--install-dir PATH` to choose another deployment directory.
+Compiled components are installed to `.microcrab/agents` (or `--install-dir PATH`).
 
-## Contributing
+## Development and Documentation
 
-Open an issue or pull request with a focused change and relevant verification.
-Preserve Session ownership boundaries, permission checks and frozen history.
-Keep credentials, private configuration and generated artifacts out of commits.
+Cross-repository build orchestration (`cargo xtask`), offline verification gates,
+WIT compatibility rules, and architecture specifications are maintained in the
+MicroCrab superproject root (`docs/`).
 
 ## License
 
