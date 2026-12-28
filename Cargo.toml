@@ -13,6 +13,7 @@ members = [
     "crates/transport/common",
     "crates/transport/generate",
     "crates/transport/decision",
+    "crates/host/types",
     "crates/host/api",
     "crates/host/native",
     "crates/agent/wit",
@@ -42,15 +43,15 @@ async-trait = "0.1"
 base64 = "0.22"
 bytes = "1"
 regex = { version = "1", default-features = false, features = ["std"] }
-sha2 = "0.10.9"
+sha2 = { version = "0.10.9", default-features = false }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "registry", "env-filter"] }
 url = "2"
-serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order"] }
+serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
 pulldown-cmark = { version = "0.13", default-features = false }
 serde_yaml_ng = "0.10"
-thiserror = "2"
+thiserror = { version = "2", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "net"] }
 tokio-util = "0.7"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream"] }
@@ -59,20 +60,35 @@ uuid = { version = "1", features = ["v4", "serde"] }
 jsonschema = { version = "0.33", default-features = false }
 libc = "0.2"
 windows-sys = "0.61"
-wasmtime = { version = "47.0.3", default-features = false, features = ["std", "runtime", "cranelift", "component-model", "async", "component-model-async"] }
-microcrab-protocol = { version = "0.6.19", path = "crates/shared/protocol" }
-microcrab-permission = { version = "0.7.0", path = "crates/shared/permission" }
-microcrab-auditor = { version = "0.7.0", path = "crates/auditor" }
-microcrab-transport-common = { version = "0.6.19", path = "crates/transport/common" }
-microcrab-generate-transport = { version = "0.7.1", path = "crates/transport/generate" }
-microcrab-decision-transport = { version = "0.7.0", path = "crates/transport/decision" }
-microcrab-host-api = { version = "0.6.19", path = "crates/host/api" }
-microcrab-host-native = { version = "0.6.19", path = "crates/host/native" }
+wasmtime = { version = "47.0.3", default-features = false, features = ["std", "runtime", "component-model", "async", "component-model-async"] }
+microcrab-protocol = { version = "0.7.0", path = "crates/shared/protocol", default-features = false }
+microcrab-permission = { version = "0.7.1", path = "crates/shared/permission", default-features = false }
+microcrab-auditor = { version = "0.7.1", path = "crates/auditor" }
+microcrab-transport-common = { version = "0.6.20", path = "crates/transport/common" }
+microcrab-generate-transport = { version = "0.7.3", path = "crates/transport/generate" }
+microcrab-decision-transport = { version = "0.7.1", path = "crates/transport/decision" }
+microcrab-host-types = { version = "0.1.0", path = "crates/host/types", default-features = false }
+microcrab-host-api = { version = "0.7.0", path = "crates/host/api", default-features = false }
+microcrab-host-native = { version = "0.6.20", path = "crates/host/native" }
 microcrab-agent-wit = { version = "0.7.0", path = "crates/agent/wit" }
-microcrab-agent-types = { version = "0.7.0", path = "crates/agent/types" }
-microcrab-session = { version = "0.7.2", path = "crates/session", default-features = false }
-microcrab-storage = { version = "0.7.4", path = "crates/storage", default-features = false }
-microcrab-creator = { version = "0.7.3", path = "crates/creator", default-features = false }
-microcrab-embed = { version = "0.7.4", path = "crates/embed", default-features = false }
+microcrab-agent-types = { version = "0.7.1", path = "crates/agent/types", default-features = false }
+microcrab-session = { version = "0.7.9", path = "crates/session", default-features = false }
+microcrab-storage = { version = "0.7.9", path = "crates/storage", default-features = false }
+microcrab-creator = { version = "0.7.8", path = "crates/creator", default-features = false }
+microcrab-embed = { version = "0.7.9", path = "crates/embed", default-features = false }
 tera = { version = "2.4.0", default-features = false, features = ["preserve_order"] }
 rhai = { version = "1.27.0", features = ["sync", "serde", "internals"] }
+
+[profile.release]
+strip = "symbols"
+lto = "thin"
+codegen-units = 1
+opt-level = "s"
+
+[profile.release-wasm]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

@@ -1,6 +1,6 @@
 [package]
 name = "microcrab-protocol"
-version = "0.6.19"
+version = "0.7.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -9,6 +9,10 @@ readme.workspace = true
 description = "Provider-neutral protocol DTOs, tool definitions, hook vocabulary, and versioned application envelopes for MicroCrab"
 keywords = ["ai", "agent", "protocol", "llm", "microcrab"]
 categories = ["data-structures", "development-tools"]
+
+[features]
+default = ["std"]
+std = ["serde/std", "serde_json/std"]
 
 [dependencies]
 serde.workspace = true

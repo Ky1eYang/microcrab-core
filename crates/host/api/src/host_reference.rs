@@ -99,7 +99,7 @@ async fn read_host_text_paged(
         let read = host
             .read_text(
                 ReadRequest {
-                    path: PathBuf::from(path),
+                    path: path.to_owned(),
                     offset_line: offset,
                     max_lines: 100_000,
                     max_bytes: remaining.min(1024 * 1024),
@@ -537,7 +537,7 @@ impl HostSkillsReference {
                     let result = host
                         .glob(
                             GlobRequest {
-                                root: PathBuf::from(root),
+                                root: root.to_owned(),
                                 pattern: "**/*".into(),
                                 include_hidden: false,
                                 include_ignored: false,
@@ -550,7 +550,7 @@ impl HostSkillsReference {
                         .map_err(|e| ReferenceError::failed(e.to_string()))?;
                     for entry in result.entries {
                         if entry.kind == GlobEntryKind::File {
-                            paths.insert(entry.path.to_string_lossy().replace('\\', "/"));
+                            paths.insert(entry.path.replace('\\', "/"));
                         }
                     }
                 }

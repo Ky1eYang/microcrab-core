@@ -1,6 +1,6 @@
 [package]
 name = "microcrab-creator"
-version = "0.7.4"
+version = "0.7.8"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -15,21 +15,21 @@ default = []
 
 [dependencies]
 async-trait.workspace = true
-serde.workspace = true
-serde_json = { workspace = true, features = ["float_roundtrip", "preserve_order", "unbounded_depth"] }
+serde = { workspace = true, features = ["std"] }
+serde_json = { workspace = true, features = ["std", "float_roundtrip", "preserve_order", "unbounded_depth"] }
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 uuid.workspace = true
-microcrab-session = { workspace = true, features = ["wasm"] }
+microcrab-session = { workspace = true, features = ["wasm", "wasm-cranelift"] }
 microcrab-storage.workspace = true
-microcrab-protocol.workspace = true
-microcrab-permission.workspace = true
-microcrab-host-api.workspace = true
-microcrab-agent-types.workspace = true
+microcrab-protocol = { workspace = true, features = ["std"] }
+microcrab-permission = { workspace = true, features = ["std"] }
+microcrab-host-api = { workspace = true, features = ["std"] }
+microcrab-agent-types = { workspace = true, features = ["std"] }
 microcrab-auditor.workspace = true
 microcrab-generate-transport.workspace = true
-sha2.workspace = true
+sha2 = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
 futures-util.workspace = true

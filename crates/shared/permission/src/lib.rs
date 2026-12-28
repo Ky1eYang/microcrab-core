@@ -1,5 +1,15 @@
 //! Strict live tool policy contracts and bounded, side-effect-free compilation.
 #![forbid(unsafe_code)]
+#![cfg_attr(not(feature = "std"), no_std)]
+
+extern crate alloc;
+
+mod budget;
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -428,6 +438,7 @@ fn failure(message: &str) -> ValidationError {
 }
 pub const MAX_REGEX_BYTES: usize = 2048;
 pub const MAX_REGEX_COMPILED_BYTES: usize = 256 * 1024;
+#[cfg(feature = "std")]
 fn regex(pattern: &str) -> Result<regex::Regex, ValidationError> {
     if pattern.len() > MAX_REGEX_BYTES {
         return Err(failure("regex pattern byte budget (2048) exceeded"));
@@ -445,7 +456,13 @@ fn validate_matcher(m: &Matcher) -> Result<(), ValidationError> {
         return Err(failure("matcher byte budget (4096) exceeded"));
     }
     if let Matcher::Regex(pattern) = m {
+        #[cfg(feature = "std")]
         regex(pattern)?;
+        #[cfg(not(feature = "std"))]
+        {
+            let _ = pattern;
+            return Err(failure("regex matchers require the std feature"));
+        }
     }
     Ok(())
 }
@@ -478,23 +495,7 @@ fn encoded_budget(
     limit: usize,
     label: &str,
 ) -> Result<(), ValidationError> {
-    struct Counter {
-        remaining: usize,
-    }
-    impl std::io::Write for Counter {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.remaining = self
-                .remaining
-                .checked_sub(bytes.len())
-                .ok_or_else(|| std::io::Error::other("encoded byte budget exceeded"))?;
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    serde_json::to_writer(Counter { remaining: limit }, value)
-        .map_err(|e| ValidationError(format!("{label}: {e}")))
+    budget::check(value, limit, label)
 }
 pub fn validate(config: &PermissionConfig) -> Result<(), ValidationError> {
     if config.agent.len() > 128
@@ -542,7 +543,10 @@ pub fn matches(matcher: &Matcher, text: &str) -> bool {
     }
     match matcher {
         Matcher::Exact(expected) => expected.len() <= MAX_TEXT && expected == text,
+        #[cfg(feature = "std")]
         Matcher::Regex(pattern) => regex(pattern).is_ok_and(|compiled| compiled.is_match(text)),
+        #[cfg(not(feature = "std"))]
+        Matcher::Regex(_) => false,
         Matcher::Glob(pattern) => {
             if pattern.len() > MAX_TEXT {
                 return false;
@@ -799,7 +803,7 @@ pub fn evaluate_compiled_members_detailed(
     validate_compiled(policy)?;
     let members = match policy {
         CompiledToolPolicy::AllOf { policies } => policies.as_slice(),
-        _ => std::slice::from_ref(policy),
+        _ => core::slice::from_ref(policy),
     };
     let mut work = MAX_MATCH_WORK;
     members

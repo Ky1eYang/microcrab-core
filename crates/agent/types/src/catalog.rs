@@ -1,9 +1,12 @@
 //! Static identity for display and selection, never execution authority.
 
+use alloc::collections::BTreeSet;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
 use crate::resolution::{Resolution, ResolvedAgent, ToolProjection};
 use crate::{AgentInfo, AgentMode, AgentRole, Variable};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
 
 #[cfg(feature = "component-catalog")]
 mod component;

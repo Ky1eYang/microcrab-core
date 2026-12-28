@@ -70,7 +70,7 @@ async fn snapshot_prunes_ignored_tree_without_claiming_its_coverage() {
         .glob_with_ignore_rules(&ctx, request("build/wanted.txt", "*"), amended)
         .await
         .unwrap();
-    assert_eq!(out.entries[0].path, Path::new("build/wanted.txt"));
+    assert_eq!(out.entries[0].path, "build/wanted.txt");
 }
 
 #[tokio::test]
@@ -135,7 +135,7 @@ async fn scoped_patterns_and_precedence_filter_before_result_limit() {
         .glob_with_ignore_rules(&ctx, request("nested", "**/*.tmp"), rules)
         .await
         .unwrap();
-    assert_eq!(output.entries[0].path, Path::new("nested/keep.tmp"));
+    assert_eq!(output.entries[0].path, "nested/keep.tmp");
     assert_eq!(output.entries.len(), 1);
     let output = host
         .glob_with_ignore_rules(&ctx, request("nested", "**/*.tmp"), vec![])
@@ -160,7 +160,7 @@ async fn links_are_not_followed_when_discovering_ignore_rules() {
     // .microcrab is no longer hardcoded as protected; its own .ignore is discovered,
     // while symlinked .ignore / alias are never followed.
     let snapshot = host.glob_ignore_snapshot(&ctx).await.unwrap();
-    assert!(!snapshot.rules.iter().any(|r| r.path == Path::new(".ignore")));
+    assert!(!snapshot.rules.iter().any(|r| r.path == ".ignore"));
     let mut bypass = request(".", "**");
     bypass.include_ignored = true;
     assert!(
@@ -169,7 +169,7 @@ async fn links_are_not_followed_when_discovering_ignore_rules() {
             .unwrap()
             .entries
             .iter()
-            .any(|e| e.path == Path::new("visible.txt"))
+            .any(|e| e.path == "visible.txt")
     );
     assert!(
         host.glob_with_ignore_rules(&ctx, request(".", "**"), vec![rule("../.gitignore", "*")])

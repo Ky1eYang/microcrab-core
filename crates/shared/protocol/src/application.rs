@@ -1,4 +1,6 @@
 //! Native application WebSocket envelope, independent from provider/model transport.
+use alloc::boxed::Box;
+use alloc::string::String;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 

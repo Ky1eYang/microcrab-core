@@ -1,6 +1,6 @@
 //! Resolved path filtering and planned traversal for the new glob capability.
 use super::{glob, match_path};
-use crate::paths::{admit, admit_link_node, cancelled, link_node, reparse, returned};
+use crate::paths::{admit, admit_link_node, cancelled, link_node, reparse};
 use microcrab_host_api::{
     GlobEntry, GlobEntryKind, GlobRequest, ResolvedGlobOutput, ToolError, is_portable_file_name,
     validate_glob_ignored_paths,
@@ -101,33 +101,34 @@ pub(crate) fn search(
     validate_glob_ignored_paths(&paths)?;
     let ignored = IgnoredPaths::new(&paths);
     let matcher = glob(&request.pattern)?;
-    let search = admit(root, &request.root)?;
+    let search = admit(root, Path::new(&request.root))?;
     let metadata = fs::symlink_metadata(&search)?;
     let mut out = ResolvedGlobOutput {
         entries: Vec::new(),
         truncated: false,
         scan_incomplete: None,
     };
-    let emit = |out: &mut ResolvedGlobOutput, path: &Path, kind| {
+    let emit = |out: &mut ResolvedGlobOutput, path: &Path, kind| -> Result<(), ToolError> {
         if !matcher.is_match(match_path(path, &search)) {
-            return;
+            return Ok(());
         }
-        let relative = returned(root, path);
+        let relative = crate::paths::returned_text(root, path)?;
         if out.entries.len() == request.max_results {
             out.truncated = true;
         } else {
             out.entries.push(GlobEntry {
-                path: relative.to_path_buf(),
+                path: relative,
                 kind,
             });
         }
+        Ok(())
     };
     let (excluded, pruned) = ignored.exclusion(root, &search, metadata.is_dir());
     if metadata.is_file() {
         // Named file roots retain legacy semantics: match their basename and
         // do not apply the child-entry hidden filter to the requested root.
         if !excluded {
-            emit(&mut out, &search, GlobEntryKind::File);
+            emit(&mut out, &search, GlobEntryKind::File)?;
         }
         return Ok(out);
     }
@@ -186,7 +187,7 @@ pub(crate) fn search(
                     admit(root, &path)?;
                 }
                 if !excluded && (kind == GlobEntryKind::File || request.include_directories) {
-                    emit(&mut out, &path, kind);
+                    emit(&mut out, &path, kind)?;
                 }
                 if kind == GlobEntryKind::Directory
                     && (!plan.exact || depth + 1 < plan.components.len())

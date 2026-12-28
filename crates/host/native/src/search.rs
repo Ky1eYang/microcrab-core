@@ -237,11 +237,11 @@ fn glob_selection(
         ));
     }
     let matcher = glob(&request.pattern)?;
-    let search = admit(root, &request.root)?;
+    let search = admit(root, Path::new(&request.root))?;
     let mut entries = Vec::new();
     let truncated = walk(
         root,
-        &request.root,
+        Path::new(&request.root),
         WalkOptions {
             hidden: request.include_hidden,
             ignored: request.include_ignored,
@@ -255,7 +255,7 @@ fn glob_selection(
                     return Ok(false);
                 }
                 entries.push(GlobEntry {
-                    path: relative.to_path_buf(),
+                    path: crate::paths::returned_text(root, relative)?,
                     kind,
                 });
             }
@@ -293,12 +293,12 @@ pub(crate) fn grep_files(
         .build()
         .map_err(|_| ToolError::invalid_request("invalid or oversized regular expression"))?;
     let include = request.include_glob.as_deref().map(glob).transpose()?;
-    let search = admit(root, &request.root)?;
+    let search = admit(root, Path::new(&request.root))?;
     let mut matches = Vec::new();
     let mut output_bytes = 0usize;
     let truncated = walk(
         root,
-        &request.root,
+        Path::new(&request.root),
         WalkOptions::default(),
         None,
         token,
@@ -343,7 +343,7 @@ pub(crate) fn grep_files(
                     }
                     output_bytes += size;
                     matches.push(GrepMatch {
-                        path: relative.to_path_buf(),
+                        path: crate::paths::returned_text(root, relative)?,
                         line,
                         text: text.into(),
                     });

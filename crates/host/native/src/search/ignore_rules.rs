@@ -60,13 +60,19 @@ impl ExplicitRules {
         let mut scopes: BTreeMap<PathBuf, Vec<_>> = BTreeMap::new();
         for rule in rules {
             cancelled(token)?;
-            let parent = rule.path.parent().ok_or(ToolError::PathOutsideRoot)?;
+            let parent = Path::new(&rule.path)
+                .parent()
+                .ok_or(ToolError::PathOutsideRoot)?;
             scopes.entry(key(parent)).or_default().push(rule);
         }
         let mut out = Self::default();
         for (scope, mut sources) in scopes {
             cancelled(token)?;
-            sources.sort_by_key(|rule| rule.path.file_name().is_some_and(|n| n == SOURCES[1]));
+            sources.sort_by_key(|rule| {
+                Path::new(&rule.path)
+                    .file_name()
+                    .is_some_and(|n| n == SOURCES[1])
+            });
             out.0.insert(scope, compile(&sources)?);
         }
         Ok(out)

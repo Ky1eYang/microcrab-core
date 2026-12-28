@@ -1,6 +1,6 @@
 [package]
 name = "microcrab-agent-types"
-version = "0.7.0"
+version = "0.7.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -11,7 +11,9 @@ keywords = ["ai", "agent", "wasm", "types", "microcrab"]
 categories = ["data-structures", "wasm"]
 
 [features]
-component-catalog = ["dep:wasmparser", "dep:wasm-encoder"]
+default = ["std"]
+std = ["microcrab-protocol/std", "microcrab-permission/std", "serde/std", "serde_json/std"]
+component-catalog = ["std", "dep:wasmparser", "dep:wasm-encoder"]
 
 [dependencies]
 microcrab-protocol.workspace = true

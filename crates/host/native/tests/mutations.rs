@@ -89,7 +89,7 @@ async fn normalized_preflight_then_sequential_write_move_delete_report_exact_pha
     .await
     .unwrap();
     assert!(
-        matches!(&requests[0], FileMutation::Write(request) if request.path == std::path::Path::new("new"))
+        matches!(&requests[0], FileMutation::Write(request) if request.path == "new")
     );
     assert!(!root.path().join("new").exists());
     let first = Host::mutate(&host, requests[0].clone(), CancellationToken::new())

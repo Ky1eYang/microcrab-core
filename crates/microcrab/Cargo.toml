@@ -1,6 +1,6 @@
 [package]
 name = "microcrab"
-version = "0.7.5"
+version = "0.7.9"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -16,7 +16,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = ["wasm", "native-host", "creator"]
-wasm = ["microcrab-session/wasm", "dep:sha2"]
+wasm = ["microcrab-session/wasm", "microcrab-session/wasm-cranelift", "dep:sha2"]
 native-host = ["dep:microcrab-host-native"]
 creator = ["dep:microcrab-creator"]
 embed = ["dep:microcrab-embed"]
@@ -34,24 +34,24 @@ tls-native = [
 ]
 
 [dependencies]
-microcrab-protocol.workspace = true
-microcrab-permission.workspace = true
+microcrab-protocol = { workspace = true, features = ["std"] }
+microcrab-permission = { workspace = true, features = ["std"] }
 microcrab-auditor.workspace = true
 microcrab-transport-common.workspace = true
 microcrab-generate-transport.workspace = true
 microcrab-decision-transport.workspace = true
-microcrab-host-api.workspace = true
-microcrab-agent-types.workspace = true
+microcrab-host-api = { workspace = true, features = ["std"] }
+microcrab-agent-types = { workspace = true, features = ["std"] }
 microcrab-session.workspace = true
 microcrab-storage.workspace = true
 microcrab-host-native = { workspace = true, optional = true }
 microcrab-creator = { workspace = true, optional = true }
 microcrab-embed = { workspace = true, optional = true }
-sha2 = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true, features = ["std"] }
 
 [dev-dependencies]
 async-trait.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["std"] }
 tempfile = "3"
 tokio.workspace = true
 tokio-util.workspace = true

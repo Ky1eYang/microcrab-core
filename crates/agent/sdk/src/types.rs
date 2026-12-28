@@ -1,5 +1,7 @@
 //! Ergonomic types and context helpers for WASM Agent guests.
 
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 pub use microcrab_agent_types::{
     AgentInfo, AgentMode, AgentPromptOverrides, AgentRole, CollaborationEventKind, Hint,
     HostFeatures, HostInfo, HostResources, LifecycleEventKind, OsFamily, PythonInfo, RoundEdge,

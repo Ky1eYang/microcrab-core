@@ -18,7 +18,6 @@ use microcrab_host_api::{
 #[cfg(feature = "wasm")]
 use std::collections::{BTreeMap, BTreeSet};
 #[cfg(feature = "wasm")]
-use std::path::PathBuf;
 
 /// Validated joint navigation request spanning conversation state and file mutations.
 #[derive(Clone, Debug)]
@@ -236,7 +235,7 @@ async fn host_matches_state(
             host.as_ref(),
             &op,
             CachePointRequest {
-                path: PathBuf::from(path),
+                path: (*path).to_owned(),
                 max_bytes: MAX_CACHE_POINT_BYTES,
             },
         )

@@ -1,6 +1,6 @@
 [package]
 name = "microcrab-session"
-version = "0.7.5"
+version = "0.7.9"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -29,30 +29,36 @@ name = "session_wasm"
 path = "tests/session_wasm.rs"
 
 [features]
-default = ["wasm"]
-wasm = ["dep:wasmtime", "dep:microcrab-agent-wit", "microcrab-agent-types/component-catalog"]
+default = ["wasm", "wasm-cranelift"]
+wasm = [
+    "dep:wasmtime",
+    "dep:microcrab-agent-wit",
+    "dep:rhai",
+    "microcrab-agent-types/component-catalog",
+]
+wasm-cranelift = ["wasm", "wasmtime/cranelift"]
 
 [dependencies]
 aho-corasick = "1.1.5"
 regex = { workspace = true, features = ["perf", "unicode"] }
 regex-syntax = "0.8"
-microcrab-protocol.workspace = true
-microcrab-permission.workspace = true
+microcrab-protocol = { workspace = true, features = ["std"] }
+microcrab-permission = { workspace = true, features = ["std"] }
 microcrab-auditor = { version = "0.7.0", path = "../auditor" }
 microcrab-decision-transport.workspace = true
 microcrab-generate-transport.workspace = true
-microcrab-agent-types.workspace = true
+microcrab-agent-types = { workspace = true, features = ["std"] }
 tera.workspace = true
-rhai.workspace = true
-microcrab-host-api.workspace = true
+rhai = { workspace = true, optional = true }
+microcrab-host-api = { workspace = true, features = ["std"] }
 async-trait.workspace = true
 tracing.workspace = true
-serde = { workspace = true, features = ["rc"] }
+serde = { workspace = true, features = ["std", "rc"] }
 # Frozen JSON object order must not depend on an embedder's feature union.
-serde_json = { workspace = true, features = ["preserve_order"] }
+serde_json = { workspace = true, features = ["std", "preserve_order"] }
 uuid.workspace = true
-sha2.workspace = true
-thiserror.workspace = true
+sha2 = { workspace = true, features = ["std"] }
+thiserror = { workspace = true, features = ["std"] }
 tokio.workspace = true
 tokio-util.workspace = true
 url.workspace = true

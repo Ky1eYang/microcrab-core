@@ -1,6 +1,6 @@
 [package]
 name = "microcrab-process"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 publish = false
 
@@ -14,3 +14,10 @@ wit-bindgen = { version = "0.57.1", features = ["async-spawn", "inter-task-wakeu
 
 [build-dependencies]
 microcrab-agent-wit = { path = "../../wit" }
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

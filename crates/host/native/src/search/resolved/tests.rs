@@ -28,7 +28,7 @@ fn request(pattern: &str) -> GlobRequest {
 fn selected(out: &ResolvedGlobOutput) -> Vec<&Path> {
     out.entries
         .iter()
-        .map(|entry| entry.path.as_path())
+        .map(|entry| Path::new(&entry.path))
         .collect()
 }
 

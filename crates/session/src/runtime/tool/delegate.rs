@@ -3,7 +3,7 @@ use super::{Tool, ToolContext};
 use crate::Error;
 use async_trait::async_trait;
 use microcrab_protocol::ToolDefinition;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -192,130 +192,135 @@ pub trait DelegateExecutor: Send + Sync {
     }
 }
 
+const DELEGATE_PARAMETERS_JSON: &str = r#"{
+  "type": "object",
+  "additionalProperties": false,
+  "allOf": [
+    {"if":{"properties":{"action":{"enum":["link","unlink"]}},"required":["action"]},"then":{"required":["peer_agent_id"]},"else":{"required":["target"]}},
+    {"if":{"properties":{"action":{"enum":["close","resume","link","unlink"]}},"required":["action"]},"then":{"not":{"required":["references"]}},"else":{"required":["input"]}},
+    {"if":{"properties":{"action":{"enum":["follow_up","resume","close","link","unlink"]}},"required":["action"]},"then":{"not":{"anyOf":[{"required":["model_id"]},{"required":["context_mode"]},{"required":["context_k"]},{"required":["mode"]},{"required":["interaction"]},{"required":["auto_allow"]},{"required":["role"]},{"required":["peers"]},{"required":["timeout_ms"]}]}}},
+    {"if":{"properties":{"context_mode":{"const":"latest_k"}},"required":["context_mode"]},"then":{"required":["context_k"]},"else":{"not":{"required":["context_k"]}}}
+  ],
+  "properties": {
+    "action": {"type":"string","enum":["start","follow_up","resume","close","link","unlink"],"default":"start","description":"start creates a depth-1 child and submits its first task; follow_up appends a new User message to an existing persistent child; resume continues an existing child without new input; close interrupts and waits for acknowledged cleanup; link/unlink edits same-lineage peer edges."},
+    "child_id": {"type":"string","minLength":1,"description":"Exact child identity owned by this Session; required for follow_up/resume/close, optional source selector for link/unlink."},
+    "source_agent_id": {"type":"string","pattern":"^agt_[a-f0-9]{16}$","description":"Source persistent child AgentId for action=link/unlink when child_id is omitted."},
+    "peer_agent_id": {"type":"string","pattern":"^agt_[a-f0-9]{16}$","description":"Target persistent sibling AgentId for action=link/unlink."},
+    "direction": {"type":"string","enum":["bidirectional","directed"],"default":"bidirectional","description":"Edge direction for action=link/unlink (directed means source -> peer)."},
+    "target": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Eligible agent or mode name listed in <state><delegatable_agents>. On start, may be a canonical agent name or an eligible mode name resolving to exactly one agent; if multiple agents expose that mode, pass the canonical agent name plus an explicit mode. On follow_up/resume/close, must match the child's recorded target and does not reassign it; null is invalid."
+    },
+    "input": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Focused task wording for start or new User turn text for follow_up, 1..8192 UTF-8 bytes; mount longer material using references."
+    },
+    "role": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "description": "Optional teammate role label recorded on correspondent disclosures for action=start only."
+    },
+    "peers": {
+      "type": "array",
+      "maxItems": 16,
+      "description": "Optional live persistent sibling peers to link with this child on action=start only.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["agent_id"],
+        "properties": {
+          "agent_id": {"type": "string", "pattern": "^agt_[a-f0-9]{16}$"},
+          "direction": {"type": "string", "enum": ["bidirectional", "outbound", "inbound"], "default": "bidirectional"}
+        }
+      }
+    },
+    "interaction": {"type":"string","enum":["persistent","return"],"default":"persistent","description":"Child interaction mode for action=start only."},
+    "references": {"type":"array","maxItems":32,"uniqueItems":true,"description":"Optional focused references for action=start or action=follow_up (up to 32 entries within the 1 MiB focus budget). Not allowed on resume, close, link, or unlink.","items":{"oneOf":[
+      {"type":"object","required":["section_id"],"additionalProperties":false,"properties":{"section_id":{"type":"string","minLength":1}}},
+      {"type":"object","required":["path"],"additionalProperties":false,"properties":{"path":{"type":"string","minLength":1}}},
+      {"type":"object","required":["ref_id"],"additionalProperties":false,"properties":{"ref_id":{"type":"string","minLength":1,"maxLength":256}}}
+    ]}},
+    "mode": {
+      "type": "string",
+      "description": "Child mode for action=start only. Omission selects the mode matching target, otherwise the first eligible mode in catalog order. Empty/whitespace-only strings also mean omission; null is invalid."
+    },
+    "model_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "description": "Optional exact user-provided model catalog identifier for action=start only, formatted as 'provider/model[@variant]' or 'user:provider/model[@variant]'. Copy only a user-supplied value; never invent one. Omission keeps the parent model frozen at child creation."
+    },
+    "context_mode": {
+      "type": "string",
+      "enum": ["clean", "history", "latest_k"],
+      "default": "clean",
+      "description": "Start-only child context seeding mode. 'clean' (default) uses only the child's own system and input; 'history' seeds all settled parent User/Assistant dialogue rendered as Markdown (fails if empty or over budget); 'latest_k' seeds the latest context_k settled User/Assistant rounds without tool_use/tool_result (requires context_k). Null is invalid."
+    },
+    "context_k": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 16,
+      "description": "Number of latest settled parent User/Assistant rounds (1..16) to seed when action=start and context_mode='latest_k'. Invalid for clean and history."
+    },
+    "timeout_ms": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Positive child deadline in milliseconds (unsigned 64-bit) for action=start only. Omission sets no deadline; null is invalid. The child executor handles deadline and cancellation cleanup before returning a settled timeout."
+    },
+    "auto_allow": {
+      "type": "array",
+      "maxItems": 16,
+      "description": "Optional child-only auto-allow rules for action=start; always requires explicit user approval before starting the child.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["tool"],
+        "properties": {
+          "tool": {"type": "string", "minLength": 1, "maxLength": 4096},
+          "args": {
+            "type": "array",
+            "maxItems": 16,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["pointer", "matcher"],
+              "properties": {
+                "pointer": {"type": "string", "maxLength": 512},
+                "matcher": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["kind", "value"],
+                  "properties": {
+                    "kind": {"type": "string", "enum": ["exact", "glob", "regex"]},
+                    "value": {"type": "string", "maxLength": 4096}
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}"#;
+
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Delegate;
 impl Delegate {
     pub fn definition() -> ToolDefinition {
-        let auto_allow_schema = json!({
-            "type": "array",
-            "maxItems": 16,
-            "description": "Optional child-only auto-allow rules for action=start; always requires explicit user approval before starting the child.",
-            "items": {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["tool"],
-                "properties": {
-                    "tool": {"type": "string", "minLength": 1, "maxLength": 4096},
-                    "args": {
-                        "type": "array",
-                        "maxItems": 16,
-                        "items": {
-                            "type": "object",
-                            "additionalProperties": false,
-                            "required": ["pointer", "matcher"],
-                            "properties": {
-                                "pointer": {"type": "string", "maxLength": 512},
-                                "matcher": {
-                                    "type": "object",
-                                    "additionalProperties": false,
-                                    "required": ["kind", "value"],
-                                    "properties": {
-                                        "kind": {"type": "string", "enum": ["exact", "glob", "regex"]},
-                                        "value": {"type": "string", "maxLength": 4096}
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        });
-        ToolDefinition {
-            attachment_types: Vec::new(),
-            name: "delegate".into(),
-            description: "Manage depth-1 sub-agents in isolated child conversations sharing the authorized workspace without gaining permissions. action=start creates a child and submits its first task (returning a background handle, not the child answer); action=follow_up appends input as a new User message on an existing persistent child preserving its history, mode, model, and context without inheriting parent context (receipt means submitted; read replies via reply channel or job); action=resume continues an existing child without new input (receipt reports resumed:true); action=close interrupts the child and waits for acknowledged cleanup (safe to retry); action=link/unlink edits same-lineage persistent sibling peer edges without creating, submitting, or closing a child. State reports metadata, not reply bodies.".into(),
-            parameters: json!({
-                "type": "object",
-                "additionalProperties": false,
-                "allOf": [
-                    {"if":{"properties":{"action":{"enum":["link","unlink"]}},"required":["action"]},"then":{"required":["peer_agent_id"]},"else":{"required":["target"]}},
-                    {"if":{"properties":{"action":{"enum":["close","resume","link","unlink"]}},"required":["action"]},"then":{"not":{"required":["references"]}},"else":{"required":["input"]}},
-                    {"if":{"properties":{"action":{"enum":["follow_up","resume","close","link","unlink"]}},"required":["action"]},"then":{"not":{"anyOf":[{"required":["model_id"]},{"required":["context_mode"]},{"required":["context_k"]},{"required":["mode"]},{"required":["interaction"]},{"required":["auto_allow"]},{"required":["role"]},{"required":["peers"]},{"required":["timeout_ms"]}]}}},
-                    {"if":{"properties":{"context_mode":{"const":"latest_k"}},"required":["context_mode"]},"then":{"required":["context_k"]},"else":{"not":{"required":["context_k"]}}}
-                ],
-                "properties": {
-                    "action": {"type":"string","enum":["start","follow_up","resume","close","link","unlink"],"default":"start","description":"start creates a depth-1 child and submits its first task; follow_up appends a new User message to an existing persistent child; resume continues an existing child without new input; close interrupts and waits for acknowledged cleanup; link/unlink edits same-lineage peer edges."},
-                    "child_id": {"type":"string","minLength":1,"description":"Exact child identity owned by this Session; required for follow_up/resume/close, optional source selector for link/unlink."},
-                    "source_agent_id": {"type":"string","pattern":"^agt_[a-f0-9]{16}$","description":"Source persistent child AgentId for action=link/unlink when child_id is omitted."},
-                    "peer_agent_id": {"type":"string","pattern":"^agt_[a-f0-9]{16}$","description":"Target persistent sibling AgentId for action=link/unlink."},
-                    "direction": {"type":"string","enum":["bidirectional","directed"],"default":"bidirectional","description":"Edge direction for action=link/unlink (directed means source -> peer)."},
-                    "target": {
-                        "type": "string",
-                        "minLength": 1,
-                        "description": "Eligible agent or mode name listed in <state><delegatable_agents>. On start, may be a canonical agent name or an eligible mode name resolving to exactly one agent; if multiple agents expose that mode, pass the canonical agent name plus an explicit mode. On follow_up/resume/close, must match the child's recorded target and does not reassign it; null is invalid."
-                    },
-                    "input": {
-                        "type": "string",
-                        "minLength": 1,
-                        "description": "Focused task wording for start or new User turn text for follow_up, 1..8192 UTF-8 bytes; mount longer material using references."
-                    },
-                    "role": {
-                        "type": "string",
-                        "minLength": 1,
-                        "maxLength": 64,
-                        "description": "Optional teammate role label recorded on correspondent disclosures for action=start only."
-                    },
-                    "peers": {
-                        "type": "array",
-                        "maxItems": 16,
-                        "description": "Optional live persistent sibling peers to link with this child on action=start only.",
-                        "items": {
-                            "type": "object",
-                            "additionalProperties": false,
-                            "required": ["agent_id"],
-                            "properties": {
-                                "agent_id": {"type": "string", "pattern": "^agt_[a-f0-9]{16}$"},
-                                "direction": {"type": "string", "enum": ["bidirectional", "outbound", "inbound"], "default": "bidirectional"}
-                            }
-                        }
-                    },
-                    "interaction": {"type":"string","enum":["persistent","return"],"default":"persistent","description":"Child interaction mode for action=start only."},
-                    "references": {"type":"array","maxItems":32,"uniqueItems":true,"description":"Optional focused references for action=start or action=follow_up (up to 32 entries within the 1 MiB focus budget). Not allowed on resume, close, link, or unlink.","items":{"oneOf":[
-                        {"type":"object","required":["section_id"],"additionalProperties":false,"properties":{"section_id":{"type":"string","minLength":1}}},
-                        {"type":"object","required":["path"],"additionalProperties":false,"properties":{"path":{"type":"string","minLength":1}}},
-                        {"type":"object","required":["ref_id"],"additionalProperties":false,"properties":{"ref_id":{"type":"string","minLength":1,"maxLength":256}}}
-                    ]}},
-                    "mode": {
-                        "type": "string",
-                        "description": "Child mode for action=start only. Omission selects the mode matching target, otherwise the first eligible mode in catalog order. Empty/whitespace-only strings also mean omission; null is invalid."
-                    },
-                    "model_id": {
-                        "type": "string",
-                        "minLength": 1,
-                        "maxLength": 512,
-                        "description": "Optional exact user-provided model catalog identifier for action=start only, formatted as 'provider/model[@variant]' or 'user:provider/model[@variant]'. Copy only a user-supplied value; never invent one. Omission keeps the parent model frozen at child creation."
-                    },
-                    "context_mode": {
-                        "type": "string",
-                        "enum": ["clean", "history", "latest_k"],
-                        "default": "clean",
-                        "description": "Start-only child context seeding mode. 'clean' (default) uses only the child's own system and input; 'history' seeds all settled parent User/Assistant dialogue rendered as Markdown (fails if empty or over budget); 'latest_k' seeds the latest context_k settled User/Assistant rounds without tool_use/tool_result (requires context_k). Null is invalid."
-                    },
-                    "context_k": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 16,
-                        "description": "Number of latest settled parent User/Assistant rounds (1..16) to seed when action=start and context_mode='latest_k'. Invalid for clean and history."
-                    },
-                    "timeout_ms": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "description": "Positive child deadline in milliseconds (unsigned 64-bit) for action=start only. Omission sets no deadline; null is invalid. The child executor handles deadline and cancellation cleanup before returning a settled timeout."
-                    },
-                    "auto_allow": auto_allow_schema
-                }
-            }),
-        }
+        static DEFINITION: std::sync::OnceLock<ToolDefinition> = std::sync::OnceLock::new();
+        DEFINITION
+            .get_or_init(|| ToolDefinition {
+                attachment_types: Vec::new(),
+                name: "delegate".into(),
+                description: "Manage depth-1 sub-agents in isolated child conversations sharing the authorized workspace without gaining permissions. action=start creates a child and submits its first task (returning a background handle, not the child answer); action=follow_up appends input as a new User message on an existing persistent child preserving its history, mode, model, and context without inheriting parent context (receipt means submitted; read replies via reply channel or job); action=resume continues an existing child without new input (receipt reports resumed:true); action=close interrupts the child and waits for acknowledged cleanup (safe to retry); action=link/unlink edits same-lineage persistent sibling peer edges without creating, submitting, or closing a child. State reports metadata, not reply bodies.".into(),
+                parameters: serde_json::from_str(DELEGATE_PARAMETERS_JSON)
+                    .expect("static delegate schema JSON must be valid"),
+            })
+            .clone()
     }
 }
 
@@ -803,6 +808,7 @@ mod v0619_contract_tests {
     use super::*;
     use crate::runtime::execution::process::ProcessRegistry;
     use crate::state::State;
+    use serde_json::json;
     use tokio_util::sync::CancellationToken;
 
     struct NoopExecutor;
@@ -996,5 +1002,40 @@ mod v0619_contract_tests {
             .await
             .is_ok()
         );
+    }
+
+    #[test]
+    fn static_delegate_definition_preserves_schema_and_caches_consistently() {
+        let first = Delegate::definition();
+        let second = Delegate::definition();
+        assert_eq!(first.name, "delegate");
+        assert_eq!(first.parameters, second.parameters);
+        let all_of = first.parameters["allOf"].as_array().expect("allOf array");
+        assert_eq!(all_of.len(), 4);
+        let props = first.parameters["properties"]
+            .as_object()
+            .expect("properties object");
+        for key in [
+            "action",
+            "child_id",
+            "source_agent_id",
+            "peer_agent_id",
+            "direction",
+            "target",
+            "input",
+            "role",
+            "peers",
+            "interaction",
+            "references",
+            "mode",
+            "model_id",
+            "context_mode",
+            "context_k",
+            "timeout_ms",
+            "auto_allow",
+        ] {
+            assert!(props.contains_key(key), "missing delegate property: {key}");
+        }
+        assert_eq!(props.len(), 17);
     }
 }

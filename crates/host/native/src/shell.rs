@@ -271,7 +271,7 @@ impl Host for NativeHost {
         let token = cancellation.child_token();
         let _cancel_on_drop = token.clone().drop_guard();
         crate::paths::cancelled(&token)?;
-        let path = crate::paths::admit(&self.root, &request.path)?;
+        let path = crate::paths::admit(&self.root, Path::new(&request.path))?;
         #[cfg(windows)]
         let path = PathBuf::from(path.to_string_lossy().to_lowercase());
         let lock = {

@@ -1,7 +1,9 @@
 //! Shared Reference trait data contracts, node hierarchy, and capability declarations.
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::fmt;
 
 /// Logical hierarchy node kind, independent of any physical filesystem.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -282,7 +284,7 @@ impl fmt::Display for ReferenceError {
     }
 }
 
-impl std::error::Error for ReferenceError {}
+impl core::error::Error for ReferenceError {}
 
 pub fn is_system_reserved_state_key(key: &str) -> bool {
     matches!(
@@ -402,7 +404,7 @@ pub fn detect_mime_from_bytes(path_or_mime: Option<&str>, data: &[u8]) -> String
             return "image/webp".into();
         }
     }
-    if std::str::from_utf8(data).is_ok() {
+    if core::str::from_utf8(data).is_ok() {
         "text/plain".into()
     } else {
         "application/octet-stream".into()

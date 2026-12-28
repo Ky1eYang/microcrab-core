@@ -1,4 +1,6 @@
 //! The eight public hook points and owned, typed observation payloads.
+use alloc::string::String;
+use alloc::vec::Vec;
 use crate::{InputPart, Response, Usage};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

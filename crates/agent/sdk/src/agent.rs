@@ -6,7 +6,9 @@ use crate::types::{
     SlashRequest, ToolCallContext,
 };
 use crate::{Resolution, ResolvedAgent, StaticCatalog, ToolProjection, Variable};
-use std::future::Future;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::future::Future;
 
 /// Primary trait implemented by Rust WebAssembly Component Model agent guests.
 pub trait MicroCrabAgent: Default + Send + Sync + 'static {

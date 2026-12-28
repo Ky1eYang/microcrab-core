@@ -1,6 +1,6 @@
 [package]
 name = "microcrab-transport-common"
-version = "0.6.19"
+version = "0.6.20"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -19,10 +19,10 @@ tls-rustls = ["reqwest/rustls-tls"]
 tls-native = ["reqwest/native-tls"]
 
 [dependencies]
-microcrab-protocol.workspace = true
+microcrab-protocol = { workspace = true, features = ["std"] }
 reqwest.workspace = true
-serde.workspace = true
-thiserror.workspace = true
+serde = { workspace = true, features = ["std"] }
+thiserror = { workspace = true, features = ["std"] }
 url.workspace = true
 
 [target.'cfg(windows)'.dependencies]

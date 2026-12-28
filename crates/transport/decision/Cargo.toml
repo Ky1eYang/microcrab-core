@@ -1,6 +1,6 @@
 [package]
 name = "microcrab-decision-transport"
-version = "0.7.0"
+version = "0.7.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -17,12 +17,12 @@ tls-native = ["microcrab-transport-common/tls-native"]
 
 [dependencies]
 async-trait.workspace = true
-microcrab-protocol.workspace = true
+microcrab-protocol = { workspace = true, features = ["std"] }
 microcrab-transport-common.workspace = true
 reqwest.workspace = true
-serde.workspace = true
-serde_json.workspace = true
-thiserror.workspace = true
+serde = { workspace = true, features = ["std"] }
+serde_json = { workspace = true, features = ["std"] }
+thiserror = { workspace = true, features = ["std"] }
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true

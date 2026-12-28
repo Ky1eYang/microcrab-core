@@ -344,7 +344,7 @@ impl Runtime {
     }
 
     #[cfg(feature = "wasm")]
-    pub(super) fn admit_guest_execution(
+    pub(in crate::runtime) fn admit_guest_execution(
         &self,
         digest: &str,
         admission_identity: &str,

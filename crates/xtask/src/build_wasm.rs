@@ -7,7 +7,7 @@ use std::{
     fs::{self, OpenOptions},
     path::{Path, PathBuf},
     process::Command,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{OnceLock, atomic::{AtomicU64, Ordering}},
 };
 
 const TARGET: &str = "wasm32-unknown-unknown";
@@ -230,7 +230,7 @@ pub(crate) fn run(args: impl Iterator<Item = String>) -> Result<()> {
         .current_dir(&root)
         .args(["build", "--locked", "--offline", "--target", TARGET]);
     if options.release {
-        build.arg("--release");
+        build.args(["--profile", "release-wasm"]);
     }
     for guest in &guests {
         build.arg("-p").arg(&guest.package);
@@ -240,7 +240,11 @@ pub(crate) fn run(args: impl Iterator<Item = String>) -> Result<()> {
     let _lock = crate::build_auxiliary::lock_output(&aux_dir)?;
     execute(&mut build, "guest Cargo build")?;
 
-    let profile = if options.release { "release" } else { "debug" };
+    let profile = if options.release {
+        "release-wasm"
+    } else {
+        "debug"
+    };
     let mut aux_cache: std::collections::BTreeMap<String, PathBuf> =
         std::collections::BTreeMap::new();
     let mut components = Vec::new();
@@ -253,6 +257,14 @@ pub(crate) fn run(args: impl Iterator<Item = String>) -> Result<()> {
             .join(format!("{}.wasm", guest.module));
         let destination = target_dir.join(format!("{}.wasm", guest.component));
         let stage = Staged::new(&destination)?;
+        let optimized_module = if options.release {
+            maybe_wasm_opt(&module)?
+        } else {
+            OptimizedModule {
+                path: module,
+                cleanup: false,
+            }
+        };
         if let Some(aux_name) = &guest.compose_auxiliary {
             let aux_path = if let Some(existing) = aux_cache.get(aux_name) {
                 existing.clone()
@@ -265,14 +277,14 @@ pub(crate) fn run(args: impl Iterator<Item = String>) -> Result<()> {
                 &aux_dir,
                 guest,
                 &aux_path,
-                &module,
+                optimized_module.as_ref(),
                 &stage.path,
             )?;
         } else {
             let mut convert = Command::new("wasm-tools");
             convert
                 .args(["component", "new"])
-                .arg(&module)
+                .arg(optimized_module.as_ref() as &Path)
                 .arg("-o")
                 .arg(&stage.path);
             execute(&mut convert, "component conversion")?;
@@ -412,6 +424,66 @@ fn compose_guest_component(
         "composed component WIT conformance",
     )?;
     Ok(())
+}
+
+pub(super) struct OptimizedModule {
+    path: PathBuf,
+    cleanup: bool,
+}
+impl AsRef<Path> for OptimizedModule {
+    fn as_ref(&self) -> &Path {
+        &self.path
+    }
+}
+impl AsRef<std::ffi::OsStr> for OptimizedModule {
+    fn as_ref(&self) -> &std::ffi::OsStr {
+        self.path.as_os_str()
+    }
+}
+impl Drop for OptimizedModule {
+    fn drop(&mut self) {
+        if self.cleanup {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn has_wasm_opt() -> bool {
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        let ok = matches!(
+            Command::new("wasm-opt").arg("--version").output(),
+            Ok(ref out) if out.status.success()
+        );
+        if !ok {
+            eprintln!("xtask: wasm-opt not found on PATH; skipping -Oz passes");
+        }
+        ok
+    })
+}
+
+/// Run `wasm-opt -Oz` on a core Wasm module before Component conversion when available.
+pub(super) fn maybe_wasm_opt(module: &Path) -> Result<OptimizedModule> {
+    if !has_wasm_opt() {
+        return Ok(OptimizedModule {
+            path: module.to_path_buf(),
+            cleanup: false,
+        });
+    }
+    let optimized = module.with_extension("opt.wasm");
+    let mut cmd = Command::new("wasm-opt");
+    cmd.args(["-Oz", "--enable-bulk-memory", "--enable-nontrapping-float-to-int", "--enable-sign-ext", "--enable-mutable-globals", "--enable-reference-types", "--enable-multivalue"])
+        .arg(module)
+        .arg("-o")
+        .arg(&optimized);
+    if let Err(err) = execute(&mut cmd, "wasm-opt -Oz core module optimization") {
+        let _ = fs::remove_file(&optimized);
+        return Err(err);
+    }
+    Ok(OptimizedModule {
+        path: optimized,
+        cleanup: true,
+    })
 }
 
 pub(super) fn execute(command: &mut Command, stage: &str) -> Result<()> {

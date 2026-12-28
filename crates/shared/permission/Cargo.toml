@@ -1,6 +1,6 @@
 [package]
 name = "microcrab-permission"
-version = "0.7.0"
+version = "0.7.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -10,11 +10,15 @@ description = "Strict Allow/Ask/Deny rule evaluation and bounded policy composit
 keywords = ["ai", "agent", "permission", "policy", "microcrab"]
 categories = ["config", "development-tools"]
 
+[features]
+default = ["std"]
+std = ["dep:regex", "serde/std", "serde_json/std", "thiserror/std"]
+
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-regex = { workspace = true, features = ["perf", "unicode"] }
+regex = { workspace = true, features = ["perf", "unicode"], optional = true }
 
 [lints]
 workspace = true

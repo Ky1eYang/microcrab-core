@@ -1,4 +1,6 @@
 //! Shared execution Host metadata contracts; never Session variables or grants.
+use alloc::string::String;
+use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
 
 /// Facts about the actual execution Host, never Session variables.

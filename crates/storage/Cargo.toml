@@ -1,6 +1,6 @@
 [package]
 name = "microcrab-storage"
-version = "0.7.5"
+version = "0.7.9"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -14,13 +14,13 @@ categories = ["database-implementations", "asynchronous"]
 default = []
 
 [dependencies]
-microcrab-permission.workspace = true
-microcrab-protocol.workspace = true
+microcrab-permission = { workspace = true, features = ["std"] }
+microcrab-protocol = { workspace = true, features = ["std"] }
 async-trait.workspace = true
 microcrab-session.workspace = true
-serde.workspace = true
-serde_json = { workspace = true, features = ["raw_value"] }
-sha2.workspace = true
+serde = { workspace = true, features = ["std"] }
+serde_json = { workspace = true, features = ["std", "raw_value"] }
+sha2 = { workspace = true, features = ["std"] }
 tokio.workspace = true
 uuid.workspace = true
 

@@ -14,9 +14,9 @@ use tokio_util::sync::CancellationToken;
 
 fn paths(mutation: &FileMutation) -> Vec<&Path> {
     match mutation {
-        FileMutation::Write(request) => vec![&request.path],
-        FileMutation::Delete(request) => vec![&request.path],
-        FileMutation::Move(request) => vec![&request.path, &request.destination],
+        FileMutation::Write(request) => vec![Path::new(&request.path)],
+        FileMutation::Delete(request) => vec![Path::new(&request.path)],
+        FileMutation::Move(request) => vec![Path::new(&request.path), Path::new(&request.destination)],
     }
 }
 
@@ -78,7 +78,7 @@ fn missing(path: &Path) -> Result<(), ToolError> {
     }
 }
 
-fn normalize(root: &Path, path: &Path) -> Result<PathBuf, ToolError> {
+fn normalize(root: &Path, path: &Path) -> Result<String, ToolError> {
     let admitted = crate::paths::admit(root, path)?;
     if admitted == root {
         return Err(ToolError::invalid_request(
@@ -97,15 +97,22 @@ fn normalize(root: &Path, path: &Path) -> Result<PathBuf, ToolError> {
         ));
     }
     if !admitted.starts_with(root) {
-        return Ok(admitted);
+        return admitted
+            .into_os_string()
+            .into_string()
+            .map_err(|_| ToolError::invalid_request("path must be Unicode"));
     }
     let relative = crate::paths::returned(root, &admitted);
     let relative = relative
         .components()
-        .map(|part| part.as_os_str().to_string_lossy())
-        .collect::<Vec<_>>()
+        .map(|part| {
+            part.as_os_str()
+                .to_str()
+                .ok_or_else(|| ToolError::invalid_request("path must be Unicode"))
+        })
+        .collect::<Result<Vec<_>, _>>()?
         .join("/");
-    Ok(PathBuf::from(relative))
+    Ok(relative)
 }
 
 pub(crate) fn preflight(
@@ -124,25 +131,25 @@ pub(crate) fn preflight(
         cancelled(token)?;
         match mutation {
             FileMutation::Write(request) => {
-                request.path = normalize(root, &request.path)?;
+                request.path = normalize(root, Path::new(&request.path))?;
                 match &request.precondition {
                     WritePrecondition::Missing => {
                         missing(&root.join(&request.path))?;
                     }
                     WritePrecondition::Version(expected) => {
-                        source(root, &request.path, expected, token)?;
+                        source(root, Path::new(&request.path), expected, token)?;
                     }
                 }
             }
             FileMutation::Delete(request) => {
-                request.path = normalize(root, &request.path)?;
-                source(root, &request.path, &request.expected_version, token)?;
+                request.path = normalize(root, Path::new(&request.path))?;
+                source(root, Path::new(&request.path), &request.expected_version, token)?;
             }
             FileMutation::Move(request) => {
-                request.path = normalize(root, &request.path)?;
-                request.destination = normalize(root, &request.destination)?;
+                request.path = normalize(root, Path::new(&request.path))?;
+                request.destination = normalize(root, Path::new(&request.destination))?;
                 missing(&root.join(&request.destination))?;
-                source(root, &request.path, &request.expected_version, token)?;
+                source(root, Path::new(&request.path), &request.expected_version, token)?;
             }
         }
         for path in paths(mutation) {
@@ -211,9 +218,9 @@ fn commit(
             })
         }
         FileMutation::Delete(request) => {
-            let path = crate::paths::admit(root, &request.path)?;
-            source(root, &request.path, &request.expected_version, token)?;
-            if crate::paths::admit(root, &request.path)? != path {
+            let path = crate::paths::admit(root, Path::new(&request.path))?;
+            source(root, Path::new(&request.path), &request.expected_version, token)?;
+            if crate::paths::admit(root, Path::new(&request.path))? != path {
                 return Err(ToolError::PathOutsideRoot);
             }
             cancelled(token)?;
@@ -227,8 +234,8 @@ fn commit(
             })
         }
         FileMutation::Move(request) => {
-            let path = crate::paths::admit(root, &request.path)?;
-            let destination = crate::paths::admit(root, &request.destination)?;
+            let path = crate::paths::admit(root, Path::new(&request.path))?;
+            let destination = crate::paths::admit(root, Path::new(&request.destination))?;
             let permissions = crate::workspace::open_regular(&path)?
                 .metadata()?
                 .permissions();
@@ -240,9 +247,9 @@ fn commit(
                 staged.write_all(chunk)?;
             }
             staged.as_file().sync_all()?;
-            source(root, &request.path, &request.expected_version, token)?;
-            if crate::paths::admit(root, &request.path)? != path
-                || crate::paths::admit(root, &request.destination)? != destination
+            source(root, Path::new(&request.path), &request.expected_version, token)?;
+            if crate::paths::admit(root, Path::new(&request.path))? != path
+                || crate::paths::admit(root, Path::new(&request.destination))? != destination
             {
                 return Err(ToolError::PathOutsideRoot);
             }
@@ -292,10 +299,10 @@ fn commit(
             })?;
             Ok(finish_move(output, || {
                 cancelled(token)?;
-                if crate::paths::admit(root, &request.path)? != path {
+                if crate::paths::admit(root, Path::new(&request.path))? != path {
                     return Err(ToolError::PathOutsideRoot);
                 }
-                source(root, &request.path, &request.expected_version, token)?;
+                source(root, Path::new(&request.path), &request.expected_version, token)?;
                 cancelled(token)?;
                 fs::remove_file(path)?;
                 Ok(())

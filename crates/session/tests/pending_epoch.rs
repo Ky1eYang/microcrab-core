@@ -261,7 +261,11 @@ async fn pending_epoch_overflow_rejects_before_host_input_reads_or_journal_publi
     let mut input = SessionInput::text("read missing image");
     input.parts.push(InputPart::Image {
         source: ImageSource::Path {
-            path: directory.path().join("missing.png"),
+            path: directory
+                .path()
+                .join("missing.png")
+                .to_string_lossy()
+                .into_owned(),
         },
     });
     assert!(

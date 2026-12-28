@@ -1,4 +1,6 @@
 //! Bounded diagnostic reason separating public safe descriptions from private context.
+use alloc::borrow::ToOwned;
+use alloc::string::String;
 
 /// Producer-authored public cause beside a private display message.
 /// Arbitrary `From<String>` inputs are bounded and sanitized before exposure;
@@ -65,16 +67,16 @@ impl From<&str> for ErrorReason {
     }
 }
 
-impl std::fmt::Debug for ErrorReason {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for ErrorReason {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("ErrorReason")
             .field("public", &self.public)
             .finish_non_exhaustive()
     }
 }
 
-impl std::fmt::Display for ErrorReason {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for ErrorReason {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(&self.private)
     }
 }

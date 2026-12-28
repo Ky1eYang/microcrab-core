@@ -20,7 +20,7 @@ fn host(root: &Path) -> NativeHost {
 }
 fn read(path: PathBuf) -> ReadRequest {
     ReadRequest {
-        path,
+        path: path.to_string_lossy().into_owned(),
         offset_line: 1,
         max_lines: 10,
         max_bytes: 1024,
@@ -28,14 +28,14 @@ fn read(path: PathBuf) -> ReadRequest {
 }
 fn write(path: PathBuf) -> WriteRequest {
     WriteRequest {
-        path,
+        path: path.to_string_lossy().into_owned(),
         content: "needle".into(),
         precondition: WritePrecondition::Missing,
     }
 }
 fn glob(root: PathBuf) -> GlobRequest {
     GlobRequest {
-        root,
+        root: root.to_string_lossy().into_owned(),
         pattern: "**/*".into(),
         include_hidden: true,
         include_ignored: true,
@@ -45,7 +45,7 @@ fn glob(root: PathBuf) -> GlobRequest {
 }
 fn grep(root: PathBuf) -> GrepRequest {
     GrepRequest {
-        root,
+        root: root.to_string_lossy().into_owned(),
         pattern: "needle".into(),
         include_glob: None,
         case_sensitive: true,
@@ -56,7 +56,7 @@ fn grep(root: PathBuf) -> GrepRequest {
 }
 fn cache(path: PathBuf) -> CachePointRequest {
     CachePointRequest {
-        path,
+        path: path.to_string_lossy().into_owned(),
         max_bytes: 1024,
     }
 }
@@ -129,7 +129,7 @@ async fn os_governed_filesystem_allows_external_paths_and_agrees_with_constructo
                 .unwrap()
                 .entries
                 .iter()
-                .all(|entry| entry.path.is_absolute())
+                .all(|entry| Path::new(&entry.path).is_absolute())
         );
         assert!(
             fs_only
@@ -138,7 +138,7 @@ async fn os_governed_filesystem_allows_external_paths_and_agrees_with_constructo
                 .unwrap()
                 .matches
                 .iter()
-                .all(|entry| entry.path.is_absolute())
+                .all(|entry| Path::new(&entry.path).is_absolute())
         );
         // A file root uses the same return semantics as recursive traversal.
         assert_eq!(
@@ -180,14 +180,14 @@ async fn os_governed_filesystem_allows_external_paths_and_agrees_with_constructo
             )
             .await
             .unwrap();
-        assert!(matches!(&plan[0], FileMutation::Write(request) if request.path.is_absolute()));
+        assert!(matches!(&plan[0], FileMutation::Write(request) if Path::new(&request.path).is_absolute()));
         let created = fs_only.mutate(plan[0].clone(), token()).await.unwrap();
         let moved = directory.join(format!("moved-{index}"));
         let receipt = fs_only
             .mutate(
                 FileMutation::Move(MoveRequest {
-                    path: destination,
-                    destination: moved.clone(),
+                    path: destination.to_string_lossy().into_owned(),
+                    destination: moved.to_string_lossy().into_owned(),
                     expected_version: created.version.unwrap(),
                     content: "needle".into(),
                 }),
@@ -199,7 +199,7 @@ async fn os_governed_filesystem_allows_external_paths_and_agrees_with_constructo
         fs_only
             .mutate(
                 FileMutation::Delete(DeleteRequest {
-                    path: moved,
+                    path: moved.to_string_lossy().into_owned(),
                     expected_version: receipt.version.unwrap(),
                 }),
                 token(),

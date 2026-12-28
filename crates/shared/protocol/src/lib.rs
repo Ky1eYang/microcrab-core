@@ -1,5 +1,11 @@
 //! Provider-neutral conversation AST and tool contracts.
 #![forbid(unsafe_code)]
+#![cfg_attr(not(feature = "std"), no_std)]
+
+extern crate alloc;
+
+use alloc::string::String;
+use alloc::vec::Vec;
 pub mod admission;
 pub mod application;
 pub use admission::{AdmissionBatch, TransportImpact};
@@ -63,8 +69,8 @@ pub struct ToolCall {
 pub enum ToolCallProviderMetadata {
     Google { thought_signature: String },
 }
-impl std::fmt::Debug for ToolCallProviderMetadata {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for ToolCallProviderMetadata {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Google { .. } => formatter
                 .debug_struct("Google")

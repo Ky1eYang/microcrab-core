@@ -1,12 +1,13 @@
 //! Explicit per-path evidence for controlled writes; never a workspace scan.
+use alloc::string::String;
+use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
 
 /// Callers select exactly one path and a byte bound before and after a write.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CachePointRequest {
-    pub path: PathBuf,
+    pub path: String,
     pub max_bytes: usize,
 }
 

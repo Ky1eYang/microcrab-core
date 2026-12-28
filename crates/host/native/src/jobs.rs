@@ -195,7 +195,10 @@ impl NativeHost {
         let cwd = ctx
             .run(async move {
                 tokio::task::spawn_blocking(move || {
-                    crate::paths::admit_shell_cwd(&root_for_cwd, req_cwd.as_deref())
+                    crate::paths::admit_shell_cwd(
+                        &root_for_cwd,
+                        req_cwd.as_deref().map(std::path::Path::new),
+                    )
                         .map_err(tool_error)
                 })
                 .await
@@ -556,7 +559,14 @@ impl ShellApi for NativeHost {
         request: PrivateShellRequest,
     ) -> Result<ProcessHandle> {
         let mut spec = ProcessApi::shell_spec(self, &request.command)?;
-        spec.cwd = request.cwd;
+        spec.cwd = request
+            .cwd
+            .map(|p| {
+                p.into_os_string()
+                    .into_string()
+                    .map_err(|_| HostError::new(ErrorCategory::Io, "cwd must be valid UTF-8"))
+            })
+            .transpose()?;
         self.admit_process(ctx, spec, None).await
     }
     async fn launch(&self, ctx: &OpContext, request: ShellRequest) -> Result<ProcessHandle> {

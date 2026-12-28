@@ -1,6 +1,6 @@
 [package]
 name = "microcrab-host-native"
-version = "0.6.19"
+version = "0.6.20"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -19,13 +19,13 @@ path = "tests/native_host.rs"
 tracing.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
-microcrab-host-api.workspace = true
+microcrab-host-api = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["process"] }
 tokio-util.workspace = true
 regex = { workspace = true, features = ["unicode-perl", "unicode-case"] }
 globset = "0.4.21"
 ignore = "0.4.34"
-sha2.workspace = true
+sha2 = { workspace = true, features = ["std"] }
 tempfile = "3"
 
 [target.'cfg(unix)'.dependencies]

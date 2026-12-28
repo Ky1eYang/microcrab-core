@@ -1,5 +1,9 @@
 //! Bounded public diagnostic descriptions. Callers exclude bodies before formatting.
 //! This scanner is defense in depth, not a provenance detector for arbitrary prose.
+use alloc::borrow::ToOwned;
+use alloc::format;
+use alloc::string::{String, ToString};
+
 pub const MAX_REASON_BYTES: usize = 2048;
 pub const MAX_MESSAGE_BYTES: usize = 4096;
 const SCAN_BYTES: usize = 16 * 1024;
@@ -357,21 +361,21 @@ pub fn sanitize(text: &str, max_bytes: usize) -> String {
 }
 
 /// Format external error descriptions without allocating an unbounded Display result.
-pub fn describe(value: &(impl std::fmt::Display + ?Sized), max_bytes: usize) -> String {
+pub fn describe(value: &(impl core::fmt::Display + ?Sized), max_bytes: usize) -> String {
     struct Bounded(String);
-    impl std::fmt::Write for Bounded {
-        fn write_str(&mut self, text: &str) -> std::fmt::Result {
+    impl core::fmt::Write for Bounded {
+        fn write_str(&mut self, text: &str) -> core::fmt::Result {
             let remaining = SCAN_BYTES.saturating_sub(self.0.len());
             self.0.push_str(&text[..boundary(text, remaining)]);
             if text.len() > remaining {
-                Err(std::fmt::Error)
+                Err(core::fmt::Error)
             } else {
                 Ok(())
             }
         }
     }
     let mut buffer = Bounded(String::new());
-    let clipped = std::fmt::write(&mut buffer, format_args!("{value}")).is_err();
+    let clipped = core::fmt::write(&mut buffer, format_args!("{value}")).is_err();
     if clipped {
         buffer.0.push_str(" [truncated]");
     }

@@ -1,7 +1,7 @@
 //! File and workspace convenience facade; execution belongs to general owner ports.
 use crate::{CachePointRequest, FileCachePoint, HostAPI, files::*};
 use async_trait::async_trait;
-pub use microcrab_protocol::{ErrorReason, HostInfo, OsFamily};
+pub use microcrab_protocol::{ErrorReason, HostInfo};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use thiserror::Error;

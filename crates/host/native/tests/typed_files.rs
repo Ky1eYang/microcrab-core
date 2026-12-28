@@ -92,15 +92,15 @@ async fn resolved_glob_is_additive_and_never_reloads_rules_on_dispatch() {
         .grep(grep("needle"), CancellationToken::new())
         .await
         .unwrap();
-    assert_eq!(resolved.entries[0].path, Path::new("new.txt"));
-    assert_eq!(legacy.entries[0].path, Path::new("old.txt"));
-    assert_eq!(legacy_state.entries[0].path, Path::new("new.txt"));
-    assert_eq!(grep.matches[0].path, Path::new("old.txt"));
+    assert_eq!(resolved.entries[0].path, "new.txt");
+    assert_eq!(legacy.entries[0].path, "old.txt");
+    assert_eq!(legacy_state.entries[0].path, "new.txt");
+    assert_eq!(grep.matches[0].path, "old.txt");
     let explicit = host
         .glob_with_ignored_paths(&ctx, req.clone(), vec!["new.txt".into()])
         .await
         .unwrap();
-    assert_eq!(explicit.entries[0].path, Path::new("old.txt"));
+    assert_eq!(explicit.entries[0].path, "old.txt");
     assert_eq!(
         host.glob_with_ignored_paths(&ctx, req.clone(), vec![])
             .await
@@ -387,11 +387,11 @@ async fn glob_honors_hidden_ignored_and_result_limits() {
         output.entries,
         vec![
             GlobEntry {
-                path: PathBuf::from("a.txt"),
+                path: "a.txt".into(),
                 kind: GlobEntryKind::File
             },
             GlobEntry {
-                path: PathBuf::from("sub/b.txt"),
+                path: "sub/b.txt".into(),
                 kind: GlobEntryKind::File
             },
         ]

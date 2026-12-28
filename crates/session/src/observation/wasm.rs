@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Phase {
+    #[cfg_attr(not(feature = "wasm-cranelift"), allow(dead_code))]
     Compile,
     Instantiate,
     Resolve,

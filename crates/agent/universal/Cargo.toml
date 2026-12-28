@@ -1,6 +1,6 @@
 [package]
 name = "microcrab-agent-universal"
-version = "0.6.19"
+version = "0.6.21"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -13,6 +13,10 @@ compose-auxiliary = "process"
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+default = []
+std = ["microcrab-agent-types/std", "microcrab-protocol/std", "serde_json/std"]
+
 [dependencies]
 microcrab-agent-types.workspace = true
 microcrab-protocol.workspace = true
@@ -22,7 +26,9 @@ serde_json.workspace = true
 microcrab-agent-wit.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-wit-bindgen = "0.57.1"
+wit-bindgen = { version = "0.57.1", default-features = false, features = ["macros", "realloc", "async", "bitflags", "macro-string"] }
+spin = "0.5"
+dlmalloc = { version = "0.2", default-features = false, features = ["global"] }
 
 [lints]
 workspace = true

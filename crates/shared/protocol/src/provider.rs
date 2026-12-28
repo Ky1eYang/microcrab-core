@@ -1,4 +1,7 @@
 //! Ordered, protocol-neutral assistant replay semantics and optional transport hints.
+use alloc::collections::BTreeSet;
+use alloc::string::String;
+use alloc::vec::Vec;
 use crate::ToolCall;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -148,7 +151,7 @@ impl AssistantProviderMetadata {
         if text != content || refs.next().is_some() {
             return Err("assistant replay differs from assistant projection".into());
         }
-        let mut keys = std::collections::HashSet::new();
+        let mut keys = BTreeSet::new();
         for hint in replay_hints {
             if hint.part_index >= parts.len()
                 || hint.scope.is_empty()
@@ -170,18 +173,18 @@ impl AssistantProviderMetadata {
     }
 }
 
-impl std::fmt::Debug for AssistantPart {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for AssistantPart {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str("AssistantPart(<redacted>)")
     }
 }
-impl std::fmt::Debug for AssistantReplayHint {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for AssistantReplayHint {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str("AssistantReplayHint(<redacted>)")
     }
 }
-impl std::fmt::Debug for AssistantProviderMetadata {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Debug for AssistantProviderMetadata {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str("AssistantProviderMetadata(<redacted>)")
     }
 }

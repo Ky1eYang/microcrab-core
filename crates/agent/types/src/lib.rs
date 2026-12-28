@@ -1,10 +1,15 @@
 //! Data contracts shared by agent guests, Hosts and runtime discovery.
 //! Values remain JSON values throughout injection and template extraction.
 #![forbid(unsafe_code)]
+#![cfg_attr(not(feature = "std"), no_std)]
+
+extern crate alloc;
 
 pub mod catalog;
 pub mod resolution;
 
+use alloc::string::String;
+use alloc::vec::Vec;
 use microcrab_protocol::ToolDefinition;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};

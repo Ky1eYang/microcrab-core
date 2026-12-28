@@ -29,7 +29,7 @@ pub(crate) fn read_text(
             "read requires a one-based offset and positive line/page-byte budgets (<= 1 MiB)",
         ));
     }
-    let path = crate::paths::admit(root, &request.path)?;
+    let path = crate::paths::admit(root, Path::new(&request.path))?;
     let mut file = open_regular(&path)?;
     let mut hash = Sha256::new();
     let mut buffer = [0u8; 8192];
@@ -136,7 +136,7 @@ pub(crate) fn write(
             "expected version must be a lowercase SHA-256 digest",
         ));
     }
-    let path = crate::paths::admit(root, &request.path)?;
+    let path = crate::paths::admit(root, Path::new(&request.path))?;
     let permissions = check(&path, &request.precondition, token)?;
     #[cfg(windows)]
     if permissions.as_ref().is_some_and(fs::Permissions::readonly) {
@@ -162,7 +162,7 @@ pub(crate) fn write(
     }
     staged.as_file().sync_all()?;
     // Recheck after staging; per-path serialization covers all clones of this Host.
-    if crate::paths::admit(root, &request.path)? != path {
+    if crate::paths::admit(root, Path::new(&request.path))? != path {
         return Err(ToolError::PathOutsideRoot);
     }
     check(&path, &request.precondition, token)?;

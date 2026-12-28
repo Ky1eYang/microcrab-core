@@ -44,8 +44,9 @@ async fn resolve_image(
 ) -> Result<(), Error> {
     match source {
         ImageSource::Path { path } => {
-            validate_path(path)?;
-            let media_type = image_media_type(path)?.to_owned();
+            let fs_path = std::path::Path::new(path.as_str());
+            validate_path(fs_path)?;
+            let media_type = image_media_type(fs_path)?.to_owned();
             let host = host.ok_or_else(|| Error::config("local image input requires a Host"))?;
             let data = if host.supports_file_read() {
                 let ctx = OpContext {
@@ -54,7 +55,7 @@ async fn resolve_image(
                     ..Default::default()
                 };
                 let mut data = Vec::new();
-                host.read_file_into(&ctx, path, &mut data)
+                host.read_file_into(&ctx, fs_path, &mut data)
                     .await
                     .map_err(|error| host_error(ToolError::Host(error)))?;
                 data
@@ -62,7 +63,7 @@ async fn resolve_image(
                 tokio::select! {
                     biased;
                     _ = cancellation.cancelled() => return Err(Error::Cancelled),
-                    result = host.read_file(path.clone(), MAX_IMAGE_BYTES, cancellation.child_token()) => result.map_err(host_error)?,
+                    result = host.read_file(fs_path.to_path_buf(), MAX_IMAGE_BYTES, cancellation.child_token()) => result.map_err(host_error)?,
                 }
             };
             *source = ImageSource::Data { media_type, data };

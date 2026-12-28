@@ -1,4 +1,23 @@
 //! Host-aware universal execute agent. The guest has no direct OS access.
+#![cfg_attr(not(target_arch = "wasm32"), forbid(unsafe_code))]
+#![cfg_attr(not(any(test, feature = "std")), no_std)]
+
+extern crate alloc;
+
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+
+#[cfg(all(target_arch = "wasm32", not(any(test, feature = "std"))))]
+#[global_allocator]
+static ALLOC: dlmalloc::GlobalDlmalloc = dlmalloc::GlobalDlmalloc;
+
+#[cfg(all(target_arch = "wasm32", not(any(test, feature = "std"))))]
+#[panic_handler]
+fn panic(_info: &core::panic::PanicInfo) -> ! {
+    core::arch::wasm32::unreachable()
+}
 
 #[cfg(test)]
 use microcrab_agent_types::AgentRole;
@@ -251,11 +270,15 @@ fn validate_shell_arguments(host: &HostInfo, args: &Value) -> Result<(), String>
 
 #[cfg(target_arch = "wasm32")]
 mod component {
+    use alloc::borrow::ToOwned;
+    use alloc::format;
+    use alloc::string::{String, ToString};
+    use alloc::vec::Vec;
     include!(concat!(env!("OUT_DIR"), "/guest-bindings.rs"));
     struct Universal;
-    std::thread_local! {
-        static PROJECTION: std::cell::RefCell<microcrab_agent_types::resolution::PendingProjection> = Default::default();
-    }
+    // Single-threaded wasm32 invariant: never `.await` or re-enter `resolve` while locked.
+    static PROJECTION: spin::Mutex<Option<microcrab_agent_types::resolution::PendingProjection>> =
+        spin::Mutex::new(None);
 
     /// Preserve the typed Host category without interpreting implementation messages.
     /// Runtime supplies sanitized messages; this guest retains category and retryability.
@@ -284,9 +307,9 @@ mod component {
     use exports::microcrab::agent::framed_invoke::{self, Completion};
     use microcrab::agent::tool_content::{self, Invocation, ResultPiece, TransferError};
     use microcrab::session::types::{FailureKind, FinalOutput, ProcessJob};
-    use std::io::{self, Cursor, Read};
 
     const CONTENT_FRAME_BYTES: u32 = 64 * 1024;
+    const MAX_ARGUMENT_BYTES: usize = 16 * 1024 * 1024;
 
     enum ShellOutput {
         Final {
@@ -416,18 +439,21 @@ mod component {
     }
     impl Guest for Universal {
         async fn resolve(agent: String, mode: String, bootstrap: String) -> Result<String, String> {
-            PROJECTION.with_borrow_mut(|pending| {
-                pending.prepare(&bootstrap, true, |_| {
-                    let imported =
-                        microcrab::host::host_info::host_info().map_err(|error| error.message)?;
-                    let host = serde_json::from_str(&imported).map_err(|e| e.to_string())?;
-                    super::resolve(&host, &agent, &mode)
-                })
+            let mut slot = PROJECTION.lock();
+            let pending = slot.get_or_insert_with(Default::default);
+            pending.prepare(&bootstrap, true, |_| {
+                let imported =
+                    microcrab::host::host_info::host_info().map_err(|error| error.message)?;
+                let host = serde_json::from_str(&imported).map_err(|e| e.to_string())?;
+                super::resolve(&host, &agent, &mode)
             })
         }
 
         fn project_tools() -> Result<String, String> {
-            PROJECTION.with_borrow_mut(|pending| pending.take())
+            PROJECTION
+                .lock()
+                .get_or_insert_with(Default::default)
+                .take()
         }
 
         async fn invoke(name: String, arguments: String) -> Result<ToolOutput, ToolFailure> {
@@ -447,27 +473,23 @@ mod component {
         }
     }
 
-    struct ArgumentFrames<'a> {
-        call: &'a Invocation,
-        frame: Cursor<Vec<u8>>,
-        eof: bool,
-        error: Option<TransferError>,
-    }
-
-    impl Read for ArgumentFrames<'_> {
-        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-            if out.is_empty() || self.eof {
-                return Ok(0);
+    fn read_framed_arguments(call: &Invocation) -> Result<super::Value, ToolFailure> {
+        let mut buf = Vec::new();
+        loop {
+            let chunk = tool_content::read_arguments(call, CONTENT_FRAME_BYTES)
+                .map_err(|error| transfer_failure("Reading tool arguments", error))?;
+            if chunk.is_empty() {
+                break;
             }
-            if self.frame.position() == self.frame.get_ref().len() as u64 {
-                let bytes = tool_content::read_arguments(self.call, CONTENT_FRAME_BYTES)
-                    .inspect_err(|error| self.error = Some(*error))
-                    .map_err(io::Error::other)?;
-                self.eof = bytes.is_empty();
-                self.frame = Cursor::new(bytes);
+            if chunk.len() > MAX_ARGUMENT_BYTES.saturating_sub(buf.len()) {
+                return Err(transfer_failure(
+                    "Reading tool arguments",
+                    TransferError::Limit,
+                ));
             }
-            self.frame.read(out)
+            buf.extend_from_slice(&chunk);
         }
+        serde_json::from_slice(&buf).map_err(|error| failure("invalid_argument", error.to_string()))
     }
 
     fn transfer_failure(operation: &str, error: TransferError) -> ToolFailure {
@@ -487,19 +509,7 @@ mod component {
 
     impl framed_invoke::Guest for Universal {
         async fn invoke_framed(name: String, call: &Invocation) -> Result<Completion, ToolFailure> {
-            let output = Self::run_shell(&name, || {
-                let mut arguments = ArgumentFrames {
-                    call,
-                    frame: Cursor::default(),
-                    eof: false,
-                    error: None,
-                };
-                serde_json::from_reader(&mut arguments).map_err(|error| match arguments.error {
-                    Some(error) => transfer_failure("Reading tool arguments", error),
-                    None => failure("invalid_argument", error.to_string()),
-                })
-            })
-            .await?;
+            let output = Self::run_shell(&name, || read_framed_arguments(call)).await?;
             Ok(match output {
                 ShellOutput::Final { content, failure } => {
                     for chunk in content.as_bytes().chunks(CONTENT_FRAME_BYTES as usize) {
@@ -613,15 +623,15 @@ mod tests {
         let full = full.bind(identity, "execute", Some(tools)).unwrap();
         assert_eq!(full.tools.len(), 1);
         assert!(!full.modes[0].permissions.is_empty());
-        assert_eq!(describe(&environment).unwrap(), std::slice::from_ref(&full));
+        assert_eq!(describe(&environment).unwrap(), core::slice::from_ref(&full));
         environment.capabilities.clear();
         let (chat, tools) = resolve(&environment, "universal", "execute").unwrap();
         assert_eq!(chat.availability, Availability::Degraded);
         let chat = chat.bind(identity, "execute", Some(tools)).unwrap();
         assert!(chat.tools.is_empty());
         assert!(chat.modes[0].permissions.is_empty());
-        catalog.verify_loaded(std::slice::from_ref(&full)).unwrap();
-        catalog.verify_loaded(std::slice::from_ref(&chat)).unwrap();
+        catalog.verify_loaded(core::slice::from_ref(&full)).unwrap();
+        catalog.verify_loaded(core::slice::from_ref(&chat)).unwrap();
         for field in ["rules", "hints"] {
             assert_ne!(full.variables.get(field), chat.variables.get(field));
         }
@@ -762,7 +772,7 @@ mod tests {
                 assert!(agent.modes[0].permissions.is_empty());
                 StaticCatalog::from_json(CATALOG)
                     .unwrap()
-                    .verify_loaded(std::slice::from_ref(&agent))
+                    .verify_loaded(core::slice::from_ref(&agent))
                     .unwrap();
                 assert!(
                     !agent.modes[0]

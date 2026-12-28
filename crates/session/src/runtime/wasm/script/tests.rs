@@ -87,7 +87,7 @@ async fn make_ctx(
     let _ = ExecutionRegistry::new(limits);
     let _ = OpContext::default();
     let _ = ReadRequest {
-        path: std::path::PathBuf::from("AGENTS.md"),
+        path: "AGENTS.md".into(),
         offset_line: 1,
         max_lines: 10,
         max_bytes: 1024,

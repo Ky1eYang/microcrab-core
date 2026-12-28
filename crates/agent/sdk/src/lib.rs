@@ -1,5 +1,14 @@
 #![cfg_attr(not(target_arch = "wasm32"), forbid(unsafe_code))]
+#![cfg_attr(not(feature = "std"), no_std)]
 #![doc = include_str!("../README.md")]
+
+extern crate alloc;
+#[doc(hidden)]
+pub extern crate alloc as __alloc;
+
+#[cfg(target_arch = "wasm32")]
+#[doc(hidden)]
+pub use spin as __spin;
 
 mod agent;
 mod types;
@@ -44,23 +53,24 @@ pub use wit_bindgen;
 pub mod bindings {
     include!(concat!(env!("OUT_DIR"), "/sdk-bindings.rs"));
 
-    std::thread_local! {
-        pub static PROJECTION: std::cell::RefCell<microcrab_agent_types::resolution::PendingProjection> = Default::default();
-    }
+    // Single-threaded wasm32 invariant: never `.await` or re-enter `resolve` while locked.
+    pub static PROJECTION: spin::Mutex<
+        Option<microcrab_agent_types::resolution::PendingProjection>,
+    > = spin::Mutex::new(None);
 
     pub fn resolve<A: crate::MicroCrabAgent>(
         agent: &A,
         name: &str,
         mode: &str,
         bootstrap: &str,
-    ) -> Result<String, String> {
-        PROJECTION.with_borrow_mut(|pending| {
-            pending.prepare(bootstrap, cfg!(feature = "tools"), |view| {
-                let json =
-                    microcrab::host::host_info::host_info().map_err(|error| error.message)?;
-                let host = serde_json::from_str(&json).map_err(|error| error.to_string())?;
-                crate::dispatch_resolve(agent, &host, name, mode, view)
-            })
+    ) -> Result<alloc::string::String, alloc::string::String> {
+        let mut slot = PROJECTION.lock();
+        let pending = slot.get_or_insert_with(Default::default);
+        pending.prepare(bootstrap, cfg!(feature = "tools"), |view| {
+            let json = microcrab::host::host_info::host_info().map_err(|error| error.message)?;
+            let host = serde_json::from_str(&json)
+                .map_err(|error| alloc::string::ToString::to_string(&error))?;
+            crate::dispatch_resolve(agent, &host, name, mode, view)
         })
     }
 
@@ -90,8 +100,8 @@ macro_rules! export_agent {
         struct __MicroCrabSdkComponent;
 
         fn __microcrab_sdk_instance() -> &'static $agent_ty {
-            static INSTANCE: ::std::sync::OnceLock<$agent_ty> = ::std::sync::OnceLock::new();
-            INSTANCE.get_or_init(<$agent_ty as ::std::default::Default>::default)
+            static INSTANCE: $crate::__spin::Once<$agent_ty> = $crate::__spin::Once::new();
+            INSTANCE.call_once(<$agent_ty as ::core::default::Default>::default)
         }
 
         impl $crate::bindings::Guest for __MicroCrabSdkComponent {
@@ -99,8 +109,8 @@ macro_rules! export_agent {
                 match <$agent_ty as $crate::MicroCrabAgent>::on_session_created(
                     __microcrab_sdk_instance(), origin,
                 ).await {
-                    ::std::result::Result::Ok(()) => $crate::bindings::InitResult::Ready,
-                    ::std::result::Result::Err(error) => {
+                    ::core::result::Result::Ok(()) => $crate::bindings::InitResult::Ready,
+                    ::core::result::Result::Err(error) => {
                         $crate::bindings::InitResult::Failed($crate::bindings::InitError {
                             code: error.code,
                             message: error.message,
@@ -109,7 +119,7 @@ macro_rules! export_agent {
                 }
             }
 
-            async fn resolve(agent: ::std::string::String, mode: ::std::string::String, bootstrap: ::std::string::String) -> ::std::result::Result<::std::string::String, ::std::string::String> {
+            async fn resolve(agent: $crate::__alloc::string::String, mode: $crate::__alloc::string::String, bootstrap: $crate::__alloc::string::String) -> ::core::result::Result<$crate::__alloc::string::String, $crate::__alloc::string::String> {
                 $crate::bindings::resolve(__microcrab_sdk_instance(), &agent, &mode, &bootstrap)
             }
 
@@ -139,7 +149,7 @@ macro_rules! __microcrab_round_hooks {
         impl $crate::bindings::exports::microcrab::agent::round::Guest for __MicroCrabSdkComponent {
             async fn on_round(
                 event: $crate::bindings::exports::microcrab::agent::round::RoundEvent,
-            ) -> ::std::result::Result<
+            ) -> ::core::result::Result<
                 (),
                 $crate::bindings::exports::microcrab::agent::round::Failure,
             > {
@@ -191,7 +201,7 @@ macro_rules! __microcrab_collaboration_hooks {
         {
             async fn on_collaboration(
                 event: $crate::bindings::exports::microcrab::agent::collaboration::CollaborationEvent,
-            ) -> ::std::result::Result<
+            ) -> ::core::result::Result<
                 (),
                 $crate::bindings::exports::microcrab::agent::collaboration::Failure,
             > {
@@ -263,11 +273,11 @@ macro_rules! __microcrab_slash_commands {
 macro_rules! __microcrab_slash_commands {
     ($agent_ty:ty) => {
         impl $crate::bindings::exports::microcrab::agent::slash::Guest for __MicroCrabSdkComponent {
-            async fn list_commands() -> ::std::result::Result<
-                ::std::vec::Vec<
+            async fn list_commands() -> ::core::result::Result<
+                $crate::__alloc::vec::Vec<
                     $crate::bindings::exports::microcrab::agent::slash::SlashCommandSpec,
                 >,
-                ::std::string::String,
+                $crate::__alloc::string::String,
             > {
                 use $crate::bindings::exports::microcrab::agent::slash as wit;
                 $crate::dispatch_list_commands(__microcrab_sdk_instance())
@@ -296,9 +306,9 @@ macro_rules! __microcrab_slash_commands {
 
             async fn execute_slash(
                 req: $crate::bindings::exports::microcrab::agent::slash::SlashRequest,
-            ) -> ::std::result::Result<
+            ) -> ::core::result::Result<
                 $crate::bindings::exports::microcrab::agent::slash::SlashExecution,
-                ::std::string::String,
+                $crate::__alloc::string::String,
             > {
                 use $crate::bindings::exports::microcrab::agent::slash as wit;
                 let mapped = $crate::SlashRequest {
@@ -354,26 +364,31 @@ macro_rules! __microcrab_tools {
 #[macro_export]
 macro_rules! __microcrab_tools {
     () => {
-        fn project_tools() -> ::std::result::Result<::std::string::String, ::std::string::String> {
-            $crate::bindings::PROJECTION.with_borrow_mut(|pending| pending.take())
+        fn project_tools()
+        -> ::core::result::Result<$crate::__alloc::string::String, $crate::__alloc::string::String>
+        {
+            $crate::bindings::PROJECTION
+                .lock()
+                .get_or_insert_with(::core::default::Default::default)
+                .take()
         }
 
         async fn invoke(
-            name: ::std::string::String,
-            arguments: ::std::string::String,
-        ) -> ::std::result::Result<
+            name: $crate::__alloc::string::String,
+            arguments: $crate::__alloc::string::String,
+        ) -> ::core::result::Result<
             $crate::bindings::microcrab::session::types::ToolOutput,
             $crate::bindings::microcrab::session::types::ToolFailure,
         > {
             let output = $crate::dispatch_invoke(__microcrab_sdk_instance(), &name, &arguments)
                 .await
                 .map_err($crate::bindings::map_failure)?;
-            ::std::result::Result::Ok(
+            ::core::result::Result::Ok(
                 $crate::bindings::microcrab::session::types::ToolOutput::Final(
                     $crate::bindings::microcrab::session::types::FinalOutput {
                         content: output.content,
                         failure: output.failure.map($crate::bindings::map_failure),
-                        attachments: ::std::vec::Vec::new(),
+                        attachments: $crate::__alloc::vec::Vec::new(),
                     },
                 ),
             )

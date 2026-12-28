@@ -15,7 +15,7 @@ pub(crate) fn capture(
             "cache point byte budget must be positive",
         ));
     }
-    let path = crate::paths::admit(root, &request.path)?;
+    let path = crate::paths::admit(root, Path::new(&request.path))?;
     let relative = crate::paths::returned(root, &path);
     if relative.as_os_str().is_empty() {
         return Err(ToolError::invalid_request(
@@ -31,7 +31,7 @@ pub(crate) fn capture(
         Err(ToolError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
             // Do not infer missing from a failed read or swallow permission errors.
             // Re-admit ancestors before publishing this absence observation.
-            crate::paths::admit(root, &request.path)?;
+            crate::paths::admit(root, Path::new(&request.path))?;
             match fs::symlink_metadata(&path) {
                 Ok(_) => return Err(ToolError::FileConflict),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}

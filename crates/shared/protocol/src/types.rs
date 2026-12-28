@@ -1,7 +1,10 @@
 //! Canonical structured user input shared by Session and its consumers.
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::path::PathBuf;
 
 #[derive(Default, Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -232,7 +235,7 @@ pub enum ImageSource {
         data: Vec<u8>,
     },
     Path {
-        path: PathBuf,
+        path: String,
     },
 }
 

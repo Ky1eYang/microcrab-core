@@ -732,7 +732,7 @@ pub(super) fn register_session(module: &mut Module) {
                 .clone()
                 .ok_or_else(|| ScriptFault::unavailable("Host is unavailable"))?;
             let request = CachePointRequest {
-                path: PathBuf::from(path),
+                path: path.to_owned(),
                 max_bytes,
             };
             block_on_session(ctx, "session::capture_file", |cancel| async move {
@@ -1293,7 +1293,7 @@ pub(super) fn register_mutation(module: &mut Module) {
                     host.as_ref(),
                     &op,
                     CachePointRequest {
-                        path: PathBuf::from(&normalized),
+                        path: normalized.clone(),
                         max_bytes: MAX_CACHE_POINT_BYTES,
                     },
                 )
@@ -1408,7 +1408,7 @@ pub(super) fn register_mutation(module: &mut Module) {
                         host.as_ref(),
                         &op,
                         CachePointRequest {
-                            path: PathBuf::from(&requested),
+                            path: requested.clone(),
                             max_bytes: MAX_EVIDENCE_BLOB_BYTES,
                         },
                     )

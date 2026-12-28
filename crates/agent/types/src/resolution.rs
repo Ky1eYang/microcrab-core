@@ -1,4 +1,8 @@
 //! Guest preparation result. Only the admitted projection is a frozen Epoch input.
+use alloc::borrow::ToOwned;
+use alloc::collections::BTreeSet;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 use crate::catalog::{AgentIdentity, ModeIdentity};
 use crate::{
     AgentInfo, AgentMode, AgentPromptOverrides, CollaborationEventKind, LifecycleEventKind,
@@ -142,7 +146,7 @@ impl ResolvedAgent {
             if projection.agent != self.identity.name || projection.mode != self.mode {
                 return Err("Tool projection belongs to a different Agent or mode".into());
             }
-            let mut seen = std::collections::BTreeSet::new();
+            let mut seen = BTreeSet::new();
             for entry in projection.permissions {
                 let mode = modes
                     .iter_mut()

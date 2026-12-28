@@ -1,6 +1,6 @@
 [package]
 name = "microcrab-embed"
-version = "0.7.5"
+version = "0.7.9"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -32,21 +32,21 @@ tls-native = [
 [dependencies]
 async-trait.workspace = true
 futures-util.workspace = true
-microcrab-agent-types.workspace = true
+microcrab-agent-types = { workspace = true, features = ["std"] }
 microcrab-auditor = { version = "0.7.0", path = "../auditor" }
 microcrab-decision-transport.workspace = true
 microcrab-generate-transport.workspace = true
-microcrab-host-api.workspace = true
+microcrab-host-api = { workspace = true, features = ["std"] }
 microcrab-host-native = { workspace = true, optional = true }
-microcrab-permission.workspace = true
-microcrab-protocol.workspace = true
-microcrab-session = { version = "0.7.2", path = "../session", default-features = false, features = ["wasm"] }
+microcrab-permission = { workspace = true, features = ["std"] }
+microcrab-protocol = { workspace = true, features = ["std"] }
+microcrab-session = { version = "0.7.2", path = "../session", default-features = false, features = ["wasm", "wasm-cranelift"] }
 microcrab-storage.workspace = true
 microcrab-transport-common.workspace = true
-serde.workspace = true
-serde_json.workspace = true
-sha2.workspace = true
-thiserror.workspace = true
+serde = { workspace = true, features = ["std"] }
+serde_json = { workspace = true, features = ["std"] }
+sha2 = { workspace = true, features = ["std"] }
+thiserror = { workspace = true, features = ["std"] }
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true

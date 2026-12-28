@@ -19,7 +19,7 @@ async fn rejects_parent_absolute_and_symlink_cwd_escape() {
     let ctx = OpContext::default();
     for cwd in [PathBuf::from(".."), outside.path().to_path_buf()] {
         let mut req = request("echo must-not-run");
-        req.cwd = Some(cwd);
+        req.cwd = Some(cwd.to_string_lossy().into_owned());
         assert_eq!(
             ShellApi::launch(&host, &ctx, req)
                 .await

@@ -74,12 +74,13 @@ pub(crate) fn build_to(name: &str, output: &Path) -> Result<PathBuf, Box<dyn Err
     let module = target
         .join("wasm32-unknown-unknown/release")
         .join(spec.wasm_name);
+    let optimized_module = crate::build_wasm::maybe_wasm_opt(&module)?;
     let destination = output.join(format!("{name}.component.wasm"));
     let staged = Staged::new(&destination)?;
     execute(
         Command::new("wasm-tools")
             .args(["component", "new"])
-            .arg(module)
+            .arg(&optimized_module)
             .arg("-o")
             .arg(&staged.path),
         "Agent auxiliary conversion",
