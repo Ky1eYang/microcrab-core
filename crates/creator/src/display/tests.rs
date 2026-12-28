@@ -98,3 +98,52 @@ async fn writer_drops_store_before_acknowledging_close_even_on_flush_error() {
             .contains("injected flush error")
     );
 }
+
+#[tokio::test]
+async fn recorder_reopen_restores_open_offsets_and_continues_streaming() {
+    let archive = DisplayArchive::ephemeral("reopen-offsets");
+    let recorder = DisplayRecorder::open(
+        archive.clone(),
+        Arc::new(|_| json!({})),
+        Arc::new(|_| {}),
+        Arc::new(|err| panic!("unexpected display error: {err}")),
+    )
+    .await
+    .unwrap();
+    recorder
+        .append(
+            "a1".into(),
+            json!({"phase":"reasoning_delta","text":"hello "}),
+        )
+        .await
+        .unwrap();
+    recorder.close().await.unwrap();
+
+    let reopened = DisplayRecorder::open(
+        archive.clone(),
+        Arc::new(|_| json!({})),
+        Arc::new(|_| {}),
+        Arc::new(|err| panic!("unexpected display error: {err}")),
+    )
+    .await
+    .unwrap();
+    reopened
+        .append(
+            "a1".into(),
+            json!({"phase":"reasoning_delta","text":"world"}),
+        )
+        .await
+        .unwrap();
+    reopened
+        .append("a1".into(), json!({"phase":"validated"}))
+        .await
+        .unwrap();
+    reopened.close().await.unwrap();
+
+    let page = archive.query(0, None, 16).await.unwrap().unwrap();
+    assert_eq!(page.records.len(), 3);
+    assert_eq!(page.records[1].event["stream_offset"], 6);
+    assert_eq!(page.records[2].event["reasoning_bytes"], 11);
+    let graph = archive.graph_at(None).await.unwrap().unwrap();
+    assert!(graph.open_offsets().unwrap().is_empty());
+}

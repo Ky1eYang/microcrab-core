@@ -114,16 +114,20 @@ impl DisplayRecorder {
             .map_err(|error| {
                 Error::audit_with_private("display archive open failed", error.to_string())
             })?;
-        let sequence = store.revision().await?;
-        let (graph, offsets) = match archive.graph_at(Some(sequence)).await? {
-            Some(graph) => (graph, graph::offsets(&archive, sequence).await?),
-            None if sequence == 0 => (
-                microcrab_storage::display::DisplayGraph::empty(archive.scope().clone()),
-                HashMap::new(),
-            ),
-            None => {
-                return Err(Error::audit("display archive disappeared during reopen"));
-            }
+        let sequence = store.sequence();
+        let graph = store.graph().clone();
+        let offsets = if sequence == 0 {
+            HashMap::new()
+        } else if let Some(open) = graph.open_offsets() {
+            open.iter()
+                .flat_map(|(attempt, kinds)| {
+                    kinds
+                        .iter()
+                        .map(move |(kind, bytes)| ((attempt.clone(), kind.clone()), *bytes))
+                })
+                .collect()
+        } else {
+            graph::offsets(&archive, sequence).await?
         };
         let (sender, receiver) = mpsc::channel(16);
         let state = Arc::new(Mutex::new(State::default()));

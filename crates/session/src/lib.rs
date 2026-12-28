@@ -80,7 +80,7 @@ pub use runtime::tool::delegate::DelegateExecutor;
 pub use inner::delegation::{
     ChildFactory, ChildSession, Children, Completion, DelegateUsage, OwnedDelegateExecutor,
 };
-pub use inner::{TravelOutcome, TravelPlan};
+pub use inner::{TravelOutcome, TravelPlan, prepare_historical_fork_recover};
 
 /// Exact sentinel emitted by audit storage adapters when a write targets an already-retired Session.
 pub const SESSION_RETIRED_AUDIT_SENTINEL: &str = "microcrab.session.retired";

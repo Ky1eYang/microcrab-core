@@ -10,6 +10,8 @@ pub use backend::{
 };
 use communication::InboxBatch;
 mod file_versions;
+mod fork;
+pub use fork::inspect_turn_end_fork_point;
 mod mutations;
 mod types;
 mod undo;

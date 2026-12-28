@@ -51,6 +51,8 @@ pub struct DisplayGraph {
     lengths: BTreeMap<String, u64>,
     #[serde(skip)]
     active: Option<String>,
+    #[serde(skip)]
+    open_offsets: Option<BTreeMap<String, BTreeMap<String, u64>>>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct GraphMeta {
@@ -64,6 +66,8 @@ pub(super) struct GraphMeta {
     pub unresolved_selection: bool,
     pub scope: DisplayScope,
     pub active: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_offsets: Option<BTreeMap<String, BTreeMap<String, u64>>>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -110,6 +114,7 @@ impl DisplayGraph {
             scope: meta.scope,
             lengths,
             active: meta.active,
+            open_offsets: meta.open_offsets,
         }
     }
 
@@ -130,10 +135,19 @@ impl DisplayGraph {
             scope,
             lengths: BTreeMap::new(),
             active: None,
+            open_offsets: Some(BTreeMap::new()),
         }
     }
     pub fn content_bytes(&self, block_id: &str) -> Option<u64> {
         self.lengths.get(block_id).copied()
+    }
+    pub fn open_offsets(&self) -> Option<&BTreeMap<String, BTreeMap<String, u64>>> {
+        self.open_offsets.as_ref()
+    }
+    pub fn checkpoint_head(&self, checkpoint_id: &str) -> Option<Option<&str>> {
+        self.checkpoints
+            .get(checkpoint_id)
+            .map(|head| head.as_deref())
     }
     fn identity(&self, block: &DisplayBlock) -> Result<String, Error> {
         let bytes = serde_json::to_vec(&(
@@ -365,6 +379,7 @@ impl DisplayGraph {
         let mut selection_known = self.selection_known;
         let mut unresolved_selection = self.unresolved_selection;
         let mut active = self.active.clone();
+        let mut open_offsets = self.open_offsets.clone();
         let mut upserted_blocks = Vec::new();
         let mut upserted_checkpoints = Vec::new();
         let mut upserted_attempt_parents = Vec::new();
@@ -430,6 +445,41 @@ impl DisplayGraph {
             Some("validated" | "invalidated")
         ) {
             active = None;
+            if let Some(offsets) = open_offsets.as_mut() {
+                offsets.remove(&record.attempt_id);
+            }
+        } else if let Some(offsets) = open_offsets.as_mut() {
+            let stream = match record.event["phase"].as_str() {
+                Some("reasoning_delta") => Some(("reasoning".to_owned(), "text")),
+                Some("text_delta") => Some(("text".to_owned(), "text")),
+                Some("tool_call_delta") => {
+                    Some((format!("tool:{}", record.event["index"]), "arguments"))
+                }
+                _ => None,
+            };
+            if let Some((kind, field)) = stream {
+                if let Some(text) = record.event[field].as_str() {
+                    let bytes = text.len() as u64;
+                    let entry = offsets
+                        .entry(record.attempt_id.clone())
+                        .or_default()
+                        .entry(kind)
+                        .or_insert(0);
+                    let expected_ok = record.event["stream_offset"]
+                        .as_u64()
+                        .is_none_or(|expected| expected == *entry);
+                    if expected_ok && let Some(next) = entry.checked_add(bytes) {
+                        *entry = next;
+                    } else {
+                        // Invalidate cached open_offsets so DisplayRecorder::open
+                        // falls back to strict full-scan validation without
+                        // rejecting raw DisplayArchive writes.
+                        open_offsets = None;
+                    }
+                } else {
+                    open_offsets = None;
+                }
+            }
         }
         if record.event["phase"] == "display_checkpoint" {
             let checkpoint = record.event["checkpoint_id"]
@@ -450,6 +500,7 @@ impl DisplayGraph {
                 unresolved_selection,
                 scope: self.scope.clone(),
                 active,
+                open_offsets,
             },
             upserted_blocks,
             upserted_checkpoints,
@@ -490,6 +541,7 @@ impl DisplayGraph {
         self.high_water = delta.meta.high_water;
         self.unresolved_selection = delta.meta.unresolved_selection;
         self.active = delta.meta.active.clone();
+        self.open_offsets = delta.meta.open_offsets.clone();
         self.pending_selection = if self.unresolved_selection || !self.selection_intents.is_empty()
         {
             Some(

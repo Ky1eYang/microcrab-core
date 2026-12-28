@@ -26,11 +26,11 @@ pub use types::{
     DisplayLinkEntry, DisplayLinkKind, EventDetails, EvidenceSlotRef, EvidenceSourceKind,
     FileVersionEntry, HistoryCommit, HistoryNodeEntry, HistoryNodeKind, InboxBatchCommit,
     InboxBatchRow, InboxHeadEntry, InboxMessageEntry, InboxStatus, JournalCommitWitness,
-    JournalHeadEntry, MutationBarrierEntry, MutationStateEntry, OwnerScope, RecoveryChanges,
-    RecoveryRead, RecoveryWrite, RedoUpdate, SegmentedEvent, SessionScope, SessionStateKind,
-    StoreError, StoreMeta, StoreResult, StreamEventEntry, StreamFields, StreamHeadEntry, StreamKey,
-    StreamKind, TravelIntent, WriteCounts, canonical_hash, map_store_error, prepare_recovery_write,
-    validate_id,
+    JournalHeadEntry, MutationBarrierEntry, MutationStateEntry, OwnedSegmentedEvent, OwnerScope,
+    RecoveryChanges, RecoveryRead, RecoveryWrite, RedoUpdate, SegmentedEvent, SessionScope,
+    SessionStateKind, StoreError, StoreMeta, StoreResult, StreamEventEntry, StreamFields,
+    StreamHeadEntry, StreamKey, StreamKind, TravelIntent, WriteCounts, canonical_hash,
+    map_store_error, prepare_recovery_write, validate_id,
 };
 
 pub(crate) use types::{map_stream_write_error, now_ms, sort_canonical};

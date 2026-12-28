@@ -12,6 +12,7 @@ pub(crate) use slash::{PreparedAgentSlash, StagedSlashControl};
 mod communication;
 mod configuration;
 mod fork;
+pub use fork::prepare_historical_fork_recover;
 pub(crate) mod functional;
 mod insertion;
 pub(crate) mod lifecycle;

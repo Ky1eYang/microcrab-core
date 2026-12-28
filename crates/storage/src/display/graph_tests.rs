@@ -108,3 +108,74 @@ fn graph_legacy_content_is_explicit_and_does_not_invent_nodes() {
     assert!(graph.blocks.is_empty());
     assert!(graph.selected_head.is_none());
 }
+
+#[test]
+fn graph_open_offsets_and_historical_checkpoint_import_truncate_future_blocks() {
+    let mut graph = DisplayGraph::empty(DisplayScope::new("owner", "root", "source"));
+    let mut d1 = record(1, "turn-1", "hello ");
+    d1.event["stream_offset"] = json!(0);
+    graph.decorate(&mut d1, 1).unwrap();
+    graph.apply(&d1).unwrap();
+    assert_eq!(
+        graph
+            .open_offsets()
+            .unwrap()
+            .get("turn-1")
+            .and_then(|m| m.get("reasoning")),
+        Some(&6)
+    );
+    let mut d2 = record(2, "turn-1", "world");
+    d2.event["stream_offset"] = json!(6);
+    graph.decorate(&mut d2, 2).unwrap();
+    graph.apply(&d2).unwrap();
+    assert_eq!(
+        graph
+            .open_offsets()
+            .unwrap()
+            .get("turn-1")
+            .and_then(|m| m.get("reasoning")),
+        Some(&11)
+    );
+    graph
+        .apply(&ArchiveRecord {
+            sequence: 3,
+            attempt_id: "turn-1".into(),
+            event: json!({"phase":"validated"}),
+        })
+        .unwrap();
+    assert!(graph.open_offsets().unwrap().is_empty());
+    let turn1_head = graph.selected_head.clone().unwrap();
+    graph
+        .apply(&ArchiveRecord {
+            sequence: 4,
+            attempt_id: "turn-1".into(),
+            event: json!({"phase":"display_checkpoint","checkpoint_id":"cp1","selected_head":turn1_head}),
+        })
+        .unwrap();
+    assert_eq!(
+        graph.checkpoint_head("cp1"),
+        Some(Some(turn1_head.as_str()))
+    );
+
+    let mut d3 = record(5, "turn-2", "future thought");
+    d3.event["stream_offset"] = json!(0);
+    graph.decorate(&mut d3, 5).unwrap();
+    graph.apply(&d3).unwrap();
+    let turn2_head = graph.selected_head.clone().unwrap();
+    assert_ne!(turn1_head, turn2_head);
+
+    let truncated_event = graph
+        .import_event_for_head(graph.checkpoint_head("cp1").unwrap(), 5)
+        .unwrap();
+    let mut imported = DisplayGraph::empty(DisplayScope::new("owner", "fork", "fork"));
+    imported
+        .apply(&ArchiveRecord {
+            sequence: 1,
+            attempt_id: "fork".into(),
+            event: truncated_event,
+        })
+        .unwrap();
+    assert_eq!(imported.selected_head.as_deref(), Some(turn1_head.as_str()));
+    assert_eq!(imported.blocks.len(), 1);
+    assert!(!imported.blocks.contains_key(&turn2_head));
+}

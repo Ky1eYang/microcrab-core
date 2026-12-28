@@ -3,8 +3,8 @@
 use crate::bodies::escape_json_pointer;
 use crate::ir::{
     ContentDomain, Digest32, DisplayBlockEntry, DisplayLinkEntry, DisplayLinkKind, EventDetails,
-    MemoryStorageInstance, OwnerScope, RuntimeStoragePort, SegmentedEvent, SessionStateKind,
-    StreamKey, StreamKind, map_store_error, map_stream_write_error, now_ms,
+    MemoryStorageInstance, OwnedSegmentedEvent, OwnerScope, RuntimeStoragePort, SegmentedEvent,
+    SessionStateKind, StreamKey, StreamKind, map_store_error, map_stream_write_error, now_ms,
 };
 use microcrab_session::Error;
 use serde::{Deserialize, Serialize};
@@ -210,15 +210,11 @@ impl DisplayArchive {
         Box::pin(self.open_with_frame_bytes_inner(max_frame_bytes)).await
     }
 
-    async fn open_with_frame_bytes_inner(
+    async fn load_graph_at(
         &self,
-        max_frame_bytes: usize,
-    ) -> Result<DisplayWriter, Error> {
-        if max_frame_bytes < 1024 {
-            return Err(Error::config(
-                "display max_frame_bytes must be at least 1024",
-            ));
-        }
+        high: Option<u64>,
+        allow_empty_head: bool,
+    ) -> Result<Option<(u64, DisplayGraph)>, Error> {
         let key = self.key();
         let domain = self.domain();
         let mut attempt = 0u8;
@@ -227,12 +223,17 @@ impl DisplayArchive {
                 .await
                 .map_err(map_store_error)?
             else {
-                break (0u64, None);
+                return if allow_empty_head {
+                    Ok(Some((0, DisplayGraph::empty(self.scope.clone()))))
+                } else {
+                    Ok(None)
+                };
             };
             self.check_scope(false).await?;
-            let hw = head_before.seq;
+            let hw = high.unwrap_or(head_before.seq).min(head_before.seq);
             if let (Some(cp_seq), Some(cp_digest)) =
                 (head_before.checkpoint_seq, head_before.checkpoint)
+                && cp_seq <= hw
                 && let Some(meta_bytes) = self
                     .storage
                     .get_bytes(&domain, cp_digest)
@@ -241,7 +242,8 @@ impl DisplayArchive {
                 && let Ok(meta) = serde_json::from_slice::<GraphMeta>(&meta_bytes)
                 && meta.sequence == cp_seq
             {
-                if meta.scope != self.scope || meta.high_water != cp_seq || cp_seq > hw {
+                if meta.scope != self.scope || meta.high_water != cp_seq || cp_seq > head_before.seq
+                {
                     return Err(Error::audit(
                         "display checkpoint scope or sequence mismatch",
                     ));
@@ -358,6 +360,22 @@ impl DisplayArchive {
                 after = record.sequence;
             }
         }
+        Ok(Some((high_water, graph)))
+    }
+
+    async fn open_with_frame_bytes_inner(
+        &self,
+        max_frame_bytes: usize,
+    ) -> Result<DisplayWriter, Error> {
+        if max_frame_bytes < 1024 {
+            return Err(Error::config(
+                "display max_frame_bytes must be at least 1024",
+            ));
+        }
+        let (_, graph) = self
+            .load_graph_at(None, true)
+            .await?
+            .ok_or_else(|| Error::audit("display stream vanished during open"))?;
         Ok(DisplayWriter {
             archive: self.clone(),
             graph,
@@ -397,49 +415,125 @@ impl DisplayArchive {
             .map_err(map_store_error)?;
         let mut records = Vec::new();
         let mut next_cursor = None;
-        let mut event_cache = HashMap::<Digest32, serde_json::Value>::new();
-        let mut text_cache = HashMap::<Digest32, String>::new();
+        let mut selected = Vec::new();
         for ev in events {
             if ev.seq > hw {
                 break;
             }
-            if records.len() == limit {
-                next_cursor = records.last().map(|r: &ArchiveRecord| r.sequence);
+            if selected.len() == limit {
+                next_cursor = selected.last().map(|r: &crate::ir::StreamEventEntry| r.seq);
                 break;
             }
-            let bytes = self
-                .storage
-                .get_bytes(&domain, ev.body)
-                .await
-                .map_err(map_store_error)?
+            selected.push(ev);
+        }
+        let body_digests: Vec<Digest32> = selected.iter().map(|ev| ev.body).collect();
+        let body_map = self
+            .storage
+            .get_bytes_batch(&domain, &body_digests)
+            .await
+            .map_err(map_store_error)?;
+        enum Decoded {
+            Full(ArchiveRecord),
+            BodyRefs {
+                sequence: u64,
+                attempt_id: String,
+                shell: serde_json::Value,
+                refs: Vec<(String, Digest32)>,
+            },
+            TextRef {
+                sequence: u64,
+                attempt_id: String,
+                shell: serde_json::Value,
+                digest: Digest32,
+            },
+            EventRef {
+                sequence: u64,
+                attempt_id: String,
+                digest: Digest32,
+            },
+        }
+        let mut decoded = Vec::with_capacity(selected.len());
+        let mut secondary_digests = Vec::new();
+        for ev in &selected {
+            let bytes = body_map
+                .get(&ev.body)
                 .ok_or_else(|| Error::audit("display event body missing from contents"))?;
-            let rec: ArchiveRecord = if let Ok(env) =
-                serde_json::from_slice::<DisplayEventEnvelope>(&bytes)
-            {
-                let event = if !env.body_refs.is_empty()
-                    && let Some(mut shell) = env.event_shell
+            if let Ok(env) = serde_json::from_slice::<DisplayEventEnvelope>(bytes) {
+                if !env.body_refs.is_empty()
+                    && let Some(shell) = env.event_shell
                 {
+                    let mut refs = Vec::with_capacity(env.body_refs.len());
                     for (pointer, ref_hex) in env.body_refs {
                         let digest = Digest32::from_hex(&ref_hex)
                             .map_err(|_| Error::audit("invalid display body_ref digest"))?;
+                        secondary_digests.push(digest);
+                        refs.push((pointer, digest));
+                    }
+                    decoded.push(Decoded::BodyRefs {
+                        sequence: env.sequence,
+                        attempt_id: env.attempt_id,
+                        shell,
+                        refs,
+                    });
+                } else if let (Some(text_hex), Some(shell)) = (env.text_ref, env.event_shell) {
+                    let digest = Digest32::from_hex(&text_hex)
+                        .map_err(|_| Error::audit("invalid display text_ref digest"))?;
+                    secondary_digests.push(digest);
+                    decoded.push(Decoded::TextRef {
+                        sequence: env.sequence,
+                        attempt_id: env.attempt_id,
+                        shell,
+                        digest,
+                    });
+                } else if let Some(ref_hex) = env.event_ref {
+                    let digest = Digest32::from_hex(&ref_hex)
+                        .map_err(|_| Error::audit("invalid display event_ref digest"))?;
+                    secondary_digests.push(digest);
+                    decoded.push(Decoded::EventRef {
+                        sequence: env.sequence,
+                        attempt_id: env.attempt_id,
+                        digest,
+                    });
+                } else {
+                    return Err(Error::audit("display envelope missing payload reference"));
+                }
+            } else {
+                decoded.push(Decoded::Full(serde_json::from_slice(bytes)?));
+            }
+        }
+        let secondary_map = if secondary_digests.is_empty() {
+            HashMap::new()
+        } else {
+            self.storage
+                .get_bytes_batch(&domain, &secondary_digests)
+                .await
+                .map_err(map_store_error)?
+        };
+        let mut event_cache = HashMap::<Digest32, serde_json::Value>::new();
+        let mut text_cache = HashMap::<Digest32, String>::new();
+        for (ev, item) in selected.into_iter().zip(decoded) {
+            let rec: ArchiveRecord = match item {
+                Decoded::Full(rec) => rec,
+                Decoded::BodyRefs {
+                    sequence,
+                    attempt_id,
+                    mut shell,
+                    refs,
+                } => {
+                    for (pointer, digest) in refs {
                         let text = if let Some(cached) = text_cache.get(&digest) {
                             cached.clone()
                         } else {
-                            let t_bytes = self
-                                .storage
-                                .get_bytes(&domain, digest)
-                                .await
-                                .map_err(map_store_error)?
-                                .ok_or_else(|| {
-                                    Error::audit(
-                                        "display nested body payload missing from contents",
-                                    )
-                                })?;
-                            let decoded = String::from_utf8(t_bytes).map_err(|_| {
-                                Error::audit("display nested body payload is not utf-8")
+                            let t_bytes = secondary_map.get(&digest).ok_or_else(|| {
+                                Error::audit("display nested body payload missing from contents")
                             })?;
-                            text_cache.insert(digest, decoded.clone());
-                            decoded
+                            let text = std::str::from_utf8(t_bytes)
+                                .map_err(|_| {
+                                    Error::audit("display nested body payload is not utf-8")
+                                })?
+                                .to_owned();
+                            text_cache.insert(digest, text.clone());
+                            text
                         };
                         let slot = shell
                             .pointer_mut(&pointer)
@@ -449,60 +543,62 @@ impl DisplayArchive {
                             })?;
                         *slot = serde_json::Value::String(text);
                     }
-                    shell
-                } else if let (Some(text_hex), Some(mut shell)) = (env.text_ref, env.event_shell) {
-                    let digest = Digest32::from_hex(&text_hex)
-                        .map_err(|_| Error::audit("invalid display text_ref digest"))?;
+                    ArchiveRecord {
+                        sequence,
+                        attempt_id,
+                        event: shell,
+                    }
+                }
+                Decoded::TextRef {
+                    sequence,
+                    attempt_id,
+                    mut shell,
+                    digest,
+                } => {
                     let text = if let Some(cached) = text_cache.get(&digest) {
                         cached.clone()
                     } else {
-                        let t_bytes = self
-                            .storage
-                            .get_bytes(&domain, digest)
-                            .await
-                            .map_err(map_store_error)?
-                            .ok_or_else(|| {
-                                Error::audit("display text payload missing from contents")
-                            })?;
-                        let decoded = String::from_utf8(t_bytes)
-                            .map_err(|_| Error::audit("display text payload is not utf-8"))?;
-                        text_cache.insert(digest, decoded.clone());
-                        decoded
+                        let t_bytes = secondary_map.get(&digest).ok_or_else(|| {
+                            Error::audit("display text payload missing from contents")
+                        })?;
+                        let text = std::str::from_utf8(t_bytes)
+                            .map_err(|_| Error::audit("display text payload is not utf-8"))?
+                            .to_owned();
+                        text_cache.insert(digest, text.clone());
+                        text
                     };
                     let slot = shell
                         .get_mut("text")
                         .filter(|slot| slot.is_null())
                         .ok_or_else(|| Error::audit("missing display text_ref slot"))?;
                     *slot = serde_json::Value::String(text);
-                    shell
-                } else if let Some(ref_hex) = env.event_ref {
-                    let digest = Digest32::from_hex(&ref_hex)
-                        .map_err(|_| Error::audit("invalid display event_ref digest"))?;
-                    if let Some(cached) = event_cache.get(&digest) {
+                    ArchiveRecord {
+                        sequence,
+                        attempt_id,
+                        event: shell,
+                    }
+                }
+                Decoded::EventRef {
+                    sequence,
+                    attempt_id,
+                    digest,
+                } => {
+                    let event = if let Some(cached) = event_cache.get(&digest) {
                         cached.clone()
                     } else {
-                        let ev_bytes = self
-                            .storage
-                            .get_bytes(&domain, digest)
-                            .await
-                            .map_err(map_store_error)?
-                            .ok_or_else(|| {
-                                Error::audit("display event payload missing from contents")
-                            })?;
-                        let decoded: serde_json::Value = serde_json::from_slice(&ev_bytes)?;
-                        event_cache.insert(digest, decoded.clone());
-                        decoded
+                        let ev_bytes = secondary_map.get(&digest).ok_or_else(|| {
+                            Error::audit("display event payload missing from contents")
+                        })?;
+                        let value: serde_json::Value = serde_json::from_slice(ev_bytes)?;
+                        event_cache.insert(digest, value.clone());
+                        value
+                    };
+                    ArchiveRecord {
+                        sequence,
+                        attempt_id,
+                        event,
                     }
-                } else {
-                    return Err(Error::audit("display envelope missing payload reference"));
-                };
-                ArchiveRecord {
-                    sequence: env.sequence,
-                    attempt_id: env.attempt_id,
-                    event,
                 }
-            } else {
-                serde_json::from_slice(&bytes)?
             };
             let digest = Digest32::of_bytes(&serde_json::to_vec(&rec)?);
             if ev.key != key
@@ -547,22 +643,7 @@ impl DisplayArchive {
     }
 
     async fn graph_at_inner(&self, high: Option<u64>) -> Result<Option<DisplayGraph>, Error> {
-        let mut graph = DisplayGraph::empty(self.scope.clone());
-        let mut after = 0;
-        let mut bound = high;
-        loop {
-            let Some(page) = self.query(after, bound, 128).await? else {
-                return Ok(None);
-            };
-            bound = Some(page.high_water);
-            for record in &page.records {
-                graph.apply(record)?;
-            }
-            match page.next_cursor {
-                Some(next) => after = next,
-                None => return Ok(Some(graph)),
-            }
-        }
+        Ok(self.load_graph_at(high, false).await?.map(|(_, g)| g))
     }
 }
 
@@ -599,23 +680,13 @@ impl DisplayWriter {
         self.archive.check_scope(true).await
     }
 
-    /// Exact expected-head append. Success means the complete record is durable.
-    pub async fn append(
-        &mut self,
+    fn encode_record(
+        key: StreamKey,
         expected_sequence: u64,
+        graph: &DisplayGraph,
         record: &ArchiveRecord,
-    ) -> Result<(), Error> {
-        let key = self.archive.key();
-        if record.sequence
-            != expected_sequence
-                .checked_add(1)
-                .ok_or_else(|| Error::protocol("display sequence exhausted"))?
-        {
-            return Err(Error::protocol("display append predecessor mismatch"));
-        }
-        if record.sequence <= self.graph.high_water {
-            return self.observe_committed(expected_sequence, record).await;
-        }
+        include_checkpoint: bool,
+    ) -> Result<(OwnedSegmentedEvent, graph::GraphDelta), Error> {
         let full_body = serde_json::to_vec(record)?;
         let input_hash = Digest32::of_bytes(&full_body);
         let mut shell = record.event.clone();
@@ -676,8 +747,10 @@ impl DisplayWriter {
         let origin = display_origin(record, input_hash);
         let attempt = Some(record.attempt_id.clone());
         let occurred_ms = now_ms();
-        let delta = self.graph.plan_delta(record, input_hash.to_hex())?;
-        let meta = serde_json::to_vec(&delta.meta)?;
+        let delta = graph.plan_delta(record, input_hash.to_hex())?;
+        let checkpoint = include_checkpoint
+            .then(|| serde_json::to_vec(&delta.meta))
+            .transpose()?;
         let mut blocks = Vec::new();
         for (id, block, length, scope) in &delta.upserted_blocks {
             blocks.push(DisplayBlockEntry {
@@ -723,26 +796,70 @@ impl DisplayWriter {
         for id in &delta.removed_selection_intents {
             emit(DisplayLinkKind::SelectionIntent, id, None, None);
         }
-        if expected_sequence == 0 {
-            self.archive.check_scope(true).await?;
-        }
-        let outcome = self
-            .archive
-            .storage
-            .append_segmented_event(SegmentedEvent {
+        Ok((
+            OwnedSegmentedEvent {
                 key,
                 expected_seq: expected_sequence,
                 origin,
                 input_hash,
-                envelope_bytes: &env_bytes,
+                envelope_bytes: env_bytes,
                 extra_blobs,
                 occurred_ms,
                 details: EventDetails::Display {
                     attempt,
                     blocks,
                     links,
-                    checkpoint: Some(meta),
+                    checkpoint,
                 },
+            },
+            delta,
+        ))
+    }
+
+    /// Exact expected-head append. Success means the complete record is durable.
+    pub async fn append(
+        &mut self,
+        expected_sequence: u64,
+        record: &ArchiveRecord,
+    ) -> Result<(), Error> {
+        let key = self.archive.key();
+        if record.sequence
+            != expected_sequence
+                .checked_add(1)
+                .ok_or_else(|| Error::protocol("display sequence exhausted"))?
+        {
+            return Err(Error::protocol("display append predecessor mismatch"));
+        }
+        if record.sequence <= self.graph.high_water {
+            return self.observe_committed(expected_sequence, record).await;
+        }
+        let (encoded, delta) =
+            Self::encode_record(key, expected_sequence, &self.graph, record, true)?;
+        if expected_sequence == 0 {
+            self.archive.check_scope(true).await?;
+        }
+        let OwnedSegmentedEvent {
+            key,
+            expected_seq,
+            origin,
+            input_hash,
+            envelope_bytes,
+            extra_blobs,
+            occurred_ms,
+            details,
+        } = encoded;
+        let outcome = self
+            .archive
+            .storage
+            .append_segmented_event(SegmentedEvent {
+                key,
+                expected_seq,
+                origin,
+                input_hash,
+                envelope_bytes: &envelope_bytes,
+                extra_blobs,
+                occurred_ms,
+                details,
             })
             .await
             .map_err(map_stream_write_error)?;
@@ -750,6 +867,71 @@ impl DisplayWriter {
             self.observe_committed(expected_sequence, record).await?;
         }
         self.graph.apply_delta(&delta);
+        Ok(())
+    }
+
+    /// Append a contiguous slice of records in a single durable batch commit.
+    /// Only the final event in the batch emits a checkpoint snapshot.
+    pub async fn append_batch(
+        &mut self,
+        expected_sequence: u64,
+        records: &[ArchiveRecord],
+    ) -> Result<(), Error> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let mut cursor = expected_sequence;
+        let mut pending = Vec::new();
+        for record in records {
+            let expected = cursor
+                .checked_add(1)
+                .ok_or_else(|| Error::protocol("display sequence exhausted"))?;
+            if record.sequence != expected {
+                return Err(Error::protocol("display append predecessor mismatch"));
+            }
+            if record.sequence <= self.graph.high_water {
+                self.observe_committed(cursor, record).await?;
+            } else {
+                pending.push((cursor, record));
+            }
+            cursor = record.sequence;
+        }
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let mut scratch = self.graph.clone();
+        let key = self.archive.key();
+        let last = pending.len() - 1;
+        let mut events = Vec::with_capacity(pending.len());
+        let mut deltas = Vec::with_capacity(pending.len());
+        let needs_scope_check = pending[0].0 == 0;
+        for (idx, (expected_seq, record)) in pending.iter().enumerate() {
+            let (event, delta) =
+                Self::encode_record(key.clone(), *expected_seq, &scratch, record, idx == last)?;
+            scratch.apply_delta(&delta);
+            events.push(event);
+            deltas.push(delta);
+        }
+        if needs_scope_check {
+            self.archive.check_scope(true).await?;
+        }
+        let outcomes = self
+            .archive
+            .storage
+            .append_segmented_events_batch(events)
+            .await
+            .map_err(map_stream_write_error)?;
+        if outcomes.len() != deltas.len() {
+            return Err(Error::protocol(
+                "display batch commit outcome count mismatch",
+            ));
+        }
+        for ((expected_seq, record), outcome) in pending.iter().zip(outcomes.iter()) {
+            if outcome.replayed {
+                self.observe_committed(*expected_seq, record).await?;
+            }
+        }
+        self.graph = scratch;
         Ok(())
     }
 

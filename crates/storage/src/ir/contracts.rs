@@ -47,6 +47,23 @@ pub trait ContentPort: Send + Sync {
         domain: &ContentDomain,
         digest: Digest32,
     ) -> StoreResult<Option<Vec<u8>>>;
+    async fn get_bytes_batch(
+        &self,
+        domain: &ContentDomain,
+        digests: &[Digest32],
+    ) -> StoreResult<std::collections::HashMap<Digest32, Vec<u8>>> {
+        let mut out = std::collections::HashMap::with_capacity(digests.len());
+        let mut seen = std::collections::HashSet::with_capacity(digests.len());
+        for &digest in digests {
+            if !seen.insert(digest) {
+                continue;
+            }
+            if let Some(bytes) = self.get_bytes(domain, digest).await? {
+                out.insert(digest, bytes);
+            }
+        }
+        Ok(out)
+    }
     async fn chunk_count(
         &self,
         domain: &ContentDomain,
@@ -243,6 +260,39 @@ pub trait StreamPort: Send + Sync {
         &self,
         event: SegmentedEvent<'_>,
     ) -> StoreResult<CommitOutcome<(StreamHeadEntry, StreamEventEntry)>>;
+
+    async fn append_segmented_events_batch(
+        &self,
+        events: Vec<OwnedSegmentedEvent>,
+    ) -> StoreResult<Vec<CommitOutcome<(StreamHeadEntry, StreamEventEntry)>>> {
+        let mut out = Vec::with_capacity(events.len());
+        for event in events {
+            let OwnedSegmentedEvent {
+                key,
+                expected_seq,
+                origin,
+                input_hash,
+                envelope_bytes,
+                extra_blobs,
+                occurred_ms,
+                details,
+            } = event;
+            let outcome = self
+                .append_segmented_event(SegmentedEvent {
+                    key,
+                    expected_seq,
+                    origin,
+                    input_hash,
+                    envelope_bytes: &envelope_bytes,
+                    extra_blobs,
+                    occurred_ms,
+                    details,
+                })
+                .await?;
+            out.push(outcome);
+        }
+        Ok(out)
+    }
 
     async fn list_display_blocks(
         &self,

@@ -202,6 +202,18 @@ pub struct SegmentedEvent<'a> {
     pub details: EventDetails,
 }
 
+/// Owned counterpart of `SegmentedEvent` for batched multi-event durable commits.
+pub struct OwnedSegmentedEvent {
+    pub key: StreamKey,
+    pub expected_seq: u64,
+    pub origin: String,
+    pub input_hash: Digest32,
+    pub envelope_bytes: Vec<u8>,
+    pub extra_blobs: Vec<Vec<u8>>,
+    pub occurred_ms: u64,
+    pub details: EventDetails,
+}
+
 pub enum EventDetails {
     Audit {
         prev_hash: Option<Digest32>,

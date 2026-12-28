@@ -56,3 +56,63 @@ impl SessionInner {
         Ok(recover)
     }
 }
+
+/// Sanitize an already-certified historical Turn-end checkpoint for a fresh
+/// destination Session without requiring the live source Session to be idle.
+/// Source file mutation responsibility is never transferred to the destination.
+pub fn prepare_historical_fork_recover(
+    source_session_id: &str,
+    mut recover: Recover,
+    selected_mode: Option<&str>,
+    destination: &str,
+    pending_agent: bool,
+) -> Result<Recover, Error> {
+    if destination.is_empty() || destination == source_session_id {
+        return Err(Error::config(
+            "historical fork requires a fresh destination identity",
+        ));
+    }
+    if recover.continuation.is_some()
+        || recover.context.pending_epoch
+        || recover
+            .state
+            .executions
+            .iter()
+            .any(|task| task.status.is_pending())
+    {
+        return Err(Error::config(
+            "historical fork requires a settled Turn-end checkpoint",
+        ));
+    }
+    if pending_agent && recover.state.agent_component.is_none() {
+        return Err(Error::config("pending Agent fork requires a pinned Guest"));
+    }
+    if recover.state.agent_component.is_some()
+        && recover.state.agent_startup() != crate::state::AgentStartup::Published
+    {
+        return Err(Error::lifecycle(
+            "historical fork requires successful source Agent initialization",
+        ));
+    }
+    if let Some(mode) = selected_mode {
+        recover.state.selected_mode = Some(mode.to_owned());
+    }
+    recover.state.epoch_id = recover.context.epoch;
+    recover.state.turn_id = None;
+    recover.state.round_id = None;
+    recover.state.variables.clear_ephemeral();
+    recover.state.executions.clear();
+    recover.state.tool_tasks = None;
+    recover.state.agent_seed = None;
+    recover.state.travel_failure_barrier = None;
+    recover.continuation = None;
+    recover.workspace = None;
+    recover.cache_report = None;
+    crate::session::PreparedFork::reset_ownership(
+        &mut recover,
+        crate::SessionKind::Interactive,
+        pending_agent,
+    );
+    recover.validate()?;
+    Ok(recover)
+}

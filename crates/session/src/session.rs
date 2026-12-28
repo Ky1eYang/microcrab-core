@@ -113,7 +113,7 @@ impl PreparedFork {
         Ok(self.recover)
     }
 
-    fn reset_ownership(recover: &mut Recover, kind: SessionKind, pending: bool) {
+    pub(crate) fn reset_ownership(recover: &mut Recover, kind: SessionKind, pending: bool) {
         recover.state.agent_init.clear();
         recover.state.dialogue_turn = None;
         recover.state.dialogue_turn_live = false;

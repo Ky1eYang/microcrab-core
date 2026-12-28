@@ -26,6 +26,16 @@ impl DisplayGraph {
     /// Call only on a source graph reconstructed at the fork's pinned watermark.
     /// Source bodies remain referenced by the existing exact fork-record seals.
     pub fn import_event(&self) -> Result<serde_json::Value, Error> {
+        self.import_event_for_head(self.selected_head.as_deref(), self.high_water)
+    }
+
+    /// Build a sealed import certificate for an exact ancestor head (e.g. a
+    /// historical Turn-end checkpoint) without replaying from sequence 0.
+    pub fn import_event_for_head(
+        &self,
+        selected_head: Option<&str>,
+        source_high_water: u64,
+    ) -> Result<serde_json::Value, Error> {
         if !self.selection_known {
             return Err(failure("display fork historical ordering is unavailable"));
         }
@@ -33,7 +43,7 @@ impl DisplayGraph {
             return Err(failure("display fork selection is unresolved"));
         }
         let mut blocks = Vec::new();
-        let mut cursor = self.selected_head.as_ref();
+        let mut cursor = selected_head;
         while let Some(id) = cursor {
             let block = self
                 .blocks
@@ -44,15 +54,15 @@ impl DisplayGraph {
                 content_bytes: self.lengths.get(id).copied().unwrap_or(0),
                 identity_scope: self.origins.get(id).unwrap_or(&self.scope).clone(),
             });
-            cursor = block.parent_block_id.as_ref();
+            cursor = block.parent_block_id.as_deref();
         }
         blocks.reverse();
         let import = Import {
             source_scope: self.scope.clone(),
-            source_high_water: self.high_water,
+            source_high_water,
             legacy_content_records: self.legacy_content_records,
             projection_incomplete: self.projection_incomplete,
-            selected_head: self.selected_head.clone(),
+            selected_head: selected_head.map(str::to_owned),
             blocks,
         };
         Ok(

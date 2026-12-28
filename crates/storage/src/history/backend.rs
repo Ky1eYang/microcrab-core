@@ -167,7 +167,7 @@ impl RuntimeJournalBackend {
         }
     }
 
-    fn parse_digest(hex: &str) -> Result<Digest32, Error> {
+    pub(super) fn parse_digest(hex: &str) -> Result<Digest32, Error> {
         Digest32::from_hex(hex).map_err(|_| Error::protocol("invalid checkpoint hash digest"))
     }
 

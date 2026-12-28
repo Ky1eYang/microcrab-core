@@ -11,5 +11,5 @@ pub mod usage;
 
 pub use history::{
     AuditAnchor, CreatorJournal, JournalCursor, ModelSelection, Travel, inspect_request_heads,
-    load_history_point, read_inbox_bytes,
+    inspect_turn_end_fork_point, load_history_point, read_inbox_bytes,
 };
