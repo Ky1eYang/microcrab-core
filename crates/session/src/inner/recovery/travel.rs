@@ -17,7 +17,6 @@ use microcrab_host_api::{
 };
 #[cfg(feature = "wasm")]
 use std::collections::{BTreeMap, BTreeSet};
-#[cfg(feature = "wasm")]
 
 /// Validated joint navigation request spanning conversation state and file mutations.
 #[derive(Clone, Debug)]

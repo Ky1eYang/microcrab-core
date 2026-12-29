@@ -80,10 +80,6 @@ impl SessionInner {
         operation_id: Option<String>,
         cancellation: &CancellationToken,
     ) -> Result<PreparedAgentSlash, Error> {
-        use crate::runtime::slash::{
-            ComposedSlashBatch, ResolvedSlashDirective, SlashRequest, SlashTurnDirective,
-        };
-
         crate::runtime::slash::validate_slash_inputs(&commands, user_input.as_ref())?;
         if let Some(ref input) = user_input {
             crate::state::access::validate_change(&input.variables)?;
@@ -99,6 +95,9 @@ impl SessionInner {
         }
         #[cfg(feature = "wasm")]
         {
+            use crate::runtime::slash::{
+                ComposedSlashBatch, ResolvedSlashDirective, SlashRequest, SlashTurnDirective,
+            };
             let Some(binding) = self.runtime.agent_binding().cloned() else {
                 return Err(Error::config(
                     "active Session has no WASM Agent installed for slash execution",
@@ -270,7 +269,8 @@ impl SessionInner {
         canonical_commands: Vec<crate::runtime::slash::SlashInvocation>,
         user_input: Option<SessionInput>,
         resolver: Option<Arc<dyn crate::InputAdmissionResolver>>,
-        mut reservation: OperationReservation,
+        #[cfg_attr(not(feature = "wasm"), allow(unused_mut))] mut reservation: OperationReservation,
+        #[cfg_attr(not(feature = "wasm"), allow(unused_mut))]
         mut active_guard: DeferredSlashActiveGuard,
         events: Option<tokio::sync::mpsc::Sender<crate::ModelEvent>>,
         token: CancellationToken,

@@ -582,7 +582,7 @@ impl<T: Send> process::HostWithStore<T> for HostProcessData {
                 let native_spec = host::process::ProcessSpec {
                     program: spec.program,
                     args: spec.args,
-                    cwd: spec.cwd.map(Into::into),
+                    cwd: spec.cwd,
                     env: spec.env.into_iter().collect(),
                     pty: spec.pty.map(|s| host::process::PtySize {
                         rows: s.rows,

@@ -129,7 +129,7 @@ impl crate::inner::SessionInner {
                     let output = host
                         .read_text(
                             microcrab_host_api::ReadRequest {
-                                path: normalized.clone().into(),
+                                path: normalized.clone(),
                                 offset_line: 1,
                                 max_lines: usize::MAX,
                                 max_bytes: available,
