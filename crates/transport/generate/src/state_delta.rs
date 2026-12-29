@@ -388,7 +388,7 @@ mod tests {
         apply_state_patch(&mut projected, &frame).unwrap();
         assert_eq!(projected["executions"], after);
         let legacy =
-            r#"{"type":"state_patch","set":{},"remove":[],"task_delta":{"upsert":[],"remove":[]}}"#;
+            r#"{"type":"state_patch","set":{},"remove":[],"task_delta":{"remove":[],"upsert":[]}}"#;
         let frame: StateFrame = serde_json::from_str(legacy).unwrap();
         assert_eq!(serde_json::to_string(&frame).unwrap(), legacy);
     }
