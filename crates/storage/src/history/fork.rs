@@ -323,6 +323,7 @@ mod tests {
                 output_availability: None,
                 arguments_available: None,
                 result_available: None,
+                capture: None,
             },
         );
         journal
