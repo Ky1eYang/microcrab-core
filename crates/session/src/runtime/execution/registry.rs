@@ -44,6 +44,7 @@ pub(super) struct Entry {
     pub(super) notice_observation: Option<ExecutionSnapshot>,
     pub(super) terminal_observer: Option<watch::Sender<Option<ExecutionStatus>>>,
     pub(super) delegate_adopted: Option<Option<String>>,
+    pub(super) capture: Option<super::capture::ExecutionCaptureState>,
 }
 pub(super) struct RegistryState {
     pub(super) next_id: u64,
@@ -316,6 +317,12 @@ impl ExecutionRegistry {
             entry.row.invocation_result.is_some(),
             entry.row.result.is_some(),
             entry.buffer.as_ref().map(Buffer::metadata),
+            entry.capture.as_ref().map(|c| (
+                c.state,
+                c.committed_bytes,
+                c.dirty_generation,
+                c.committed_generation
+            )),
             entry.adopted,
             entry.exposed,
             entry.released
@@ -550,6 +557,10 @@ impl ExecutionRegistry {
             .get(&id)
             .map(|entry| entry.redaction.clone())
             .unwrap_or_default();
+        let capture = state
+            .entries
+            .get_mut(&id)
+            .and_then(|entry| entry.capture.take());
         state.entries.insert(
             id,
             Entry {
@@ -573,6 +584,7 @@ impl ExecutionRegistry {
                 notice_observation: None,
                 terminal_observer,
                 delegate_adopted: None,
+                capture,
             },
         );
         drop(state);
@@ -772,6 +784,7 @@ impl ExecutionRegistry {
                 notice_observation: None,
                 terminal_observer: None,
                 delegate_adopted: None,
+                capture: None,
             },
         );
         drop(state);
@@ -833,8 +846,8 @@ impl ExecutionRegistry {
                         .ok_or_else(|| Error::tool("stale or already adopted output"))?;
                     entry.adopted = true;
                     entry.exposed = true;
-                    let receipt =
-                        self.receipt_from_entry(id, entry, output.include_output, capabilities);
+                    let include_output = output.include_output && entry.capture.is_none();
+                    let receipt = self.receipt_from_entry(id, entry, include_output, capabilities);
                     if receipt.is_err() {
                         entry.adopted = false;
                         entry.exposed = false;
@@ -857,7 +870,33 @@ impl ExecutionRegistry {
                 if let Some(failure) = &final_output.failure {
                     failure.validate()?;
                 }
-                let body = if final_output.failure.is_some() {
+                let intercepted_capture = {
+                    let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+                    if let Some(entry) = state.entries.get_mut(&id)
+                        && let Some(capture) = &mut entry.capture
+                    {
+                        if final_output.failure.is_none() {
+                            capture.set_final_content(&final_output.content);
+                        } else if capture.spec.is_secret() {
+                            capture.wipe_buf();
+                        }
+                        if capture.spec.is_secret() {
+                            final_output.content.clear();
+                            if let Some(failure) = &mut final_output.failure {
+                                failure.message =
+                                    "tool failed; output suppressed by _into secret capture".into();
+                            }
+                        } else {
+                            final_output.content.clear();
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                };
+                let body = if intercepted_capture {
+                    String::new()
+                } else if final_output.failure.is_some() {
                     serde_json::to_string(&serde_json::json!({
                         "content": &final_output.content,
                         "failure": &final_output.failure,
@@ -934,12 +973,22 @@ impl ExecutionRegistry {
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             if let Some(entry) = state.entries.get_mut(&id) {
                 let mut diagnostic = entry.redaction.redact_diagnostic(error.tool_diagnostic());
+                let is_secret_capture = entry
+                    .capture
+                    .as_ref()
+                    .is_some_and(|cap| cap.spec.is_secret());
                 entry.row.failure = if let Error::ToolFailure(failure) = error {
                     if entry.buffer.is_none() {
                         entry.row.result = Some(String::new());
                     }
                     match failure.clone().redacted(&entry.redaction) {
-                        Ok(failure) => Some(failure),
+                        Ok(mut failure) => {
+                            if is_secret_capture {
+                                failure.message =
+                                    "tool failed; output suppressed by _into secret capture".into();
+                            }
+                            Some(failure)
+                        }
                         Err(error) => {
                             diagnostic = entry.redaction.redact_diagnostic(error.tool_diagnostic());
                             None
@@ -959,6 +1008,11 @@ impl ExecutionRegistry {
                         entry.row.diagnostic = Some(error.tool_diagnostic());
                     }
                     buffer.closed = true;
+                }
+                if let Some(capture) = &mut entry.capture
+                    && capture.spec.is_secret()
+                {
+                    capture.wipe_buf();
                 }
             }
         }
@@ -1093,10 +1147,122 @@ impl ExecutionRegistry {
                 buffer.clear();
                 buffer.install_redaction(super::InvocationRedaction::default());
             }
+            if let Some(capture) = &mut entry.capture {
+                capture.wipe_buf();
+            }
         }
         drop(state);
         self.notify();
         Ok(())
+    }
+
+    pub(crate) fn install_capture(
+        &self,
+        id: ExecutionId,
+        spec: super::capture::OutputCaptureSpec,
+    ) -> Result<(), Error> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = state.entries.get_mut(&id).ok_or(Error::Closed)?;
+        if entry.buffer.is_some() || entry.worker.is_some() {
+            return Err(Error::tool(
+                "execution output capture must be installed before dispatch",
+            ));
+        }
+        entry.capture = Some(super::capture::ExecutionCaptureState::new(spec));
+        Ok(())
+    }
+
+    pub(crate) fn capture_metadata(
+        &self,
+        id: ExecutionId,
+    ) -> Option<super::capture::CaptureMetadata> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .entries
+            .get(&id)
+            .and_then(|entry| entry.capture.as_ref())
+            .map(super::capture::ExecutionCaptureState::metadata)
+    }
+
+    pub(crate) fn prepare_capture_flushes(
+        &self,
+        filter_ids: Option<&[ExecutionId]>,
+    ) -> Vec<super::capture::DetachedCaptureFlush> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        for (id, entry) in &state.entries {
+            if let Some(ids) = filter_ids
+                && !ids.contains(id)
+            {
+                continue;
+            }
+            let Some(capture) = &entry.capture else {
+                continue;
+            };
+            let proj = entry.row.status_projection();
+            let is_terminal = !proj.is_pending();
+            let succeeded = proj.status == ExecutionStatus::Succeeded;
+            let cancelled = proj.status == ExecutionStatus::Cancelled;
+            if let Some(flush) = capture.snapshot_for_flush(*id, is_terminal, succeeded, cancelled)
+            {
+                out.push(flush);
+            }
+        }
+        out
+    }
+
+    pub(crate) fn record_capture_outcome(
+        &self,
+        id: ExecutionId,
+        generation: u64,
+        is_terminal: bool,
+        outcome: super::capture::CaptureFlushOutcome,
+    ) {
+        let mut changed = false;
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = state.entries.get_mut(&id)
+                && let Some(capture) = &mut entry.capture
+            {
+                capture.apply_outcome(generation, is_terminal, outcome);
+                Self::refresh_revision(entry);
+                changed = true;
+            }
+        }
+        if changed {
+            self.notify();
+        }
+    }
+
+    pub(crate) fn replace_captured_final_result(&self, id: ExecutionId, receipt: &str) {
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = state.entries.get_mut(&id) {
+                entry.row.result = Some(receipt.to_owned());
+                entry.row.invocation_result = Some(receipt.to_owned());
+            }
+        }
+        self.notify();
+    }
+
+    /// Return `<session_id>/<execution_id>` if a running execution has an uncommitted
+    /// `_into` capture targeting `key` (`committed_bytes == 0`).
+    pub(crate) fn active_pending_capture_handle(&self, key: &str) -> Option<String> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.entries.values().find_map(|entry| {
+            let cap = entry.capture.as_ref()?;
+            if entry.row.status_projection().is_pending()
+                && cap.spec.key == key
+                && cap.committed_bytes == 0
+            {
+                Some(format!(
+                    "{}/{}",
+                    entry.row.session_id, entry.row.execution_id.0
+                ))
+            } else {
+                None
+            }
+        })
     }
     pub(super) fn abandon(self: &Arc<Self>, id: ExecutionId, nonce: u64) {
         let active = {
@@ -1185,6 +1351,11 @@ impl ExecutionRegistry {
                         && entry.subordinate_cleanups.is_empty()
                         && !entry.exposed;
                 }
+                if let Some(capture) = &mut entry.capture
+                    && capture.spec.is_secret()
+                {
+                    capture.wipe_buf();
+                }
             }
         }
         self.notify();
@@ -1211,6 +1382,11 @@ impl ExecutionRegistry {
                     }
                     if let Some(buffer) = &mut entry.buffer {
                         buffer.closed = true;
+                    }
+                    if let Some(capture) = &mut entry.capture
+                        && capture.spec.is_secret()
+                    {
+                        capture.wipe_buf();
                     }
                     *id
                 })

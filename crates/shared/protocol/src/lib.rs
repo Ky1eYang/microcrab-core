@@ -17,6 +17,7 @@ mod provider;
 pub mod reference;
 pub use provider::{AssistantPart, AssistantProviderMetadata, AssistantReplayHint};
 mod types;
+pub mod vault;
 pub use error_reason::ErrorReason;
 pub use hooks::{HookPayload, Moment};
 pub use host::{HostFeatures, HostInfo, HostResources, OsFamily, PythonInfo, VirtualShellInfo};
@@ -29,6 +30,11 @@ pub use reference::{
 pub use types::{
     ImageSource, InputPart, ScopedVariableSet, SessionInput, VariableMetadata, VariablePersistence,
     VariableRole, VariableVisibility, VariablesChange, secret_placeholder, valid_secret_key,
+};
+pub use vault::{
+    MAX_VAULT_KIND_LEN, MIN_VAULT_KIND_LEN, VAULT_HEX_LEN, VAULT_SURROGATE_PREFIX,
+    find_vault_surrogates, format_vault_surrogate, parse_vault_surrogate, valid_vault_hex8,
+    valid_vault_kind,
 };
 
 use serde::{Deserialize, Serialize};

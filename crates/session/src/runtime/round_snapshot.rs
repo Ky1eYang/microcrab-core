@@ -100,6 +100,14 @@ pub(crate) struct RoundPatchOutcome {
     pub(crate) applied: usize,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct RoundMaskOutcome {
+    pub(crate) revision: u64,
+    pub(crate) changed_fields: usize,
+    pub(crate) masked_count: usize,
+    pub(crate) findings: Vec<crate::runtime::vault_engine::VaultFinding>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub(crate) struct RoundSnapshotMetrics {
     pub(crate) copied_bytes: usize,
@@ -118,6 +126,20 @@ pub(crate) enum SnapshotOpError {
 struct FieldState {
     text: String,
     scanners: BTreeMap<String, StreamingFieldScanner>,
+    /// Ordered batches of non-overlapping `(start, end, replacement)` byte spans
+    /// applied to `text` since snapshot creation, replayed onto `AssistantProviderMetadata`
+    /// without collapsing or resizing part arrays.
+    edits: Vec<Vec<(usize, usize, String)>>,
+}
+
+impl FieldState {
+    fn new(text: String) -> Self {
+        Self {
+            text,
+            scanners: BTreeMap::new(),
+            edits: Vec::new(),
+        }
+    }
 }
 
 struct SnapshotInner {
@@ -177,13 +199,7 @@ impl RoundSnapshotHandle {
                             total_bytes = total_bytes.checked_add(text.len()).ok_or_else(|| {
                                 reject(LimitKind::Arithmetic, "snapshot byte overflow")
                             })?;
-                            fields.insert(
-                                name,
-                                FieldState {
-                                    text: text.clone(),
-                                    scanners: BTreeMap::new(),
-                                },
-                            );
+                            fields.insert(name, FieldState::new(text.clone()));
                         }
                     }
                 }
@@ -192,13 +208,7 @@ impl RoundSnapshotHandle {
                     total_bytes = total_bytes
                         .checked_add(text.len())
                         .ok_or_else(|| reject(LimitKind::Arithmetic, "snapshot byte overflow"))?;
-                    fields.insert(
-                        name,
-                        FieldState {
-                            text: text.clone(),
-                            scanners: BTreeMap::new(),
-                        },
-                    );
+                    fields.insert(name, FieldState::new(text.clone()));
                 }
                 ContentItem::Tool {
                     content: text,
@@ -209,26 +219,14 @@ impl RoundSnapshotHandle {
                     total_bytes = total_bytes
                         .checked_add(text.len())
                         .ok_or_else(|| reject(LimitKind::Arithmetic, "snapshot byte overflow"))?;
-                    fields.insert(
-                        name,
-                        FieldState {
-                            text: text.clone(),
-                            scanners: BTreeMap::new(),
-                        },
-                    );
+                    fields.insert(name, FieldState::new(text.clone()));
                     for (part_idx, part) in parts.iter().enumerate() {
                         if let InputPart::Text { text } = part {
                             let name = format!("items[{item_idx}].parts[{part_idx}].text");
                             total_bytes = total_bytes.checked_add(text.len()).ok_or_else(|| {
                                 reject(LimitKind::Arithmetic, "snapshot byte overflow")
                             })?;
-                            fields.insert(
-                                name,
-                                FieldState {
-                                    text: text.clone(),
-                                    scanners: BTreeMap::new(),
-                                },
-                            );
+                            fields.insert(name, FieldState::new(text.clone()));
                         }
                     }
                 }
@@ -249,10 +247,7 @@ impl RoundSnapshotHandle {
         let mut total_bytes = response.content.len();
         fields.insert(
             "response.content".to_owned(),
-            FieldState {
-                text: response.content.clone(),
-                scanners: BTreeMap::new(),
-            },
+            FieldState::new(response.content.clone()),
         );
         for (idx, call) in response.tool_calls.iter().enumerate() {
             let prefix = format!("tool_calls[{idx}].arguments");
@@ -515,26 +510,13 @@ impl RoundSnapshotHandle {
             }
         }
 
-        let new_total_isize = isize::try_from(inner.total_bytes)
-            .ok()
-            .and_then(|cur| cur.checked_add(delta_bytes))
-            .filter(|&val| val >= 0)
-            .ok_or_else(|| SnapshotOpError::Limit("snapshot total byte overflow".into()))?;
-        let new_total_bytes = usize::try_from(new_total_isize)
-            .map_err(|_| SnapshotOpError::Limit("snapshot total byte overflow".into()))?;
-        if new_total_bytes > inner.limits.max_total_snapshot_bytes {
-            return Err(SnapshotOpError::Limit(format!(
-                "round snapshot total size {new_total_bytes} exceeds limit {}",
-                inner.limits.max_total_snapshot_bytes
-            )));
-        }
-        let net_growth = new_total_bytes.saturating_sub(inner.initial_total_bytes);
-        if net_growth > inner.limits.max_output_growth_bytes {
-            return Err(SnapshotOpError::Limit(format!(
-                "round::patch output growth {net_growth} exceeds limit {}",
-                inner.limits.max_output_growth_bytes
-            )));
-        }
+        let new_total_bytes = checked_snapshot_size(
+            inner.total_bytes,
+            inner.initial_total_bytes,
+            delta_bytes,
+            &inner.limits,
+            "round::patch",
+        )?;
 
         let patterns = inner.streaming_patterns.clone();
         for (field_name, group) in by_field {
@@ -545,12 +527,15 @@ impl RoundSnapshotHandle {
                 .expect("field existence validated above");
             let mut rebuilt = String::with_capacity(entry.text.len());
             let mut cursor = 0usize;
+            let mut span_batch = Vec::with_capacity(group.len());
             for edit in &group {
                 rebuilt.push_str(&entry.text[cursor..edit.start]);
                 rebuilt.push_str(&edit.replacement);
+                span_batch.push((edit.start, edit.end, edit.replacement.clone()));
                 cursor = edit.end;
             }
             rebuilt.push_str(&entry.text[cursor..]);
+            entry.edits.push(span_batch);
             entry.text = rebuilt;
             for (check_id, scanner) in &mut entry.scanners {
                 if let Some(pattern) = patterns.get(check_id) {
@@ -569,6 +554,142 @@ impl RoundSnapshotHandle {
         Ok(RoundPatchOutcome {
             revision: inner.revision,
             applied: edits.len(),
+        })
+    }
+
+    /// Scan active snapshot fields with `vault_engine`, validate all byte/growth/revision bounds
+    /// before mutating `VaultSecretStore`, atomically intern all matches in one sealed batch,
+    /// and update fields, `total_patches`, `revision`, and streaming scanners in-place.
+    pub(crate) fn mask_fields_in_place(
+        &self,
+        scope: &RoundScope,
+        state: &crate::State,
+        rules: &[crate::runtime::vault_engine::VaultRule],
+    ) -> Result<RoundMaskOutcome, SnapshotOpError> {
+        use crate::runtime::vault_engine::{plan_masks, render_masked_text};
+
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.verify_scope(scope)?;
+        if rules.is_empty() {
+            return Ok(RoundMaskOutcome {
+                revision: inner.revision,
+                changed_fields: 0,
+                masked_count: 0,
+                findings: Vec::new(),
+            });
+        }
+        let map_vault_err = |err: Error| match err {
+            Error::Limit(limit) => SnapshotOpError::Limit(limit.safe_message().into()),
+            other => SnapshotOpError::InvalidArgument(other.to_string()),
+        };
+
+        // Phase 1: Plan all matches across every field with zero Vault mutation.
+        let mut planned = Vec::new();
+        let mut total_masked = 0usize;
+        let mut all_findings = Vec::new();
+        let mut raw_slices: Vec<(String, Vec<u8>)> = Vec::new();
+        for (field_name, entry) in &inner.fields {
+            let (matches, findings) = plan_masks(&entry.text, rules).map_err(map_vault_err)?;
+            if matches.is_empty() {
+                continue;
+            }
+            for m in &matches {
+                raw_slices.push((
+                    m.kind.clone(),
+                    entry.text.as_bytes()[m.start..m.end].to_vec(),
+                ));
+            }
+            total_masked = total_masked.saturating_add(findings.len());
+            all_findings.extend(findings.clone());
+            planned.push((field_name.clone(), matches, findings));
+        }
+        if planned.is_empty() {
+            return Ok(RoundMaskOutcome {
+                revision: inner.revision,
+                changed_fields: 0,
+                masked_count: 0,
+                findings: Vec::new(),
+            });
+        }
+
+        // Phase 2: Reserve next revision and pre-flight Vault interning atomically (one seal).
+        let next_revision = inner
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| SnapshotOpError::Limit("round snapshot revision overflow".into()))?;
+        let batch_refs: Vec<(&str, &[u8])> = raw_slices
+            .iter()
+            .map(|(kind, bytes)| (kind.as_str(), bytes.as_slice()))
+            .collect();
+        let current_total_bytes = inner.total_bytes;
+        let initial_total_bytes = inner.initial_total_bytes;
+        let limits = inner.limits;
+        let (updates, new_total_bytes) = state
+            .try_intern_vault_secrets_batch(&batch_refs, |interned| {
+                let mut updates = Vec::with_capacity(planned.len());
+                let mut delta_bytes: isize = 0;
+                let mut cursor = 0usize;
+                for (field_name, matches, findings) in &planned {
+                    let count = matches.len();
+                    let slice = &interned[cursor..cursor + count];
+                    cursor += count;
+                    let entry = inner
+                        .fields
+                        .get(field_name)
+                        .expect("field existence checked above");
+                    let new_text = render_masked_text(&entry.text, matches, slice);
+                    let span_batch: Vec<(usize, usize, String)> = matches
+                        .iter()
+                        .zip(slice.iter())
+                        .map(|(m, (slot_id, _, _))| {
+                            (m.start, m.end, format!("{{{{secret:{slot_id}}}}}"))
+                        })
+                        .collect();
+                    let old_len = isize::try_from(entry.text.len()).map_err(|_| {
+                        SnapshotOpError::Limit("snapshot field size overflow".into())
+                    })?;
+                    let new_len = isize::try_from(new_text.len()).map_err(|_| {
+                        SnapshotOpError::Limit("snapshot field size overflow".into())
+                    })?;
+                    delta_bytes = delta_bytes.checked_add(new_len - old_len).ok_or_else(|| {
+                        SnapshotOpError::Limit("snapshot byte growth overflow".into())
+                    })?;
+                    updates.push((field_name.clone(), new_text, findings.clone(), span_batch));
+                }
+                let new_total_bytes = checked_snapshot_size(
+                    current_total_bytes,
+                    initial_total_bytes,
+                    delta_bytes,
+                    &limits,
+                    "vault::mask_snapshot",
+                )?;
+                Ok((updates, new_total_bytes))
+            })
+            .map_err(map_vault_err)??;
+
+        let patterns = inner.streaming_patterns.clone();
+        let changed_fields = updates.len();
+        for (field_name, new_text, findings, span_batch) in updates {
+            let earliest = findings.iter().map(|f| f.start).min().unwrap_or(0);
+            if let Some(entry) = inner.fields.get_mut(&field_name) {
+                entry.edits.push(span_batch);
+                entry.text = new_text;
+                for (check_id, scanner) in &mut entry.scanners {
+                    if let Some(pattern) = patterns.get(check_id) {
+                        scanner.invalidate_from_and_rescan(pattern, earliest, &entry.text);
+                    }
+                }
+            }
+        }
+        inner.total_bytes = new_total_bytes;
+        // Increment total_patches so apply_to_{content,response}_if_changed commits masked fields.
+        inner.total_patches = inner.total_patches.saturating_add(changed_fields);
+        inner.revision = next_revision;
+        Ok(RoundMaskOutcome {
+            revision: inner.revision,
+            changed_fields,
+            masked_count: total_masked,
+            findings: all_findings,
         })
     }
 
@@ -771,12 +892,25 @@ impl RoundSnapshotHandle {
                         }
                     }
                 }
-                ContentItem::Assistant { content: text, .. } => {
+                ContentItem::Assistant {
+                    content: text,
+                    provider_metadata,
+                    ..
+                } => {
                     let name = format!("items[{item_idx}].content");
                     let updated = inner.fields.get(&name).ok_or_else(|| {
                         Error::config("round snapshot missing assistant text field")
                     })?;
-                    *text = updated.text.clone();
+                    if *text != updated.text {
+                        *text = updated.text.clone();
+                        if let Some(metadata) = provider_metadata.as_mut() {
+                            for batch in &updated.edits {
+                                crate::runtime::vault_projection::rewrite_assistant_text_runs(
+                                    metadata, batch,
+                                );
+                            }
+                        }
+                    }
                 }
                 ContentItem::Tool {
                     content: text,
@@ -831,7 +965,14 @@ impl RoundSnapshotHandle {
             .fields
             .get("response.content")
             .ok_or_else(|| Error::config("round snapshot missing response.content"))?;
-        next.content = main.text.clone();
+        if next.content != main.text {
+            next.content = main.text.clone();
+            if let Some(metadata) = next.provider_metadata.as_mut() {
+                for batch in &main.edits {
+                    crate::runtime::vault_projection::rewrite_assistant_text_runs(metadata, batch);
+                }
+            }
+        }
         for (idx, call) in next.tool_calls.iter_mut().enumerate() {
             let prefix = format!("tool_calls[{idx}].arguments");
             write_json_strings(&prefix, &mut call.arguments, &inner.fields)?;
@@ -867,9 +1008,37 @@ impl SnapshotInner {
     }
 }
 
-fn escape_pointer_segment(segment: &str) -> String {
-    segment.replace('~', "~0").replace('/', "~1")
+fn checked_snapshot_size(
+    current: usize,
+    initial: usize,
+    delta: isize,
+    limits: &RoundSnapshotLimits,
+    op: &str,
+) -> Result<usize, SnapshotOpError> {
+    let new_total_isize = isize::try_from(current)
+        .ok()
+        .and_then(|cur| cur.checked_add(delta))
+        .filter(|&val| val >= 0)
+        .ok_or_else(|| SnapshotOpError::Limit("snapshot total byte overflow".into()))?;
+    let new_total_bytes = usize::try_from(new_total_isize)
+        .map_err(|_| SnapshotOpError::Limit("snapshot total byte overflow".into()))?;
+    if new_total_bytes > limits.max_total_snapshot_bytes {
+        return Err(SnapshotOpError::Limit(format!(
+            "round snapshot total size {new_total_bytes} exceeds limit {}",
+            limits.max_total_snapshot_bytes
+        )));
+    }
+    let net_growth = new_total_bytes.saturating_sub(initial);
+    if net_growth > limits.max_output_growth_bytes {
+        return Err(SnapshotOpError::Limit(format!(
+            "{op} output growth {net_growth} exceeds limit {}",
+            limits.max_output_growth_bytes
+        )));
+    }
+    Ok(new_total_bytes)
 }
+
+use crate::runtime::tool::injection::escape_pointer as escape_pointer_segment;
 
 fn collect_json_strings(
     prefix: &str,
@@ -882,13 +1051,7 @@ fn collect_json_strings(
             *total_bytes = total_bytes
                 .checked_add(text.len())
                 .ok_or_else(|| reject(LimitKind::Arithmetic, "snapshot byte overflow"))?;
-            fields.insert(
-                prefix.to_owned(),
-                FieldState {
-                    text: text.clone(),
-                    scanners: BTreeMap::new(),
-                },
-            );
+            fields.insert(prefix.to_owned(), FieldState::new(text.clone()));
         }
         Value::Array(items) => {
             for (idx, item) in items.iter().enumerate() {

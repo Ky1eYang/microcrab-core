@@ -1688,21 +1688,24 @@ async fn observe_via_fs_api(
     Ok((normalized, Some(version), offset, retained))
 }
 
+fn map_snapshot_op_err(err: crate::runtime::round_snapshot::SnapshotOpError) -> ScriptFault {
+    use crate::runtime::round_snapshot::SnapshotOpError;
+    match err {
+        SnapshotOpError::Unavailable(msg) => ScriptFault::unavailable(msg),
+        SnapshotOpError::InvalidArgument(msg) => ScriptFault::invalid(msg),
+        SnapshotOpError::Limit(msg) => ScriptFault::limit(msg),
+    }
+}
+
+fn parse_round_scope(raw: Map) -> Result<crate::runtime::round_snapshot::RoundScope, ScriptFault> {
+    from_dynamic(&Dynamic::from_map(raw))
+        .map_err(|e| ScriptFault::invalid(format!("invalid round scope: {e}")))
+}
+
 pub(super) fn register_round(module: &mut Module) {
-    use crate::runtime::round_snapshot::{RoundPatch, RoundScope, SnapshotOpError};
-
-    fn map_op_err(err: SnapshotOpError) -> ScriptFault {
-        match err {
-            SnapshotOpError::Unavailable(msg) => ScriptFault::unavailable(msg),
-            SnapshotOpError::InvalidArgument(msg) => ScriptFault::invalid(msg),
-            SnapshotOpError::Limit(msg) => ScriptFault::limit(msg),
-        }
-    }
-
-    fn parse_scope(raw: Map) -> Result<RoundScope, ScriptFault> {
-        from_dynamic(&Dynamic::from_map(raw))
-            .map_err(|e| ScriptFault::invalid(format!("invalid round scope: {e}")))
-    }
+    use crate::runtime::round_snapshot::RoundPatch;
+    use map_snapshot_op_err as map_op_err;
+    use parse_round_scope as parse_scope;
 
     module.set_native_fn("fields", |scope: Map| {
         with_ctx(CapabilityGroup::RoundSnapshot, |ctx| {
@@ -1801,6 +1804,67 @@ pub(super) fn register_slash(module: &mut Module) {
                 .clone()
                 .ok_or_else(|| ScriptFault::unavailable("slash batch facts are unavailable"))?;
             to_dynamic(facts).map_err(|e| ScriptFault::invalid(e.to_string()))
+        })
+    });
+}
+
+pub(super) fn register_vault(module: &mut Module) {
+    use crate::runtime::vault_engine::{VaultRule, inspect_text, mask_text};
+
+    fn parse_rules(raw: Array) -> Result<Vec<VaultRule>, ScriptFault> {
+        from_dynamic(&Dynamic::from_array(raw))
+            .map_err(|e| ScriptFault::invalid(format!("invalid vault rules: {e}")))
+    }
+
+    fn resolve_state(ctx: &ScriptRuntimeContext) -> Result<crate::State, ScriptFault> {
+        if let Some(tc) = &ctx.tool_context {
+            return Ok(tc.state.clone());
+        }
+        Err(ScriptFault::unavailable(
+            "no active Session state for vault mutation",
+        ))
+    }
+
+    module.set_native_fn("inspect_text", |text: &str, rules: Array| {
+        with_ctx(CapabilityGroup::VaultEngine, |_ctx| {
+            let parsed = parse_rules(rules)?;
+            let findings = inspect_text(text, &parsed).map_err(ScriptFault::from_session_error)?;
+            to_dynamic(findings).map_err(|e| ScriptFault::invalid(e.to_string()))
+        })
+    });
+
+    module.set_native_fn("mask_text", |text: &str, rules: Array| {
+        with_ctx(CapabilityGroup::VaultEngine, |ctx| {
+            if ctx.slash_read_only {
+                return Err(ScriptFault::denied(
+                    "read-only busy slash cannot mutate vault secrets",
+                ));
+            }
+            let state = resolve_state(ctx)?;
+            let parsed = parse_rules(rules)?;
+            let outcome =
+                mask_text(&state, text, &parsed).map_err(ScriptFault::from_session_error)?;
+            to_dynamic(outcome).map_err(|e| ScriptFault::invalid(e.to_string()))
+        })
+    });
+
+    module.set_native_fn("mask_snapshot", |scope: Map, rules: Array| {
+        with_ctx(CapabilityGroup::VaultEngine, |ctx| {
+            if ctx.slash_read_only {
+                return Err(ScriptFault::denied(
+                    "read-only busy slash cannot mutate vault secrets",
+                ));
+            }
+            let handle = ctx.round_snapshot.as_ref().ok_or_else(|| {
+                ScriptFault::unavailable("vault::mask_snapshot requires an active Round snapshot")
+            })?;
+            let state = resolve_state(ctx)?;
+            let parsed_scope = parse_round_scope(scope)?;
+            let parsed_rules = parse_rules(rules)?;
+            let outcome = handle
+                .mask_fields_in_place(&parsed_scope, &state, &parsed_rules)
+                .map_err(map_snapshot_op_err)?;
+            to_dynamic(outcome).map_err(|e| ScriptFault::invalid(e.to_string()))
         })
     });
 }

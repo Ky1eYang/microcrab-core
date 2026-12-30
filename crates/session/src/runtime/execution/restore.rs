@@ -64,6 +64,10 @@ impl ExecutionRegistry {
                     e.row.metadata()
                 };
                 row.output = e.buffer.as_ref().map(Buffer::metadata);
+                row.capture = e
+                    .capture
+                    .as_ref()
+                    .map(super::capture::ExecutionCaptureState::metadata);
                 // Persist the same authoritative availability emitted by live
                 // metadata, so full -> metadata and restore -> metadata agree.
                 row.output_availability = Some(if e.buffer.is_none() {
@@ -73,13 +77,14 @@ impl ExecutionRegistry {
                 } else {
                     super::OutputAvailability::Retained
                 });
+                let is_secret_capture = e.capture.as_ref().is_some_and(|cap| cap.spec.is_secret());
                 if bodies {
                     row.delivery = Some(super::ExecutionDelivery {
                         exposed: e.exposed,
                         released: e.released,
                     });
                     if let Some(buffer) = &e.buffer {
-                        if buffer.is_private() {
+                        if buffer.is_private() || is_secret_capture {
                             row.output = Some(buffer.recovery_metadata());
                             row.result = None;
                             if let Some(delivery) = &mut row.delivery {
@@ -121,6 +126,10 @@ impl ExecutionRegistry {
                 .ok_or_else(|| Error::tool("unknown execution handle"))?;
             let mut row = entry.row.metadata();
             row.output = entry.buffer.as_ref().map(Buffer::metadata);
+            row.capture = entry
+                .capture
+                .as_ref()
+                .map(super::capture::ExecutionCaptureState::metadata);
             row.output_availability = Some(if entry.buffer.is_none() {
                 super::OutputAvailability::None
             } else if entry.released {
@@ -527,6 +536,7 @@ impl ExecutionRegistry {
                     notice_observation: None,
                     terminal_observer: None,
                     delegate_adopted: None,
+                    capture: None,
                 },
             );
         }

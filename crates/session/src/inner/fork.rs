@@ -39,6 +39,7 @@ impl SessionInner {
         state.turn_id = None;
         state.round_id = None;
         state.variables.clear_ephemeral();
+        state.vault_store.clear_all();
         state.executions.clear();
         state.tool_tasks = None;
         state.agent_seed = None;
@@ -101,6 +102,7 @@ pub fn prepare_historical_fork_recover(
     recover.state.turn_id = None;
     recover.state.round_id = None;
     recover.state.variables.clear_ephemeral();
+    recover.state.vault_store.clear_all();
     recover.state.executions.clear();
     recover.state.tool_tasks = None;
     recover.state.agent_seed = None;

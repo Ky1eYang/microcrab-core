@@ -22,7 +22,7 @@ fn setup() -> (
 ) {
     let limits = Limits {
         max_execution_buffers: 1,
-        max_tool_image_bytes: 1, // This is not a Personal Content Library quota.
+        max_tool_image_bytes: 1, // This is not a reference storage quota.
         ..Default::default()
     };
     let (state, endpoint) = State::new(limits.clone()).bind_writer(

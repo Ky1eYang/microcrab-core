@@ -265,3 +265,51 @@ async fn held_candidate_rejects_shutdown_and_concurrent_hook_changes_without_clo
     assert!(matches!(prepared.commit(), Err(Error::Closed)));
     assert!(state.extract("token").is_none());
 }
+
+#[tokio::test]
+async fn recovery_snapshot_retains_sealed_vault_and_public_snapshot_omits_it() {
+    let (state, _endpoint) = bound();
+    let ctx = crate::state::vault::VaultUnlockContext {
+        kek: crate::state::vault::VaultKekSource::CallerComposite([0x33u8; 32]),
+        owner_digest: b"owner-1".to_vec(),
+        session_id: "sess-1".to_owned(),
+    };
+    state.install_vault_context(ctx.clone());
+    state
+        .prepare_secret_write(values("client_key", "CLIENT_PLAIN_SECRET_12345"))
+        .await
+        .unwrap()
+        .commit()
+        .unwrap();
+    let (vault_slot, _, inserted) = state
+        .intern_vault_secret("key", b"sk-proj-VaultOnlySecret123456")
+        .unwrap();
+    assert!(inserted);
+
+    // Public/model snapshot omits sealed_vault completely.
+    let public_json = serde_json::to_value(state.snapshot()).unwrap();
+    assert!(public_json.get("sealed_vault").is_none());
+
+    // Recovery snapshot retains sealed_vault without any plaintext leakage.
+    let recovery = state.recovery_snapshot();
+    let recovery_json = serde_json::to_value(&recovery).unwrap();
+    assert!(recovery_json.get("sealed_vault").is_some());
+    let encoded_str = serde_json::to_string(&recovery_json).unwrap();
+    assert!(!encoded_str.contains("CLIENT_PLAIN_SECRET_12345"));
+    assert!(!encoded_str.contains("sk-proj-VaultOnlySecret123456"));
+
+    // Replacing from deserialized recovery snapshot under same context restores both layers.
+    let restored: crate::SessionState = serde_json::from_value(recovery_json).unwrap();
+    state.replace(restored);
+    assert_eq!(
+        state.extract("client_key"),
+        Some(json!("{{secret:client_key}}"))
+    );
+    assert!(state.extract(&vault_slot).is_none());
+    let snap = state.secret_snapshot();
+    assert_eq!(snap.lookup("client_key"), Some("CLIENT_PLAIN_SECRET_12345"));
+    assert_eq!(
+        snap.lookup(&vault_slot),
+        Some("sk-proj-VaultOnlySecret123456")
+    );
+}

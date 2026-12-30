@@ -35,16 +35,19 @@ impl State {
                     .get(name)
                     .filter(|_| !is_reserved_key(name) && !live.snapshot.references.owns(name))
                 {
-                    let owner = metadata.owner == VariableRole::Client;
+                    let is_client_owner = metadata.owner == VariableRole::Client;
                     let secret =
                         metadata.visibility == microcrab_protocol::VariableVisibility::Secret;
-                    let editable =
-                        !secret && (owner || metadata.editors.contains(&VariableRole::Client));
+                    let editable = !secret
+                        && (is_client_owner || metadata.editors.contains(&VariableRole::Client));
+                    let deletable = is_client_owner
+                        || (metadata.owner == VariableRole::Agent
+                            && (secret || metadata.editors.contains(&VariableRole::Client)));
                     VariableDescriptor {
                         kind: "custom".into(),
                         editable,
-                        owner_editable: owner && !secret,
-                        deletable: owner,
+                        owner_editable: is_client_owner && !secret,
+                        deletable,
                         reason: if secret {
                             Some("Secret values are write-only".into())
                         } else if editable {
@@ -108,6 +111,7 @@ impl crate::SessionState {
         metadata.remove("permission");
         metadata.remove("context_usage");
         metadata.remove("references");
+        metadata.remove("vault_surrogates");
         for name in ["agent_init", "agent_initialization_pending"] {
             metadata.insert(
                 name.into(),
@@ -211,6 +215,12 @@ pub(super) fn current_projection(
         values.insert("context_usage".into(), json!(context_usage));
     } else {
         values.remove("context_usage");
+    }
+    let vault_surrogates = live.snapshot.vault_store.public_surrogates();
+    if vault_surrogates.is_empty() {
+        values.remove("vault_surrogates");
+    } else {
+        values.insert("vault_surrogates".into(), json!(vault_surrogates));
     }
     // Do not let a legacy custom variable with this name stand in for a live hint.
     values.remove("switchable_modes");

@@ -197,6 +197,7 @@ fn project(host: &HostInfo, mut agent: AgentInfo) -> Result<Resolution, String> 
     agent.modes[0].permissions = permissions;
     agent.tools = tools;
     agent.variables = variables;
+    agent.round_hooks = vec![microcrab_agent_types::RoundEdge::BeforeRound];
     Ok(if shell.is_some() {
         Resolution::Ready(agent)
     } else {
@@ -305,7 +306,9 @@ mod component {
     }
 
     use exports::microcrab::agent::framed_invoke::{self, Completion};
+    use exports::microcrab::agent::round;
     use microcrab::agent::tool_content::{self, Invocation, ResultPiece, TransferError};
+    use microcrab::auxiliary0_12_1::vault;
     use microcrab::session::types::{FailureKind, FinalOutput, ProcessJob};
 
     const CONTENT_FRAME_BYTES: u32 = 64 * 1024;
@@ -333,7 +336,7 @@ mod component {
             name: &str,
             read_arguments: impl FnOnce() -> Result<super::Value, ToolFailure>,
         ) -> Result<ShellOutput, ToolFailure> {
-            use microcrab::auxiliary::process::{
+            use microcrab::auxiliary0_12_0::process::{
                 self as runner, ObserveOptions, ProcessError, RunOutcome, Stage,
             };
             use microcrab::host::process;
@@ -520,6 +523,33 @@ mod component {
                 }
                 ShellOutput::ProcessJob(job) => Completion::ProcessJob(job),
             })
+        }
+    }
+
+    impl round::Guest for Universal {
+        async fn on_round(event: round::RoundEvent) -> Result<(), round::Failure> {
+            if event.edge != round::RoundEdge::BeforeRound {
+                return Ok(());
+            }
+            let scope = vault::RoundScopeRef {
+                session_id: event.session_id,
+                epoch_id: event.epoch_id,
+                turn_id: event.turn_id,
+                round_id: event.round_id,
+                edge: "before-round".into(),
+                revision: event.revision,
+            };
+            let selection = vault::RuleSelection {
+                presets: alloc::vec!["default".into()],
+                exclude_presets: Vec::new(),
+                custom_rules: Vec::new(),
+            };
+            vault::mask_snapshot(&scope, &selection)
+                .map(|_| ())
+                .map_err(|err| round::Failure {
+                    code: err.code,
+                    message: err.message,
+                })
         }
     }
 

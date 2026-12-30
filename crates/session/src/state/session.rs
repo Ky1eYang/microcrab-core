@@ -47,6 +47,7 @@ pub struct SessionState {
     pub(crate) active_external_dialogues: Vec<super::communication::turn::ActiveExternalDialogue>,
     pub limits: Limits,
     pub variables: Variables,
+    pub(crate) vault_store: super::vault::VaultSecretStore,
     /// Bounded observations only. Pending rows restore as interrupted, never replayed futures.
     pub executions: Vec<crate::runtime::execution::ExecutionSnapshot>,
     /// Durable init attempt evidence; absent for unchanged historical snapshots.
@@ -139,6 +140,8 @@ impl Serialize for SessionState {
             invisible_variables: serde_json::Map<String, serde_json::Value>,
             #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
             variable_metadata: std::collections::BTreeMap<String, serde_json::Value>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            sealed_vault: Option<&'a str>,
             #[serde(skip_serializing_if = "Vec::is_empty")]
             executions: &'a Vec<crate::runtime::execution::ExecutionSnapshot>,
             #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -185,6 +188,7 @@ impl Serialize for SessionState {
             variables: &self.variables,
             invisible_variables: self.variables.persisted_invisible(),
             variable_metadata: self.variables.persisted_metadata(),
+            sealed_vault: self.vault_store.sealed_box(),
             executions: &self.executions,
             agent_init: &self.agent_init,
             agent_component: &self.agent_component,
@@ -229,6 +233,8 @@ impl<'de> Deserialize<'de> for SessionState {
             invisible_variables: serde_json::Map<String, serde_json::Value>,
             #[serde(default)]
             variable_metadata: std::collections::BTreeMap<String, serde_json::Value>,
+            #[serde(default)]
+            sealed_vault: Option<String>,
             #[serde(default)]
             executions: Vec<crate::runtime::execution::ExecutionSnapshot>,
             #[serde(default)]
@@ -286,6 +292,7 @@ impl<'de> Deserialize<'de> for SessionState {
             active_external_dialogues: wire.active_external_dialogues,
             limits,
             variables: wire.variables,
+            vault_store: super::vault::VaultSecretStore::from_sealed_box(wire.sealed_vault),
             executions: wire.executions,
             agent_init: wire.agent_init,
             agent_component: wire.agent_component,
@@ -368,6 +375,16 @@ impl SessionState {
         self.agent_component.as_deref()
     }
 
+    /// Pre-sealed `MCV1` base64url Vault cipher box carried inside a durable checkpoint.
+    pub fn sealed_vault_box(&self) -> Option<&str> {
+        self.vault_store.sealed_box()
+    }
+
+    /// Non-sensitive surrogate metadata currently unlocked in this `SessionState`.
+    pub fn public_vault_surrogates(&self) -> Vec<super::vault::PublicVaultSurrogate> {
+        self.vault_store.public_surrogates()
+    }
+
     pub fn agent_startup(&self) -> AgentStartup {
         use crate::runtime::journal::AgentInitStatus;
         if self.agent_initialization_pending && self.agent_init.is_empty() {
@@ -416,6 +433,7 @@ impl SessionState {
             active_external_dialogues: Vec::new(),
             limits,
             variables: Variables::default(),
+            vault_store: super::vault::VaultSecretStore::default(),
             executions: Vec::new(),
             agent_init: Vec::new(),
             agent_component: None,

@@ -1,6 +1,6 @@
 [package]
 name = "microcrab-agent-sdk"
-version = "0.7.1"
+version = "0.7.2"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -34,7 +34,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 
 [build-dependencies]
-microcrab-agent-wit = { version = "0.7.0", path = "../wit" }
+microcrab-agent-wit = { version = "0.7.1", path = "../wit" }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wit-bindgen = { version = "0.57.1", default-features = false, features = ["macros", "realloc", "async", "bitflags", "macro-string"] }

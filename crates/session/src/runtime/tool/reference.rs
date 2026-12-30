@@ -101,19 +101,7 @@ impl Reference {
     }
 }
 
-fn invalid_argument(reason: impl AsRef<str>) -> Error {
-    use crate::observation::diagnostics::{
-        DiagnosticCode, DiagnosticLayer, DiagnosticPhase, SafeDiagnosticReason, ToolDiagnostic,
-    };
-    let mut diagnostic = ToolDiagnostic::new(
-        DiagnosticCode::InvalidArgument,
-        DiagnosticLayer::Runtime,
-        DiagnosticPhase::Validation,
-    );
-    diagnostic.reason = Some(SafeDiagnosticReason::new(reason.as_ref()));
-    diagnostic.effects = EffectKnowledge::NotStarted;
-    Error::diagnostic(diagnostic)
-}
+use super::invalid_tool_argument as invalid_argument;
 
 pub(crate) fn validate(arguments: &Value) -> Result<(), Error> {
     validate_inner(arguments).map_err(|error| invalid_argument(error.to_string()))

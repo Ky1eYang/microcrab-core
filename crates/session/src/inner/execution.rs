@@ -1434,8 +1434,15 @@ impl SessionInner {
             if framework {
                 preview_context.admit_framework(input.clone(), &preview.model_variables()?)?;
             } else {
+                let mut preview_input = input.clone();
+                if user_source.is_none() {
+                    crate::runtime::vault_projection::normalize_inbound_session_input(
+                        &preview,
+                        &mut preview_input,
+                    );
+                }
                 preview_context.admit_user_with_source_and_important(
-                    input.clone(),
+                    preview_input,
                     &preview.model_variables()?,
                     user_source.clone(),
                     None,
@@ -1761,8 +1768,13 @@ impl SessionInner {
                 } else if framework {
                     candidate.admit_framework(input.clone(), &values)?;
                 } else {
+                    let mut canonical_input = input.clone();
+                    crate::runtime::vault_projection::normalize_inbound_session_input(
+                        &preview,
+                        &mut canonical_input,
+                    );
                     candidate.admit_user_with_source_and_important(
-                        input.clone(),
+                        canonical_input,
                         &values,
                         user_source.clone(),
                         prepared.important.clone(),

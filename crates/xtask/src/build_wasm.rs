@@ -88,7 +88,7 @@ struct Guest {
     module: String,
     component: String,
     manifest_dir: PathBuf,
-    compose_auxiliary: Option<String>,
+    compose_auxiliaries: Vec<String>,
 }
 fn discover(metadata: &Value, selected: &BTreeSet<String>) -> Result<Vec<Guest>> {
     let members: BTreeSet<_> = metadata["workspace_members"]
@@ -145,9 +145,40 @@ fn discover(metadata: &Value, selected: &BTreeSet<String>) -> Result<Vec<Guest>>
                 .parent()
                 .ok_or("manifest_path missing parent")?
                 .to_path_buf();
-            let compose_auxiliary = package["metadata"]["microcrab"]["compose-auxiliary"]
-                .as_str()
-                .map(str::to_owned);
+            let compose_auxiliaries = match &package["metadata"]["microcrab"]["compose-auxiliary"] {
+                Value::Null => Vec::new(),
+                Value::String(single) => {
+                    if single.trim().is_empty() {
+                        return Err(format!(
+                            "package {name} compose-auxiliary must not be empty"
+                        )
+                        .into());
+                    }
+                    vec![single.clone()]
+                }
+                Value::Array(items) => {
+                    let mut list = Vec::with_capacity(items.len());
+                    for item in items {
+                        let entry = item.as_str().ok_or_else(|| {
+                            format!("package {name} compose-auxiliary entries must be strings")
+                        })?;
+                        if entry.trim().is_empty() {
+                            return Err(format!(
+                                "package {name} compose-auxiliary contains an empty entry"
+                            )
+                            .into());
+                        }
+                        list.push(entry.to_owned());
+                    }
+                    list
+                }
+                _ => {
+                    return Err(format!(
+                        "package {name} metadata.microcrab.compose-auxiliary must be a string or array of strings"
+                    )
+                    .into());
+                }
+            };
             guests.push(Guest {
                 package: name.to_owned(),
                 module: target["name"]
@@ -156,7 +187,7 @@ fn discover(metadata: &Value, selected: &BTreeSet<String>) -> Result<Vec<Guest>>
                     .to_owned(),
                 component: component.to_owned(),
                 manifest_dir,
-                compose_auxiliary,
+                compose_auxiliaries,
             });
         }
     }
@@ -265,18 +296,22 @@ pub(crate) fn run(args: impl Iterator<Item = String>) -> Result<()> {
                 cleanup: false,
             }
         };
-        if let Some(aux_name) = &guest.compose_auxiliary {
-            let aux_path = if let Some(existing) = aux_cache.get(aux_name) {
-                existing.clone()
-            } else {
-                let built = crate::build_auxiliary::build_to(aux_name, &aux_dir)?;
-                aux_cache.insert(aux_name.clone(), built.clone());
-                built
-            };
+        if !guest.compose_auxiliaries.is_empty() {
+            let mut aux_paths = Vec::with_capacity(guest.compose_auxiliaries.len());
+            for aux_name in &guest.compose_auxiliaries {
+                let aux_path = if let Some(existing) = aux_cache.get(aux_name) {
+                    existing.clone()
+                } else {
+                    let built = crate::build_auxiliary::build_to(aux_name, &aux_dir)?;
+                    aux_cache.insert(aux_name.clone(), built.clone());
+                    built
+                };
+                aux_paths.push(aux_path);
+            }
             compose_guest_component(
                 &aux_dir,
                 guest,
-                &aux_path,
+                &aux_paths,
                 optimized_module.as_ref(),
                 &stage.path,
             )?;
@@ -290,7 +325,7 @@ pub(crate) fn run(args: impl Iterator<Item = String>) -> Result<()> {
             execute(&mut convert, "component conversion")?;
         }
         attach_catalog(&guest.manifest_dir.join("catalog.json"), &stage.path)?;
-        if options.validate || options.install.is_some() || guest.compose_auxiliary.is_some() {
+        if options.validate || options.install.is_some() || !guest.compose_auxiliaries.is_empty() {
             validate_component(&stage.path)?;
         }
         components.push((stage, destination));
@@ -361,7 +396,7 @@ fn attach_catalog(path: &Path, output: &Path) -> Result<()> {
 fn compose_guest_component(
     aux_dir: &Path,
     guest: &Guest,
-    aux_path: &Path,
+    aux_paths: &[PathBuf],
     module: &Path,
     output: &Path,
 ) -> Result<()> {
@@ -410,9 +445,13 @@ fn compose_guest_component(
     )?;
 
     let outer_bytes = fs::read(&outer_shell)?;
-    let aux_bytes = fs::read(aux_path)?;
+    let mut aux_buffers = Vec::with_capacity(aux_paths.len());
+    for path in aux_paths {
+        aux_buffers.push(fs::read(path)?);
+    }
+    let aux_slices: Vec<&[u8]> = aux_buffers.iter().map(Vec::as_slice).collect();
     let raw_bytes = fs::read(&raw_component)?;
-    let composed = crate::compose::compose(&outer_bytes, &aux_bytes, &raw_bytes)?;
+    let composed = crate::compose::compose_many(&outer_bytes, &aux_slices, &raw_bytes)?;
     fs::write(output, composed)?;
 
     execute(

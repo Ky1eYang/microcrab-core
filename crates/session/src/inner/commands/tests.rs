@@ -90,6 +90,8 @@ fn session(
         references: vec![],
         default_writable_reference: None,
         session_id: "command-close".into(),
+        owner_digest: Vec::new(),
+        vault_kek: None,
         processes_parent: None,
         catalog: vec![],
         is_main: true,

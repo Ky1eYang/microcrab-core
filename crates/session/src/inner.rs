@@ -248,6 +248,8 @@ pub(crate) struct SessionParts {
     pub references: Vec<crate::DynReference>,
     pub default_writable_reference: Option<String>,
     pub session_id: String,
+    pub owner_digest: Vec<u8>,
+    pub vault_kek: Option<crate::VaultKekSource>,
     pub processes_parent: Option<Arc<dyn crate::runtime::execution::process::ProcessControl>>,
     pub catalog: Vec<AgentInfo>,
     pub is_main: bool,

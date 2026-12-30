@@ -276,6 +276,7 @@ impl NativeChildFactory {
             ToolRegistration::Builtin(BuiltinTool::Job),
             ToolRegistration::Builtin(BuiltinTool::Sleep),
             ToolRegistration::Builtin(BuiltinTool::SwitchMode),
+            ToolRegistration::Builtin(BuiltinTool::Variable),
         ]);
         let runtime = Runtime::new(registrations, self.permission_adapter.clone())?;
         let runtime = match binding {

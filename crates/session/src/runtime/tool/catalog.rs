@@ -40,6 +40,7 @@ impl Implementation {
 struct Entry {
     implementation: Implementation,
     definition: ToolDefinition,
+    injects_into: bool,
     schema: jsonschema::Validator,
     secret_delivery: SecretDelivery,
 }
@@ -58,7 +59,7 @@ impl ToolRegistry {
                 ToolRegistration::External(tool) => Implementation::External(tool),
                 ToolRegistration::DialogueReply(effect) => Implementation::DialogueReply(effect),
             };
-            let (definition, secret_delivery) = match &implementation {
+            let (raw_definition, secret_delivery) = match &implementation {
                 Implementation::DialogueReply(effect) => (
                     effect.definition.clone(),
                     SecretDelivery::ForwardPlaceholders,
@@ -75,29 +76,54 @@ impl ToolRegistry {
                 Implementation::External(tool) => (tool.definition(), tool.secret_delivery()),
             };
             if implementation.origin() != ToolOrigin::Builtin
-                && BuiltinTool::from_name(&definition.name).is_some()
+                && BuiltinTool::from_name(&raw_definition.name).is_some()
             {
                 return Err(Error::config_with_private(
                     "builtin tool name is reserved",
-                    format!("builtin tool name is reserved: {}", definition.name),
+                    format!("builtin tool name is reserved: {}", raw_definition.name),
                 ));
             }
-            if definition.name.is_empty()
-                || definition.name.len() > 64
-                || !definition
+            if raw_definition.name.is_empty()
+                || raw_definition.name.len() > 64
+                || !raw_definition
                     .name
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
             {
                 return Err(Error::config("tool names must match [a-zA-Z0-9_-]{1,64}"));
             }
-            if definition.parameters.get("type").and_then(Value::as_str) != Some("object") {
+            if raw_definition
+                .parameters
+                .get("type")
+                .and_then(Value::as_str)
+                != Some("object")
+            {
                 return Err(Error::config("tool parameters must declare type object"));
             }
-            reject_external_refs(&definition.parameters)?;
-            let schema = jsonschema::validator_for(&definition.parameters).map_err(|e| {
+            reject_external_refs(&raw_definition.parameters)?;
+            let schema = jsonschema::validator_for(&raw_definition.parameters).map_err(|e| {
                 Error::Config(format!("invalid tool schema: {}", schema_reason(&e)).into())
             })?;
+            let mut definition = raw_definition;
+            let injects_into = matches!(
+                implementation,
+                Implementation::Wasm(_) | Implementation::External(_)
+            ) && definition
+                .parameters
+                .get("properties")
+                .and_then(Value::as_object)
+                .is_some_and(|props| !props.contains_key(capture::INTO_FIELD));
+            if injects_into
+                && let Some(props) = definition
+                    .parameters
+                    .get_mut("properties")
+                    .and_then(Value::as_object_mut)
+            {
+                props.insert(
+                    capture::INTO_FIELD.to_owned(),
+                    capture::into_schema_property(),
+                );
+            }
             let name = definition.name.clone();
             if entries
                 .insert(
@@ -105,6 +131,7 @@ impl ToolRegistry {
                     Entry {
                         implementation,
                         definition,
+                        injects_into,
                         schema,
                         secret_delivery,
                     },
@@ -422,6 +449,28 @@ impl ToolRegistry {
         })
     }
 
+    pub(crate) fn strip_into_argument(
+        &self,
+        call: &mut ToolCall,
+    ) -> Result<Option<crate::runtime::execution::capture::OutputCaptureSpec>, Error> {
+        let Some(entry) = self.entries.get(&call.name) else {
+            return Ok(None);
+        };
+        if !entry.injects_into {
+            return Ok(None);
+        }
+        let Some(obj) = call.arguments.as_object_mut() else {
+            return Ok(None);
+        };
+        let Some(value) = obj.remove(capture::INTO_FIELD) else {
+            return Ok(None);
+        };
+        let Some(raw) = value.as_str() else {
+            return Err(Error::tool("_into must be a non-empty string directive"));
+        };
+        capture::parse_into_directive(raw).map(Some)
+    }
+
     pub(crate) fn validate(&self, call: &ToolCall) -> Result<(), Error> {
         self.validate_inner(call, true)
     }
@@ -438,20 +487,17 @@ impl ToolRegistry {
             .iter_errors(&call.arguments)
             .find(|error| !defer || !deferred_string_constraint(error))
         {
-            let mut diagnostic = crate::observation::diagnostics::ToolDiagnostic::new(
-                crate::observation::diagnostics::DiagnosticCode::InvalidArgument,
-                crate::observation::diagnostics::DiagnosticLayer::Runtime,
-                crate::observation::diagnostics::DiagnosticPhase::Validation,
-            );
-            diagnostic.reason = Some(crate::observation::diagnostics::SafeDiagnosticReason::new(
-                &format!("tool arguments violate schema: {}", schema_reason(&error)),
-            ));
-            diagnostic.effects = crate::observation::diagnostics::EffectKnowledge::NotStarted;
-            return Err(Error::diagnostic(diagnostic));
+            return Err(super::invalid_tool_argument(format!(
+                "tool arguments violate schema: {}",
+                schema_reason(&error)
+            )));
         }
         match &entry.implementation {
             Implementation::Builtin(BuiltinTool::Reference, _) => {
                 super::reference::validate(&call.arguments)?
+            }
+            Implementation::Builtin(BuiltinTool::Variable, _) => {
+                super::variable::validate(&call.arguments)?
             }
             Implementation::DialogueReply(_) => {
                 DialogueReplyRequest::decode(&call.arguments)?;

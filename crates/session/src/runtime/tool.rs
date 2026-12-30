@@ -1,5 +1,7 @@
 //! Tool contracts, origin-tagged registration, schema checks and deny-by-default authorization.
 mod authorization;
+pub(crate) mod capture;
+pub use capture::matches_declared_definition;
 mod catalog;
 mod context;
 pub mod delegate;
@@ -10,6 +12,7 @@ pub mod reference;
 pub(crate) mod secret;
 pub mod sleep;
 pub(crate) mod switch_mode;
+pub(crate) mod variable;
 pub use authorization::{AllowTools, DenyAll};
 pub(crate) use catalog::ToolRegistry;
 pub use dialogue_reply::{
@@ -122,6 +125,7 @@ pub enum BuiltinTool {
     Sleep,
     Reference,
     SwitchMode,
+    Variable,
     SendMessage,
     Report,
     LegacyEscalate,
@@ -135,6 +139,7 @@ impl BuiltinTool {
             "sleep" => Some(Self::Sleep),
             reference::NAME => Some(Self::Reference),
             "switch_mode" => Some(Self::SwitchMode),
+            variable::NAME => Some(Self::Variable),
             "send_message" => Some(Self::SendMessage),
             "report" => Some(Self::Report),
             "escalate" => Some(Self::LegacyEscalate),
@@ -149,6 +154,7 @@ impl BuiltinTool {
             Self::Sleep => sleep::Sleep.definition(),
             Self::Reference => reference::Reference::definition(),
             Self::SwitchMode => switch_mode::SwitchMode::definition(),
+            Self::Variable => variable::Variable::definition(),
             Self::SendMessage => messaging::SendMessage.definition(),
             Self::Report => messaging::Report { frozen: false }.definition(),
             Self::LegacyEscalate => messaging::Report { frozen: true }.definition(),
@@ -162,6 +168,7 @@ impl BuiltinTool {
             Self::Sleep => Arc::new(sleep::Sleep),
             Self::Reference => Arc::new(reference::Reference),
             Self::SwitchMode => Arc::new(switch_mode::SwitchMode),
+            Self::Variable => Arc::new(variable::Variable),
             Self::SendMessage => Arc::new(messaging::SendMessage),
             Self::Report => Arc::new(messaging::Report { frozen: false }),
             Self::LegacyEscalate => Arc::new(messaging::Report { frozen: true }),
@@ -203,13 +210,29 @@ pub(crate) fn short_model_refs(definitions: &[ToolDefinition]) -> bool {
     })
 }
 
+pub(crate) fn invalid_tool_argument(reason: impl AsRef<str>) -> Error {
+    use crate::observation::diagnostics::{
+        DiagnosticCode, DiagnosticLayer, DiagnosticPhase, EffectKnowledge, SafeDiagnosticReason,
+        ToolDiagnostic,
+    };
+    let mut diagnostic = ToolDiagnostic::new(
+        DiagnosticCode::InvalidArgument,
+        DiagnosticLayer::Runtime,
+        DiagnosticPhase::Validation,
+    );
+    diagnostic.reason = Some(SafeDiagnosticReason::new(reason.as_ref()));
+    diagnostic.effects = EffectKnowledge::NotStarted;
+    Error::diagnostic(diagnostic)
+}
+
 /// Runtime builtin tools, in stable name order.
-pub fn builtin_tools() -> [ToolRegistration; 5] {
+pub fn builtin_tools() -> [ToolRegistration; 6] {
     [
         ToolRegistration::Builtin(BuiltinTool::Delegate),
         ToolRegistration::Builtin(BuiltinTool::Job),
         ToolRegistration::Builtin(BuiltinTool::Reference),
         ToolRegistration::Builtin(BuiltinTool::Sleep),
         ToolRegistration::Builtin(BuiltinTool::SwitchMode),
+        ToolRegistration::Builtin(BuiltinTool::Variable),
     ]
 }

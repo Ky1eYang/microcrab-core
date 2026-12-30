@@ -1236,7 +1236,7 @@ dependencies = [
 
 [[package]]
 name = "microcrab"
-version = "0.7.9"
+version = "0.7.14"
 dependencies = [
  "async-trait",
  "microcrab-agent-types",
@@ -1261,7 +1261,7 @@ dependencies = [
 
 [[package]]
 name = "microcrab-agent-sdk"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "microcrab-agent-types",
  "microcrab-agent-wit",
@@ -1276,7 +1276,7 @@ dependencies = [
 
 [[package]]
 name = "microcrab-agent-types"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "microcrab-permission",
  "microcrab-protocol",
@@ -1288,7 +1288,7 @@ dependencies = [
 
 [[package]]
 name = "microcrab-agent-universal"
-version = "0.6.21"
+version = "0.6.22"
 dependencies = [
  "dlmalloc",
  "microcrab-agent-types",
@@ -1301,11 +1301,11 @@ dependencies = [
 
 [[package]]
 name = "microcrab-agent-wit"
-version = "0.7.0"
+version = "0.7.1"
 
 [[package]]
 name = "microcrab-auditor"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "microcrab-protocol",
  "serde",
@@ -1316,7 +1316,7 @@ dependencies = [
 
 [[package]]
 name = "microcrab-creator"
-version = "0.7.8"
+version = "0.7.13"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -1341,7 +1341,7 @@ dependencies = [
 
 [[package]]
 name = "microcrab-decision-transport"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "async-trait",
  "microcrab-protocol",
@@ -1357,7 +1357,7 @@ dependencies = [
 
 [[package]]
 name = "microcrab-embed"
-version = "0.7.9"
+version = "0.7.14"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -1386,7 +1386,7 @@ dependencies = [
 
 [[package]]
 name = "microcrab-generate-transport"
-version = "0.7.3"
+version = "0.7.4"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1409,7 +1409,7 @@ dependencies = [
 
 [[package]]
 name = "microcrab-host-api"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1429,7 +1429,7 @@ dependencies = [
 
 [[package]]
 name = "microcrab-host-native"
-version = "0.6.20"
+version = "0.6.21"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1448,7 +1448,7 @@ dependencies = [
 
 [[package]]
 name = "microcrab-host-types"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "microcrab-protocol",
  "serde",
@@ -1468,7 +1468,7 @@ dependencies = [
 
 [[package]]
 name = "microcrab-protocol"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -1476,7 +1476,7 @@ dependencies = [
 
 [[package]]
 name = "microcrab-session"
-version = "0.7.9"
+version = "0.7.14"
 dependencies = [
  "aho-corasick",
  "async-trait",
@@ -1496,6 +1496,7 @@ dependencies = [
  "regex",
  "regex-syntax",
  "rhai",
+ "ring",
  "serde",
  "serde_json",
  "sha2",
@@ -1514,7 +1515,7 @@ dependencies = [
 
 [[package]]
 name = "microcrab-storage"
-version = "0.7.9"
+version = "0.7.14"
 dependencies = [
  "async-trait",
  "microcrab-permission",
@@ -1529,7 +1530,7 @@ dependencies = [
 
 [[package]]
 name = "microcrab-transport-common"
-version = "0.6.20"
+version = "0.6.21"
 dependencies = [
  "base64 0.22.1",
  "microcrab-protocol",
@@ -1547,7 +1548,7 @@ dependencies = [
 
 [[package]]
 name = "microcrab-xtask"
-version = "0.6.22"
+version = "0.6.23"
 dependencies = [
  "microcrab-agent-types",
  "microcrab-agent-wit",

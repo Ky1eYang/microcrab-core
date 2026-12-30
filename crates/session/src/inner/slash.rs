@@ -774,7 +774,12 @@ impl SessionInner {
             refresh_res?;
             let model_vars = preview.model_variables()?;
             let mut candidate = context.clone();
-            candidate.admit_user(SessionInput::text(user_text.clone()), &model_vars)?;
+            let mut canonical_user = SessionInput::text(user_text.clone());
+            crate::runtime::vault_projection::normalize_inbound_session_input(
+                &preview,
+                &mut canonical_user,
+            );
+            candidate.admit_user(canonical_user, &model_vars)?;
             candidate.append_response(&microcrab_protocol::Response {
                 provider_metadata: None,
                 content: recorded_output.clone(),

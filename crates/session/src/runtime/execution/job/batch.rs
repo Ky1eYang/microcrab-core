@@ -17,13 +17,15 @@ use tokio_util::sync::CancellationToken;
 const CONCURRENCY: usize = 8;
 // Closed enums, u64 counters and no caller/producer text. Unit tests construct
 // their widest projection; these bounds must not grow silently with new fields.
-const METADATA_BYTES: usize = 768;
+const METADATA_BYTES: usize = 960;
 const ERROR_BYTES: usize = 256;
 const MIN_TEXT_PAGE_BYTES: usize = 512;
 // A private page never has chunks, but retains the bounded MIME/cursor metadata.
 const MIN_PRIVATE_PAGE_BYTES: usize = 576;
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn operate<const COMPACT: bool>(
+    state: &crate::State,
     registry: &Arc<ExecutionRegistry>,
     id: ExecutionId,
     action: &str,
@@ -33,7 +35,16 @@ pub(super) async fn operate<const COMPACT: bool>(
     cancellation: CancellationToken,
 ) -> Result<ResultBody, Error> {
     match action {
-        "status" => Ok(ResultBody::Execution(Row::new(registry.get(id)?, COMPACT))),
+        "status" => {
+            let _ = crate::runtime::tool::capture::flush_captures(
+                state,
+                registry,
+                Some(&[id]),
+                &cancellation,
+            )
+            .await;
+            Ok(ResultBody::Execution(Row::new(registry.get(id)?, COMPACT)))
+        }
         "read" => Ok(ResultBody::Read(
             registry.read_capped(
                 id,
@@ -57,16 +68,53 @@ pub(super) async fn operate<const COMPACT: bool>(
         }
         "cancel" => {
             registry.cancel(id).await?;
+            let _ = crate::runtime::tool::capture::flush_captures(
+                state,
+                registry,
+                Some(&[id]),
+                &cancellation,
+            )
+            .await;
             Ok(ResultBody::Execution(Row::new(registry.get(id)?, COMPACT)))
         }
         "release" => {
+            // Reject running executions BEFORE flushing so partial bytes are never committed on error.
+            if registry.get(id)?.status.is_pending() {
+                return Err(Error::tool("cancel running execution before release"));
+            }
+            // Flush accumulated `_into` capture bytes BEFORE release clears the buffer;
+            // re-check once against the registry in case final chunks raced with flush.
+            for _ in 0..2 {
+                if !crate::runtime::tool::capture::flush_captures(
+                    state,
+                    registry,
+                    Some(&[id]),
+                    &cancellation,
+                )
+                .await?
+                {
+                    break;
+                }
+            }
             registry.release(id, cancellation).await?;
             Ok(ResultBody::Execution(Row::new(registry.get(id)?, COMPACT)))
         }
         "wait" => {
-            let (revision, row) = registry
-                .wait_for_execution_change(id, revision, cancellation)
+            let (revision, mut row) = registry
+                .wait_for_execution_change(id, revision, cancellation.clone())
                 .await?;
+            if crate::runtime::tool::capture::flush_captures(
+                state,
+                registry,
+                Some(&[id]),
+                &cancellation,
+            )
+            .await
+            .unwrap_or(false)
+                && let Ok(refreshed) = registry.get(id)
+            {
+                row = refreshed;
+            }
             Ok(ResultBody::Wait {
                 revision,
                 execution: Row::new(row, COMPACT),
@@ -155,11 +203,11 @@ pub(super) async fn execute(
     let entries = ids.into_iter().zip(handles).zip(revisions).enumerate();
     let results = async {
         if matches!(parsed.action, "read" | "status") {
-            // These futures complete in one poll. In particular, there is no pending
-            // await between consuming a page and retaining its deliverable result.
+            // `read` completes in one poll; `status` may flush a dirty `_into` capture before returning metadata.
             let mut results = Vec::new();
             for (index, ((id, handle), revision)) in entries {
                 let result = operate::<true>(
+                    &context.state,
                     &registry,
                     id,
                     parsed.action,
@@ -174,12 +222,14 @@ pub(super) async fn execute(
             results
         } else {
             stream::iter(entries.map(|(index, ((id, handle), revision))| {
+                let state = context.state.clone();
                 let registry = registry.clone();
                 let args = &parsed.args;
                 let action = parsed.action;
                 let cancellation = context.cancellation.clone();
                 async move {
                     let result = operate::<true>(
+                        &state,
                         &registry,
                         id,
                         action,
@@ -272,6 +322,20 @@ mod tests {
             DiagnosticPhase::OutputValidation,
         ));
         row.diagnostic.as_mut().unwrap().effects = EffectKnowledge::MayHaveOccurred;
+        row.capture = Some(crate::runtime::execution::capture::CaptureMetadata {
+            state: crate::runtime::execution::capture::CaptureLifecycleState::Streaming,
+            key: "SECRET_KEY".into(),
+            visibility: "secret".into(),
+            placeholder: "{{secret:SECRET_KEY}}".into(),
+            surrogate: Some("mc_vault_sec_0123abcd".into()),
+            buffered_bytes: usize::MAX,
+            committed_bytes: usize::MAX,
+            total_bytes: u64::MAX,
+            truncated: true,
+            degraded_to_text: true,
+            evicted_keys: Vec::new(),
+            reason: None,
+        });
         let projected = ResultBody::Wait {
             revision: u64::MAX,
             execution: Row::new(row, true),

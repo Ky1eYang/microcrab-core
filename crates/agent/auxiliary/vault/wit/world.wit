@@ -1,0 +1,6 @@
+package microcrab:aux-vault@0.12.1;
+
+world vault {
+  import microcrab:session/session@0.6.0;
+  export microcrab:auxiliary/vault@0.12.1;
+}

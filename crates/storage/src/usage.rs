@@ -114,7 +114,7 @@ impl UsageStreamHandle {
         Ok(members)
     }
 
-    /// Append a usage event together with optional structured Dashboard projection metrics
+    /// Append a usage event together with optional structured usage projection metrics
     /// stored in `stream_events.metrics` within the same transaction.
     pub async fn append_with_metrics(
         &mut self,

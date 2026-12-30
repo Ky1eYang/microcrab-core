@@ -45,20 +45,7 @@ impl DialogueReplyRequest {
     }
 }
 
-fn invalid_arguments(reason: &str) -> Error {
-    use crate::observation::diagnostics::{
-        DiagnosticCode, DiagnosticLayer, DiagnosticPhase, EffectKnowledge, SafeDiagnosticReason,
-        ToolDiagnostic,
-    };
-    let mut diagnostic = ToolDiagnostic::new(
-        DiagnosticCode::InvalidArgument,
-        DiagnosticLayer::Runtime,
-        DiagnosticPhase::Validation,
-    );
-    diagnostic.reason = Some(SafeDiagnosticReason::new(reason));
-    diagnostic.effects = EffectKnowledge::NotStarted;
-    Error::diagnostic(diagnostic)
-}
+use super::invalid_tool_argument as invalid_arguments;
 
 /// Exact append coordinates, passed to the pure formatter for preflight.
 pub struct DialogueReplyPosition {

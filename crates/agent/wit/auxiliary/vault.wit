@@ -1,0 +1,83 @@
+package microcrab:auxiliary@0.12.1;
+
+/// Lifecycle-agnostic secret detection and reversible masking helper.
+/// Exposes zero lifecycle hooks and imports zero Host or WASI interfaces.
+@since(version = 0.12.1)
+interface vault {
+  @since(version = 0.12.1)
+  record vault-rule {
+    id: string,
+    kind: string,
+    pattern: string,
+    secret-group: option<u8>,
+    min-length: option<u32>,
+    min-entropy-milli: option<u32>,
+  }
+
+  @since(version = 0.12.1)
+  record vault-preset-info {
+    id: string,
+    kind: string,
+    description: string,
+  }
+
+  @since(version = 0.12.1)
+  record vault-finding {
+    rule-id: string,
+    kind: string,
+    start: u32,
+    end: u32,
+    byte-len: u32,
+  }
+
+  @since(version = 0.12.1)
+  record vault-mask-result {
+    text: string,
+    changed: bool,
+    masked-count: u32,
+    findings: list<vault-finding>,
+  }
+
+  @since(version = 0.12.1)
+  record vault-snapshot-mask-result {
+    revision: u64,
+    changed-fields: u32,
+    masked-count: u32,
+    findings: list<vault-finding>,
+  }
+
+  @since(version = 0.12.1)
+  record vault-error {
+    code: string,
+    message: string,
+  }
+
+  @since(version = 0.12.1)
+  record rule-selection {
+    presets: list<string>,
+    exclude-presets: list<string>,
+    custom-rules: list<vault-rule>,
+  }
+
+  @since(version = 0.12.1)
+  record round-scope-ref {
+    session-id: string,
+    epoch-id: u64,
+    turn-id: u64,
+    round-id: u64,
+    edge: string,
+    revision: u64,
+  }
+
+  @since(version = 0.12.1)
+  list-presets: func() -> list<vault-preset-info>;
+
+  @since(version = 0.12.1)
+  inspect-text: func(text: string, selection: rule-selection) -> result<list<vault-finding>, vault-error>;
+
+  @since(version = 0.12.1)
+  mask-text: func(text: string, selection: rule-selection) -> result<vault-mask-result, vault-error>;
+
+  @since(version = 0.12.1)
+  mask-snapshot: func(scope: round-scope-ref, selection: rule-selection) -> result<vault-snapshot-mask-result, vault-error>;
+}

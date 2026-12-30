@@ -48,5 +48,7 @@ mod wasm_resources;
 mod wasm_round_hooks;
 #[path = "wasm_self_compact.rs"]
 mod wasm_self_compact;
+#[path = "wasm_universal_vault.rs"]
+mod wasm_universal_vault;
 #[path = "wasm_web_transport.rs"]
 mod wasm_web_transport;

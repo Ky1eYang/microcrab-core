@@ -1,6 +1,6 @@
 [package]
 name = "microcrab-agent-universal"
-version = "0.6.21"
+version = "0.6.22"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -8,7 +8,7 @@ publish = false
 
 [package.metadata.microcrab]
 component-name = "universal"
-compose-auxiliary = "process"
+compose-auxiliary = ["process", "vault"]
 
 [lib]
 crate-type = ["cdylib", "rlib"]

@@ -1,0 +1,27 @@
+[package]
+name = "microcrab-vault"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+serde_json = { version = "1.0.154", default-features = false, features = ["alloc"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wit-bindgen = { version = "0.57.1", default-features = false, features = ["macros", "realloc", "macro-string"] }
+dlmalloc = { version = "0.2", default-features = false, features = ["global"] }
+
+[build-dependencies]
+microcrab-agent-wit = { path = "../../wit" }
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

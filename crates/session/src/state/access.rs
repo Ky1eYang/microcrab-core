@@ -1,4 +1,5 @@
 //! Shared snapshots, queued custom writes, and atomic Session hook commits.
+mod agent_vars;
 mod local_time;
 mod projection;
 mod references;
@@ -123,6 +124,7 @@ pub(super) struct LiveState {
     pub(super) capabilities: AgentCapabilities,
     pub(super) active_correspondents:
         std::collections::BTreeSet<crate::state::communication::AgentId>,
+    pub(super) vault_context: super::vault::VaultUnlockContext,
     cache_points: Arc<crate::runtime::cache::Collector>,
     /// Live epoch resources: shared by handles of this Session, never serialized.
     #[cfg(feature = "wasm")]
@@ -182,6 +184,7 @@ impl State {
                 references: ReferenceState::default(),
                 capabilities: AgentCapabilities::default(),
                 active_correspondents: Default::default(),
+                vault_context: super::vault::VaultUnlockContext::default_for_session("detached"),
                 cache_points: Arc::new(crate::runtime::cache::Collector::default()),
                 #[cfg(feature = "wasm")]
                 wasm: Arc::new(crate::runtime::wasm::EpochInstances::default()),
@@ -369,6 +372,7 @@ impl State {
 
     fn publish_lifecycle_writes(live: &mut LiveState, staged: &LiveState) {
         live.snapshot.variables = staged.snapshot.variables.clone();
+        live.snapshot.vault_store = staged.snapshot.vault_store.clone();
         live.variables_revision = staged.variables_revision;
         live.snapshot.dynamic_reference_mounts = staged.snapshot.dynamic_reference_mounts.clone();
         live.snapshot.references = staged.snapshot.references.clone();
@@ -498,6 +502,12 @@ impl State {
         // restarting alone does not certify a currently owned dialogue Turn.
         snapshot.dialogue_turn_live = false;
         snapshot.variables.clear_ephemeral();
+        let unlock_status = snapshot.vault_store.unlock(&state.vault_context);
+        if unlock_status == super::vault::VaultUnlockStatus::Unlocked {
+            snapshot
+                .variables
+                .restore_vault_handles(&snapshot.vault_store);
+        }
         snapshot.variables.activate();
         state.runtime_instance_id = uuid::Uuid::new_v4().to_string();
         if let Some(revision) = state.variables_revision.checked_add(1) {
@@ -569,6 +579,7 @@ impl State {
             (live.snapshot.clone(), live.executions.clone())
         };
         snapshot.executions = executions.model_projection();
+        snapshot.vault_store.clear_all();
         snapshot.dialogue_turn = None;
         snapshot.dialogue_turn_live = false;
         snapshot
@@ -783,6 +794,7 @@ impl State {
     pub(crate) fn clear_ephemeral_variables(&self) {
         let mut live = self.inner.lock().unwrap_or_else(|error| error.into_inner());
         live.snapshot.variables.clear_ephemeral();
+        live.snapshot.vault_store.clear_all();
     }
     pub(crate) fn wasm_extract(&self, key: &str) -> Result<Option<Value>, Error> {
         let Writer::Session(owner) = &self.writer else {
@@ -916,6 +928,18 @@ impl State {
         for change in &changes {
             variables.change(change, actor)?;
         }
+        let mut vault_changed = false;
+        let vault_ctx = state.vault_context.clone();
+        let mut vault_candidate = state.snapshot.vault_store.clone();
+        for change in &changes {
+            vault_changed |= sync_vault_from_change(
+                &variables,
+                change,
+                actor,
+                &mut vault_candidate,
+                &vault_ctx,
+            )?;
+        }
         if variables != state.snapshot.variables {
             state.variables_revision =
                 state.variables_revision.checked_add(1).ok_or_else(|| {
@@ -925,6 +949,9 @@ impl State {
                     )
                 })?;
             state.snapshot.variables = variables;
+        }
+        if vault_changed {
+            state.snapshot.vault_store = vault_candidate;
         }
         Ok(())
     }
@@ -946,6 +973,11 @@ impl State {
         reject_owned_keys(&state.snapshot.references, &change)?;
         let mut variables = state.snapshot.variables.clone();
         variables.change(&change, actor)?;
+        let mut vault_changed = false;
+        let vault_ctx = state.vault_context.clone();
+        let mut vault_candidate = state.snapshot.vault_store.clone();
+        vault_changed |=
+            sync_vault_from_change(&variables, &change, actor, &mut vault_candidate, &vault_ctx)?;
         let changed = variables != state.snapshot.variables;
         if changed {
             state.variables_revision =
@@ -956,6 +988,9 @@ impl State {
                     )
                 })?;
             state.snapshot.variables = variables;
+        }
+        if vault_changed {
+            state.snapshot.vault_store = vault_candidate;
         }
         Ok(VariableCommit {
             before,
@@ -995,6 +1030,7 @@ impl State {
         live.snapshot.dialogue_turn_live = candidate.snapshot.dialogue_turn_live;
         live.snapshot.active_external_dialogues = candidate.snapshot.active_external_dialogues;
         live.snapshot.variables = candidate.snapshot.variables;
+        live.snapshot.vault_store = candidate.snapshot.vault_store;
         live.variables_revision = candidate.variables_revision;
         live.snapshot.turn_id = candidate.snapshot.turn_id;
         live.snapshot.round_id = candidate.snapshot.round_id;
@@ -1089,6 +1125,7 @@ impl State {
         let staged = lock_unpoisoned(&candidate.inner);
         let mut preview = lock_unpoisoned(&self.inner);
         preview.snapshot.variables = staged.snapshot.variables.clone();
+        preview.snapshot.vault_store = staged.snapshot.vault_store.clone();
         preview.variables_revision = staged.variables_revision.max(preview.variables_revision);
     }
     pub(crate) fn commit_control_state(
@@ -1101,6 +1138,7 @@ impl State {
         let mut live = lock_unpoisoned(&self.inner);
         Self::check_control_witness(&before, &live, false)?;
         live.snapshot.variables = staged.snapshot.variables.clone();
+        live.snapshot.vault_store = staged.snapshot.vault_store.clone();
         live.variables_revision = staged.variables_revision.max(live.variables_revision);
         Ok(())
     }
@@ -1114,4 +1152,50 @@ impl std::fmt::Debug for State {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("State").finish_non_exhaustive()
     }
+}
+
+fn sync_vault_from_change(
+    variables: &Variables,
+    change: &VariablesChange,
+    actor: VariableRole,
+    vault_candidate: &mut super::vault::VaultSecretStore,
+    vault_ctx: &super::vault::VaultUnlockContext,
+) -> Result<bool, Error> {
+    let mut changed = false;
+    for removed in &change.remove {
+        if !variables.is_secret(removed)
+            && vault_candidate.remove_secret_for_actor(removed, actor, vault_ctx)?
+        {
+            changed = true;
+        }
+    }
+    if actor == VariableRole::Client {
+        for (key, value) in &change.set {
+            if variables.is_secret(key)
+                && let Some(raw) = value.as_str()
+            {
+                vault_candidate.upsert_named_secret(
+                    key,
+                    raw.as_bytes(),
+                    super::vault::SecretOrigin::Client,
+                    vault_ctx,
+                )?;
+                changed = true;
+            }
+        }
+        for scoped in &change.scoped_set {
+            if variables.is_secret(&scoped.name)
+                && let Some(raw) = scoped.value.as_str()
+            {
+                vault_candidate.upsert_named_secret(
+                    &scoped.name,
+                    raw.as_bytes(),
+                    super::vault::SecretOrigin::Client,
+                    vault_ctx,
+                )?;
+                changed = true;
+            }
+        }
+    }
+    Ok(changed)
 }

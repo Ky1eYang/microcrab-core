@@ -151,12 +151,8 @@ impl LimitError {
             LimitKind::ContextBytes => "Context byte budget exceeded",
             LimitKind::InputBytes => "Input byte budget exceeded",
             LimitKind::CustomVariableBytes => "Custom variable byte budget exceeded",
-            LimitKind::LibraryStorageBytes => {
-                "Personal Content Library storage quota exceeded; delete unused items in Dashboard -> 个人内容库"
-            }
-            LimitKind::LibraryStorageEntries => {
-                "Personal Content Library entry capacity exceeded; delete unused items in Dashboard -> 个人内容库"
-            }
+            LimitKind::LibraryStorageBytes => "Reference storage byte quota exceeded",
+            LimitKind::LibraryStorageEntries => "Reference storage entry capacity exceeded",
             LimitKind::RecoveryBytes => "Recovery byte budget exceeded",
             LimitKind::ExecutionInspection => "Execution inspection byte budget exceeded",
             LimitKind::PluginRewrite => "Plugin request rewrite byte budget exceeded",

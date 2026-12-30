@@ -61,11 +61,12 @@ pub use session::{
     SettlementGuard, TurnRouting,
 };
 pub use state::{
-    AgentWakeReceipt, CompositeReference, DynReference, ListedReference, Reference,
-    ReferenceCapabilities, ReferenceContent, ReferenceEntry, ReferenceError, ReferenceErrorKind,
-    ReferenceInfo, ReferenceNodeKind, ReferencePatch, ReferencePayload, ReferenceProjection,
-    ReferenceQuota, ReferenceWrite, SessionState, State, VariableCommit, VariableDescriptor,
-    VariableInspection, VariableWitness,
+    AgentWakeReceipt, CompositeReference, DynReference, ListedReference, MAX_VAULT_BOX_B64_BYTES,
+    PublicVaultSurrogate, Reference, ReferenceCapabilities, ReferenceContent, ReferenceEntry,
+    ReferenceError, ReferenceErrorKind, ReferenceInfo, ReferenceNodeKind, ReferencePatch,
+    ReferencePayload, ReferenceProjection, ReferenceQuota, ReferenceWrite, SessionState, State,
+    VariableCommit, VariableDescriptor, VariableInspection, VariableWitness, VaultKekSource,
+    VaultUnlockStatus,
 };
 
 pub use context::system::{PromptProvenance, PromptTemplateSource};

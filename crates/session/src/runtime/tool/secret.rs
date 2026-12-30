@@ -76,7 +76,13 @@ pub(super) fn resolve(
         .limits
         .max_context_bytes
         .min(MAX_RESOLVED_ARGUMENT_BYTES);
-    let arguments = resolve_value(&call.arguments, &secrets, &context.literal_mask, max_bytes)?;
+    let arguments = resolve_value_with_registry(
+        &call.arguments,
+        &secrets,
+        &context.literal_mask,
+        max_bytes,
+        Some(&context.state.executions()),
+    )?;
     let resolved = ToolCall {
         arguments,
         ..call.clone()
@@ -108,7 +114,14 @@ pub(super) fn has_placeholder(value: &Value) -> bool {
     let mut pending = vec![value];
     while let Some(value) = pending.pop() {
         match value {
-            Value::String(text) if contains_placeholder(text) => return true,
+            Value::String(text)
+                if contains_placeholder(text)
+                    || microcrab_protocol::find_vault_surrogates(text)
+                        .next()
+                        .is_some() =>
+            {
+                return true;
+            }
             Value::Array(items) => pending.extend(items),
             Value::Object(fields) => pending.extend(fields.values()),
             _ => {}
@@ -119,7 +132,7 @@ pub(super) fn has_placeholder(value: &Value) -> bool {
 pub(super) fn contains_placeholder(text: &str) -> bool {
     placeholders(text).next().is_some()
 }
-fn placeholders(text: &str) -> impl Iterator<Item = (usize, usize, &str)> {
+pub(crate) fn placeholders(text: &str) -> impl Iterator<Item = (usize, usize, &str)> {
     text.match_indices("{{secret:").filter_map(|(start, _)| {
         let key_start = start + "{{secret:".len();
         let suffix = &text[key_start..];
@@ -140,16 +153,38 @@ fn resolve_value(
     mask: &super::injection::LiteralMask,
     max_bytes: usize,
 ) -> Result<Value, Error> {
+    resolve_value_with_registry(value, secrets, mask, max_bytes, None)
+}
+fn resolve_value_with_registry(
+    value: &Value,
+    secrets: &SecretSnapshot,
+    mask: &super::injection::LiteralMask,
+    max_bytes: usize,
+    executions: Option<&crate::runtime::execution::ExecutionRegistry>,
+) -> Result<Value, Error> {
     if serde_json::to_vec(value)?.len() > max_bytes {
         return Err(expansion_error());
     }
     let mut remaining = max_bytes;
-    let resolved = visit(value, secrets, mask, &mut remaining, max_bytes, "", 0)?;
+    let resolved = visit(
+        value,
+        secrets,
+        mask,
+        &mut remaining,
+        max_bytes,
+        "",
+        0,
+        executions,
+    )?;
     if serde_json::to_vec(&resolved)?.len() > max_bytes {
         return Err(expansion_error());
     }
     Ok(resolved)
 }
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Recursive resolver carries immutable secret snapshot, mask, bounds and optional registry for causal diagnostics"
+)]
 fn visit(
     value: &Value,
     secrets: &SecretSnapshot,
@@ -158,6 +193,7 @@ fn visit(
     max_bytes: usize,
     pointer: &str,
     depth: usize,
+    executions: Option<&crate::runtime::execution::ExecutionRegistry>,
 ) -> Result<Value, Error> {
     if depth > MAX_ARGUMENT_DEPTH {
         return Err(expansion_error());
@@ -167,6 +203,11 @@ fn visit(
     }
     Ok(match value {
         Value::String(text) => {
+            for (start, end, _, _) in microcrab_protocol::find_vault_surrogates(text) {
+                if !mask.intersects(pointer, start, end) {
+                    return Err(vault_status_error(secrets.vault_status()));
+                }
+            }
             let mut result = String::new();
             let mut consumed = 0;
             for (start, end, key) in placeholders(text) {
@@ -179,9 +220,21 @@ fn visit(
                     continue;
                 }
                 append(&mut result, &text[consumed..start], max_bytes)?;
-                let secret = secrets.lookup(key).ok_or_else(|| Error::tool(
-                    "unknown or expired secret placeholder; submit the secret again and retry with the returned placeholder",
-                ))?;
+                let secret = secrets.lookup(key).ok_or_else(|| {
+                    if let Some(handle) =
+                        executions.and_then(|reg| reg.active_pending_capture_handle(key))
+                    {
+                        Error::tool_dynamic(format!(
+                            "secret '{key}' is pending capture from running execution {handle}; call job wait first"
+                        ))
+                    } else if secrets.vault_status() != crate::state::vault::VaultUnlockStatus::Unlocked {
+                        vault_status_error(secrets.vault_status())
+                    } else {
+                        Error::tool(
+                            "unknown or expired secret placeholder; submit the secret again and retry with the returned placeholder",
+                        )
+                    }
+                })?;
                 // Insert once. A placeholder inside a secret is literal data.
                 append(&mut result, secret, max_bytes)?;
                 consumed = end;
@@ -205,6 +258,7 @@ fn visit(
                         max_bytes,
                         &format!("{pointer}/{index}"),
                         depth + 1,
+                        executions,
                     )
                 })
                 .collect::<Result<_, _>>()?,
@@ -223,6 +277,7 @@ fn visit(
                             max_bytes,
                             &format!("{pointer}/{}", super::injection::escape_pointer(key)),
                             depth + 1,
+                            executions,
                         )?,
                     ))
                 })
@@ -244,6 +299,27 @@ fn append(result: &mut String, text: &str, max_bytes: usize) -> Result<(), Error
 }
 fn expansion_error() -> Error {
     Error::tool("resolved secret arguments exceed the invocation argument byte/depth budget")
+}
+
+fn vault_status_error(status: crate::state::vault::VaultUnlockStatus) -> Error {
+    use crate::state::vault::VaultUnlockStatus;
+    Error::tool(match status {
+        VaultUnlockStatus::AwaitingCallerKey => {
+            "secret unavailable: vault cipher box is awaiting the caller composite key (provide caller key via vault.unlock and retry)"
+        }
+        VaultUnlockStatus::CallerKeyMismatch => {
+            "secret unavailable: provided caller composite key does not match this session's vault cipher box"
+        }
+        VaultUnlockStatus::ExpiredProcessIncarnation => {
+            "secret expired after process restart (sealed under ephemeral ProcessIncarnation key); submit or mask the secret again and retry"
+        }
+        VaultUnlockStatus::ScopeOrIntegrityMismatch => {
+            "secret unavailable: vault cipher box scope or integrity check failed"
+        }
+        VaultUnlockStatus::Unlocked => {
+            "unknown or expired secret surrogate; mask or submit the secret again and retry with a valid placeholder"
+        }
+    })
 }
 
 #[cfg(test)]

@@ -26,6 +26,9 @@ fn aux_spec(name: &str) -> Result<AuxSpec, Box<dyn Error>> {
         "mcp" => Ok(AuxSpec {
             wasm_name: "microcrab_mcp.wasm",
         }),
+        "vault" => Ok(AuxSpec {
+            wasm_name: "microcrab_vault.wasm",
+        }),
         _ => Err(format!("unknown Agent auxiliary {name:?}").into()),
     }
 }
@@ -105,7 +108,7 @@ pub(crate) fn build_to(name: &str, output: &Path) -> Result<PathBuf, Box<dyn Err
 
 pub(crate) fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn Error>> {
     let name = args.next().ok_or(
-        "build-auxiliary requires <net-transport|process|fs-lister|mcp> and an output directory",
+        "build-auxiliary requires <net-transport|process|fs-lister|mcp|vault> and an output directory",
     )?;
     let _ = aux_spec(&name)?;
     let output = args
@@ -113,7 +116,7 @@ pub(crate) fn run(mut args: impl Iterator<Item = String>) -> Result<(), Box<dyn 
         .ok_or("build-auxiliary requires an output directory")?;
     if output.is_empty() || args.next().is_some() {
         return Err(
-            "usage: cargo xtask build-auxiliary <net-transport|process|fs-lister|mcp> OUTPUT_DIR"
+            "usage: cargo xtask build-auxiliary <net-transport|process|fs-lister|mcp|vault> OUTPUT_DIR"
                 .into(),
         );
     }

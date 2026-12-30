@@ -215,6 +215,8 @@ pub struct SessionBuilder {
     references: Vec<DynReference>,
     default_writable_reference: Option<String>,
     session_id: String,
+    owner_digest: Vec<u8>,
+    vault_kek: Option<crate::VaultKekSource>,
     processes_parent: Option<Arc<dyn crate::runtime::execution::process::ProcessControl>>,
     catalog: Vec<microcrab_agent_types::AgentInfo>,
     is_main: Option<bool>,
@@ -322,6 +324,8 @@ impl Session {
                 "session-{}",
                 NEXT_SESSION_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             ),
+            owner_digest: Vec::new(),
+            vault_kek: None,
             processes_parent: None,
             catalog: Vec::new(),
             is_main: None,
@@ -698,6 +702,43 @@ impl Session {
     }
     pub fn state_handle(&self) -> State {
         self.inner.state_handle()
+    }
+    /// Current `VaultCipherBox` unlock status for this Session.
+    pub fn vault_unlock_status(&self) -> crate::VaultUnlockStatus {
+        self.inner
+            .state_handle()
+            .with_snapshot(|s| s.vault_store.status())
+    }
+    /// Provide the caller's composite 256-bit vault KEK (`VaultKekSource::CallerComposite`),
+    /// directly superseding `ProcessIncarnation`. Unlocks any retained `AwaitingCallerKey` or
+    /// `CallerKeyMismatch` cipher box in-place and restores `Client` secret handles.
+    pub fn provide_caller_vault_key(
+        &self,
+        key: [u8; 32],
+    ) -> Result<crate::VaultUnlockStatus, Error> {
+        self.inner.state_handle().provide_caller_vault_key(key)
+    }
+    /// Current pre-sealed `MCV1` base64url Vault cipher box, if any entries are sealed.
+    pub fn sealed_vault(&self) -> Option<String> {
+        self.inner
+            .state_handle()
+            .with_snapshot(|s| s.vault_store.sealed_box().map(str::to_owned))
+    }
+    /// Non-sensitive surrogate metadata (`surrogate`, `kind`, `raw_bytes`, optional `label`).
+    pub fn public_vault_surrogates(&self) -> Vec<crate::PublicVaultSurrogate> {
+        self.inner
+            .state_handle()
+            .with_snapshot(|s| s.vault_store.public_surrogates())
+    }
+    /// Merge a caller-sealed `MCV1` delta envelope (bound to `CallerComposite`, `owner_digest`,
+    /// and `session_id`) into this Session's Vault store without plaintext on the wire.
+    pub fn merge_caller_sealed_vault_delta(
+        &self,
+        delta_b64: &str,
+    ) -> Result<Vec<crate::PublicVaultSurrogate>, Error> {
+        self.inner
+            .state_handle()
+            .merge_caller_sealed_vault_delta(delta_b64)
     }
     pub async fn start(&self) -> Result<(), Error> {
         self.inner.start().await
@@ -1878,6 +1919,17 @@ impl SessionBuilder {
         self.is_main = Some(is_main);
         self
     }
+    /// Bind the owning principal digest into `VaultCipherBox` HKDF info and AEAD AAD.
+    pub fn owner_digest(mut self, owner_digest: Vec<u8>) -> Self {
+        self.owner_digest = owner_digest;
+        self
+    }
+    /// Override the default `VaultKekSource::ProcessIncarnation` with an explicit KEK source
+    /// (typically `VaultKekSource::CallerComposite`).
+    pub fn vault_kek(mut self, kek: crate::VaultKekSource) -> Self {
+        self.vault_kek = Some(kek);
+        self
+    }
     pub fn build(self) -> Result<Session, Error> {
         let is_main =
             self.is_main
@@ -1970,6 +2022,8 @@ impl SessionBuilder {
                 references: self.references,
                 default_writable_reference: self.default_writable_reference,
                 session_id: self.session_id,
+                owner_digest: self.owner_digest,
+                vault_kek: self.vault_kek,
                 processes_parent: self.processes_parent,
                 catalog: self.catalog,
                 is_main,

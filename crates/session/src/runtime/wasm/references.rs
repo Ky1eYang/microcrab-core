@@ -94,17 +94,11 @@ impl Ingress {
         }
         let next_entries = guard.used_entries.saturating_add(1);
         if next_entries > guard.max_entries {
-            return Err(
-                "Personal Content Library entry quota exceeded; guide the user to Dashboard -> 个人内容库 to clean up entries"
-                    .into(),
-            );
+            return Err("Reference storage entry capacity exceeded".into());
         }
         let next_bytes = guard.used_bytes.saturating_add(data.len() as u64);
         if next_bytes > guard.max_bytes {
-            return Err(
-                "Personal Content Library storage quota exceeded (256 MiB default); guide the user to Dashboard -> 个人内容库 to clean up entries"
-                    .into(),
-            );
+            return Err("Reference storage byte quota exceeded".into());
         }
         let id = format!("ref_{}", &uuid::Uuid::new_v4().simple().to_string()[..24]);
         guard.used_entries = next_entries;

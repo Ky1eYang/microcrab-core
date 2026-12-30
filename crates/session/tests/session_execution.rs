@@ -21,6 +21,8 @@ mod generic_execution;
 mod generic_execution_recovery;
 #[path = "generic_inherited_permission.rs"]
 mod generic_inherited_permission;
+#[path = "into_variable_capture.rs"]
+mod into_variable_capture;
 #[path = "process_shell.rs"]
 mod process_shell;
 #[path = "runtime.rs"]

@@ -170,15 +170,29 @@ fn arbitrary_structured_agent_values_render_exactly_without_stringification_or_a
 }
 
 fn assert_variable_injection_hint_is_rendered(rendered: &str) {
+    assert_eq!(rendered.matches("**current-mode**").count(), 1);
     assert_eq!(rendered.matches("**variable-injection**").count(), 1);
+    assert_eq!(rendered.matches("**variable-capture**").count(), 1);
+    assert_eq!(rendered.matches("**vault-surrogates**").count(), 1);
     assert_eq!(rendered.matches("**references**").count(), 1);
     for guidance in [
-        "Personal Content Library",
+        "default writable reference store",
         "never use job read for private binary output",
         "Release the source Job after redirect is confirmed",
-        "Dashboard -> 个人内容库",
+        "state.vault_surrogates",
+        "mc_vault_<kind>_<8hex>",
+        "capture.committed_bytes",
     ] {
         assert!(rendered.contains(guidance), "{guidance}");
+    }
+    for forbidden in [
+        "Dashboard",
+        "个人内容库",
+        "Personal Content Library",
+        "frontend",
+        "\n\n\n",
+    ] {
+        assert!(!rendered.contains(forbidden), "unexpected {forbidden:?}");
     }
     let mut without_grammar = rendered.to_owned();
     for placeholder in [
@@ -188,6 +202,8 @@ fn assert_variable_injection_hint_is_rendered(rendered: &str) {
         "{{var:number:KEY:/a/b}}",
         "{{var:boolean:KEY}}",
         "{{secret:KEY}}",
+        "{{var:[text|trim|json:]KEY[:/pointer]}}",
+        "{{secret:[text|trim:]KEY[:/pointer]}}",
         "{{ref:ID}}",
         "{{ref:ID:/a/b}}",
         "{{ref:text:ID}}",
@@ -222,6 +238,79 @@ fn default_template_renders_description_and_each_rule_and_hint_once_in_order() {
     assert!(!rendered.contains("metadata-only-name"));
     assert_variable_injection_hint_is_rendered(&rendered);
     assert!(!rendered.contains("{%"));
+    let with_client = microcrab_session::context::system::render_with_client(
+        DEFAULT_SYSTEM,
+        Some(&agent()),
+        Some("## Hints\n* **client-hint**\n   Client hint text"),
+    )
+    .unwrap();
+    assert_variable_injection_hint_is_rendered(&with_client);
+    for expected in [
+        "\n\n# Agent\n## Description\nAgent <description> & details",
+        "\n## Rules\n* **first-rule**\n   First rule text\n* **second-rule**\n",
+        "\n## Hints\n* **first-hint**\n   First <hint> & details\n* **second-hint**\n",
+        "\n\n# Client Instructions\n## Hints\n* **client-hint**\n   Client hint text",
+    ] {
+        assert!(
+            with_client.contains(expected),
+            "missing {expected:?} in:\n{with_client}"
+        );
+    }
+    assert!(!with_client.contains("\n\n\n"));
+
+    // Sparse AgentInfo sections never leave extra blank lines or an empty `# Agent` header.
+    let empty_agent = AgentInfo {
+        name: "empty".into(),
+        modes: vec![],
+        tools: vec![],
+        variables: Variable::default(),
+        prompt_overrides: None,
+        lifecycle_events: vec![],
+        round_hooks: vec![],
+        collaboration_events: vec![],
+    };
+    let rendered_empty = render(DEFAULT_SYSTEM, Some(&empty_agent)).unwrap();
+    assert!(!rendered_empty.contains("# Agent"));
+    assert!(!rendered_empty.contains("\n\n\n"));
+
+    let mut desc_only = empty_agent.clone();
+    desc_only
+        .variables
+        .inject("description", "Desc only")
+        .unwrap();
+    let rendered_desc = render(DEFAULT_SYSTEM, Some(&desc_only)).unwrap();
+    assert!(rendered_desc.contains("\n\n# Agent\n## Description\nDesc only"));
+    assert!(!rendered_desc.contains("\n\n\n"));
+
+    let mut rules_only = empty_agent.clone();
+    rules_only
+        .variables
+        .inject(
+            "rules",
+            vec![Rule {
+                name: "r1".into(),
+                description: "Rule one".into(),
+            }],
+        )
+        .unwrap();
+    let rendered_rules = render(DEFAULT_SYSTEM, Some(&rules_only)).unwrap();
+    assert!(rendered_rules.contains("\n\n# Agent\n## Rules\n* **r1**\n   Rule one"));
+    assert!(!rendered_rules.contains("\n\n\n"));
+
+    let mut hints_only = empty_agent;
+    hints_only
+        .variables
+        .inject(
+            "hints",
+            vec![Hint {
+                name: "h1".into(),
+                description: "Hint one".into(),
+            }],
+        )
+        .unwrap();
+    let rendered_hints = render(DEFAULT_SYSTEM, Some(&hints_only)).unwrap();
+    assert!(rendered_hints.contains("\n\n# Agent\n## Hints\n* **h1**\n   Hint one"));
+    assert!(!rendered_hints.contains("\n\n\n"));
 }
 
 #[derive(Default)]

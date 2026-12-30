@@ -51,8 +51,21 @@ impl Variable {
 #[derive(Clone)]
 pub(crate) struct SecretSnapshot {
     entries: Arc<Vec<(String, String)>>,
+    vault_status: super::vault::VaultUnlockStatus,
 }
 impl SecretSnapshot {
+    pub(crate) fn from_arc_and_status(
+        entries: Arc<Vec<(String, String)>>,
+        vault_status: super::vault::VaultUnlockStatus,
+    ) -> Self {
+        Self {
+            entries,
+            vault_status,
+        }
+    }
+    pub(crate) fn vault_status(&self) -> super::vault::VaultUnlockStatus {
+        self.vault_status
+    }
     pub(crate) fn lookup(&self, key: &str) -> Option<&str> {
         self.entries
             .iter()
@@ -117,6 +130,15 @@ impl InjectionView {
             secret,
         }
     }
+}
+
+/// Outcome metadata returned after writing an Agent-owned ordinary variable.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AgentOrdinaryWriteOutcome {
+    pub(crate) bytes: usize,
+    pub(crate) truncated: bool,
+    pub(crate) degraded_to_text: bool,
+    pub(crate) evicted_keys: Vec<String>,
 }
 
 #[derive(Clone, Default, PartialEq)]
@@ -229,7 +251,13 @@ impl Variables {
                     })
                     .collect(),
             ),
+            vault_status: super::vault::VaultUnlockStatus::Unlocked,
         }
+    }
+    pub(super) fn is_secret(&self, key: &str) -> bool {
+        self.entries.iter().any(|(name, entry)| {
+            name == key && entry.metadata.visibility == VariableVisibility::Secret
+        })
     }
     pub fn metadata(&self) -> BTreeMap<String, VariableMetadata> {
         self.entries
@@ -313,6 +341,49 @@ impl Variables {
         self.entries
             .retain(|(_, entry)| entry.metadata.persistence != VariablePersistence::Ephemeral);
     }
+    /// Restore `PublicSecretHandles` placeholders (and backing plaintext `Value`)
+    /// after unlocking `SecretOrigin::{Client, Agent}` entries. Returns `true` if any inserted.
+    pub(crate) fn restore_vault_handles(&mut self, store: &super::vault::VaultSecretStore) -> bool {
+        let mut restored = false;
+        for entry in store.entries() {
+            let owner = match entry.origin {
+                super::vault::SecretOrigin::Client => VariableRole::Client,
+                super::vault::SecretOrigin::Agent => VariableRole::Agent,
+                super::vault::SecretOrigin::Vault => continue,
+            };
+            if let Ok(raw_utf8) = std::str::from_utf8(&entry.raw_bytes) {
+                restored |= self.restore_secret_handle(&entry.slot_id, raw_utf8, owner);
+            }
+        }
+        restored
+    }
+    fn restore_secret_handle(
+        &mut self,
+        key: &str,
+        raw_utf8_value: &str,
+        owner: VariableRole,
+    ) -> bool {
+        if !microcrab_protocol::valid_secret_key(key) {
+            return false;
+        }
+        if self.entries.iter().any(|(name, _)| name == key) {
+            return false;
+        }
+        self.put(
+            key.to_owned(),
+            Variable::new(
+                key,
+                Value::String(raw_utf8_value.to_owned()),
+                VariableMetadata {
+                    visibility: VariableVisibility::Secret,
+                    persistence: VariablePersistence::Ephemeral,
+                    owner,
+                    editors: vec![owner],
+                },
+            ),
+        );
+        true
+    }
     pub fn get(&self, key: &str) -> Option<&Value> {
         self.entries
             .iter()
@@ -360,16 +431,20 @@ impl Variables {
         actor: VariableRole,
     ) -> Result<(), Error> {
         for name in &change.remove {
-            if let Some((_, entry)) = self.entries.iter().find(|(key, _)| key == name)
-                && entry.metadata.owner != actor
-            {
-                return Err(Error::VariableForbidden(
-                    format!(
-                        "only owner {:?} may delete variable {name}; caller is {actor:?}",
-                        entry.metadata.owner
-                    )
-                    .into(),
-                ));
+            if let Some((_, entry)) = self.entries.iter().find(|(key, _)| key == name) {
+                let client_may_delete_agent = actor == VariableRole::Client
+                    && entry.metadata.owner == VariableRole::Agent
+                    && (entry.metadata.visibility == VariableVisibility::Secret
+                        || entry.metadata.editors.contains(&VariableRole::Client));
+                if entry.metadata.owner != actor && !client_may_delete_agent {
+                    return Err(Error::VariableForbidden(
+                        format!(
+                            "only owner {:?} may delete variable {name}; caller is {actor:?}",
+                            entry.metadata.owner
+                        )
+                        .into(),
+                    ));
+                }
             }
             self.remove(name);
         }
@@ -472,6 +547,194 @@ impl Variables {
         );
         Ok(())
     }
+    pub(crate) fn metadata_for(&self, key: &str) -> Option<&VariableMetadata> {
+        self.entries
+            .iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, entry)| &entry.metadata)
+    }
+    /// Upsert an Agent-owned ordinary (`visible`/`invisible`) variable with `64 KiB`
+    /// UTF-8 tail truncation and `512 KiB` FIFO eviction of oldest Agent ordinary keys.
+    /// `editors` defaults to `[Agent, Client]` so users can manually edit and delete it.
+    pub(crate) fn upsert_agent_ordinary(
+        &mut self,
+        key: &str,
+        mut value: Value,
+        visibility: VariableVisibility,
+        degrade_large_json_to_text: bool,
+    ) -> Result<AgentOrdinaryWriteOutcome, Error> {
+        use crate::admission::variables::{
+            MAX_AGENT_VARIABLE_BYTES, MAX_AGENT_VARIABLES_TOTAL_BYTES, truncate_utf8_tail,
+        };
+        if visibility == VariableVisibility::Secret {
+            return Err(Error::config(
+                "direct Agent variable write cannot create Secret variables; use _into on the producing tool call",
+            ));
+        }
+        crate::admission::variables::validate_custom_key(key)?;
+        if let Some((_, existing)) = self.entries.iter().find(|(name, _)| name == key) {
+            if existing.metadata.visibility == VariableVisibility::Secret {
+                return Err(Error::VariableForbidden(
+                    format!("cannot overwrite Secret variable {key} with an ordinary value").into(),
+                ));
+            }
+            if existing.metadata.owner != VariableRole::Agent
+                && !existing.metadata.editors.contains(&VariableRole::Agent)
+            {
+                return Err(Error::VariableForbidden(
+                    format!(
+                        "caller Agent is not an editor of variable {key}; owner is {:?}",
+                        existing.metadata.owner
+                    )
+                    .into(),
+                ));
+            }
+        }
+        let mut truncated = false;
+        let mut degraded_to_text = false;
+        let mut bytes = match &value {
+            Value::String(text) => text.len(),
+            other => serde_json::to_vec(other)?.len(),
+        };
+        if bytes > MAX_AGENT_VARIABLE_BYTES {
+            match value {
+                Value::String(text) => {
+                    let (tail, cut) = truncate_utf8_tail(&text, MAX_AGENT_VARIABLE_BYTES);
+                    bytes = tail.len();
+                    truncated = cut;
+                    value = Value::String(tail.to_owned());
+                }
+                other if degrade_large_json_to_text => {
+                    let serialized = serde_json::to_string(&other)?;
+                    let (tail, cut) = truncate_utf8_tail(&serialized, MAX_AGENT_VARIABLE_BYTES);
+                    bytes = tail.len();
+                    truncated = cut;
+                    degraded_to_text = true;
+                    value = Value::String(tail.to_owned());
+                }
+                _ => {
+                    return Err(crate::budget::reject(
+                        crate::LimitKind::ToolOutput,
+                        "structured Agent variable exceeds 64 KiB limit; store large payloads in reference",
+                    ));
+                }
+            }
+        }
+        let existing_meta = self.metadata_for(key).cloned();
+        let metadata = match existing_meta {
+            Some(mut meta) => {
+                if meta.owner == VariableRole::Agent {
+                    meta.visibility = visibility;
+                    meta.persistence = VariablePersistence::Persisted;
+                    meta.normalize();
+                } else if meta.visibility != visibility {
+                    return Err(Error::VariableForbidden(
+                        format!(
+                            "only owner {:?} may change visibility of variable {key}; caller is Agent",
+                            meta.owner
+                        )
+                        .into(),
+                    ));
+                }
+                meta
+            }
+            None => VariableMetadata {
+                visibility,
+                persistence: VariablePersistence::Persisted,
+                owner: VariableRole::Agent,
+                editors: vec![VariableRole::Agent, VariableRole::Client],
+            },
+        };
+        // Move to back to preserve FIFO/LRU recency ordering for Agent ordinary pool eviction.
+        self.entries.retain(|(name, _)| name != key);
+        self.entries
+            .push((key.to_owned(), Variable::new(key, value, metadata)));
+        let mut evicted_keys = Vec::new();
+        let entry_byte_len = |v: &Variable| -> usize {
+            match &v.value {
+                Value::String(text) => text.len(),
+                other => serde_json::to_vec(other).map_or(0, |b| b.len()),
+            }
+        };
+        let mut total_bytes: usize = self
+            .entries
+            .iter()
+            .filter(|(_, e)| {
+                e.metadata.owner == VariableRole::Agent
+                    && e.metadata.visibility != VariableVisibility::Secret
+            })
+            .map(|(_, e)| entry_byte_len(e))
+            .sum();
+        while total_bytes > MAX_AGENT_VARIABLES_TOTAL_BYTES {
+            let Some(victim_idx) = self.entries.iter().position(|(name, e)| {
+                name != key
+                    && e.metadata.owner == VariableRole::Agent
+                    && e.metadata.visibility != VariableVisibility::Secret
+            }) else {
+                break;
+            };
+            let (victim_key, victim) = self.entries.remove(victim_idx);
+            total_bytes = total_bytes.saturating_sub(entry_byte_len(&victim));
+            evicted_keys.push(victim_key);
+        }
+        self.activate();
+        Ok(AgentOrdinaryWriteOutcome {
+            bytes,
+            truncated,
+            degraded_to_text,
+            evicted_keys,
+        })
+    }
+    /// Upsert an Agent `_into`-captured Secret handle (`owner: Agent`, `editors: [Agent]`).
+    pub(crate) fn upsert_agent_captured_secret(
+        &mut self,
+        key: &str,
+        raw_utf8: &str,
+    ) -> Result<(), Error> {
+        crate::admission::variables::validate_custom_key(key)?;
+        crate::admission::variables::validate_secret(key, &Value::String(raw_utf8.to_owned()))?;
+        if let Some((_, existing)) = self.entries.iter().find(|(name, _)| name == key)
+            && (existing.metadata.owner != VariableRole::Agent
+                || existing.metadata.visibility != VariableVisibility::Secret)
+        {
+            return Err(Error::VariableForbidden(
+                format!("cannot overwrite variable {key} with an Agent-captured secret").into(),
+            ));
+        }
+        self.put(
+            key.to_owned(),
+            Variable::new(
+                key,
+                Value::String(raw_utf8.to_owned()),
+                VariableMetadata {
+                    visibility: VariableVisibility::Secret,
+                    persistence: VariablePersistence::Ephemeral,
+                    owner: VariableRole::Agent,
+                    editors: vec![VariableRole::Agent],
+                },
+            ),
+        );
+        self.activate();
+        Ok(())
+    }
+    /// Remove an Agent-owned variable (ordinary or Agent-captured secret).
+    pub(crate) fn remove_agent_owned(&mut self, key: &str) -> Result<bool, Error> {
+        crate::admission::variables::validate_custom_key(key)?;
+        let Some((_, entry)) = self.entries.iter().find(|(name, _)| name == key) else {
+            return Ok(false);
+        };
+        if entry.metadata.owner != VariableRole::Agent {
+            return Err(Error::VariableForbidden(
+                format!(
+                    "only owner {:?} may delete variable {key}; caller is Agent",
+                    entry.metadata.owner
+                )
+                .into(),
+            ));
+        }
+        self.remove(key);
+        Ok(true)
+    }
     pub(super) fn write_secrets(&mut self, values: &BTreeMap<String, String>) -> Result<(), Error> {
         if !(1..=8).contains(&values.len()) {
             return Err(Error::config("Secret writes require 1..8 keys"));
@@ -548,5 +811,64 @@ impl fmt::Debug for Variables {
             .debug_struct("Variables")
             .field("values", &"[REDACTED]")
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::admission::variables::{
+        MAX_AGENT_VARIABLE_BYTES, MAX_AGENT_VARIABLES_TOTAL_BYTES, truncate_utf8_tail,
+    };
+    use serde_json::json;
+
+    #[test]
+    fn utf8_tail_ring_and_agent_fifo_eviction_preserve_client_and_secret() {
+        let multibyte = "你好世界".repeat(10_000); // 120,000 bytes
+        let (tail, cut) = truncate_utf8_tail(&multibyte, MAX_AGENT_VARIABLE_BYTES);
+        assert!(cut);
+        assert!(tail.len() <= MAX_AGENT_VARIABLE_BYTES);
+        assert!(tail.ends_with("你好世界"));
+
+        let mut vars = Variables::default();
+        vars.change(
+            &VariablesChange {
+                set: [("CLIENT_KEEP".into(), json!("stay"))]
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            },
+            VariableRole::Client,
+        )
+        .unwrap();
+        vars.upsert_agent_captured_secret("AGENT_SECRET", "s3cr3t!")
+            .unwrap();
+
+        let chunk = "x".repeat(MAX_AGENT_VARIABLE_BYTES);
+        let mut last_evicted = Vec::new();
+        for i in 0..10 {
+            let outcome = vars
+                .upsert_agent_ordinary(
+                    &format!("ITEM_{i}"),
+                    Value::String(chunk.clone()),
+                    VariableVisibility::Visible,
+                    true,
+                )
+                .unwrap();
+            last_evicted.extend(outcome.evicted_keys);
+        }
+        assert!(last_evicted.contains(&"ITEM_0".to_owned()));
+        assert!(vars.get("ITEM_9").is_some());
+        assert_eq!(vars.get("CLIENT_KEEP"), Some(&json!("stay")));
+        assert!(vars.get_all("AGENT_SECRET").is_some());
+        let total: usize = vars
+            .metadata()
+            .iter()
+            .filter(|(_, m)| {
+                m.owner == VariableRole::Agent && m.visibility != VariableVisibility::Secret
+            })
+            .filter_map(|(k, _)| vars.get(k).and_then(Value::as_str).map(str::len))
+            .sum();
+        assert!(total <= MAX_AGENT_VARIABLES_TOTAL_BYTES);
     }
 }

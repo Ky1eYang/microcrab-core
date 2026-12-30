@@ -12,6 +12,8 @@ pub(crate) mod round_snapshot;
 pub mod slash;
 pub mod subagents;
 pub mod tool;
+pub(crate) mod vault_engine;
+pub(crate) mod vault_projection;
 #[cfg(feature = "wasm")]
 pub mod wasm;
 

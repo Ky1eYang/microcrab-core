@@ -368,6 +368,8 @@ pub struct ExecutionSnapshot {
     pub arguments_available: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_available: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture: Option<super::capture::CaptureMetadata>,
 }
 /// Current model metadata, not an owner snapshot or an admission subject.
 /// Keep actionable metadata and opaque tool-call IDs; lifecycle attribution
@@ -403,6 +405,8 @@ pub(crate) struct ModelExecutionMetadata {
     arguments_available: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     result_available: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    capture: Option<super::capture::CaptureMetadata>,
 }
 
 #[derive(Serialize)]
@@ -442,6 +446,7 @@ impl From<ExecutionSnapshot> for ModelExecutionMetadata {
             output_availability: row.output_availability,
             arguments_available: row.arguments_available,
             result_available: row.result_available,
+            capture: row.capture,
         }
     }
 }
@@ -502,6 +507,7 @@ impl ExecutionSnapshot {
             output_availability: None,
             arguments_available: None,
             result_available: None,
+            capture: None,
         }
     }
 }

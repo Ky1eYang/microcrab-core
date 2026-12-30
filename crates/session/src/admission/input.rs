@@ -113,7 +113,10 @@ pub(crate) fn stage_step(
     let mut candidate = context.clone();
     // One State suffix precedes all user parts admitted at this boundary.
     candidate.synchronize_state(&values)?;
-    for (input, source, important) in prepared.iter().cloned() {
+    for (mut input, source, important) in prepared.iter().cloned() {
+        if source.is_none() {
+            crate::runtime::vault_projection::normalize_inbound_session_input(preview, &mut input);
+        }
         candidate.admit_user_with_source_and_important(input, &values, source, important)?;
     }
     candidate.content(max_output_tokens)?;

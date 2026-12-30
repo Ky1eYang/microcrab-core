@@ -53,7 +53,7 @@ impl Job {
                     },
                     "action":{
                         "type":"string", "enum":["status","read","wait","write","cancel","release", REDIRECT],
-                        "description":"status reports metadata: terminal means production ended, not all output delivered. read is nonconsuming and never frees buffer capacity. After collecting needed output, explicitly release a terminal execution; release discards retained output only after cleanup succeeds. wait returns changed metadata, not output; user steer may return {action:wait,interrupted:true,reason:user_steer,targets_cancelled:false}, leaving targets live. write sends text stdin; cancel requests stop, confirmed by status; release frees terminal resources and discards remaining output. redirect saves complete successful captured bytes into the Personal Content Library and mounts a ref_ ID in this Session, never reads private bytes into Job results, and does not release its source. Inspect the exact redirect execution and state.references metadata if its receipt is lost; do not replay blindly. No default; null is invalid."
+                        "description":"status reports metadata: terminal means production ended, not all output delivered. read is nonconsuming and never frees buffer capacity. After collecting needed output, explicitly release a terminal execution; release discards retained output only after cleanup succeeds. wait returns changed metadata, not output; user steer may return {action:wait,interrupted:true,reason:user_steer,targets_cancelled:false}, leaving targets live. write sends text stdin; cancel requests stop, confirmed by status; release frees terminal resources and discards remaining output. redirect saves complete successful captured bytes into the Session's default writable reference store and mounts a ref_ ID in this Session, never reads private bytes into Job results, and does not release its source. Inspect the exact redirect execution and state.references metadata if its receipt is lost; do not replay blindly. No default; null is invalid."
                     },
                     "args":{
                         "type":"object", "additionalProperties":false,
@@ -66,7 +66,7 @@ impl Job {
                             "eof":{"type":"boolean","description":"Write-only flag to close input after writing, broadcast to all targets. Omission defaults to false; null is invalid."},
                             "channel":{"const":"stdout","description":"Redirect-only exact private channel."},
                             "expected_mime":{"type":"string","minLength":3,"maxLength":127,"description":"Redirect-only exact MIME declared at capture: lowercase type/subtype, no parameters or wildcards (e.g. application/octet-stream or image/png). The consumer validates the byte format."},
-                            "title":{"type":"string","minLength":1,"maxLength":256,"description":"Redirect-only optional literal title for the created Personal Content Library entry; defaults to 'job stdout'."}
+                            "title":{"type":"string","minLength":1,"maxLength":256,"description":"Redirect-only optional literal title for the created writable reference entry; defaults to 'job stdout'."}
                         }
                     }
                 },
@@ -225,6 +225,7 @@ async fn execute_parsed(
         registry.merge_redaction(execution_id, &context.redaction_handle())?;
     }
     let operation = batch::operate::<false>(
+        &context.state,
         &registry,
         execution_id,
         action,

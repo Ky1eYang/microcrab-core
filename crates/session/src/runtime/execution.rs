@@ -1,5 +1,6 @@
 //! One tool execution identity, bounded output and owned continuation resources.
 mod buffer;
+pub(crate) mod capture;
 mod cleanup;
 mod control;
 mod handle;

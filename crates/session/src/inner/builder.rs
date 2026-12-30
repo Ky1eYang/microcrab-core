@@ -130,6 +130,11 @@ impl SessionInner {
             }
         });
         state.install_processes(process_control);
+        state.install_vault_context(crate::state::vault::VaultUnlockContext {
+            kek: parts.vault_kek.unwrap_or_default(),
+            owner_digest: parts.owner_digest,
+            session_id: parts.session_id.clone(),
+        });
         #[cfg(feature = "wasm")]
         state.install_mutation_owner(Arc::new(crate::runtime::wasm::MutationOwner::new(
             parts.journal.clone(),

@@ -64,6 +64,10 @@ impl Row {
             diagnostic: row
                 .diagnostic
                 .map(|diagnostic| Diagnostic::new(diagnostic, row.tool == "delegate")),
+            capture: row
+                .capture
+                .as_ref()
+                .map(crate::runtime::execution::capture::CompactCaptureMetadata::from),
         })
     }
 }
@@ -77,6 +81,8 @@ pub(super) struct CompactRow {
     output: Option<CompactOutput>,
     failure: Option<CompactFailure>,
     diagnostic: Option<Diagnostic>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    capture: Option<crate::runtime::execution::capture::CompactCaptureMetadata>,
 }
 
 #[derive(Serialize)]

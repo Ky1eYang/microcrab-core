@@ -766,7 +766,7 @@ impl SessionInner {
         let exact_frozen = recover.context.tools.iter().all(|frozen| {
             managed.is_some_and(|tool| frozen == tool)
                 || definitions.iter().any(|installed| {
-                    installed == frozen
+                    crate::runtime::tool::capture::matches_declared_definition(frozen, installed)
                         || (frozen.name == "delegate"
                             && self.runtime.origin(&frozen.name)
                                 == Some(crate::runtime::tool::ToolOrigin::Builtin)
@@ -902,10 +902,12 @@ impl SessionInner {
                 permissions_changed |= before.permissions != after.permissions;
             }
             if old.iter().any(|name| {
-                !previous
-                    .tools
-                    .iter()
-                    .any(|tool| &tool.name == name && recover.context.tools.contains(tool))
+                !previous.tools.iter().any(|tool| {
+                    &tool.name == name
+                        && recover.context.tools.iter().any(|frozen| {
+                            crate::runtime::tool::capture::matches_declared_definition(tool, frozen)
+                        })
+                })
             }) {
                 return Err(Error::config(
                     "frozen Agent tool differs from its recorded definition",
@@ -922,11 +924,12 @@ impl SessionInner {
         let definitions = registry.definitions();
         let prefix_changed = system.is_some()
             || *old != current
-            || recover
-                .context
-                .tools
-                .iter()
-                .any(|tool| owned(&tool.name) && !definitions.contains(tool));
+            || recover.context.tools.iter().any(|tool| {
+                owned(&tool.name)
+                    && !definitions.iter().any(|installed| {
+                        crate::runtime::tool::capture::matches_declared_definition(tool, installed)
+                    })
+            });
         if !prefix_changed && !permissions_changed {
             return Ok(ProjectionChange::Unchanged);
         }

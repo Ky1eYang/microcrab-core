@@ -61,6 +61,7 @@ pub(super) enum CapabilityGroup {
     SlashDirective,
     MutationSeedInit,
     MutationProof,
+    VaultEngine,
 }
 
 #[derive(Clone)]
@@ -233,7 +234,8 @@ fn check_capability(
             | CapabilityGroup::StateRead
             | CapabilityGroup::RefsRead
             | CapabilityGroup::ControlModel
-            | CapabilityGroup::SlashDirective => Ok(()),
+            | CapabilityGroup::SlashDirective
+            | CapabilityGroup::VaultEngine => Ok(()),
             _ => Err(ScriptFault::denied(
                 "Session script access during slash is restricted to control-plane primitives",
             )),
@@ -253,7 +255,8 @@ fn check_capability(
             | CapabilityGroup::VarsReadWrite
             | CapabilityGroup::StateRead
             | CapabilityGroup::RefsRead
-            | CapabilityGroup::MutationProof => Ok(()),
+            | CapabilityGroup::MutationProof
+            | CapabilityGroup::VaultEngine => Ok(()),
             _ => Err(ScriptFault::denied(
                 "action is not allowed during round hooks",
             )),
@@ -358,7 +361,8 @@ fn check_capability(
         | CapabilityGroup::RefsRead
         | CapabilityGroup::RefsReadAndMount
         | CapabilityGroup::RefsSharedWrite
-        | CapabilityGroup::StateRead => Ok(()),
+        | CapabilityGroup::StateRead
+        | CapabilityGroup::VaultEngine => Ok(()),
     }
 }
 
@@ -375,6 +379,9 @@ fn classify_call(ns: &str, name: &str) -> Result<CapabilityGroup, ScriptFault> {
         }
         ("refs", "create" | "create_base64" | "remove") => Ok(CapabilityGroup::RefsSharedWrite),
         ("round", "fields" | "grep" | "text" | "patch") => Ok(CapabilityGroup::RoundSnapshot),
+        ("vault", "inspect_text" | "mask_text" | "mask_snapshot") => {
+            Ok(CapabilityGroup::VaultEngine)
+        }
         ("state", "mode" | "session_id") => Ok(CapabilityGroup::StateRead),
         ("state", "turn_facts") => Ok(CapabilityGroup::TurnCompletionFacts),
         ("session", "random_bytes" | "now_unix_ms") => Ok(CapabilityGroup::VarsReadWrite),
@@ -513,6 +520,10 @@ static SHARED_ENGINE: LazyLock<Arc<Engine>> = LazyLock::new(|| {
     let mut slash = Module::new();
     builtins::register_slash(&mut slash);
     engine.register_static_module("slash", slash.into());
+
+    let mut vault = Module::new();
+    builtins::register_vault(&mut vault);
+    engine.register_static_module("vault", vault.into());
 
     Arc::new(engine)
 });
@@ -727,15 +738,18 @@ fn evaluate_script(
         _ => Value::Object(Default::default()),
     };
     let engine = SHARED_ENGINE.clone();
-    let ast = engine.compile(script).map_err(|e| {
-        (
-            SessionError {
-                code: ErrorCode::ScriptError,
-                message: e.to_string(),
-            },
-            0,
-        )
-    })?;
+    let ast = match cached_vault_ast(script) {
+        Some(ast) => ast,
+        None => Arc::new(engine.compile(script).map_err(|e| {
+            (
+                SessionError {
+                    code: ErrorCode::ScriptError,
+                    message: e.to_string(),
+                },
+                0,
+            )
+        })?),
+    };
     if let Err(fault) = validate_ast(&ast, phase, profile) {
         return Err((
             SessionError {
@@ -812,6 +826,33 @@ where
     let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
     ctx.waited_ns = ctx.waited_ns.saturating_add(nanos);
     out
+}
+
+fn cached_vault_ast(script: &str) -> Option<Arc<AST>> {
+    static INSPECT_AST: LazyLock<Option<Arc<AST>>> = LazyLock::new(|| {
+        SHARED_ENGINE
+            .compile("vault::inspect_text(args.text, args.rules)")
+            .ok()
+            .map(Arc::new)
+    });
+    static MASK_TEXT_AST: LazyLock<Option<Arc<AST>>> = LazyLock::new(|| {
+        SHARED_ENGINE
+            .compile("vault::mask_text(args.text, args.rules)")
+            .ok()
+            .map(Arc::new)
+    });
+    static MASK_SNAPSHOT_AST: LazyLock<Option<Arc<AST>>> = LazyLock::new(|| {
+        SHARED_ENGINE
+            .compile("vault::mask_snapshot(args.scope, args.rules)")
+            .ok()
+            .map(Arc::new)
+    });
+    match script {
+        "vault::inspect_text(args.text, args.rules)" => INSPECT_AST.clone(),
+        "vault::mask_text(args.text, args.rules)" => MASK_TEXT_AST.clone(),
+        "vault::mask_snapshot(args.scope, args.rules)" => MASK_SNAPSHOT_AST.clone(),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

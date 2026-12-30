@@ -39,6 +39,8 @@ pub const AUX_FS_LISTER_INTERFACE: &str = "microcrab:auxiliary/fs-lister@0.12.0"
 pub const AUX_MCP_INTERFACE: &str = "microcrab:auxiliary/mcp@0.12.0";
 pub const AUX_NET_TRANSPORT_INTERFACE: &str = "microcrab:auxiliary/net-transport@0.12.0";
 pub const AUX_PROCESS_INTERFACE: &str = "microcrab:auxiliary/process@0.12.0";
+pub const AUX_VAULT_ABI_VERSION: &str = "0.12.1";
+pub const AUX_VAULT_INTERFACE: &str = "microcrab:auxiliary/vault@0.12.1";
 pub const EXECUTE_MODE: &str = "execute";
 
 pub const AGENT_ESSENTIAL_WIT_SOURCE: &str = include_str!("../agent/essential.wit");
@@ -52,6 +54,7 @@ pub const AUX_FS_LISTER_WIT_SOURCE: &str = include_str!("../auxiliary/fs-lister.
 pub const AUX_MCP_WIT_SOURCE: &str = include_str!("../auxiliary/mcp.wit");
 pub const AUX_NET_TRANSPORT_WIT_SOURCE: &str = include_str!("../auxiliary/net-transport.wit");
 pub const AUX_PROCESS_WIT_SOURCE: &str = include_str!("../auxiliary/process.wit");
+pub const AUX_VAULT_WIT_SOURCE: &str = include_str!("../auxiliary/vault.wit");
 pub const HOST_WIT_SOURCE: &str = include_str!("../host/host.wit");
 pub const SESSION_WIT_SOURCE: &str = include_str!("../session/session.wit");
 
@@ -132,7 +135,69 @@ pub fn stage_world(world_wit_source: &str, out_dir: &Path) -> io::Result<PathBuf
     for (rel, content) in files {
         write_if_changed(&staged.join(rel), content.as_bytes())?;
     }
+    // Stage additive `microcrab:auxiliary@0.12.1` only for worlds that reference it,
+    // so existing `0.12.0`-only guests keep unmangled `microcrab::auxiliary::*` bindings
+    // in `wit-bindgen`.
+    let needs_aux_0_12_1 = world_references_vault_aux(world_wit_source);
+    let vault_dir = staged.join("deps/auxiliary-0.12.1");
+    let vault_dest = vault_dir.join("vault.wit");
+    if needs_aux_0_12_1 {
+        write_if_changed(&vault_dest, AUX_VAULT_WIT_SOURCE.as_bytes())?;
+    } else if vault_dir.exists() {
+        fs::remove_dir_all(&vault_dir)?;
+    }
     Ok(staged)
+}
+
+fn strip_wit_comments(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let bytes = source.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            out.push(' ');
+        } else {
+            let ch = source[i..].chars().next().expect("valid utf-8");
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn contains_token_with_boundary(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    for (idx, _) in haystack.match_indices(needle) {
+        let before_ok = idx == 0 || {
+            let b = bytes[idx - 1];
+            !(b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b':')
+        };
+        let end = idx + needle.len();
+        let after_ok = end == bytes.len() || {
+            let b = bytes[end];
+            !(b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        };
+        if before_ok && after_ok {
+            return true;
+        }
+    }
+    false
+}
+
+fn world_references_vault_aux(source: &str) -> bool {
+    let stripped = strip_wit_comments(source);
+    contains_token_with_boundary(&stripped, "microcrab:auxiliary/vault")
+        || contains_token_with_boundary(&stripped, "microcrab:auxiliary@0.12.1")
 }
 
 /// Read `world_wit_path`, emit `cargo:rerun-if-changed`, and stage it alongside canonical WIT dependencies.
@@ -221,6 +286,16 @@ mod tests {
             fs::read_to_string(staged.join("deps/auxiliary/process.wit")).unwrap(),
             AUX_PROCESS_WIT_SOURCE
         );
+        assert!(!staged.join("deps/auxiliary-0.12.1/vault.wit").exists());
+        let vault_world = "package example:vault@0.1.0;\nworld demo { import microcrab:auxiliary/vault@0.12.1; }\n";
+        let staged_vault = stage_world(vault_world, &out_dir).expect("vault stage");
+        assert_eq!(
+            fs::read_to_string(staged_vault.join("deps/auxiliary-0.12.1/vault.wit")).unwrap(),
+            AUX_VAULT_WIT_SOURCE
+        );
+        // Re-staging a 0.12.0-only world removes stale 0.12.1 staging cleanly.
+        let _ = stage_world(world_src, &out_dir).expect("non-vault restage");
+        assert!(!staged.join("deps/auxiliary-0.12.1/vault.wit").exists());
         assert_eq!(
             fs::read_to_string(staged.join("deps/host/host.wit")).unwrap(),
             HOST_WIT_SOURCE

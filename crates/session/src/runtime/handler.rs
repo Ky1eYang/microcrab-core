@@ -25,6 +25,7 @@ use tokio_util::sync::CancellationToken;
 /// intervention still delegate even when audit publication is disabled.
 struct UsageRequestAuditor<'a> {
     inner: &'a dyn Auditor,
+    state: &'a State,
     rewritten: std::sync::atomic::AtomicBool,
 }
 impl Auditor for UsageRequestAuditor<'_> {
@@ -40,8 +41,11 @@ impl Auditor for UsageRequestAuditor<'_> {
         context: HookContext<'a>,
     ) -> BoxFuture<'a, Result<Injection, AuditorError>> {
         Box::pin(async move {
-            let injection = self.inner.intervene(moment, context).await?;
-            if injection.request_body.is_some() {
+            let mut injection = self.inner.intervene(moment, context).await?;
+            if let Some(body) = injection.request_body.as_mut() {
+                if moment == Moment::RequestPrepared {
+                    super::vault_projection::project_outbound_request_body(self.state, body);
+                }
                 self.rewritten
                     .store(true, std::sync::atomic::Ordering::Release);
             }
@@ -682,6 +686,10 @@ impl Runtime {
                 }
                 return Err(Error::Cancelled);
             }
+            // Drain any background `_into` captures that completed or streamed between rounds
+            // before `<state>` projection, hooks, and variable expansion run.
+            super::tool::capture::flush_captures(state, &state.executions(), None, &cancellation)
+                .await?;
             let allowed = unattended.checked_add(1).is_some_and(|required| {
                 crate::budget::check(crate::LimitKind::Rounds, required, limits.max_rounds).is_ok()
             });
@@ -867,9 +875,11 @@ impl Runtime {
                     }
                 }
             }
+            super::vault_projection::project_outbound_content(state, &mut content);
             let usage_request = context.capture_usage_request(recorder.request_route(&content)?)?;
             let usage_auditor = UsageRequestAuditor {
                 inner: auditor,
+                state,
                 rewritten: std::sync::atomic::AtomicBool::new(false),
             };
             // Transport owns the renewable inactivity window. Session imposes no
@@ -920,10 +930,11 @@ impl Runtime {
                         _ = cancellation.cancelled() => Err(microcrab_generate_transport::Error::Cancelled),
                         result = client.stream_admitted_outcome(&content, &usage_auditor, attempt_vars, cancellation.clone(), attempt_events) => result,
                     }.map_err(Error::from)?;
-                    let response = outcome.response;
+                    let mut response = outcome.response;
                     if cancellation.is_cancelled() {
                         return Err(Error::Cancelled);
                     }
+                    super::vault_projection::normalize_inbound_response(state, &mut response);
                     context.validate_response_candidate(&response)?;
                     Ok((response, outcome.attempt))
                 }
@@ -1014,7 +1025,11 @@ impl Runtime {
                     )
                     .await
                     .and_then(|patched| {
-                        if let Some(patched) = patched {
+                        if let Some(mut patched) = patched {
+                            super::vault_projection::normalize_inbound_response(
+                                state,
+                                &mut patched,
+                            );
                             context.validate_response_candidate(&patched)?;
                             Ok(Some(patched))
                         } else {
@@ -1521,6 +1536,7 @@ impl Runtime {
                     super::tool::injection::LiteralMask::default(),
                     0usize,
                     None::<crate::observation::lifecycle::LifecycleSpanGuard<&dyn Auditor>>,
+                    None::<super::execution::capture::OutputCaptureSpec>,
                 )
             })
             .collect::<std::collections::VecDeque<_>>();
@@ -1531,6 +1547,7 @@ impl Runtime {
             mut literal_mask,
             mut text_conversions,
             deferred_guard,
+            mut capture_spec,
         )) = pending.pop_front()
         {
             if cancellation.is_cancelled() {
@@ -1598,9 +1615,15 @@ impl Runtime {
                 text_conversions = tool_registry.convert_text_arguments(&mut normalized);
                 #[cfg(feature = "wasm")]
                 tool_registry.apply_glob_path_default(&mut normalized);
+                // Strip runtime-injected `_into` BEFORE variable/secret expansion, schema
+                // validation, permission matching, and Guest/MCP dispatch.
+                match tool_registry.strip_into_argument(&mut normalized) {
+                    Ok(spec) => capture_spec = spec,
+                    Err(error) => expansion_error = Some(error),
+                }
                 // Visible expansion is a derived copy. Context and the ToolCall audit
                 // retain the authored or hook-replaced placeholders.
-                if !tool_registry.uses_literal_sources(&normalized) {
+                if expansion_error.is_none() && !tool_registry.uses_literal_sources(&normalized) {
                     match super::tool::injection::expand_dispatch(
                         &normalized.arguments,
                         state,
@@ -1621,7 +1644,22 @@ impl Runtime {
                                 literal_mask = mask;
                             }
                         }
-                        Err(error) => expansion_error = Some(error),
+                        Err(error) => {
+                            let enriched = error
+                                .to_string()
+                                .strip_prefix("unknown variable ")
+                                .and_then(|key| {
+                                    state
+                                        .executions()
+                                        .active_pending_capture_handle(key)
+                                        .map(|handle| {
+                                            Error::tool_dynamic(format!(
+                                                "variable '{key}' is pending capture from running execution {handle}; call job wait first"
+                                            ))
+                                        })
+                                });
+                            expansion_error = Some(enriched.unwrap_or(error));
+                        }
                     }
                 }
                 if expansion_error.is_none() {
@@ -1630,7 +1668,7 @@ impl Runtime {
                     if is_pending_work_wait(&normalized)
                         && pending
                             .iter()
-                            .any(|(_, call, _, _, _, _)| !is_pending_work_wait(call))
+                            .any(|(_, call, _, _, _, _, _)| !is_pending_work_wait(call))
                     {
                         pending.push_back((
                             call_index,
@@ -1639,6 +1677,7 @@ impl Runtime {
                             literal_mask,
                             text_conversions,
                             Some(tool_guard),
+                            capture_spec,
                         ));
                         continue;
                     }
@@ -1715,6 +1754,13 @@ impl Runtime {
             );
             let mut invocation = invocation;
             let action_error = expansion_error
+                .or_else(|| {
+                    capture_spec.as_ref().and_then(|spec| {
+                        state
+                            .check_agent_capture_destination(&spec.key, spec.is_secret())
+                            .err()
+                    })
+                })
                 .or_else(|| tool_registry.clone().validate(call).err())
                 .or_else(|| {
                     if call.name == "job" {
@@ -1755,6 +1801,9 @@ impl Runtime {
             descriptor.arguments = serde_json::to_string(&call.arguments).ok();
             let reserved =
                 executions.admit_detached(descriptor, invocation.cancellation.clone())?;
+            if let Some(spec) = capture_spec.clone() {
+                executions.install_capture(reserved, spec)?;
+            }
             invocation.execution_id = Some(reserved);
             executions.mark(reserved, super::execution::ExecutionStatus::Waiting);
             recorder.record_task_admission(context).await?;
@@ -1937,11 +1986,65 @@ impl Runtime {
                     .unwrap_or(PermissionError::Denied)
                     .into_runtime_error())
             };
+            let mut result = result;
             let cleanup_unacknowledged = match (worker_cleanup_unacknowledged, &result) {
                 (Some(unacknowledged), _) => unacknowledged,
                 (None, Err(error)) => executions.finish_unsettled_error(reserved, error).await,
                 (None, Ok(_)) => false,
             };
+            let mut secret_capture_error_feedback = None;
+            if let Some(spec) = &capture_spec
+                && !matches!(&result, Err(Error::Cancelled) if cancellation.is_cancelled())
+                && !matches!(&result, Err(Error::Limit(_)))
+            {
+                let _ = super::tool::capture::flush_captures(
+                    state,
+                    &executions,
+                    Some(&[reserved]),
+                    cancellation,
+                )
+                .await;
+                let row = executions.get(reserved).ok();
+                let is_retained_buffer = row.as_ref().is_some_and(|r| {
+                    r.output_availability == Some(super::execution::OutputAvailability::Retained)
+                });
+                let is_pending = row.as_ref().is_some_and(|r| r.status.is_pending());
+                let is_succeeded = row
+                    .as_ref()
+                    .is_some_and(|r| r.status == super::execution::ExecutionStatus::Succeeded);
+                if is_retained_buffer && !is_pending {
+                    if is_succeeded || spec.is_secret() {
+                        let _ = executions.release(reserved, cancellation.clone()).await;
+                    }
+                    if result.is_ok()
+                        && let Some(meta) = executions.capture_metadata(reserved)
+                    {
+                        let receipt = super::tool::capture::format_capture_receipt(&meta);
+                        result = Ok(super::execution::ResolvedOutput::text(receipt));
+                    }
+                } else if is_retained_buffer {
+                    if result.is_ok()
+                        && let Ok(receipt) = executions.receipt(reserved, false)
+                    {
+                        result = Ok(super::execution::ResolvedOutput::text(receipt));
+                    }
+                } else if result.is_ok() {
+                    if let Some(meta) = executions.capture_metadata(reserved) {
+                        let receipt = super::tool::capture::format_capture_receipt(&meta);
+                        executions.replace_captured_final_result(reserved, &receipt);
+                        result = Ok(super::execution::ResolvedOutput::text(receipt));
+                    }
+                } else if spec.is_secret() {
+                    let reason = result
+                        .as_ref()
+                        .err()
+                        .and_then(Error::public_reason)
+                        .unwrap_or("tool_failed");
+                    let receipt = super::tool::capture::format_failed_capture_receipt(spec, reason);
+                    executions.replace_captured_final_result(reserved, &receipt);
+                    secret_capture_error_feedback = Some(receipt);
+                }
+            }
             // Some valid output receipts carry a failed terminal execution while
             // the invocation still returns a body to Context. Read the exact
             // reservation, never infer its outcome from that body.
@@ -1956,11 +2059,13 @@ impl Runtime {
             };
             // Use one canonical safe error projection for both the admitted
             // model feedback and ToolResult audit (media retains metadata only).
-            let error_feedback = result.as_ref().err().map(|error| match error {
-                Error::ToolFailure(failure) => {
-                    serde_json::json!({"content":"","failure":failure}).to_string()
-                }
-                _ => executions.redacted_error_result(reserved, error),
+            let error_feedback = secret_capture_error_feedback.or_else(|| {
+                result.as_ref().err().map(|error| match error {
+                    Error::ToolFailure(failure) => {
+                        serde_json::json!({"content":"","failure":failure}).to_string()
+                    }
+                    _ => executions.redacted_error_result(reserved, error),
+                })
             });
             let note = (text_conversions != 0).then_some(TEXT_ARGUMENT_CONVERSION_NOTE);
             let with_note = |mut content: String| {

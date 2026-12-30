@@ -5,6 +5,7 @@ pub(crate) mod endpoint;
 pub mod reference;
 mod session;
 pub mod variables;
+pub(crate) mod vault;
 pub(crate) mod wasm;
 
 pub use crate::budget::Limits;
@@ -21,3 +22,4 @@ pub use reference::{
 pub(crate) use session::SlashItemPrefix;
 pub use session::{AgentStartup, AgentWakeReceipt, SessionState};
 pub use variables::Variables;
+pub use vault::{MAX_VAULT_BOX_B64_BYTES, PublicVaultSurrogate, VaultKekSource, VaultUnlockStatus};

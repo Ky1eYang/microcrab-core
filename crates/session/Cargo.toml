@@ -1,6 +1,6 @@
 [package]
 name = "microcrab-session"
-version = "0.7.9"
+version = "0.7.14"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -42,9 +42,10 @@ wasm-cranelift = ["wasm", "wasmtime/cranelift"]
 aho-corasick = "1.1.5"
 regex = { workspace = true, features = ["perf", "unicode"] }
 regex-syntax = "0.8"
+ring.workspace = true
 microcrab-protocol = { workspace = true, features = ["std"] }
 microcrab-permission = { workspace = true, features = ["std"] }
-microcrab-auditor = { version = "0.7.0", path = "../auditor" }
+microcrab-auditor = { version = "0.7.2", path = "../auditor" }
 microcrab-decision-transport.workspace = true
 microcrab-generate-transport.workspace = true
 microcrab-agent-types = { workspace = true, features = ["std"] }
@@ -66,10 +67,10 @@ futures-util.workspace = true
 base64.workspace = true
 jsonschema.workspace = true
 wasmtime = { workspace = true, optional = true }
-microcrab-agent-wit = { version = "0.7.0", path = "../agent/wit", optional = true }
+microcrab-agent-wit = { version = "0.7.1", path = "../agent/wit", optional = true }
 
 [build-dependencies]
-microcrab-agent-wit = { version = "0.7.0", path = "../agent/wit" }
+microcrab-agent-wit = { version = "0.7.1", path = "../agent/wit" }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

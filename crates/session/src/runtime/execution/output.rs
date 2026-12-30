@@ -150,11 +150,25 @@ impl ExecutionRegistry {
             .get_mut(&id)
             .filter(|e| e.nonce == nonce)
             .ok_or_else(|| Error::tool("stale output writer"))?;
-        entry
-            .buffer
-            .as_mut()
-            .ok_or_else(|| Error::tool("execution has no output"))?
-            .append(channel, content)?;
+        if entry.buffer.is_none() {
+            return Err(Error::tool("execution has no output"));
+        }
+        let is_secret_capture = entry
+            .capture
+            .as_ref()
+            .is_some_and(|capture| capture.spec.is_secret());
+        if let Some(capture) = &mut entry.capture {
+            capture.append_stream_chunk(channel, content);
+        }
+        // Never store unredacted streaming secret bytes inside `entry.buffer`
+        // (which is readable and persisted by `recovery_snapshot()`).
+        if !is_secret_capture {
+            entry
+                .buffer
+                .as_mut()
+                .expect("checked buffer.is_some()")
+                .append(channel, content)?;
+        }
         drop(state);
         self.notify();
         Ok(())
@@ -312,9 +326,26 @@ impl ExecutionRegistry {
             .get_mut(&id)
             .filter(|e| e.nonce == nonce)
             .ok_or_else(|| Error::tool("stale output writer"))?;
+        let is_secret_capture = entry
+            .capture
+            .as_ref()
+            .is_some_and(|capture| capture.spec.is_secret());
+        if is_secret_capture
+            && outcome.is_err()
+            && let Some(capture) = &mut entry.capture
+        {
+            capture.wipe_buf();
+        }
         let outcome = match outcome {
             Ok(()) => Ok(()),
-            Err(failure) => Err(failure.redacted(&entry.redaction)?),
+            Err(failure) => {
+                let mut redacted = failure.redacted(&entry.redaction)?;
+                if is_secret_capture {
+                    redacted.message =
+                        "tool failed; output suppressed by _into secret capture".into();
+                }
+                Err(redacted)
+            }
         };
         let buffer = entry
             .buffer
@@ -365,7 +396,13 @@ impl ExecutionRegistry {
         if let Some(child) = &entry.row.delegate_child {
             receipt["delegate_child"] = serde_json::to_value(child)?;
         }
-        if include_output && !entry.buffer.as_ref().is_some_and(Buffer::is_private) {
+        if let Some(capture) = &entry.capture {
+            receipt["capture"] = serde_json::to_value(capture.metadata())?;
+        }
+        if include_output
+            && entry.capture.is_none()
+            && !entry.buffer.as_ref().is_some_and(Buffer::is_private)
+        {
             let overhead = serde_json::to_vec(&receipt)?.len();
             let budget = self
                 .limits
@@ -404,6 +441,17 @@ impl ExecutionRegistry {
             .entries
             .get_mut(&id)
             .ok_or_else(|| Error::tool("unknown execution handle"))?;
+        if let Some(capture) = &entry.capture
+            && capture.spec.is_secret()
+        {
+            return Err(Error::Denied(
+                format!(
+                    "output is sealed by _into {}; inspect capture.committed_bytes via job status/wait",
+                    capture.spec.placeholder()
+                )
+                .into(),
+            ));
+        }
         let revision = Self::refresh_revision(entry);
         if let Some(buffer) = &entry.buffer {
             buffer.page_capped(id, cursor, maximum, revision, content_limit)

@@ -486,7 +486,14 @@ fn builtin_catalog_is_only_the_defined_tools() {
         .collect();
     assert_eq!(
         names,
-        ["delegate", "job", "reference", "sleep", "switch_mode"]
+        [
+            "delegate",
+            "job",
+            "reference",
+            "sleep",
+            "switch_mode",
+            "variable"
+        ]
     );
     for name in &names {
         assert_eq!(runtime.origin(name), Some(ToolOrigin::Builtin));
