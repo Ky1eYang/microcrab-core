@@ -43,12 +43,41 @@ struct Attempt {
     terminal_accepted: bool,
     dropped: Option<ModelObservation>,
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DisplayWriteError {
+    Closed,
+    Other(String),
+}
+
+impl DisplayWriteError {
+    fn from_error(error: Error) -> Self {
+        match error {
+            Error::Closed => Self::Closed,
+            other => Self::Other(other.to_string()),
+        }
+    }
+
+    fn into_error(self, context: &'static str) -> Error {
+        match self {
+            Self::Closed => Error::Closed,
+            Self::Other(message) => Error::audit_with_private(context, message),
+        }
+    }
+
+    fn to_message(&self) -> String {
+        match self {
+            Self::Closed => Error::Closed.to_string(),
+            Self::Other(message) => message.clone(),
+        }
+    }
+}
+
 #[derive(Default)]
 struct State {
     attempts: HashMap<String, Attempt>,
-    failure: Option<String>,
+    failure: Option<DisplayWriteError>,
     closed: bool,
-    close_result: Option<tokio::sync::watch::Receiver<Option<Result<(), String>>>>,
+    close_result: Option<tokio::sync::watch::Receiver<Option<Result<(), DisplayWriteError>>>>,
 }
 enum Command {
     Record {
@@ -57,8 +86,8 @@ enum Command {
         reply: oneshot::Sender<Result<u64, String>>,
     },
     Wake,
-    Flush(oneshot::Sender<Result<(), String>>),
-    Close(oneshot::Sender<Result<(), String>>),
+    Flush(oneshot::Sender<Result<(), DisplayWriteError>>),
+    Close(oneshot::Sender<Result<(), DisplayWriteError>>),
 }
 /// The blocking writer owns accepted commands even if their caller is cancelled.
 /// A Drop terminal lives in the registered attempt slot, not a lossy body queue.
@@ -158,7 +187,7 @@ impl DisplayRecorder {
         {
             let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(error) = &state.failure {
-                return Err(error.clone());
+                return Err(error.to_message());
             }
             if state.closed {
                 return Err("display writer closed".into());
@@ -220,6 +249,24 @@ impl DisplayRecorder {
         .await
     }
     pub async fn flush(&self) -> Result<(), Error> {
+        let existing_close = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .close_result
+            .clone();
+        if let Some(mut completion) = existing_close {
+            return loop {
+                let result = completion.borrow_and_update().clone();
+                if let Some(result) = result {
+                    break result.map_err(|error| error.into_error("display archive flush failed"));
+                }
+                completion
+                    .changed()
+                    .await
+                    .map_err(|_| Error::audit("display close owner ended"))?;
+            };
+        }
         let (reply, result) = oneshot::channel();
         self.sender
             .send(Command::Flush(reply))
@@ -228,7 +275,7 @@ impl DisplayRecorder {
         result
             .await
             .map_err(|_| Error::audit("display flush abandoned"))?
-            .map_err(|error| Error::audit_with_private("display archive flush failed", error))
+            .map_err(|error| error.into_error("display archive flush failed"))
     }
     pub async fn close(&self) -> Result<(), Error> {
         let mut completion = {
@@ -245,10 +292,10 @@ impl DisplayRecorder {
                 tokio::spawn(async move {
                     let (reply, result) = oneshot::channel();
                     let outcome = match sender.send(Command::Close(reply)).await {
-                        Ok(()) => result
-                            .await
-                            .unwrap_or_else(|_| Err("display close abandoned".into())),
-                        Err(_) => Err("display writer closed".into()),
+                        Ok(()) => result.await.unwrap_or_else(|_| {
+                            Err(DisplayWriteError::Other("display close abandoned".into()))
+                        }),
+                        Err(_) => Err(DisplayWriteError::Other("display writer closed".into())),
                     };
                     finished.send_replace(Some(outcome));
                 });
@@ -258,9 +305,7 @@ impl DisplayRecorder {
         loop {
             let result = completion.borrow_and_update().clone();
             if let Some(result) = result {
-                return result.map_err(|error| {
-                    Error::audit_with_private("display archive close failed", error)
-                });
+                return result.map_err(|error| error.into_error("display archive close failed"));
             }
             completion
                 .changed()
@@ -296,7 +341,7 @@ impl ModelRecording for DisplayRecorder {
         let metadata = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(error) = &state.failure {
-                return Err(error.clone());
+                return Err(error.to_message());
             }
             if state.closed {
                 return Err("display writer closed".into());
@@ -321,7 +366,7 @@ impl ModelRecording for DisplayRecorder {
         {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(error) = &state.failure {
-                return Err(error.clone());
+                return Err(error.to_message());
             }
             if state.closed {
                 return Err("display writer closed".into());
@@ -372,21 +417,40 @@ struct Writer {
     failed: DisplayFailed,
 }
 impl Writer {
-    fn failure(&self, error: String) -> String {
-        let first = {
+    fn failure(&self, error: String) -> DisplayWriteError {
+        let notify = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let first = state.failure.is_none();
-            if first {
-                state.failure = Some(error.clone());
+            match &state.failure {
+                Some(existing @ DisplayWriteError::Other(_)) => return existing.clone(),
+                None | Some(DisplayWriteError::Closed) => {
+                    state.failure = Some(DisplayWriteError::Other(error.clone()));
+                    true
+                }
             }
-            first
         };
-        if first {
+        if notify {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 (self.failed)(error.clone())
             }));
         }
-        error
+        DisplayWriteError::Other(error)
+    }
+    fn record_error(&self, error: Error) -> DisplayWriteError {
+        match DisplayWriteError::from_error(error) {
+            DisplayWriteError::Closed => {
+                // Keep any earlier concrete failure sticky; never invoke `self.failed`
+                // for an expected retired-session rejection.
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                match &state.failure {
+                    Some(existing) => existing.clone(),
+                    None => {
+                        state.failure = Some(DisplayWriteError::Closed);
+                        DisplayWriteError::Closed
+                    }
+                }
+            }
+            DisplayWriteError::Other(message) => self.failure(message),
+        }
     }
     async fn append(&mut self, attempt: String, mut event: Value) -> Result<u64, String> {
         if !event.is_object() {
@@ -400,12 +464,12 @@ impl Writer {
             .failure
             .clone()
         {
-            return Err(error);
+            return Err(error.to_message());
         }
-        let sequence = self
-            .sequence
-            .checked_add(1)
-            .ok_or_else(|| self.failure("display sequence exhausted".into()))?;
+        let sequence = self.sequence.checked_add(1).ok_or_else(|| {
+            self.failure("display sequence exhausted".into())
+                .to_message()
+        })?;
         let terminal = matches!(event["phase"].as_str(), Some("validated" | "invalidated"));
         let stream = match event["phase"].as_str() {
             Some("reasoning_delta") => Some((
@@ -425,9 +489,10 @@ impl Writer {
         let next_offset = if let Some((kind, bytes)) = stream {
             let key = (attempt.clone(), kind);
             let offset = self.offsets.get(&key).copied().unwrap_or(0);
-            let end = offset
-                .checked_add(bytes as u64)
-                .ok_or_else(|| self.failure("display stream offset exhausted".into()))?;
+            let end = offset.checked_add(bytes as u64).ok_or_else(|| {
+                self.failure("display stream offset exhausted".into())
+                    .to_message()
+            })?;
             event["stream_offset"] = Value::from(offset);
             Some((key, end))
         } else {
@@ -498,11 +563,11 @@ impl Writer {
         self.store
             .append(self.sequence, &record)
             .await
-            .map_err(|e| self.failure(e.to_string()))?;
+            .map_err(|e| self.record_error(e).to_message())?;
         self.sequence = sequence;
         self.graph
             .apply(&record)
-            .map_err(|e| self.failure(e.to_string()))?;
+            .map_err(|e| self.failure(e.to_string()).to_message())?;
         if let Some((key, end)) = next_offset {
             self.offsets.insert(key, end);
         }
@@ -510,7 +575,9 @@ impl Writer {
         let published =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.committed)(record)));
         if published.is_err() {
-            return Err(self.failure("display publication callback failed".into()));
+            return Err(self
+                .failure("display publication callback failed".into())
+                .to_message());
         }
         if terminal {
             self.offsets.retain(|(id, _), _| id != &attempt);
@@ -547,7 +614,7 @@ impl Writer {
             }
         }
     }
-    async fn flush(&mut self) -> Result<(), String> {
+    async fn flush(&mut self) -> Result<(), DisplayWriteError> {
         self.drain_dropped().await;
         if let Some(error) = self
             .state
@@ -558,10 +625,7 @@ impl Writer {
         {
             return Err(error);
         }
-        self.store
-            .flush()
-            .await
-            .map_err(|e| self.failure(e.to_string()))
+        self.store.flush().await.map_err(|e| self.record_error(e))
     }
     async fn run(mut self, mut receiver: mpsc::Receiver<Command>) {
         while let Some(command) = receiver.recv().await {

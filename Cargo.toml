@@ -75,7 +75,7 @@ microcrab-agent-wit = { version = "0.7.1", path = "crates/agent/wit" }
 microcrab-agent-types = { version = "0.7.2", path = "crates/agent/types", default-features = false }
 microcrab-session = { version = "0.7.14", path = "crates/session", default-features = false }
 microcrab-storage = { version = "0.7.14", path = "crates/storage", default-features = false }
-microcrab-creator = { version = "0.7.13", path = "crates/creator", default-features = false }
+microcrab-creator = { version = "0.7.14", path = "crates/creator", default-features = false }
 microcrab-embed = { version = "0.7.14", path = "crates/embed", default-features = false }
 tera = { version = "2.4.0", default-features = false, features = ["preserve_order"] }
 rhai = { version = "1.27.0", features = ["sync", "serde", "internals"] }

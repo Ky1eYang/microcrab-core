@@ -73,6 +73,7 @@ impl Persistence {
         for attempt in 0..PERSISTENCE_WRITE_ATTEMPTS {
             match store.save_checkpoint(cursor, &payload).await {
                 Ok(()) => return Ok(()),
+                Err(Error::Closed) => return Err(Error::Closed),
                 Err(error) => last_error = Some(error),
             }
             if attempt + 1 < PERSISTENCE_WRITE_ATTEMPTS {
@@ -93,6 +94,7 @@ impl Persistence {
         for attempt in 0..PERSISTENCE_WRITE_ATTEMPTS {
             match store.append_captured(origin, bytes, metadata.clone()).await {
                 Ok(val) => return Ok(val),
+                Err(Error::Closed) => return Err(Error::Closed),
                 Err(error) => last_error = Some(error),
             }
             if attempt + 1 < PERSISTENCE_WRITE_ATTEMPTS {
@@ -182,10 +184,61 @@ struct Sample {
     group: Option<Arc<Mutex<Consumption>>>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum UsageWriteError {
+    Closed,
+    Other(String),
+}
+
+impl UsageWriteError {
+    fn from_error(error: Error) -> Self {
+        match error {
+            Error::Closed => Self::Closed,
+            other => Self::Other(other.to_string()),
+        }
+    }
+
+    fn into_error(self, context: &'static str) -> Error {
+        match self {
+            Self::Closed => Error::Closed,
+            Self::Other(message) => Error::audit_with_private(context, message),
+        }
+    }
+}
+
+fn usage_error_to_auditor(error: Error) -> AuditorError {
+    match error {
+        Error::Closed => AuditorError(microcrab_session::SESSION_RETIRED_AUDIT_SENTINEL.into()),
+        other => AuditorError(other.to_string()),
+    }
+}
+
+/// Prefer any concrete non-sentinel failure over `SESSION_RETIRED_AUDIT_SENTINEL`
+/// so destructive close never hides a real sink, ledger, or aggregate error.
+fn merge_auditor_results(results: [Result<(), AuditorError>; 3]) -> Result<(), AuditorError> {
+    let mut saw_retired = false;
+    for result in results {
+        if let Err(error) = result {
+            if error.0 == microcrab_session::SESSION_RETIRED_AUDIT_SENTINEL {
+                saw_retired = true;
+            } else {
+                return Err(error);
+            }
+        }
+    }
+    if saw_retired {
+        Err(AuditorError(
+            microcrab_session::SESSION_RETIRED_AUDIT_SENTINEL.into(),
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 #[allow(clippy::large_enum_variant)]
 enum Command {
     Add(Sample),
-    Flush(oneshot::Sender<Result<(), String>>),
+    Flush(oneshot::Sender<Result<(), UsageWriteError>>),
 }
 /// Cache measurements cover only attempts with a known, valid input/cache pair.
 /// These are reported samples, not an estimate of unreported consumption.
@@ -316,7 +369,7 @@ struct LedgerState {
 
 struct Inner {
     state: Mutex<LedgerState>,
-    closed: watch::Receiver<Option<Result<(), String>>>,
+    closed: watch::Receiver<Option<Result<(), UsageWriteError>>>,
 }
 impl Drop for Inner {
     fn drop(&mut self) {
@@ -436,12 +489,34 @@ impl UsageLedger {
         tokio::spawn(async move {
             let mut pending = VecDeque::new();
             let mut since_checkpoint = 0usize;
+            let mut retired = false;
             while let Some(command) = receiver.recv().await {
                 match command {
                     Command::Add(sample) => {
-                        if file.is_some() {
+                        if !retired && file.is_some() {
                             pending.push_back(sample);
-                            let _ = drain_pending_usage(
+                            if matches!(
+                                drain_pending_usage(
+                                    &mut file,
+                                    &mut pending,
+                                    &mut worker_consumption,
+                                    &visible,
+                                    &mut since_checkpoint,
+                                    &mut last_cursor,
+                                )
+                                .await,
+                                Err(Error::Closed)
+                            ) {
+                                retired = true;
+                                file = None;
+                            }
+                        }
+                    }
+                    Command::Flush(reply) => {
+                        let result = if retired {
+                            Err(Error::Closed)
+                        } else {
+                            let res = match drain_pending_usage(
                                 &mut file,
                                 &mut pending,
                                 &mut worker_consumption,
@@ -449,58 +524,56 @@ impl UsageLedger {
                                 &mut since_checkpoint,
                                 &mut last_cursor,
                             )
-                            .await;
-                        }
-                    }
-                    Command::Flush(reply) => {
-                        let result = match drain_pending_usage(
-                            &mut file,
-                            &mut pending,
-                            &mut worker_consumption,
-                            &visible,
-                            &mut since_checkpoint,
-                            &mut last_cursor,
-                        )
-                        .await
-                        {
-                            Ok(()) => {
-                                checkpoint_pending_usage(
-                                    &mut file,
-                                    &worker_consumption,
-                                    &mut since_checkpoint,
-                                    last_cursor,
-                                )
-                                .await
+                            .await
+                            {
+                                Ok(()) => {
+                                    checkpoint_pending_usage(
+                                        &mut file,
+                                        &worker_consumption,
+                                        &mut since_checkpoint,
+                                        last_cursor,
+                                    )
+                                    .await
+                                }
+                                Err(err) => Err(err),
+                            };
+                            if matches!(res, Err(Error::Closed)) {
+                                retired = true;
+                                file = None;
                             }
-                            Err(err) => Err(err),
+                            res
                         };
-                        let _ = reply.send(result.map_err(|error| error.to_string()));
+                        let _ = reply.send(result.map_err(UsageWriteError::from_error));
                     }
                 }
             }
-            let final_result = match drain_pending_usage(
-                &mut file,
-                &mut pending,
-                &mut worker_consumption,
-                &visible,
-                &mut since_checkpoint,
-                &mut last_cursor,
-            )
-            .await
-            {
-                Ok(()) => {
-                    checkpoint_pending_usage(
-                        &mut file,
-                        &worker_consumption,
-                        &mut since_checkpoint,
-                        last_cursor,
-                    )
-                    .await
+            let final_result = if retired {
+                Err(Error::Closed)
+            } else {
+                match drain_pending_usage(
+                    &mut file,
+                    &mut pending,
+                    &mut worker_consumption,
+                    &visible,
+                    &mut since_checkpoint,
+                    &mut last_cursor,
+                )
+                .await
+                {
+                    Ok(()) => {
+                        checkpoint_pending_usage(
+                            &mut file,
+                            &worker_consumption,
+                            &mut since_checkpoint,
+                            last_cursor,
+                        )
+                        .await
+                    }
+                    Err(err) => Err(err),
                 }
-                Err(err) => Err(err),
             };
             drop(file);
-            finished.send_replace(Some(final_result.map_err(|error| error.to_string())));
+            finished.send_replace(Some(final_result.map_err(UsageWriteError::from_error)));
         });
         Self(Arc::new(Inner {
             state: Mutex::new(LedgerState {
@@ -589,7 +662,7 @@ impl UsageLedger {
         response
             .await
             .map_err(|_| Error::audit("usage writer disconnected"))?
-            .map_err(|error| Error::audit_with_private("usage ledger flush failed", error))
+            .map_err(|error| error.into_error("usage ledger flush failed"))
     }
 
     /// Stop accepting samples, drain accepted records and release the store.
@@ -613,12 +686,9 @@ impl UsageLedger {
             .wait_for(Option::is_some)
             .await
             .map_err(|_| Error::audit("usage writer disconnected before closing"))?;
-        match &*result {
+        match result.clone() {
             Some(Ok(())) => Ok(()),
-            Some(Err(error)) => Err(Error::audit_with_private(
-                "usage ledger close failed",
-                error.clone(),
-            )),
+            Some(Err(error)) => Err(error.into_error("usage ledger close failed")),
             None => unreachable!("watch predicate requires the close result"),
         }
     }
@@ -706,17 +776,9 @@ impl Auditor for UsageAuditor {
             // Attempt every flush even if a hook/sink fails; closing the owner
             // must not leave an unrelated usage writer unacknowledged.
             let sink = self.inner.flush().await;
-            let ledger = self
-                .ledger
-                .flush()
-                .await
-                .map_err(|error| AuditorError(error.to_string()));
-            let aggregate = self
-                .aggregate
-                .flush()
-                .await
-                .map_err(|error| AuditorError(error.to_string()));
-            sink.and(ledger).and(aggregate)
+            let ledger = self.ledger.flush().await.map_err(usage_error_to_auditor);
+            let aggregate = self.aggregate.flush().await.map_err(usage_error_to_auditor);
+            merge_auditor_results([sink, ledger, aggregate])
         })
     }
 
@@ -730,8 +792,11 @@ impl Auditor for UsageAuditor {
                 self.inner.flush(),
                 self.aggregate.flush(),
             );
-            sink.and(ledger.map_err(|error| AuditorError(error.to_string())))
-                .and(aggregate.map_err(|error| AuditorError(error.to_string())))
+            merge_auditor_results([
+                sink,
+                ledger.map_err(usage_error_to_auditor),
+                aggregate.map_err(usage_error_to_auditor),
+            ])
         })
     }
 
@@ -1153,5 +1218,195 @@ mod tests {
         );
         enabled.publish_lifecycle(span.clone());
         assert_eq!(rx.drain(), vec![span]);
+    }
+
+    struct ClosedStore {
+        append_attempts: Arc<AtomicUsize>,
+        checkpoint_attempts: Arc<AtomicUsize>,
+        fail_append: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl UsageBackend for ClosedStore {
+        fn metadata_source(&self) -> Option<UsageMetadataCapture> {
+            None
+        }
+
+        async fn append_captured(
+            &mut self,
+            _origin: &str,
+            _bytes: &[u8],
+            _metadata: Option<Vec<u8>>,
+        ) -> Result<(u64, bool), Error> {
+            self.append_attempts.fetch_add(1, Ordering::SeqCst);
+            if self.fail_append {
+                Err(Error::Closed)
+            } else {
+                Ok((1, false))
+            }
+        }
+
+        async fn save_checkpoint(&mut self, _cursor: u64, _payload: &[u8]) -> Result<(), Error> {
+            self.checkpoint_attempts.fetch_add(1, Ordering::SeqCst);
+            Err(Error::Closed)
+        }
+
+        async fn recover_entries(
+            &mut self,
+        ) -> Result<(Option<(u64, Vec<u8>)>, Vec<(u64, Vec<u8>)>), Error> {
+            Ok((None, Vec::new()))
+        }
+    }
+
+    #[tokio::test]
+    async fn closed_error_short_circuits_append_and_checkpoint_and_preserves_error_closed() {
+        let append_attempts = Arc::new(AtomicUsize::new(0));
+        let checkpoint_attempts = Arc::new(AtomicUsize::new(0));
+        let ledger = UsageLedger::start_durable(
+            Consumption::default(),
+            0,
+            Box::new(ClosedStore {
+                append_attempts: append_attempts.clone(),
+                checkpoint_attempts: checkpoint_attempts.clone(),
+                fail_append: true,
+            }),
+        );
+        ledger.publish(usage(Some(10), Some(2)));
+        assert!(matches!(ledger.flush().await, Err(Error::Closed)));
+        assert_eq!(append_attempts.load(Ordering::SeqCst), 1);
+        assert!(matches!(ledger.close().await, Err(Error::Closed)));
+        assert_eq!(append_attempts.load(Ordering::SeqCst), 1);
+
+        let ckpt_append_attempts = Arc::new(AtomicUsize::new(0));
+        let ckpt_attempts = Arc::new(AtomicUsize::new(0));
+        let ledger = UsageLedger::start_durable(
+            Consumption::default(),
+            0,
+            Box::new(ClosedStore {
+                append_attempts: ckpt_append_attempts.clone(),
+                checkpoint_attempts: ckpt_attempts.clone(),
+                fail_append: false,
+            }),
+        );
+        ledger.publish(usage(Some(10), Some(2)));
+        assert!(matches!(ledger.close().await, Err(Error::Closed)));
+        assert_eq!(ckpt_append_attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(ckpt_attempts.load(Ordering::SeqCst), 1);
+    }
+
+    struct FixedOutcomeAuditor(Result<(), AuditorError>);
+    impl Auditor for FixedOutcomeAuditor {
+        fn is_enabled(&self) -> bool {
+            true
+        }
+        fn publish(&self, _event: Moment, _body: AuditBody) {}
+        fn flush(&self) -> BoxFuture<'_, Result<(), AuditorError>> {
+            let out = self.0.clone();
+            Box::pin(async move { out })
+        }
+    }
+
+    struct FixedErrorUsageStore(&'static str);
+    impl FixedErrorUsageStore {
+        fn make_error(&self) -> Error {
+            if self.0 == "retired" {
+                Error::Closed
+            } else {
+                Error::audit("ledger corrupt")
+            }
+        }
+    }
+    #[async_trait::async_trait]
+    impl UsageBackend for FixedErrorUsageStore {
+        fn metadata_source(&self) -> Option<UsageMetadataCapture> {
+            None
+        }
+        async fn append_captured(
+            &mut self,
+            _origin: &str,
+            _bytes: &[u8],
+            _metadata: Option<Vec<u8>>,
+        ) -> Result<(u64, bool), Error> {
+            Err(self.make_error())
+        }
+        async fn save_checkpoint(&mut self, _cursor: u64, _payload: &[u8]) -> Result<(), Error> {
+            Err(self.make_error())
+        }
+        async fn recover_entries(
+            &mut self,
+        ) -> Result<(Option<(u64, Vec<u8>)>, Vec<(u64, Vec<u8>)>), Error> {
+            Ok((None, Vec::new()))
+        }
+    }
+
+    fn make_ledger_with_outcome(kind: &'static str) -> UsageLedger {
+        if kind == "ok" {
+            return UsageLedger::memory().unwrap();
+        }
+        let ledger = UsageLedger::start_durable(
+            Consumption::default(),
+            0,
+            Box::new(FixedErrorUsageStore(kind)),
+        );
+        ledger.publish(usage(Some(1), Some(0)));
+        ledger
+    }
+
+    #[tokio::test]
+    async fn usage_auditor_prioritizes_real_errors_over_retired_sentinel() {
+        let sentinel = || AuditorError(microcrab_session::SESSION_RETIRED_AUDIT_SENTINEL.into());
+        let cases = [
+            ("ok", Ok(())),
+            ("retired", Err(sentinel())),
+            ("real", Err(AuditorError("disk corrupt".into()))),
+        ];
+        let ledger_cases = ["ok", "retired", "real"];
+        for child in [false, true] {
+            for (s_name, s_res) in &cases {
+                for l_name in ledger_cases {
+                    for a_name in ledger_cases {
+                        let auditor = if child {
+                            UsageAuditor::new_child(
+                                make_ledger_with_outcome(l_name),
+                                make_ledger_with_outcome(a_name),
+                                Arc::new(FixedOutcomeAuditor(s_res.clone())),
+                            )
+                        } else {
+                            UsageAuditor::new(
+                                make_ledger_with_outcome(l_name),
+                                make_ledger_with_outcome(a_name),
+                                Arc::new(FixedOutcomeAuditor(s_res.clone())),
+                            )
+                        };
+                        let res = if child {
+                            auditor.settle_terminal().await
+                        } else {
+                            auditor.flush().await
+                        };
+                        let any_real = *s_name == "real" || l_name == "real" || a_name == "real";
+                        let any_retired =
+                            *s_name == "retired" || l_name == "retired" || a_name == "retired";
+                        if any_real {
+                            let err = res.expect_err(&format!(
+                                "child={child} s={s_name} l={l_name} a={a_name}"
+                            ));
+                            assert_ne!(
+                                err.0,
+                                microcrab_session::SESSION_RETIRED_AUDIT_SENTINEL,
+                                "real error masked by sentinel: child={child} s={s_name} l={l_name} a={a_name}"
+                            );
+                        } else if any_retired {
+                            assert_eq!(
+                                res.unwrap_err().0,
+                                microcrab_session::SESSION_RETIRED_AUDIT_SENTINEL,
+                                "expected sentinel: child={child} s={s_name} l={l_name} a={a_name}"
+                            );
+                        } else {
+                            res.unwrap();
+                        }
+                    }
+                }
+            }
+        }
     }
 }
